@@ -1,0 +1,208 @@
+//! Peer config-drift detection.
+//!
+//! Every node exposes `config_hash` on `GET /health`. With `[cluster] peers`
+//! set, a background task periodically fetches each peer's `/health` and
+//! compares hashes. A mismatch that persists for `drift_grace_checks`
+//! consecutive checks (so a node mid-`git pull` does not page) raises a
+//! `config drift` alert. Config content syncs via git (`deploy/sync.sh`).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClusterConfig {
+    /// Peer HTTP base URLs, e.g. `["http://dietpi:8053"]`.
+    pub peers: Vec<String>,
+    /// Seconds between drift checks.
+    pub interval_secs: u64,
+    /// Consecutive mismatches before alerting.
+    pub drift_grace_checks: u32,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self { peers: vec![], interval_secs: 60, drift_grace_checks: 3 }
+    }
+}
+
+/// Stable hash of the parts of the config that must match across nodes.
+/// Node-local sections (`server`, `cluster`, `alerts.ntfy.node`) are excluded.
+pub fn config_hash(cfg: &Config) -> String {
+    let mut v = serde_json::to_value(cfg).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("server");
+        o.remove("cluster");
+        if let Some(n) = o.get_mut("alerts").and_then(|a| a.get_mut("ntfy")).and_then(|n| n.as_object_mut()) {
+            n.remove("node");
+        }
+    }
+    // serde_json maps are sorted (no preserve_order), so this is canonical.
+    let s = serde_json::to_string(&v).unwrap_or_default();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PeerState {
+    InSync,
+    Drift { theirs: String, streak: u32 },
+    Unreachable { error: String, streak: u32 },
+}
+
+/// Tracks per-peer streaks and decides when to alert.
+#[derive(Default)]
+pub struct DriftTracker {
+    drift: HashMap<String, u32>,
+    down: HashMap<String, u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    None,
+    DriftDetected,
+    DriftResolved,
+    PeerDown,
+    PeerUp,
+}
+
+impl DriftTracker {
+    /// Feed one observation; returns the alert-worthy transition (if any).
+    pub fn observe(&mut self, peer: &str, ours: &str, theirs: Result<&str, &str>, grace: u32) -> (PeerState, Event) {
+        let grace = grace.max(1);
+        match theirs {
+            Ok(h) => {
+                let was_down = self.down.remove(peer).is_some_and(|n| n >= grace);
+                if h == ours {
+                    let was_drift = self.drift.remove(peer).is_some_and(|n| n >= grace);
+                    let ev = if was_drift { Event::DriftResolved } else if was_down { Event::PeerUp } else { Event::None };
+                    (PeerState::InSync, ev)
+                } else {
+                    let n = self.drift.entry(peer.to_string()).or_default();
+                    *n += 1;
+                    let ev = if *n == grace { Event::DriftDetected } else if was_down { Event::PeerUp } else { Event::None };
+                    (PeerState::Drift { theirs: h.to_string(), streak: *n }, ev)
+                }
+            }
+            Err(e) => {
+                let n = self.down.entry(peer.to_string()).or_default();
+                *n += 1;
+                let ev = if *n == grace { Event::PeerDown } else { Event::None };
+                (PeerState::Unreachable { error: e.to_string(), streak: *n }, ev)
+            }
+        }
+    }
+}
+
+/// Fetch a peer's config hash from its `/health`.
+pub async fn fetch_peer_hash(client: &reqwest::Client, peer: &str) -> Result<String> {
+    let url = format!("{}/health", peer.trim_end_matches('/'));
+    let v: serde_json::Value = serde_json::from_str(&client.get(&url).send().await?.error_for_status()?.text().await?)?;
+    v.get("config_hash").and_then(|h| h.as_str()).map(String::from).context("peer /health has no config_hash")
+}
+
+/// One round of checks against every peer. Records metrics and fires alerts.
+pub async fn check_once(client: &reqwest::Client, tracker: &mut DriftTracker, cfg: &Config) -> Vec<(String, PeerState)> {
+    use crate::alerts::{Priority, fire, resolved};
+    let ours = config_hash(cfg);
+    let mut out = vec![];
+    for peer in &cfg.cluster.peers {
+        let r = fetch_peer_hash(client, peer).await.map_err(|e| format!("{e:#}"));
+        let theirs = r.as_deref().map_err(|e| e.as_str());
+        let (state, ev) = tracker.observe(peer, &ours, theirs, cfg.cluster.drift_grace_checks);
+        crate::metrics::global().peer_status(peer, !matches!(state, PeerState::Unreachable { .. }), state == PeerState::InSync);
+        let dkey = format!("drift:{peer}");
+        let pkey = format!("peer:{peer}");
+        match (&ev, &state) {
+            (Event::DriftDetected, PeerState::Drift { theirs, .. }) => {
+                tracing::warn!(peer, ours, theirs, "config drift");
+                fire(&dkey, "Config drift", format!("{peer} has config {theirs}, this node has {ours}. Check deploy/sync.sh on both nodes."), Priority::High);
+            }
+            (Event::DriftResolved, _) => {
+                resolved(&dkey);
+                fire(format!("{dkey}:ok"), "Config drift resolved", format!("{peer} back in sync ({ours})"), Priority::Low);
+            }
+            (Event::PeerDown, PeerState::Unreachable { error, .. }) => fire(&pkey, "Peer unreachable", format!("{peer}: {error}"), Priority::Default),
+            (Event::PeerUp, _) => resolved(&pkey),
+            _ => {}
+        }
+        out.push((peer.clone(), state));
+    }
+    out
+}
+
+/// Background loop; reads cluster settings from the live config each round.
+pub async fn run(resolver: crate::pipeline::Resolver, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap_or_default();
+    let mut tracker = DriftTracker::default();
+    loop {
+        let cfg = resolver.config();
+        if !cfg.cluster.peers.is_empty() {
+            check_once(&client, &mut tracker, &cfg).await;
+        }
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(cfg.cluster.interval_secs.max(5))) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_ignores_node_local_sections() {
+        let a = Config::from_toml("[server]\nstate_dir = \"/a\"\n[cluster]\npeers = [\"http://b:1\"]\n").unwrap();
+        let b = Config::from_toml("[server]\nstate_dir = \"/b\"\n[cluster]\npeers = [\"http://a:1\"]\n").unwrap();
+        assert_eq!(config_hash(&a), config_hash(&b));
+        let c = Config::from_toml("[[rewrites]]\nname = \"x.lan\"\nanswer = \"1.2.3.4\"\n").unwrap();
+        assert_ne!(config_hash(&a), config_hash(&c));
+    }
+
+    #[test]
+    fn drift_needs_grace_and_resolves() {
+        let mut t = DriftTracker::default();
+        assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::None);
+        assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::DriftDetected);
+        assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::None, "no repeat");
+        assert_eq!(t.observe("p", "a", Ok("a"), 2), (PeerState::InSync, Event::DriftResolved));
+        // A single blip mismatch never alerts.
+        assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::None);
+        assert_eq!(t.observe("p", "a", Ok("a"), 2).1, Event::None);
+        assert_eq!(t.observe("p", "a", Err("refused"), 1).1, Event::PeerDown);
+        assert_eq!(t.observe("p", "a", Ok("a"), 1).1, Event::PeerUp);
+    }
+
+    #[tokio::test]
+    async fn detects_drift_against_http_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let body = r#"{"status":"ok","config_hash":"deadbeef"}"#;
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let cfg = Config::from_toml(&format!("[cluster]\npeers = [\"http://{addr}\"]\ndrift_grace_checks = 1\n")).unwrap();
+        let client = reqwest::Client::new();
+        let mut t = DriftTracker::default();
+        let r = check_once(&client, &mut t, &cfg).await;
+        assert_eq!(r[0].1, PeerState::Drift { theirs: "deadbeef".into(), streak: 1 });
+    }
+}

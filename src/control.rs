@@ -136,6 +136,11 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             let id = p.get("id").and_then(|v| v.as_u64()).context("missing id")?;
             json!({"removed": r.temp_rules().remove(id)})
         }
+        "vrrp.state" => {
+            let state = param(&p, "state").context("missing state")?.to_uppercase();
+            crate::metrics::global().vrrp_state(&state);
+            json!({"state": state})
+        }
         _ => anyhow::bail!("unknown method {method}"),
     })
 }

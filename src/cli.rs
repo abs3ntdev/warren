@@ -49,6 +49,12 @@ pub enum Cmd {
     Stats,
     /// Print the config JSON Schema.
     Schema,
+    /// Report a keepalived VRRP transition (call from keepalived `notify`).
+    /// Sends an ntfy alert directly and records the state on the running server.
+    NotifyState {
+        #[arg(value_parser = ["MASTER", "BACKUP", "FAULT", "STOP"], ignore_case = true)]
+        state: String,
+    },
 }
 
 fn socket_path(cli: &Cli) -> PathBuf {
@@ -125,6 +131,20 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Reload => {
             let v = control::call(&socket_path(&cli), "reload", Value::Null).await?;
             print(cli.json, &v, |_| "reloaded".into());
+        }
+        Cmd::NotifyState { state } => {
+            let state = state.to_uppercase();
+            let cfg = Config::load(&cli.config).ok();
+            let recorded = control::call(&socket_path(&cli), "vrrp.state", json!({"state": state})).await.is_ok();
+            let mut alerted = false;
+            if let Some(n) = cfg.as_ref().and_then(|c| c.alerts.ntfy.clone()) {
+                let prio = if state == "MASTER" { crate::alerts::Priority::High } else { crate::alerts::Priority::Urgent };
+                let msg = format!("keepalived: this node is now {state}{}", if recorded { "" } else { " (splitdns server not reachable)" });
+                crate::alerts::Alerter::new(n).send(&format!("VRRP {state}"), &msg, prio, &["rotating_light"]).await?;
+                alerted = true;
+            }
+            let v = json!({"state": state, "recorded": recorded, "alerted": alerted});
+            print(cli.json, &v, |_| format!("{state}: recorded={recorded} alerted={alerted}"));
         }
         Cmd::Stats => {
             let v = control::call(&socket_path(&cli), "stats", Value::Null).await?;

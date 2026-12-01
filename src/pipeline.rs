@@ -227,7 +227,10 @@ impl Resolver {
     /// Handle a raw wire request.
     pub async fn handle_bytes(&self, client: IpAddr, bytes: &[u8]) -> Option<Vec<u8>> {
         let req = Message::from_vec(bytes).ok()?;
-        match self.handle(client, &req).await.0 {
+        let t0 = std::time::Instant::now();
+        let (out, trace) = self.handle(client, &req).await;
+        crate::metrics::global().query(&trace, t0.elapsed());
+        match out {
             Outcome::Drop => None,
             Outcome::Respond(m) => m.to_vec().ok(),
         }

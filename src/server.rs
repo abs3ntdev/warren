@@ -36,6 +36,7 @@ impl Server {
     /// Bind all listeners and start background jobs.
     pub async fn start(cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let resolver = Resolver::new(&cfg)?;
+        crate::alerts::configure(&cfg.alerts);
         if cfg.cache.persist {
             match resolver.cache().load(&Self::cache_file(&cfg)) {
                 Ok(n) => tracing::info!("restored {n} cache entries"),
@@ -86,6 +87,8 @@ impl Server {
         let ctl = control::bind(&cfg.server.control_socket)?;
         tasks.spawn(control::serve(ctl, server.clone(), rx.clone()));
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
+        tasks.spawn(crate::cluster::run(server.resolver.clone(), rx.clone()));
+        tasks.spawn(provider_watcher(server.clone(), rx.clone()));
         if cfg.cache.enabled && cfg.cache.persist {
             tasks.spawn(cache_persister(server.clone(), rx.clone()));
         }
@@ -117,8 +120,21 @@ impl Server {
         let path = self.config_path.as_ref().context("server started without a config path")?;
         let cfg = Config::load(path)?;
         self.resolver.reload(&cfg)?;
+        crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
         Ok(())
+    }
+
+    /// Prometheus exposition for `/metrics`.
+    pub fn render_metrics(&self) -> String {
+        let providers: Vec<_> = self
+            .providers
+            .snapshot()
+            .into_iter()
+            .map(|(n, s)| (n, s.state == "ok", s.last_success_unix))
+            .collect();
+        let hash = crate::cluster::config_hash(&self.resolver.config());
+        crate::metrics::global().render(Some(&self.resolver), &providers, &hash, self.started.elapsed().as_secs())
     }
 
     pub fn save_cache(&self) -> Result<usize> {
@@ -242,11 +258,15 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, mut stop: watch::Receiv
                             "status": "ok",
                             "uptime_secs": server.started.elapsed().as_secs(),
                             "providers": server.providers.snapshot(),
+                            "config_hash": crate::cluster::config_hash(&server.resolver.config()),
+                            "version": env!("CARGO_PKG_VERSION"),
                         }).to_string()),
+                        "/metrics" => ("200 OK", server.render_metrics()),
                         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
                     };
+                    let ctype = if path == "/metrics" { "text/plain; version=0.0.4" } else { "application/json" };
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
@@ -277,6 +297,27 @@ async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
                     tracing::warn!("periodic cache persist failed: {e:#}");
                 }
             }
+        }
+    }
+}
+
+/// Alert when a rewrite provider transitions out of `ok`.
+async fn provider_watcher(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    let mut bad: std::collections::HashSet<String> = Default::default();
+    loop {
+        for (name, st) in server.providers.snapshot() {
+            let key = format!("provider:{name}");
+            if st.state == "stale" || st.state == "error" {
+                if bad.insert(name.clone()) {
+                    crate::alerts::fire(&key, format!("Provider {name} failing"), format!("state {}: {}", st.state, st.last_error.unwrap_or_default()), crate::alerts::Priority::High);
+                }
+            } else if st.state == "ok" && bad.remove(&name) {
+                crate::alerts::resolved(&key);
+            }
+        }
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
         }
     }
 }

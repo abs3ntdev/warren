@@ -1,0 +1,253 @@
+//! Prometheus metrics in the text exposition format, served on `/metrics`.
+//!
+//! The registry is a process-wide global so any module can record without
+//! plumbing handles around: `metrics::global().upstream_ok(..)`.
+//! Gauges derived from live state (cache, lists) are computed at scrape time
+//! from the [`Resolver`].
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::pipeline::{Resolver, Trace};
+
+/// Latency buckets in seconds.
+const BUCKETS: [f64; 13] = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+
+#[derive(Default, Clone)]
+struct Histogram {
+    counts: [u64; BUCKETS.len()],
+    sum: f64,
+    count: u64,
+}
+
+impl Histogram {
+    fn observe(&mut self, secs: f64) {
+        for (i, b) in BUCKETS.iter().enumerate() {
+            if secs <= *b {
+                self.counts[i] += 1;
+            }
+        }
+        self.sum += secs;
+        self.count += 1;
+    }
+
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let sep = if labels.is_empty() { "" } else { "," };
+        for (i, b) in BUCKETS.iter().enumerate() {
+            let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"{b}\"}} {}", self.counts[i]);
+        }
+        let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {}", self.count);
+        let braces = if labels.is_empty() { String::new() } else { format!("{{{labels}}}") };
+        let _ = writeln!(out, "{name}_sum{braces} {}", self.sum);
+        let _ = writeln!(out, "{name}_count{braces} {}", self.count);
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct ListMeta {
+    pub last_success: Option<u64>,
+    pub failures: u64,
+    pub last_ok: bool,
+}
+
+#[derive(Default)]
+struct State {
+    /// (stage, action, group, qtype) -> count
+    queries: BTreeMap<(String, String, String, String), u64>,
+    query_latency: Histogram,
+    upstream_errors: BTreeMap<String, u64>,
+    upstream_latency: BTreeMap<String, Histogram>,
+    lists: BTreeMap<String, ListMeta>,
+    peers: BTreeMap<String, (bool, bool)>,
+    vrrp_state: Option<String>,
+    alerts_sent: u64,
+    alerts_suppressed: u64,
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    state: Mutex<State>,
+}
+
+pub fn global() -> &'static Metrics {
+    static M: OnceLock<Metrics> = OnceLock::new();
+    M.get_or_init(Metrics::default)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Escape a Prometheus label value.
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+impl Metrics {
+    /// Record one served query from its pipeline trace.
+    pub fn query(&self, trace: &Trace, elapsed: Duration) {
+        let stage = trace.decided_by.map(|s| serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()).unwrap_or_else(|| "none".into());
+        let action = trace
+            .decided_by
+            .and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d))
+            .map(|s| s.decision.clone())
+            .unwrap_or_else(|| "none".into());
+        let group = trace.group.clone().unwrap_or_else(|| "none".into());
+        let qtype = if trace.qtype.is_empty() { "none".into() } else { trace.qtype.clone() };
+        let mut s = self.state.lock().unwrap();
+        *s.queries.entry((stage, action, group, qtype)).or_default() += 1;
+        s.query_latency.observe(elapsed.as_secs_f64());
+    }
+
+    pub fn upstream_ok(&self, upstream: &str, elapsed: Duration) {
+        self.state.lock().unwrap().upstream_latency.entry(upstream.to_string()).or_default().observe(elapsed.as_secs_f64());
+    }
+
+    pub fn upstream_err(&self, upstream: &str) {
+        *self.state.lock().unwrap().upstream_errors.entry(upstream.to_string()).or_default() += 1;
+    }
+
+    pub fn list_updated(&self, list: &str) {
+        let mut s = self.state.lock().unwrap();
+        let m = s.lists.entry(list.to_string()).or_default();
+        m.last_success = Some(now());
+        m.last_ok = true;
+    }
+
+    pub fn list_failed(&self, list: &str) {
+        let mut s = self.state.lock().unwrap();
+        let m = s.lists.entry(list.to_string()).or_default();
+        m.failures += 1;
+        m.last_ok = false;
+    }
+
+    pub fn list_meta(&self, list: &str) -> ListMeta {
+        self.state.lock().unwrap().lists.get(list).cloned().unwrap_or_default()
+    }
+
+    pub fn peer_status(&self, peer: &str, reachable: bool, in_sync: bool) {
+        self.state.lock().unwrap().peers.insert(peer.to_string(), (reachable, in_sync));
+    }
+
+    pub fn vrrp_state(&self, state: &str) {
+        self.state.lock().unwrap().vrrp_state = Some(state.to_uppercase());
+    }
+
+    pub fn alert(&self, sent: bool) {
+        let mut s = self.state.lock().unwrap();
+        if sent { s.alerts_sent += 1 } else { s.alerts_suppressed += 1 }
+    }
+
+    /// Render all metrics. `resolver` supplies live cache/list gauges,
+    /// `providers` is `(name, up, last_success_unix)` per rewrite provider.
+    pub fn render(&self, resolver: Option<&Resolver>, providers: &[(String, bool, Option<u64>)], config_hash: &str, uptime_secs: u64) -> String {
+        let mut o = String::with_capacity(8192);
+        let s = self.state.lock().unwrap();
+        let head = |o: &mut String, name: &str, kind: &str, help: &str| {
+            let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        };
+
+        head(&mut o, "splitdns_build_info", "gauge", "Build and config identity.");
+        let _ = writeln!(o, "splitdns_build_info{{version=\"{}\",config_hash=\"{}\"}} 1", env!("CARGO_PKG_VERSION"), esc(config_hash));
+        head(&mut o, "splitdns_uptime_seconds", "gauge", "Seconds since server start.");
+        let _ = writeln!(o, "splitdns_uptime_seconds {uptime_secs}");
+
+        head(&mut o, "splitdns_queries_total", "counter", "Queries by deciding stage, action, client group and qtype.");
+        for ((stage, action, group, qtype), n) in &s.queries {
+            let _ = writeln!(o, "splitdns_queries_total{{stage=\"{}\",action=\"{}\",group=\"{}\",qtype=\"{}\"}} {n}", esc(stage), esc(action), esc(group), esc(qtype));
+        }
+        head(&mut o, "splitdns_query_duration_seconds", "histogram", "End-to-end query latency.");
+        s.query_latency.render(&mut o, "splitdns_query_duration_seconds", "");
+
+        if let Some(r) = resolver {
+            let c = r.cache().stats();
+            head(&mut o, "splitdns_cache_entries", "gauge", "Entries in the answer cache.");
+            let _ = writeln!(o, "splitdns_cache_entries {}", c.entries);
+            head(&mut o, "splitdns_cache_requests_total", "counter", "Cache lookups by result.");
+            let _ = writeln!(o, "splitdns_cache_requests_total{{result=\"hit\"}} {}", c.hits);
+            let _ = writeln!(o, "splitdns_cache_requests_total{{result=\"stale\"}} {}", c.stale_hits);
+            let _ = writeln!(o, "splitdns_cache_requests_total{{result=\"miss\"}} {}", c.misses);
+            head(&mut o, "splitdns_rewrites", "gauge", "Active rewrite rules.");
+            let _ = writeln!(o, "splitdns_rewrites {}", r.rewrites().len());
+            head(&mut o, "splitdns_blocklist_entries", "gauge", "Domains loaded per blocklist.");
+            for l in r.blocker().list_status() {
+                let _ = writeln!(o, "splitdns_blocklist_entries{{list=\"{}\"}} {}", esc(&l.name), l.entries);
+            }
+        }
+
+        head(&mut o, "splitdns_blocklist_last_success_timestamp_seconds", "gauge", "Unix time of the last successful list download.");
+        for (n, m) in &s.lists {
+            if let Some(t) = m.last_success {
+                let _ = writeln!(o, "splitdns_blocklist_last_success_timestamp_seconds{{list=\"{}\"}} {t}", esc(n));
+            }
+        }
+        head(&mut o, "splitdns_blocklist_update_failures_total", "counter", "Failed list downloads.");
+        for (n, m) in &s.lists {
+            let _ = writeln!(o, "splitdns_blocklist_update_failures_total{{list=\"{}\"}} {}", esc(n), m.failures);
+        }
+
+        head(&mut o, "splitdns_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
+        for (u, n) in &s.upstream_errors {
+            let _ = writeln!(o, "splitdns_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
+        }
+        head(&mut o, "splitdns_upstream_duration_seconds", "histogram", "Successful upstream query latency.");
+        for (u, h) in &s.upstream_latency {
+            h.render(&mut o, "splitdns_upstream_duration_seconds", &format!("upstream=\"{}\"", esc(u)));
+        }
+
+        head(&mut o, "splitdns_provider_up", "gauge", "Rewrite provider health (1 = last run/publish ok).");
+        for (p, up, _) in providers {
+            let _ = writeln!(o, "splitdns_provider_up{{provider=\"{}\"}} {}", esc(p), u8::from(*up));
+        }
+        head(&mut o, "splitdns_provider_last_publish_timestamp_seconds", "gauge", "Unix time of the provider's last successful publish.");
+        for (p, _, t) in providers {
+            let Some(t) = t else { continue };
+            let _ = writeln!(o, "splitdns_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}", esc(p));
+        }
+
+        head(&mut o, "splitdns_peer_up", "gauge", "Peer /health reachable.");
+        for (p, (up, _)) in &s.peers {
+            let _ = writeln!(o, "splitdns_peer_up{{peer=\"{}\"}} {}", esc(p), u8::from(*up));
+        }
+        head(&mut o, "splitdns_peer_config_in_sync", "gauge", "Peer config hash equals ours.");
+        for (p, (_, ok)) in &s.peers {
+            let _ = writeln!(o, "splitdns_peer_config_in_sync{{peer=\"{}\"}} {}", esc(p), u8::from(*ok));
+        }
+
+        head(&mut o, "splitdns_vrrp_state", "gauge", "Last keepalived state reported via notify-state (1 = current).");
+        if let Some(st) = &s.vrrp_state {
+            for k in ["MASTER", "BACKUP", "FAULT"] {
+                let _ = writeln!(o, "splitdns_vrrp_state{{state=\"{k}\"}} {}", u8::from(st == k));
+            }
+        }
+
+        head(&mut o, "splitdns_alerts_total", "counter", "ntfy alerts by outcome.");
+        let _ = writeln!(o, "splitdns_alerts_total{{result=\"sent\"}} {}", s.alerts_sent);
+        let _ = writeln!(o, "splitdns_alerts_total{{result=\"suppressed\"}} {}", s.alerts_suppressed);
+        o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_is_cumulative() {
+        let mut h = Histogram::default();
+        h.observe(0.003);
+        h.observe(2.0);
+        let mut out = String::new();
+        h.render(&mut out, "x", "a=\"b\"");
+        assert!(out.contains("x_bucket{a=\"b\",le=\"0.005\"} 1"));
+        assert!(out.contains("x_bucket{a=\"b\",le=\"5\"} 2"));
+        assert!(out.contains("x_count{a=\"b\"} 2"));
+    }
+
+    #[test]
+    fn escapes_labels() {
+        assert_eq!(esc("a\"b\\"), "a\\\"b\\\\");
+    }
+}

@@ -125,15 +125,41 @@ pub async fn race(upstreams: &[Upstream], req: &Message, timeout: Duration) -> R
     }
     let futs = upstreams.iter().map(|u| {
         Box::pin(async move {
+            let t0 = std::time::Instant::now();
             let r = tokio::time::timeout(timeout, u.query(req)).await;
+            let m = crate::metrics::global();
             match r {
-                Ok(Ok(m)) => Ok((m, u.label())),
-                Ok(Err(e)) => Err(anyhow!("{}: {e}", u.label())),
-                Err(_) => Err(anyhow!("{}: timeout", u.label())),
+                Ok(Ok(resp)) => {
+                    m.upstream_ok(&u.label(), t0.elapsed());
+                    Ok((resp, u.label()))
+                }
+                Ok(Err(e)) => {
+                    m.upstream_err(&u.label());
+                    Err(anyhow!("{}: {e}", u.label()))
+                }
+                Err(_) => {
+                    m.upstream_err(&u.label());
+                    Err(anyhow!("{}: timeout", u.label()))
+                }
             }
         })
     });
-    futures::future::select_ok(futs).await.map(|(v, _)| v)
+    let set = upstreams.iter().map(|u| u.label()).collect::<Vec<_>>().join(",");
+    match futures::future::select_ok(futs).await {
+        Ok((v, _)) => {
+            crate::alerts::resolved(&format!("upstreams:{set}"));
+            Ok(v)
+        }
+        Err(e) => {
+            crate::alerts::fire(
+                format!("upstreams:{set}"),
+                "All upstreams failing",
+                format!("every upstream in [{set}] failed; last error: {e:#}"),
+                crate::alerts::Priority::Urgent,
+            );
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
