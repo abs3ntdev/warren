@@ -2,7 +2,8 @@
 //!
 //! Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`,
 //! `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`,
-//! `temp.add {domain, action, group?, ttl_secs}`, `temp.list`, `temp.remove {id}`.
+//! `temp.add {domain, action, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`,
+//! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -129,7 +130,11 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             let action: TempAction = serde_json::from_value(p.get("action").cloned().context("missing action")?)?;
             let ttl = p.get("ttl_secs").and_then(|v| v.as_u64()).context("missing ttl_secs")?;
             let group = param(&p, "group").map(String::from);
-            serde_json::to_value(r.temp_rules().add(domain, action, group, Duration::from_secs(ttl)))?
+            if let Some(g) = &group {
+                anyhow::ensure!(r.config().blocking.groups.iter().any(|x| &x.name == g), "unknown group {g}");
+            }
+            let reason = param(&p, "reason").map(String::from);
+            serde_json::to_value(r.temp_rules().add_with_reason(domain, action, group, Duration::from_secs(ttl), reason))?
         }
         "temp.list" => serde_json::to_value(r.temp_rules().list())?,
         "temp.remove" => {
@@ -140,6 +145,22 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             let state = param(&p, "state").context("missing state")?.to_uppercase();
             crate::metrics::global().vrrp_state(&state);
             json!({"state": state})
+        }
+        "snapshots.list" => serde_json::to_value(server.snapshots().list()?)?,
+        "snapshots.rollback" => {
+            let path = server.config_path.as_ref().context("server started without a config path")?;
+            let current = crate::cluster::config_hash(&r.config());
+            let snap = server.snapshots().target(param(&p, "id"), &current)?;
+            snap.restore(path)?;
+            server.reload_with_reason(&format!("rollback to {}", snap.meta.id))?;
+            json!({"rolled_back_to": snap.meta, "config_hash": crate::cluster::config_hash(&r.config())})
+        }
+        "top" => serde_json::to_value(r.top_names().top(p.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize))?,
+        "diff" => {
+            let toml = param(&p, "config").context("missing config (TOML text)")?;
+            let cand = crate::config::Config::from_toml(toml).context("candidate config invalid")?;
+            let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
+            serde_json::to_value(crate::snapshot::diff(r, &cand, limit).await?)?
         }
         _ => anyhow::bail!("unknown method {method}"),
     })

@@ -49,12 +49,88 @@ pub enum Cmd {
     Stats,
     /// Print the config JSON Schema.
     Schema,
+    /// Convert a Technitium appdata directory (apps/*/dnsApp.config, zones/*.zone) to splitdns TOML.
+    ImportTechnitium {
+        dir: PathBuf,
+        /// Output file (default: stdout).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Temporarily allow a domain (suffix match), bypassing blocking.
+    Allow(TempArgs),
+    /// Temporarily block a domain (suffix match) with NXDOMAIN.
+    Block(TempArgs),
+    /// List or remove temporary rules.
+    Temp {
+        #[command(subcommand)]
+        cmd: TempCmd,
+    },
+    /// List stored config snapshots (newest first).
+    Snapshots,
+    /// Restore a snapshot into the config path and reload. Default: newest snapshot that differs from the running config.
+    Rollback { id: Option<String> },
+    /// Compare answers for the most-queried names between the running config and a candidate (file or directory).
+    Diff {
+        candidate: PathBuf,
+        /// Number of top queried names to check.
+        #[arg(long, default_value_t = 1000)]
+        top: usize,
+    },
     /// Report a keepalived VRRP transition (call from keepalived `notify`).
     /// Sends an ntfy alert directly and records the state on the running server.
     NotifyState {
         #[arg(value_parser = ["MASTER", "BACKUP", "FAULT", "STOP"], ignore_case = true)]
         state: String,
     },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct TempArgs {
+    domain: String,
+    /// Lifetime, e.g. `30m`, `1h`, `1h30m`, `2d`.
+    #[arg(long = "for", default_value = "1h")]
+    duration: String,
+    /// Restrict to one blocking group (default: all groups).
+    #[arg(long)]
+    group: Option<String>,
+    /// Free-text note stored with the rule.
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TempCmd {
+    /// List live temporary rules.
+    List,
+    /// Remove a temporary rule by id.
+    Remove { id: u64 },
+}
+
+fn human_temp(v: &Value) -> String {
+    let rules: Vec<&Value> = match v.as_array() {
+        Some(a) => a.iter().collect(),
+        None => vec![v],
+    };
+    if rules.is_empty() {
+        return "no temporary rules".into();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    rules
+        .iter()
+        .map(|r| {
+            let left = r.get("expires_at").and_then(|x| x.as_u64()).unwrap_or(0).saturating_sub(now);
+            format!(
+                "#{:<4} {:<5} {:<30} group={:<12} expires in {}m{}",
+                r.get("id").and_then(|x| x.as_u64()).unwrap_or(0),
+                r.get("action").and_then(|x| x.as_str()).unwrap_or(""),
+                r.get("domain").and_then(|x| x.as_str()).unwrap_or(""),
+                r.get("group").and_then(|x| x.as_str()).unwrap_or("*"),
+                left.div_ceil(60),
+                r.get("reason").and_then(|x| x.as_str()).map(|s| format!("  ({s})")).unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn socket_path(cli: &Cli) -> PathBuf {
@@ -145,6 +221,60 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let v = json!({"state": state, "recorded": recorded, "alerted": alerted});
             print(cli.json, &v, |_| format!("{state}: recorded={recorded} alerted={alerted}"));
+        }
+        Cmd::ImportTechnitium { dir, output } => {
+            let imp = crate::import::import(dir)?;
+            let text = imp.to_toml()?;
+            Config::from_toml(&text).context("generated TOML does not validate")?;
+            match output {
+                Some(o) => {
+                    std::fs::write(o, &text).with_context(|| format!("writing {}", o.display()))?;
+                    let v = json!({"output": o, "todos": imp.todos});
+                    print(cli.json, &v, |_| format!("wrote {} ({} TODOs)", o.display(), imp.todos.len()));
+                }
+                None => print!("{text}"),
+            }
+        }
+        Cmd::Allow(a) | Cmd::Block(a) => {
+            let action = if matches!(cli.cmd, Cmd::Allow(_)) { "allow" } else { "block" };
+            let ttl = crate::temp_rules::parse_duration(&a.duration)?;
+            let v = control::call(
+                &socket_path(&cli),
+                "temp.add",
+                json!({"domain": a.domain, "action": action, "group": a.group, "ttl_secs": ttl.as_secs(), "reason": a.reason}),
+            )
+            .await?;
+            print(cli.json, &v, human_temp);
+        }
+        Cmd::Temp { cmd: TempCmd::List } => {
+            let v = control::call(&socket_path(&cli), "temp.list", Value::Null).await?;
+            print(cli.json, &v, human_temp);
+        }
+        Cmd::Temp { cmd: TempCmd::Remove { id } } => {
+            let v = control::call(&socket_path(&cli), "temp.remove", json!({"id": id})).await?;
+            anyhow::ensure!(v.get("removed").and_then(|x| x.as_bool()) == Some(true), "no temporary rule #{id}");
+            print(cli.json, &v, |_| format!("removed #{id}"));
+        }
+        Cmd::Snapshots => {
+            let v = control::call(&socket_path(&cli), "snapshots.list", Value::Null).await?;
+            print(cli.json, &v, |v| {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| format!("{}  {}", s["id"].as_str().unwrap_or(""), s["reason"].as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        }
+        Cmd::Rollback { id } => {
+            let v = control::call(&socket_path(&cli), "snapshots.rollback", json!({"id": id})).await?;
+            print(cli.json, &v, |v| format!("rolled back to {}", v["rolled_back_to"]["id"].as_str().unwrap_or("?")));
+        }
+        Cmd::Diff { candidate, top } => {
+            let cand = Config::load(candidate).context("candidate config invalid")?;
+            let text = toml::to_string(&cand)?;
+            let v = control::call(&socket_path(&cli), "diff", json!({"config": text, "limit": top})).await?;
+            print(true, &v, |_| String::new());
         }
         Cmd::Stats => {
             let v = control::call(&socket_path(&cli), "stats", Value::Null).await?;

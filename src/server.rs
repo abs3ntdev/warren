@@ -36,6 +36,11 @@ impl Server {
     /// Bind all listeners and start background jobs.
     pub async fn start(cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let resolver = Resolver::new(&cfg)?;
+        let temp_file = cfg.server.state_dir.join("temp_rules.json");
+        match resolver.temp_rules().attach(&temp_file) {
+            Ok(n) => tracing::info!("restored {n} temp rules"),
+            Err(e) => tracing::warn!("temp rules not restored from {}: {e:#}", temp_file.display()),
+        }
         crate::alerts::configure(&cfg.alerts);
         if cfg.cache.persist {
             match resolver.cache().load(&Self::cache_file(&cfg)) {
@@ -112,17 +117,38 @@ impl Server {
             });
         }
         *server.tasks.lock().await = tasks;
+        server.snapshot(&cfg, "start");
         Ok(server)
     }
 
     /// Re-read config from disk and apply it.
     pub fn reload(&self) -> Result<()> {
+        self.reload_with_reason("reload")
+    }
+
+    /// Reload and, on success, store a config snapshot tagged with `reason`.
+    pub fn reload_with_reason(&self, reason: &str) -> Result<()> {
         let path = self.config_path.as_ref().context("server started without a config path")?;
         let cfg = Config::load(path)?;
         self.resolver.reload(&cfg)?;
         crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
+        self.snapshot(&cfg, reason);
         Ok(())
+    }
+
+    /// Snapshot store for the active config's state dir.
+    pub fn snapshots(&self) -> crate::snapshot::SnapshotStore {
+        crate::snapshot::SnapshotStore::new(&self.resolver.config().server.state_dir)
+    }
+
+    fn snapshot(&self, cfg: &Config, reason: &str) {
+        let Some(path) = &self.config_path else { return };
+        match crate::snapshot::SnapshotStore::new(&cfg.server.state_dir).record(path, cfg, reason) {
+            Ok(Some(m)) => tracing::info!(id = %m.id, "config snapshot stored"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("config snapshot failed: {e:#}"),
+        }
     }
 
     /// Prometheus exposition for `/metrics`.

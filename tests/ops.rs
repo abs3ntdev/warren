@@ -1,0 +1,310 @@
+//! Ops features: Technitium import, temp-rule CLI/persistence, snapshots/rollback, diff.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{Name, RData, Record, RecordType};
+use serde_json::{Value, json};
+use splitdns::config::Config;
+use splitdns::server::Server;
+use tokio::net::UdpSocket;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_splitdns")
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/technitium")
+}
+
+fn tmpdir(tag: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "splitdns-ops-{tag}-{}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Fake upstream answering every A query with 93.184.216.34.
+async fn fake_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            h.fetch_add(1, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+            let q = req.queries[0].clone();
+            resp.add_query(q.clone());
+            if q.query_type == RecordType::A {
+                resp.add_answer(Record::from_rdata(q.name.clone(), 300, RData::A(A("93.184.216.34".parse().unwrap()))));
+            }
+            sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    (addr, hits)
+}
+
+fn config_text(dir: &Path, up: SocketAddr, rewrite_ip: &str) -> String {
+    format!(
+        r#"# hand-written comment that rollback must preserve
+[server]
+listen = ["127.0.0.1:0"]
+http_listen = "127.0.0.1:0"
+control_socket = "{dir}/control.sock"
+state_dir = "{dir}/state"
+
+[acl]
+allow = ["127.0.0.0/8"]
+
+[upstream]
+servers = ["udp://{up}"]
+timeout_ms = 1000
+
+[cache]
+min_ttl = 0
+
+[[rewrites]]
+name = "app.test"
+answer = "{rewrite_ip}"
+
+[[blocking.groups]]
+name = "default-lan"
+clients = ["127.0.0.0/8"]
+
+[[blocking.groups]]
+name = "iot"
+clients = ["127.0.0.40/32"]
+"#,
+        dir = dir.display()
+    )
+}
+
+struct H {
+    server: Arc<Server>,
+    dir: PathBuf,
+    cfg: PathBuf,
+    socket: PathBuf,
+    hits: Arc<AtomicUsize>,
+    up: SocketAddr,
+}
+
+impl H {
+    async fn start(tag: &str) -> Self {
+        let (up, hits) = fake_upstream().await;
+        let dir = tmpdir(tag);
+        Self::start_in(dir, up, hits).await
+    }
+
+    async fn start_in(dir: PathBuf, up: SocketAddr, hits: Arc<AtomicUsize>) -> Self {
+        let cfg = dir.join("config.toml");
+        if !cfg.exists() {
+            std::fs::write(&cfg, config_text(&dir, up, "10.0.0.1")).unwrap();
+        }
+        let server = Server::start(Config::load(&cfg).unwrap(), Some(cfg.clone())).await.unwrap();
+        Self { server, socket: dir.join("control.sock"), dir, cfg, hits, up }
+    }
+
+    async fn query(&self, src: &str, name: &str) -> Message {
+        let sock = UdpSocket::bind(format!("{src}:0")).await.unwrap();
+        let mut req = Message::query();
+        req.metadata.recursion_desired = true;
+        req.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        sock.send_to(&req.to_vec().unwrap(), self.server.dns_addrs[0]).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.unwrap().unwrap();
+        Message::from_vec(&buf[..n]).unwrap()
+    }
+
+    /// Run the real CLI binary against this server.
+    async fn cli(&self, args: &[&str]) -> Value {
+        let mut cmd = Command::new(bin());
+        cmd.arg("--json").arg("-c").arg(&self.cfg).arg("--socket").arg(&self.socket).args(args);
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap()).await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "cli {args:?} failed: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bad json from {args:?}: {e}: {stdout}"))
+    }
+}
+
+fn ips(m: &Message) -> Vec<IpAddr> {
+    m.answers.iter().filter_map(|r| r.data.ip_addr()).collect()
+}
+
+#[test]
+fn import_technitium_fixtures_validate() {
+    let dir = tmpdir("import");
+    let out = dir.join("imported.toml");
+    let o = Command::new(bin()).args(["--json", "import-technitium"]).arg(fixtures()).arg("-o").arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let v = Command::new(bin()).arg("--json").arg("-c").arg(&out).arg("validate").output().unwrap();
+    assert!(v.status.success(), "validate failed: {}", String::from_utf8_lossy(&v.stdout));
+
+    let cfg = Config::load(&out).unwrap();
+    // Advanced Blocking: groups, networkGroupMap, lists, allowed, TTL, refresh.
+    let names: Vec<_> = cfg.blocking.groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["default-lan", "guests", "cameras", "iot"]);
+    let g = |n: &str| cfg.blocking.groups.iter().find(|g| g.name == n).unwrap();
+    assert!(g("default-lan").clients.contains(&"::/0".parse().unwrap()));
+    assert!(g("default-lan").clients.contains(&"0.0.0.0/0".parse().unwrap()));
+    assert_eq!(g("iot").clients, vec!["192.168.40.0/24".parse().unwrap()]);
+    assert_eq!(g("default-lan").allow, vec!["api.enso.finance"]);
+    assert!(g("iot").allow.contains(&"googlevideo.com".to_string()));
+    assert_eq!(g("default-lan").lists.len(), 4);
+    assert_eq!(g("iot").lists, vec!["hagezi-pro-plus", "hagezi-tif"]);
+    assert_eq!(cfg.blocking.lists.len(), 4);
+    assert_eq!(cfg.blocking.nxdomain_ttl, 30);
+    assert_eq!(cfg.blocking.refresh_secs, 86_400);
+    // Rebinding.
+    assert!(cfg.rebinding.enabled);
+    assert_eq!(cfg.rebinding.private_domains, vec!["home.arpa", "lan"]);
+    // Drop Requests -> ACL.
+    assert_eq!(cfg.acl.allow.len(), 3);
+    assert!(cfg.acl.allow.contains(&"127.0.0.1/32".parse().unwrap()));
+    assert!(cfg.acl.drop_any);
+    // Zones: forwarders for lan + reverse zone, A records for asdf.cafe.
+    let fwd = |z: &str| cfg.forwarders.iter().find(|f| f.zone == z).map(|f| f.servers.clone());
+    assert_eq!(fwd("lan"), Some(vec!["192.168.0.1".to_string()]));
+    assert_eq!(fwd("0.168.192.in-addr.arpa"), Some(vec!["192.168.0.1".to_string()]));
+    let rw = cfg.rewrites.iter().find(|r| r.name == "*.asdf.cafe").expect("wildcard rewrite");
+    assert_eq!(rw.answer.as_ref().unwrap().to_vec(), vec!["192.168.0.229".parse::<IpAddr>().unwrap()]);
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains("# TODO:"));
+    assert!(!text.to_lowercase().contains("postgres"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn import_never_reads_other_apps() {
+    let dir = tmpdir("import-secret");
+    let apps = dir.join("apps");
+    std::fs::create_dir_all(apps.join("Query Logs (Postgres)")).unwrap();
+    std::fs::write(apps.join("Query Logs (Postgres)/dnsApp.config"), r#"{"password":"hunter2"}"#).unwrap();
+    let imp = splitdns::import::import(&dir).unwrap();
+    let text = imp.to_toml().unwrap();
+    assert!(!text.contains("hunter2"));
+    assert!(text.contains("not imported"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temp_rules_cli_expiry_and_persistence() {
+    let h = H::start("temp").await;
+    assert_eq!(h.query("127.0.0.1", "yt.example.").await.metadata.response_code, ResponseCode::NoError);
+
+    let r = h.cli(&["block", "yt.example", "--for", "1h", "--group", "default-lan", "--reason", "focus"]).await;
+    let id = r["id"].as_u64().unwrap();
+    assert_eq!(r["reason"], "focus");
+    assert_eq!(h.query("127.0.0.1", "www.yt.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    // Other group unaffected.
+    assert_eq!(h.query("127.0.0.40", "www.yt.example.").await.metadata.response_code, ResponseCode::NoError);
+
+    // Expiry: a 1-second rule stops applying.
+    h.cli(&["block", "short.example", "--for", "1s"]).await;
+    assert_eq!(h.query("127.0.0.1", "short.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(h.query("127.0.0.1", "short.example.").await.metadata.response_code, ResponseCode::NoError);
+    let list = h.cli(&["temp", "list"]).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Unknown group is rejected.
+    let bad = Command::new(bin()).arg("--socket").arg(&h.socket).args(["allow", "x.example", "--group", "nope"]).output().unwrap();
+    assert!(!bad.status.success());
+
+    // Restart: rule survives.
+    let (dir, up, hits) = (h.dir.clone(), h.up, h.hits.clone());
+    h.server.shutdown().await;
+    let h = H::start_in(dir, up, hits).await;
+    let list = h.cli(&["temp", "list"]).await;
+    assert_eq!(list[0]["id"].as_u64(), Some(id));
+    assert_eq!(h.query("127.0.0.1", "yt.example.").await.metadata.response_code, ResponseCode::NXDomain);
+
+    h.cli(&["temp", "remove", &id.to_string()]).await;
+    assert_eq!(h.query("127.0.0.1", "yt.example.").await.metadata.response_code, ResponseCode::NoError);
+    assert!(h.cli(&["temp", "list"]).await.as_array().unwrap().is_empty());
+    h.server.shutdown().await;
+    std::fs::remove_dir_all(&h.dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_rollback_roundtrip() {
+    let h = H::start("rollback").await;
+    let original = std::fs::read_to_string(&h.cfg).unwrap();
+    assert_eq!(h.cli(&["snapshots"]).await.as_array().unwrap().len(), 1, "start snapshot");
+
+    std::fs::write(&h.cfg, config_text(&h.dir, h.up, "10.0.0.2")).unwrap();
+    h.cli(&["reload"]).await;
+    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.2".parse::<IpAddr>().unwrap()]);
+    let snaps = h.cli(&["snapshots"]).await;
+    let snaps = snaps.as_array().unwrap();
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(snaps[0]["reason"], "reload");
+    assert_ne!(snaps[0]["hash"], snaps[1]["hash"]);
+    let first = snaps[1]["id"].as_str().unwrap().to_string();
+
+    let r = h.cli(&["rollback"]).await;
+    assert_eq!(r["rolled_back_to"]["id"], first.as_str());
+    assert_eq!(std::fs::read_to_string(&h.cfg).unwrap(), original);
+    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+    // The rollback itself is snapshotted, and explicit ids work.
+    let snaps = h.cli(&["snapshots"]).await;
+    assert!(snaps[0]["reason"].as_str().unwrap().starts_with("rollback"));
+    let second = snaps.as_array().unwrap()[1]["id"].as_str().unwrap().to_string();
+    h.cli(&["rollback", &second]).await;
+    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.2".parse::<IpAddr>().unwrap()]);
+    h.server.shutdown().await;
+    std::fs::remove_dir_all(&h.dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_reports_changed_answers_without_side_effects() {
+    let h = H::start("diff").await;
+    for _ in 0..3 {
+        h.query("127.0.0.1", "app.test.").await;
+    }
+    h.query("127.0.0.1", "public.example.").await;
+    h.query("127.0.0.1", "unchanged.example.").await;
+    let hits_before = h.hits.load(Ordering::SeqCst);
+    let cache_before = h.server.resolver.cache().stats().entries;
+
+    let cand = h.dir.join("candidate.toml");
+    let text = config_text(&h.dir, h.up, "10.0.0.9") + "\n[[blocking.groups]]\nname = \"x\"\nclients = [\"10.99.0.0/16\"]\n";
+    let text = text.replace("name = \"default-lan\"\nclients = [\"127.0.0.0/8\"]", "name = \"default-lan\"\nclients = [\"127.0.0.0/8\"]\nblock = [\"public.example\"]");
+    std::fs::write(&cand, text).unwrap();
+
+    let d = h.cli(&["diff", cand.to_str().unwrap()]).await;
+    assert_eq!(d["checked"], 3);
+    assert_eq!(d["changed"], 2, "{d:#}");
+    let diffs = d["differences"].as_array().unwrap();
+    assert_eq!(diffs[0]["name"], "app.test");
+    assert_eq!(diffs[0]["count"], 3);
+    assert_eq!(diffs[0]["current"]["answers"][0], "A 10.0.0.1");
+    assert_eq!(diffs[0]["candidate"]["answers"][0], "A 10.0.0.9");
+    assert_eq!(diffs[1]["name"], "public.example");
+    assert_eq!(diffs[1]["candidate"]["rcode"], "Non-Existent Domain");
+
+    // Names were already cached: no upstream traffic, no cache writes, no extra counting.
+    assert_eq!(h.hits.load(Ordering::SeqCst), hits_before);
+    assert_eq!(h.server.resolver.cache().stats().entries, cache_before);
+    let top = splitdns::control::call(&h.socket, "top", json!({"limit": 10})).await.unwrap();
+    assert_eq!(top[0]["count"], 3);
+    // Live server still uses the current config.
+    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+    h.server.shutdown().await;
+    std::fs::remove_dir_all(&h.dir).ok();
+}

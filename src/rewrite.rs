@@ -180,6 +180,15 @@ impl RewriteStore {
         Some(RewriteMatch { provider: idx.order[hit.0].clone(), rule: hit.1.clone() })
     }
 
+    /// Independent copy of all providers' current rules (static included; it is
+    /// republished by whoever uses the copy).
+    pub fn detached_copy(&self) -> RewriteStore {
+        let idx = self.inner.read().unwrap();
+        let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), ..Default::default() };
+        n.rebuild();
+        RewriteStore { inner: Arc::new(RwLock::new(n)) }
+    }
+
     pub fn len(&self) -> usize {
         let idx = self.inner.read().unwrap();
         idx.exact.len() + idx.wildcard.len()

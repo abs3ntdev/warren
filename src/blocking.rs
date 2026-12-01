@@ -99,6 +99,12 @@ impl Blocker {
         self.state.write().unwrap().lists.insert(name.to_string(), Arc::new(entries));
     }
 
+    /// Share already-loaded list contents from `other` (cheap: `Arc` clones).
+    pub fn copy_lists_from(&self, other: &Blocker) {
+        let lists = other.state.read().unwrap().lists.clone();
+        self.state.write().unwrap().lists = lists;
+    }
+
     pub fn list_status(&self) -> Vec<ListStatus> {
         let s = self.state.read().unwrap();
         let mut v: Vec<_> = s.lists.iter().map(|(n, l)| ListStatus { name: n.clone(), entries: l.len() }).collect();

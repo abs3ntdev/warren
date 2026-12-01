@@ -110,15 +110,24 @@ struct Inner {
     rt: RwLock<Arc<Runtime>>,
     rewrites: RewriteStore,
     blocker: Blocker,
-    cache: Cache,
+    cache: Arc<Cache>,
     temp: TempRules,
     refreshing: Mutex<HashSet<String>>,
+    /// Recently queried `name|qtype` counts (feeds `diff` and cache warming).
+    top: crate::snapshot::TopNames,
+    /// Sandbox resolvers (used by `diff`) never cache, prefetch, count or emit metrics.
+    sandbox: bool,
 }
 
 /// Cheaply clonable handle to the whole resolver.
 #[derive(Clone)]
 pub struct Resolver {
     inner: Arc<Inner>,
+}
+
+/// Address ranges treated as private by rebinding protection.
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    is_private(ip)
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -178,10 +187,12 @@ impl Resolver {
             inner: Arc::new(Inner {
                 rt: RwLock::new(Arc::new(Runtime::new(cfg)?)),
                 blocker: Blocker::new(&cfg.blocking),
-                cache: Cache::new(&cfg.cache),
+                cache: Arc::new(Cache::new(&cfg.cache)),
                 temp: TempRules::default(),
                 refreshing: Mutex::new(HashSet::new()),
                 rewrites,
+                top: Default::default(),
+                sandbox: false,
             }),
         };
         me.publish_static(cfg);
@@ -222,6 +233,34 @@ impl Resolver {
     }
     pub fn temp_rules(&self) -> &TempRules {
         &self.inner.temp
+    }
+    pub fn top_names(&self) -> &crate::snapshot::TopNames {
+        &self.inner.top
+    }
+
+    /// Detached resolver for `cfg` that shares nothing mutable with `self`:
+    /// copies the live dynamic rewrites (non-static providers), downloaded lists
+    /// and temp rules. It reads the live cache but never writes it, never
+    /// prefetches and does not count queries.
+    pub fn sandbox(&self, cfg: &Config) -> Result<Resolver> {
+        let rewrites = self.inner.rewrites.detached_copy();
+        let blocker = Blocker::new(&cfg.blocking);
+        blocker.copy_lists_from(&self.inner.blocker);
+        let me = Self {
+            inner: Arc::new(Inner {
+                rt: RwLock::new(Arc::new(Runtime::new(cfg)?)),
+                blocker,
+                // Read-only view of the live cache so both sides of a diff see the same upstream answers.
+                cache: self.inner.cache.clone(),
+                temp: self.inner.temp.detached_copy(),
+                refreshing: Mutex::new(HashSet::new()),
+                rewrites,
+                top: Default::default(),
+                sandbox: true,
+            }),
+        };
+        me.publish_static(cfg);
+        Ok(me)
     }
 
     /// Handle a raw wire request.
@@ -273,6 +312,9 @@ impl Resolver {
         trace.step(Stage::Acl, "pass", None, None);
 
         let name = trace.name.clone();
+        if !self.inner.sandbox {
+            self.inner.top.record(&name, q.query_type, client);
+        }
         let group = self.inner.blocker.group_for(client);
         trace.group = group.clone();
 
@@ -343,7 +385,7 @@ impl Resolver {
                 Freshness::Prefetch => "hit_prefetch",
                 Freshness::Stale => "stale",
             };
-            if hit.freshness != Freshness::Fresh {
+            if hit.freshness != Freshness::Fresh && !self.inner.sandbox {
                 self.spawn_refresh(key.clone(), q.clone(), servers.clone(), local, rt.clone());
             }
             trace.decide(Stage::Cache, label, None, None);
@@ -358,7 +400,9 @@ impl Resolver {
             Ok((mut up, label)) => {
                 trace.decide(Stage::Upstream, &up.metadata.response_code.to_string().to_lowercase(), Some(label), None);
                 self.rebinding(&mut up, &name, local, &rt, &mut trace);
-                self.inner.cache.insert(key, &up);
+                if !self.inner.sandbox {
+                    self.inner.cache.insert(key, &up);
+                }
                 let mut resp = response_for(req, up.metadata.response_code);
                 resp.metadata.authentic_data = up.metadata.authentic_data;
                 resp.answers = up.answers;

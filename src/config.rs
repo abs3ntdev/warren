@@ -344,6 +344,11 @@ fn yes() -> bool {
     true
 }
 
+/// Same merge rule `Config::load` applies to directory fragments.
+pub fn merge_values(a: &mut toml::Value, b: toml::Value) {
+    merge(a, b)
+}
+
 /// Recursively merge `b` into `a`: tables merge, arrays concatenate, scalars override.
 fn merge(a: &mut toml::Value, b: toml::Value) {
     match (a, b) {
