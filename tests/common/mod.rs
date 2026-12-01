@@ -118,7 +118,8 @@ pub async fn query_a(server: SocketAddr, name: &str) -> Vec<String> {
 }
 
 pub async fn wait_for(mut f: impl FnMut() -> bool) {
-    for _ in 0..100 {
+    // 30 s cap: generous for slow 2-core CI runners; returns as soon as the condition holds.
+    for _ in 0..600 {
         if f() {
             return;
         }

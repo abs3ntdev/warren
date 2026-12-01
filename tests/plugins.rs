@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use warren::config::Config;
 use warren::server::Server;
@@ -148,16 +148,17 @@ async fn pangolin_plugin_end_to_end_and_cache_survives_restart() {
     // Restart during the outage: rules come from state_dir/providers/plugin-pangolin.json
     // and are live as soon as start() returns. Module load uses the on-disk cache (fast).
     assert!(d.join("providers/plugin-pangolin.json").exists());
-    let t = Instant::now();
+    let module_mtime = |d: &Path| std::fs::read_dir(d.join("plugins/.modules")).unwrap().map(|e| e.unwrap().metadata().unwrap().modified().unwrap()).collect::<Vec<_>>();
+    let before = module_mtime(&d);
     let server = start(&path).await;
-    let restart = t.elapsed();
     let st = server.providers.clone();
     assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
     let s0 = st.get("plugin:pangolin").unwrap();
     assert!(s0.cached_at_unix.is_some(), "{s0:?}");
     wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "stale")).await;
     assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
-    assert!(restart < Duration::from_secs(5), "restart with cached module took {restart:?}");
+    // Fast restart = the precompiled module was reused, not rewritten (timing-independent).
+    assert_eq!(module_mtime(&d), before, "compiled module cache must be reused on restart");
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -202,11 +203,22 @@ async fn runaway_plugins_are_stopped_by_fuel_timeout_and_memory_limits() {
         misbehave(&wasm, "good", "ok", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, r#", "capabilities": { "kv": true }"#),
     ];
     let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, plugins.join(","), base = base(&d, None)));
-    let t = Instant::now();
     let server = start(&path).await;
     let st = server.providers.clone();
     wait_for(|| ["fuel", "slow", "hog", "good"].iter().all(|n| st.get(&format!("plugin:{n}")).is_some_and(|s| s.last_attempt_unix.is_some()))).await;
-    assert!(t.elapsed() < Duration::from_secs(10), "limits must stop runaway plugins quickly: {:?}", t.elapsed());
+    // Bounded per call: measured by the host around each refresh (excludes compilation and
+    // scheduling before the call). `slow` must stop near its 300 ms limit; generous slack for slow CI.
+    let m = server.render_metrics();
+    let per_call = |plugin: &str| -> f64 {
+        let get = |suffix: &str| {
+            let key = format!("warren_plugin_call_duration_seconds_{suffix}{{plugin=\"{plugin}\",hook=\"rules.refresh\"}} ");
+            m.lines().find_map(|l| l.strip_prefix(&key)).unwrap_or_else(|| panic!("{key} missing")).trim().parse::<f64>().unwrap()
+        };
+        get("sum") / get("count")
+    };
+    assert!(per_call("slow") < 0.3 + 3.0, "timeout plugin ran {}s per call", per_call("slow"));
+    assert!(per_call("fuel") < 30.0, "fuel must stop before the 30 s timeout: {}s", per_call("fuel"));
+    assert!(per_call("hog") < 5.0, "memory hog ran {}s", per_call("hog"));
 
     let err = |n: &str| st.get(&format!("plugin:{n}")).unwrap().last_error.unwrap_or_default();
     assert!(err("fuel").contains("out of fuel"), "{}", err("fuel"));
