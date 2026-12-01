@@ -19,7 +19,8 @@ RUN case "$TARGETARCH" in \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /splitdns /usr/local/bin/splitdns
-# Config is mounted at /etc/splitdns (git checkout), state at /var/lib/splitdns.
+# Config (*.jsonc / *.json git checkout) is mounted at /etc/splitdns, state at /var/lib/splitdns.
+# Print the editor schema with: docker run --rm splitdns schema
 ENV SPLITDNS_CONFIG=/etc/splitdns
 EXPOSE 53/udp 53/tcp 8053/tcp
 ENTRYPOINT ["/usr/local/bin/splitdns"]

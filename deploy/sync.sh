@@ -1,6 +1,7 @@
 #!/bin/sh
 # Pull config from git, validate, reload; roll back to the previous commit on failure.
 # Runs from splitdns-sync.timer on every node so both converge on the same commit.
+# Config is a directory of *.jsonc / *.json files (see deploy/README.md).
 set -eu
 REPO="${SPLITDNS_CONFIG_REPO:-/etc/splitdns}"
 CONFIG="${SPLITDNS_CONFIG:-$REPO}"
@@ -30,3 +31,5 @@ rollback() {
 "$SPLITDNS" -c "$CONFIG" validate || rollback "validate failed for $new"
 "$SPLITDNS" -c "$CONFIG" reload || rollback "reload failed for $new"
 log "now at $new"
+# Keep the editor schema in the repo in step with the running binary (best effort).
+"$SPLITDNS" schema -o "$CONFIG/splitdns.schema.json" >/dev/null 2>&1 || true

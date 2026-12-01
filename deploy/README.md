@@ -1,7 +1,12 @@
 # Deploying splitdns
 
 Two nodes behind a keepalived VIP: **Tower** (Unraid, x86_64, Docker) and **DietPi** (Raspberry Pi, aarch64, systemd).
-Config is a git repo checked out at `/etc/splitdns` on both nodes.
+Config is a git repo checked out at `/etc/splitdns` on both nodes: a directory of `*.jsonc` / `*.json` files
+(JSON with comments and trailing commas, merged in lexical order), each starting with
+`"$schema": "./splitdns.schema.json"`. Keep `splitdns.schema.json` in the repo root for editor completion and
+refresh it after upgrading the binary: `splitdns schema -o /etc/splitdns/splitdns.schema.json` (sync.sh does this
+automatically when the repo is writable). Node-local settings (`server`, `cluster`) go in e.g. `99-node.jsonc`.
+Bootstrap from Technitium with `splitdns import-technitium <appdata> -o 10-imported.jsonc`.
 
 | Path | Purpose |
 |---|---|
@@ -61,10 +66,10 @@ Prometheus scrape config:
 ```
 
 `server.http_listen` defaults to `127.0.0.1:8053`; set `0.0.0.0:8053` for Prometheus and peer drift checks.
-`GET /health` returns `config_hash`; with `[cluster] peers` each node compares hashes every `interval_secs` and alerts
+`GET /health` returns `config_hash`; with `cluster.peers` each node compares hashes every `interval_secs` and alerts
 after `drift_grace_checks` consecutive mismatches. The hash excludes `server` and `cluster`, so keep those node-local.
 
-Alerts (`[alerts.ntfy]`): blocklist download failure, all upstreams failing, provider (Pangolin/Docker) failing,
+Alerts (`alerts.ntfy`): blocklist download failure, all upstreams failing, provider (Pangolin/Docker) failing,
 config drift, peer unreachable, VRRP state change. Each alert key is deduped for `dedupe_secs` and reset on recovery.
 
 ## Tailscale (tailnet DNS)
@@ -73,7 +78,7 @@ The default ACL already allows `100.64.0.0/10`, so tailnet clients can query dir
 `asdf.cafe` on every tailnet device:
 
 1. Make sure the nodes are on the tailnet (`tailscale up` on DietPi; Tailscale plugin on Unraid). Note their `100.x` IPs.
-2. Ensure splitdns listens on those addresses (`server.listen = ["0.0.0.0:53", "[::]:53"]` covers it).
+2. Ensure splitdns listens on those addresses (`"server": { "listen": ["0.0.0.0:53", "[::]:53"] }` covers it).
 3. Tailscale admin console -> **DNS** -> **Nameservers** -> **Add nameserver** -> **Custom**: enter both nodes' `100.x` IPs,
    enable **Restrict to domain** (split DNS) with domain `asdf.cafe`. Optionally add `lan` too.
 4. Do not use the LAN VIP here: it is not reachable from off-LAN tailnet devices unless a subnet router advertises it.

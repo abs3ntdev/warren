@@ -12,7 +12,7 @@ services:
       SPLITDNS_CONFIG: /etc/splitdns
       # PANGOLIN_API_KEY: set via Unraid template / .env, never in config
     volumes:
-      - /mnt/user/appdata/splitdns/config:/etc/splitdns:ro        # git checkout, synced by sync.sh
+      - /mnt/user/appdata/splitdns/config:/etc/splitdns:ro        # git checkout of *.jsonc files, synced by sync.sh
       - /mnt/user/appdata/splitdns/state:/var/lib/splitdns
       - /mnt/user/appdata/splitdns/run:/run/splitdns              # control socket for host CLI
       - /var/run/docker.sock:/var/run/docker.sock:ro

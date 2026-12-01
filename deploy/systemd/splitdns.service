@@ -6,6 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# /etc/splitdns: git checkout of *.jsonc / *.json config files.
 ExecStartPre=/usr/local/bin/splitdns -c /etc/splitdns validate
 ExecStart=/usr/local/bin/splitdns -c /etc/splitdns serve
 ExecReload=/bin/kill -HUP $MAINPID
