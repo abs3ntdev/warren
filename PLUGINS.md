@@ -71,6 +71,21 @@ reference plugin `plugins/pangolin`.
   wasip2): `warren.Register(warren.Plugin{...})` with func-valued hooks; example `sdk/go/examples/blocklist`
   built and tested in CI.
 
+**Blocklist source** (`src/plugins/blocklist.rs`, `plugins/blocklist-http`, `tests/blocklist_plugins.rs`):
+
+- [x] `blocklist-source.fetch() -> list-data` on `hooks.blocklist.interval_secs` (default 3600). `list-data` has
+  structured `entries` ({domain, kind: block|allow, match: suffix|exact|subdomains-only}) and `raw` list texts
+  ({text, format: hosts|adblock|domains|none}) that the host parses, so a plugin can just fetch and hand off.
+- [x] The result is the named list `hooks.blocklist.list_name` (default: plugin name); `blocking.groups[].lists` may
+  reference it (config validation accepts names provided by enabled blocklist plugins). Status `blocklist:<list>` in
+  `/health`; cached at `state_dir/plugins/<name>/blocklist.json` (served before the first fetch, kept on failure,
+  invalidated by config change, `cache_max_age_secs`); withdrawn when the plugin is removed.
+- [x] Host coupling is the `ListSink` trait. The current adapter (`BlockerSink`) maps block+suffix entries and raw
+  text onto `Blocker::set_list`; allow / exact / subdomains-only entries are skipped with a warning until the
+  compiled blocking engine implements them.
+- [x] SDKs: Rust `Hook::BlocklistSource` + `fetch_blocklist()` (`ListEntry::block/allow`, `RawList::new`), Go
+  `Plugin.FetchBlocklist`. Reference plugin `plugins/blocklist-http` (URLs via allow_http + static block/allow).
+
 Precedence: static rewrites > built-in providers > `plugin:<name>` rule providers (exact ties; more specific patterns
 always win). `request.resolve` runs after all rewrites. Multiple hot plugins run in config order; the first
 non-pass decision wins (all `response.post` hooks run in order).
@@ -245,9 +260,10 @@ from `rules.refresh` (use it as a timer). TinyGo components are ~1 MB vs ~100-35
 | `query-log.batch` | `log_batch` | background, batched | bg |
 | `events.on` | `on_event` | background | bg |
 | `control.call` | `control` | `warren plugin call` | bg |
+| `blocklist-source.fetch` | `fetch_blocklist` | timer `hooks.blocklist.interval_secs` | fresh per call |
 
 Without an SDK, pick a narrow world from `wit/v0.2/warren-plugin.wit` (`filter`, `resolver`, `blocker`,
-`post-processor`, `rule-provider`, `query-logger`, `event-handler`) or `full` plus a `manifest` export.
+`post-processor`, `rule-provider`, `query-logger`, `event-handler`, `blocklist-provider`) or `full` plus a `manifest` export.
 
 Each pooled instance has its own memory (`init` runs per instance); share state across instances and with the bg
 instance through `kv`. Hot hooks must finish within `limits.hot_timeout_us` (default 2 ms) or the failure policy
@@ -275,6 +291,19 @@ No filesystem, no environment variables, no process spawning.
 ```sh
 oras push ghcr.io/<you>/warren-plugin-<name>:<version> --artifact-type application/vnd.warren.plugin.v1 plugin.wasm:application/wasm
 warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the source + sha256 pin for the config
+```
+
+### blocklist-http
+
+```jsonc
+{
+  "name": "oisd",
+  "path": "/usr/share/warren/plugins/blocklist-http.wasm",
+  "capabilities": { "allow_http": ["big.oisd.nl"] },
+  "hooks": { "blocklist": { "interval_secs": 21600, "list_name": "oisd" } },
+  "config": { "urls": ["https://big.oisd.nl/"], "format": "adblock", "block": ["extra.example"] }
+}
+// then: "blocking": { "groups": [{ "name": "lan", "clients": ["192.168.0.0/24"], "lists": ["oisd"] }] }
 ```
 
 ### pg-querylog

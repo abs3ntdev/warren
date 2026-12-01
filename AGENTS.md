@@ -129,7 +129,8 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   The built-in pangolin provider stays until side-by-side validation is done.
 - Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
   `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
-  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM). `just plugins` builds all four into `plugins/dist/`.
+  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source).
+  `just plugins` builds all five into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
@@ -144,6 +145,11 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - SDKs: `sdk/rust` (wit symlink -> `wit/v0.2`; `export!` macro wires every interface to the `Plugin` trait) and
   `sdk/go` (generated `gen/` via `just go-bindings`, which copies `wit/v0.2` into `sdk/go/wit/deps`; world
   `warren:go-sdk/plugin` = wasi:cli imports + `full`). After changing `wit/v0.2`, rerun `just go-bindings`.
+- Blocklist source (`blocklist.rs`): `blocklist::run` timer -> `HotPlugin::fetch_blocklist` -> `ListData` ->
+  `ListCache` (`state_dir/plugins/<name>/blocklist.json`) -> `ListSink::set_plugin_list(list_name, data)`. The sink is
+  set in server.rs (`BlockerSink` over `Blocker::set_list`); swap the adapter, not the plugin code, when the blocking
+  engine changes. `config.rs` validation accepts group lists provided by enabled plugins (`PluginConfig::blocklist_name`).
+  Reference plugin `plugins/blocklist-http`; tests `tests/blocklist_plugins.rs`.
 - Tests: `tests/bg_plugins.rs` (log batching/drops, events, control, verify, OCI pull against a fake registry,
   pg-querylog with docker `postgres:17-alpine`, Go example when `WARREN_TEST_GO_PLUGIN` is set; CI builds it with TinyGo 0.44).
 - Tests: `tests/plugins.rs` (v0.1: pangolin.wasm vs mock Pangolin, cache across restart, http allowlist, fuel/timeout/memory via

@@ -7,7 +7,7 @@ COPY --chmod=0755 bin/${TARGETARCH}/warren /usr/local/bin/warren
 # Reference plugins (architecture independent WASM components). A file-mode --chmod on a
 # multi-file COPY also applies to the created directory, leaving it without +x so the
 # nonroot user cannot open files inside; 0755 keeps it traversable.
-COPY --chmod=0755 plugins/dist/pangolin.wasm plugins/dist/rebinding.wasm plugins/dist/failover-a.wasm plugins/dist/pg-querylog.wasm /usr/share/warren/plugins/
+COPY --chmod=0755 plugins/dist/pangolin.wasm plugins/dist/rebinding.wasm plugins/dist/failover-a.wasm plugins/dist/pg-querylog.wasm plugins/dist/blocklist-http.wasm /usr/share/warren/plugins/
 ENV WARREN_CONFIG=/etc/warren
 EXPOSE 53/udp 53/tcp 8053/tcp
 ENTRYPOINT ["/usr/local/bin/warren"]
