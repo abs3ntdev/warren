@@ -289,6 +289,19 @@
             "type": "string"
           }
         },
+        "allow_net": {
+          "description": "`wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name, resolved at load).\nEmpty = no sockets. Name lookup from inside the plugin is never available.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "dns_resolve": {
+          "description": "Allow `dns.resolve` (lookups through this server's pipeline, plugins not re-entered).",
+          "type": "boolean",
+          "default": false
+        },
         "kv": {
           "description": "Enable the persistent key/value store (`state_dir/plugins/<name>/kv.json`).",
           "type": "boolean",
@@ -390,6 +403,13 @@
       },
       "additionalProperties": false
     },
+    "FailurePolicy": {
+      "type": "string",
+      "enum": [
+        "fail_open",
+        "fail_closed"
+      ]
+    },
     "ForwarderConfig": {
       "type": "object",
       "properties": {
@@ -460,7 +480,7 @@
       "type": "object",
       "properties": {
         "rules": {
-          "description": "`rules.refresh` timer. Required for rule-provider plugins.",
+          "description": "`rules.refresh` timer (default 60 s when the plugin exports `rules`).",
           "anyOf": [
             {
               "$ref": "#/$defs/RulesHook"
@@ -484,6 +504,20 @@
           "default": 10000,
           "minimum": 0
         },
+        "breaker_failures": {
+          "description": "Consecutive hot-call failures that open the circuit breaker.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5,
+          "minimum": 0
+        },
+        "breaker_secs": {
+          "description": "Seconds the breaker stays open (hooks skipped, `failure` policy applied, alert sent).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "minimum": 0
+        },
         "fuel": {
           "description": "Optional fuel (instruction budget) per call. Unset: unlimited (timeout still applies).",
           "type": [
@@ -492,6 +526,20 @@
           ],
           "format": "uint64",
           "default": null,
+          "minimum": 0
+        },
+        "hot_timeout_us": {
+          "description": "Deadline for one hot hook call (request.*, response.post), microseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 2000,
+          "minimum": 0
+        },
+        "instances": {
+          "description": "Pre-instantiated instances kept for hot hooks (concurrent calls beyond this create\ntemporary instances).",
+          "type": "integer",
+          "format": "uint",
+          "default": 4,
           "minimum": 0
         },
         "memory_mb": {
@@ -677,6 +725,8 @@
           "$ref": "#/$defs/CapabilitiesConfig",
           "default": {
             "allow_http": [],
+            "allow_net": [],
+            "dns_resolve": false,
             "kv": false
           }
         },
@@ -690,6 +740,11 @@
           "type": "boolean",
           "default": true
         },
+        "failure": {
+          "description": "What a failing hot hook (error, timeout, trap, open breaker) does to the query:\n`fail_open` continues as if the plugin passed, `fail_closed` answers SERVFAIL.",
+          "$ref": "#/$defs/FailurePolicy",
+          "default": "fail_open"
+        },
         "hooks": {
           "$ref": "#/$defs/HooksConfig",
           "default": {
@@ -700,7 +755,11 @@
           "$ref": "#/$defs/LimitsConfig",
           "default": {
             "bg_timeout_ms": 10000,
+            "breaker_failures": 5,
+            "breaker_secs": 30,
             "fuel": null,
+            "hot_timeout_us": 2000,
+            "instances": 4,
             "memory_mb": 64
           }
         },

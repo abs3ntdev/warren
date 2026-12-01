@@ -78,6 +78,9 @@ struct State {
     plugin_calls: BTreeMap<(String, String, String), u64>,
     /// (plugin, hook) -> latency
     plugin_latency: BTreeMap<(String, String), Histogram>,
+    /// (plugin, hook) -> calls skipped by filters
+    plugin_skips: BTreeMap<(String, String), u64>,
+    plugin_breaker_trips: BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -145,6 +148,11 @@ impl Metrics {
         self.state.lock().unwrap().peers.insert(peer.to_string(), (reachable, in_sync));
     }
 
+    /// Last reported VRRP state (for plugin `node()`).
+    pub fn current_vrrp_state(&self) -> Option<String> {
+        self.state.lock().unwrap().vrrp_state.clone()
+    }
+
     pub fn vrrp_state(&self, state: &str) {
         self.state.lock().unwrap().vrrp_state = Some(state.to_uppercase());
     }
@@ -154,6 +162,26 @@ impl Metrics {
         let mut s = self.state.lock().unwrap();
         *s.plugin_calls.entry((plugin.into(), hook.into(), result.into())).or_default() += 1;
         s.plugin_latency.entry((plugin.into(), hook.into())).or_default().observe(elapsed.as_secs_f64());
+    }
+
+    /// Hot hook call (`result`: ok, error, timeout, fuel, breaker_open).
+    pub fn plugin_hot(&self, plugin: &str, hook: &str, result: &str, elapsed: Duration) {
+        self.plugin_call(plugin, hook, result, elapsed);
+    }
+
+    /// Hot hook not entered because the plugin's filters did not match.
+    pub fn plugin_skip(&self, plugin: &str, hook: &str) {
+        let mut s = self.state.lock().unwrap();
+        match s.plugin_skips.get_mut(&(plugin.to_string(), hook.to_string())) {
+            Some(n) => *n += 1,
+            None => {
+                s.plugin_skips.insert((plugin.into(), hook.into()), 1);
+            }
+        }
+    }
+
+    pub fn plugin_breaker_trip(&self, plugin: &str) {
+        *self.state.lock().unwrap().plugin_breaker_trips.entry(plugin.into()).or_default() += 1;
     }
 
     pub fn alert(&self, sent: bool) {
@@ -265,6 +293,14 @@ impl Metrics {
         head(&mut o, "warren_plugin_call_duration_seconds", "histogram", "Plugin hook call latency.");
         for ((p, h), hist) in &s.plugin_latency {
             hist.render(&mut o, "warren_plugin_call_duration_seconds", &format!("plugin=\"{}\",hook=\"{}\"", esc(p), esc(h)));
+        }
+        head(&mut o, "warren_plugin_filtered_total", "counter", "Hot hook calls skipped because the plugin's filters did not match.");
+        for ((p, h), n) in &s.plugin_skips {
+            let _ = writeln!(o, "warren_plugin_filtered_total{{plugin=\"{}\",hook=\"{}\"}} {n}", esc(p), esc(h));
+        }
+        head(&mut o, "warren_plugin_breaker_trips_total", "counter", "Circuit breaker openings per plugin.");
+        for (p, n) in &s.plugin_breaker_trips {
+            let _ = writeln!(o, "warren_plugin_breaker_trips_total{{plugin=\"{}\"}} {n}", esc(p));
         }
         crate::plugins::runtime::render_metrics(&mut o);
         o

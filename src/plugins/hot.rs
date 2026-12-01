@@ -1,0 +1,685 @@
+//! v0.2 plugins (`wit/v0.2`, package `warren:plugin@0.2.0`): hot hooks
+//! (`request.filter`, `request.resolve`, `request.block`, `response.post`) plus `rules`.
+//!
+//! Hot path design:
+//! - One [`InstancePre`] per plugin; a pool of `limits.instances` live, initialized
+//!   instances (each with its own `Store`). A call checks out an idle instance, runs one
+//!   export with an epoch deadline of `limits.hot_timeout_us`, and returns it. If every
+//!   instance is busy, a temporary one is created (and dropped afterwards).
+//! - An instance that traps (timeout, fuel, memory, panic) is discarded and replaced
+//!   lazily: a trapped component instance must not be reused.
+//! - [`Filters`] returned by `init` are compiled once; the host checks them before
+//!   touching WebAssembly, so non-matching queries cost a few comparisons.
+//! - A circuit breaker opens after `limits.breaker_failures` consecutive failures and
+//!   skips the plugin (applying the `failure` policy) for `limits.breaker_secs`.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use ipnet::IpNet;
+use wasmtime::component::{HasSelf, InstancePre, Linker, ResourceTable};
+
+use wasmtime::{Store, StoreLimitsBuilder};
+use wasmtime_wasi::sockets::SocketAddrUse;
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
+
+use super::config::{FailurePolicy, PluginConfig};
+use super::runtime::{AllowList, PluginEnv, TICK, engine};
+use crate::rewrite::{RewriteRule, RewriteTarget, in_zone, normalize};
+
+pub(crate) mod bindings {
+    wasmtime::component::bindgen!({
+        world: "full",
+        path: "wit/v0.2",
+        imports: { "warren:plugin/dns.resolve": async | trappable, default: trappable },
+        exports: { default: async },
+    });
+}
+
+pub(crate) use bindings::exports::warren::plugin as ex;
+use bindings::warren::plugin::{dns, host, kv, types};
+
+pub use host::NodeInfo;
+pub use types::{DnsRecord, Query, Response};
+
+/// Hook names (trace / metrics / `plugin info`).
+pub const FILTER: &str = "request.filter";
+pub const RESOLVE: &str = "request.resolve";
+pub const BLOCK: &str = "request.block";
+pub const POST: &str = "response.post";
+pub const RULES: &str = "rules.refresh";
+
+/// Hooks a component exports (detected from the component's exports).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Exports {
+    pub rules: bool,
+    pub filter: bool,
+    pub resolve: bool,
+    pub block: bool,
+    pub post: bool,
+}
+
+impl Exports {
+    pub fn hot(&self) -> bool {
+        self.filter || self.resolve || self.block || self.post
+    }
+    pub fn names(&self) -> Vec<&'static str> {
+        [(self.rules, RULES), (self.filter, FILTER), (self.resolve, RESOLVE), (self.block, BLOCK), (self.post, POST)]
+            .into_iter()
+            .filter_map(|(b, n)| b.then_some(n))
+            .collect()
+    }
+}
+
+/// Host-side view of the server used by `dns.resolve` / `node()` imports.
+pub trait HostServices: Send + Sync {
+    /// Resolve through the pipeline with plugins disabled (recursion guard).
+    fn resolve(&self, name: String, qtype: u16) -> futures::future::BoxFuture<'static, Result<Vec<DnsRecord>, String>>;
+    fn node(&self) -> host::NodeInfo;
+}
+
+/// Store state for v0.2 instances.
+pub(crate) struct State2 {
+    wasi: WasiCtx,
+    http: WasiHttpCtx,
+    table: ResourceTable,
+    hooks: AllowList,
+    limits: wasmtime::StoreLimits,
+    env: Arc<PluginEnv>,
+    services: Option<Arc<dyn HostServices>>,
+    dns_allowed: bool,
+}
+
+impl WasiView for State2 {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+impl WasiHttpView for State2 {
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView { ctx: &mut self.http, table: &mut self.table, hooks: &mut self.hooks }
+    }
+}
+
+impl types::Host for State2 {}
+
+impl host::Host for State2 {
+    fn log(&mut self, level: host::Level, msg: String) -> wasmtime::Result<()> {
+        let p = &self.env.name;
+        let msg: String = msg.chars().take(4096).collect();
+        match level {
+            host::Level::Trace => tracing::trace!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Debug => tracing::debug!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Info => tracing::info!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Warn => tracing::warn!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Error => tracing::error!(target: "warren::plugin", plugin = %p, "{msg}"),
+        }
+        Ok(())
+    }
+    fn counter(&mut self, name: String, labels: Vec<(String, String)>, n: u64) -> wasmtime::Result<()> {
+        super::runtime::record_counter(&self.env.name, &name, &labels, n);
+        Ok(())
+    }
+    fn gauge(&mut self, name: String, labels: Vec<(String, String)>, value: f64) -> wasmtime::Result<()> {
+        super::runtime::record_gauge(&self.env.name, &name, &labels, value);
+        Ok(())
+    }
+    fn secret(&mut self, name: String) -> wasmtime::Result<Option<String>> {
+        Ok(self.env.secret(&name))
+    }
+    fn alert(&mut self, title: String, body: String, priority: host::Priority) -> wasmtime::Result<()> {
+        let prio = match priority {
+            host::Priority::Low => crate::alerts::Priority::Low,
+            host::Priority::Default => crate::alerts::Priority::Default,
+            host::Priority::High => crate::alerts::Priority::High,
+            host::Priority::Urgent => crate::alerts::Priority::Urgent,
+        };
+        let title: String = title.chars().take(200).collect();
+        let body: String = body.chars().take(4000).collect();
+        tracing::info!(target: "warren::plugin", plugin = %self.env.name, "alert: {title}");
+        crate::alerts::fire(format!("plugin:{}:{title}", self.env.name), format!("[{}] {title}", self.env.name), body, prio);
+        Ok(())
+    }
+    fn node(&mut self) -> wasmtime::Result<host::NodeInfo> {
+        Ok(match &self.services {
+            Some(s) => s.node(),
+            None => host::NodeInfo { name: node_name(), vrrp_state: None, config_hash: String::new() },
+        })
+    }
+}
+
+pub fn node_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+impl kv::Host for State2 {
+    fn get(&mut self, key: String) -> wasmtime::Result<Option<String>> {
+        Ok(self.env.kv_get(&key))
+    }
+    fn set(&mut self, key: String, value: String) -> wasmtime::Result<Result<(), String>> {
+        Ok(self.env.kv_update(|m| {
+            m.insert(key, value);
+        }))
+    }
+    fn delete(&mut self, key: String) -> wasmtime::Result<Result<(), String>> {
+        Ok(self.env.kv_update(|m| {
+            m.remove(&key);
+        }))
+    }
+    fn keys(&mut self, prefix: String) -> wasmtime::Result<Vec<String>> {
+        Ok(self.env.kv_keys(&prefix))
+    }
+}
+
+impl dns::Host for State2 {
+    async fn resolve(&mut self, name: String, qtype: u16) -> wasmtime::Result<Result<Vec<DnsRecord>, String>> {
+        if !self.dns_allowed {
+            return Ok(Err("dns_resolve capability not enabled".into()));
+        }
+        let Some(s) = self.services.clone() else { return Ok(Err("dns.resolve unavailable".into())) };
+        Ok(s.resolve(name, qtype).await)
+    }
+}
+
+fn linker() -> Result<Linker<State2>> {
+    let mut l = Linker::new(engine());
+    wasmtime_wasi::p2::add_to_linker_async(&mut l)?;
+    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut l)?;
+    bindings::Full::add_to_linker::<_, HasSelf<State2>>(&mut l, |s| s)?;
+    Ok(l)
+}
+
+/// Compiled filters. A query is eligible when every non-empty field matches.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Filters {
+    pub zones: Vec<String>,
+    pub qtypes: Vec<u16>,
+    pub clients: Vec<IpNet>,
+    pub groups: Vec<String>,
+}
+
+impl Filters {
+    fn from_wit(f: types::Filters) -> Result<Self> {
+        Ok(Self {
+            zones: f.zones.iter().map(|z| normalize(z)).collect(),
+            qtypes: f.qtypes,
+            clients: f
+                .clients
+                .iter()
+                .map(|c| c.parse::<IpNet>().or_else(|_| c.parse::<IpAddr>().map(IpNet::from)).with_context(|| format!("filter client {c:?}")))
+                .collect::<Result<_>>()?,
+            groups: f.groups,
+        })
+    }
+
+    #[inline]
+    pub fn matches(&self, name: &str, qtype: u16, client: IpAddr, group: Option<&str>) -> bool {
+        (self.qtypes.is_empty() || self.qtypes.contains(&qtype))
+            && (self.zones.is_empty() || self.zones.iter().any(|z| z.is_empty() || in_zone(name, z)))
+            && (self.clients.is_empty() || self.clients.iter().any(|n| n.contains(&client)))
+            && (self.groups.is_empty() || group.is_some_and(|g| self.groups.iter().any(|x| x == g)))
+    }
+}
+
+/// Export indices resolved once per component (cheap per-instance `load`).
+struct Indices {
+    lifecycle: ex::lifecycle::GuestIndices,
+    rules: Option<ex::rules::GuestIndices>,
+    filter: Option<ex::request_filter::GuestIndices>,
+    resolve: Option<ex::request_resolve::GuestIndices>,
+    block: Option<ex::request_block::GuestIndices>,
+    post: Option<ex::response_post::GuestIndices>,
+}
+
+/// Bound exports of one instance.
+pub(crate) struct Guests {
+    lifecycle: ex::lifecycle::Guest,
+    rules: Option<ex::rules::Guest>,
+    filter: Option<ex::request_filter::Guest>,
+    resolve: Option<ex::request_resolve::Guest>,
+    block: Option<ex::request_block::Guest>,
+    post: Option<ex::response_post::Guest>,
+}
+
+/// One live, initialized instance.
+struct Live {
+    store: Store<State2>,
+    g: Guests,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BreakerStatus {
+    pub open: bool,
+    pub consecutive_failures: u32,
+    pub open_until_unix: Option<u64>,
+    pub trips: u64,
+}
+
+/// A loaded v0.2 plugin.
+pub struct HotPlugin {
+    pub cfg: PluginConfig,
+    pub sha256: String,
+    pub schema: serde_json::Value,
+    pub exports: Exports,
+    pub filters: Filters,
+    pre: InstancePre<State2>,
+    idx: Indices,
+    env: Arc<PluginEnv>,
+    allow_http: Arc<Vec<String>>,
+    allow_net: Arc<Vec<SocketAddr>>,
+    services: Option<Arc<dyn HostServices>>,
+    idle: Mutex<Vec<Live>>,
+    // Breaker: consecutive failures per hook (a healthy hook must not mask a failing one);
+    // any hook reaching the threshold opens the breaker for the whole plugin.
+    failures: [AtomicU32; 4],
+    open_until_ms: AtomicU64,
+    trips: AtomicU64,
+    epoch0: Instant,
+}
+
+/// Outcome of a hot call from the pipeline's point of view.
+pub enum Hot<T> {
+    /// Filters did not match: WebAssembly was not entered.
+    Skipped,
+    Ok(T),
+    /// Failed (error/timeout/trap) or breaker open; `fail_closed` -> SERVFAIL.
+    Failed { error: String, policy: FailurePolicy },
+}
+
+impl HotPlugin {
+    pub fn name(&self) -> &str {
+        &self.cfg.name
+    }
+
+    fn new_store(&self, timeout_ticks: u64) -> Result<Store<State2>> {
+        let mut wasi = wasmtime_wasi::WasiCtxBuilder::new();
+        wasi.allow_ip_name_lookup(false);
+        if self.allow_net.is_empty() {
+            wasi.allow_tcp(false).allow_udp(false);
+        } else {
+            let allow = self.allow_net.clone();
+            let name = self.cfg.name.clone();
+            wasi.allow_tcp(true).allow_udp(true).socket_addr_check(move |addr, use_| {
+                let ok = match use_ {
+                    // Binding to an ephemeral local address is needed for connect/send.
+                    SocketAddrUse::TcpBind | SocketAddrUse::UdpBind => addr.ip().is_unspecified() && addr.port() == 0,
+                    SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => false,
+                    SocketAddrUse::TcpConnect | SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow.contains(&addr),
+                };
+                if !ok {
+                    tracing::warn!(target: "warren::plugin", plugin = %name, %addr, ?use_, "plugin socket denied (not in allow_net)");
+                }
+                Box::pin(async move { ok })
+            });
+        }
+        let state = State2 {
+            wasi: wasi.build(),
+            http: WasiHttpCtx::new(),
+            table: ResourceTable::new(),
+            hooks: AllowList::new(self.allow_http.clone()),
+            limits: StoreLimitsBuilder::new()
+                .memory_size((self.cfg.limits.memory_mb as usize) << 20)
+                .instances(64)
+                .trap_on_grow_failure(true)
+                .build(),
+            env: self.env.clone(),
+            services: self.services.clone(),
+            dns_allowed: self.cfg.capabilities.dns_resolve,
+        };
+        let mut store = Store::new(engine(), state);
+        store.limiter(|s| &mut s.limits);
+        store.set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX))?;
+        store.set_epoch_deadline(timeout_ticks.max(1));
+        store.epoch_deadline_trap();
+        Ok(store)
+    }
+
+    fn bg_ticks(&self) -> u64 {
+        self.cfg.limits.bg_timeout_ms.div_ceil(TICK.as_millis() as u64).max(1)
+    }
+
+    fn hot_ticks(&self) -> u64 {
+        // +1: the current tick may be about to end.
+        self.cfg.limits.hot_timeout_us.div_ceil(TICK.as_micros() as u64).max(1) + 1
+    }
+
+    async fn instantiate(&self, store: &mut Store<State2>) -> wasmtime::Result<Guests> {
+        let inst = self.pre.instantiate_async(&mut *store).await?;
+        let i = &self.idx;
+        Ok(Guests {
+            lifecycle: i.lifecycle.load(&mut *store, &inst)?,
+            rules: i.rules.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            filter: i.filter.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            resolve: i.resolve.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            block: i.block.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            post: i.post.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+        })
+    }
+
+    /// Instantiate + `init` (bounded by `bg_timeout_ms`).
+    async fn spawn_live(&self) -> Result<(Live, types::Filters)> {
+        let mut store = self.new_store(self.bg_ticks())?;
+        let cfg = serde_json::to_string(&self.cfg.config)?;
+        let fut = async {
+            let g = self.instantiate(&mut store).await?;
+            let f = g.lifecycle.call_init(&mut store, &cfg).await?;
+            wasmtime::Result::Ok((g, f))
+        };
+        let (g, f) = match tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await {
+            Ok(r) => r.map_err(|e| explain_trap(e, &self.cfg))?,
+            Err(_) => bail!("init timed out after {} ms", self.cfg.limits.bg_timeout_ms),
+        };
+        let filters = f.map_err(|e| anyhow!("init failed: {e}"))?;
+        Ok((Live { store, g }, filters))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch0.elapsed().as_millis() as u64
+    }
+
+    pub fn breaker(&self) -> BreakerStatus {
+        let until = self.open_until_ms.load(Ordering::Relaxed);
+        let now = self.now_ms();
+        let open = until > now;
+        BreakerStatus {
+            open,
+            consecutive_failures: self.failures.iter().map(|f| f.load(Ordering::Relaxed)).max().unwrap_or(0),
+            open_until_unix: open.then(|| crate::providers::now() + (until - now).div_ceil(1000)),
+            trips: self.trips.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record(&self, hook: &str, ok: bool, err: Option<&str>) {
+        let slot = &self.failures[match hook {
+            FILTER => 0,
+            RESOLVE => 1,
+            BLOCK => 2,
+            _ => 3,
+        }];
+        if ok {
+            slot.store(0, Ordering::Relaxed);
+            return;
+        }
+        let n = slot.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= self.cfg.limits.breaker_failures && self.open_until_ms.load(Ordering::Relaxed) <= self.now_ms() {
+            self.open_until_ms.store(self.now_ms() + self.cfg.limits.breaker_secs * 1000, Ordering::Relaxed);
+            for f in &self.failures {
+                f.store(0, Ordering::Relaxed);
+            }
+            self.trips.fetch_add(1, Ordering::Relaxed);
+            let name = &self.cfg.name;
+            tracing::error!(target: "warren::plugin", plugin = %name, hook, "circuit breaker open for {}s after {n} failures: {}", self.cfg.limits.breaker_secs, err.unwrap_or(""));
+            crate::metrics::global().plugin_breaker_trip(name);
+            crate::alerts::fire(
+                format!("plugin-breaker:{name}"),
+                format!("Plugin {name} disabled"),
+                format!("{n} consecutive {hook} failures, skipping for {}s ({:?}): {}", self.cfg.limits.breaker_secs, self.cfg.failure, err.unwrap_or("")),
+                crate::alerts::Priority::High,
+            );
+        }
+    }
+
+    /// Run `f` on a pooled instance with the hot deadline. Never panics; returns
+    /// `Failed` on any error so the pipeline can apply the policy.
+    async fn hot_call<'q, T: Send>(
+        &self,
+        hook: &'static str,
+        name: &str,
+        qtype: u16,
+        client: IpAddr,
+        group: Option<&str>,
+        f: impl for<'a> FnOnce(&'a Guests, &'a mut Store<State2>, std::marker::PhantomData<&'a &'q ()>) -> futures::future::BoxFuture<'a, wasmtime::Result<T>> + Send + 'q,
+    ) -> Hot<T> {
+        if !self.filters.matches(name, qtype, client, group) {
+            crate::metrics::global().plugin_skip(&self.cfg.name, hook);
+            return Hot::Skipped;
+        }
+        let policy = self.cfg.failure;
+        if self.open_until_ms.load(Ordering::Relaxed) > self.now_ms() {
+            crate::metrics::global().plugin_hot(&self.cfg.name, hook, "breaker_open", Duration::ZERO);
+            return Hot::Failed { error: "circuit breaker open".into(), policy };
+        }
+        let t0 = Instant::now();
+        let pooled = self.idle.lock().unwrap().pop();
+        let mut live = match pooled {
+            Some(l) => l,
+            None => match self.spawn_live().await {
+                Ok((l, _)) => l,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    self.record(hook, false, Some(&msg));
+                    crate::metrics::global().plugin_hot(&self.cfg.name, hook, "error", t0.elapsed());
+                    return Hot::Failed { error: msg, policy };
+                }
+            },
+        };
+        live.store.set_epoch_deadline(self.hot_ticks());
+        if self.cfg.limits.fuel.is_some() {
+            let _ = live.store.set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX));
+        }
+        let hot_timeout = Duration::from_micros(self.cfg.limits.hot_timeout_us);
+        // The tokio timeout covers awaited host I/O (dns.resolve); the epoch covers CPU.
+        let r = {
+            let Live { store, g } = &mut live;
+            tokio::time::timeout(hot_timeout + TICK * 2, f(g, store, std::marker::PhantomData)).await
+        };
+        let elapsed = t0.elapsed();
+        match r {
+            Ok(Ok(v)) => {
+                self.record(hook, true, None);
+                crate::metrics::global().plugin_hot(&self.cfg.name, hook, "ok", elapsed);
+                let mut idle = self.idle.lock().unwrap();
+                if idle.len() < self.cfg.limits.instances {
+                    idle.push(live);
+                }
+                Hot::Ok(v)
+            }
+            Ok(Err(e)) => {
+                // Trapped instance is dropped (not returned to the pool).
+                let result = trap_kind(&e);
+                let msg = format!("{:#}", explain_trap_hot(e, &self.cfg));
+                self.record(hook, false, Some(&msg));
+                crate::metrics::global().plugin_hot(&self.cfg.name, hook, result, elapsed);
+                Hot::Failed { error: msg, policy }
+            }
+            Err(_) => {
+                let msg = format!("timed out after {} us", self.cfg.limits.hot_timeout_us);
+                self.record(hook, false, Some(&msg));
+                crate::metrics::global().plugin_hot(&self.cfg.name, hook, "timeout", elapsed);
+                Hot::Failed { error: msg, policy }
+            }
+        }
+    }
+
+    pub async fn filter(&self, q: &Query) -> Hot<ex::request_filter::FilterAction> {
+        if !self.exports.filter {
+            return Hot::Skipped;
+        }
+        let client = q.client.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        self.hot_call(FILTER, &q.name, q.qtype, client, q.group.as_deref(), |g, s, _| {
+            Box::pin(async move { g.filter.as_ref().expect("export checked").call_filter(s, q).await })
+        })
+        .await
+    }
+
+    pub async fn resolve(&self, q: &Query) -> Hot<ex::request_resolve::ResolveAction> {
+        if !self.exports.resolve {
+            return Hot::Skipped;
+        }
+        let client = q.client.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        self.hot_call(RESOLVE, &q.name, q.qtype, client, q.group.as_deref(), |g, s, _| {
+            Box::pin(async move { g.resolve.as_ref().expect("export checked").call_resolve(s, q).await })
+        })
+        .await
+    }
+
+    pub async fn block(&self, q: &Query) -> Hot<ex::request_block::BlockAction> {
+        if !self.exports.block {
+            return Hot::Skipped;
+        }
+        let client = q.client.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        self.hot_call(BLOCK, &q.name, q.qtype, client, q.group.as_deref(), |g, s, _| {
+            Box::pin(async move { g.block.as_ref().expect("export checked").call_block(s, q).await })
+        })
+        .await
+    }
+
+    pub async fn post(&self, q: &Query, r: &Response) -> Hot<Option<Response>> {
+        if !self.exports.post {
+            return Hot::Skipped;
+        }
+        let client = q.client.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        self.hot_call(POST, &q.name, q.qtype, client, q.group.as_deref(), |g, s, _| {
+            Box::pin(async move { g.post.as_ref().expect("export checked").call_post(s, q, r).await })
+        })
+        .await
+    }
+
+    /// Background `rules.refresh` in a fresh instance (bounded by `bg_timeout_ms`).
+    pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
+        let (Live { mut store, g }, _) = self.spawn_live().await?;
+        let rules = g.rules.as_ref().context("plugin does not export rules")?;
+        store.set_epoch_deadline(self.bg_ticks());
+        let fut = rules.call_refresh(&mut store);
+        let raw = match tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await {
+            Ok(r) => r.map_err(|e| explain_trap(e, &self.cfg))?.map_err(|e| anyhow!("{e}"))?,
+            Err(_) => bail!("timed out after {} ms", self.cfg.limits.bg_timeout_ms),
+        };
+        convert_rules(raw)
+    }
+}
+
+fn trap_kind(e: &wasmtime::Error) -> &'static str {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::OutOfFuel) => "fuel",
+        Some(wasmtime::Trap::Interrupt) => "timeout",
+        _ => "error",
+    }
+}
+
+fn explain_trap(e: wasmtime::Error, cfg: &PluginConfig) -> anyhow::Error {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::OutOfFuel) => anyhow!("out of fuel (limits.fuel = {:?})", cfg.limits.fuel),
+        Some(wasmtime::Trap::Interrupt) => anyhow!("timed out after {} ms (cpu)", cfg.limits.bg_timeout_ms),
+        _ => anyhow!("{e:#}"),
+    }
+}
+
+fn explain_trap_hot(e: wasmtime::Error, cfg: &PluginConfig) -> anyhow::Error {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::OutOfFuel) => anyhow!("out of fuel (limits.fuel = {:?})", cfg.limits.fuel),
+        Some(wasmtime::Trap::Interrupt) => anyhow!("timed out after {} us (cpu)", cfg.limits.hot_timeout_us),
+        _ => anyhow!("{e:#}"),
+    }
+}
+
+pub(crate) fn convert_rules(raw: Vec<types::Rule>) -> Result<Vec<RewriteRule>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for r in raw {
+        let pattern = normalize(&r.pattern);
+        if pattern.is_empty() || pattern.trim_start_matches("*.").contains('*') {
+            bail!("invalid rule pattern {:?}", r.pattern);
+        }
+        let target = match r.target {
+            types::Target::Upstream => RewriteTarget::Upstream,
+            types::Target::Answer(a) => {
+                let ips = a.ips.iter().map(|s| s.parse::<IpAddr>().with_context(|| format!("rule {pattern}: bad ip {s:?}"))).collect::<Result<Vec<_>>>()?;
+                if ips.is_empty() {
+                    bail!("rule {pattern}: answer has no ips");
+                }
+                RewriteTarget::Answer { ips, ttl: a.ttl }
+            }
+        };
+        out.push(RewriteRule { pattern, target });
+    }
+    Ok(out)
+}
+
+/// Is this component a v0.2 plugin (exports `warren:plugin/lifecycle@0.2.0`)?
+pub fn is_v2(component: &wasmtime::component::Component) -> bool {
+    component.get_export_index(None, "warren:plugin/lifecycle@0.2.0").is_some()
+}
+
+/// Resolve `allow_net` entries (`host:port`) to socket addresses.
+async fn resolve_allow_net(entries: &[String]) -> Result<Vec<SocketAddr>> {
+    let mut out = BTreeSet::new();
+    for e in entries {
+        let addrs = tokio::net::lookup_host(e.as_str()).await.with_context(|| format!("allow_net: resolving {e}"))?;
+        out.extend(addrs);
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Load a v0.2 component: link check, schema validation, first `init` (also yields filters),
+/// and pre-warm the instance pool.
+pub async fn load(
+    cfg: &PluginConfig,
+    component: &wasmtime::component::Component,
+    sha256: String,
+    base_dir: &Path,
+    state_dir: &Path,
+    services: Option<Arc<dyn HostServices>>,
+) -> Result<HotPlugin> {
+    let has = |iface: &str| component.get_export_index(None, format!("warren:plugin/{iface}@0.2.0").as_str()).is_some();
+    let exports = Exports { rules: has("rules"), filter: has("request-filter"), resolve: has("request-resolve"), block: has("request-block"), post: has("response-post") };
+    if !exports.rules && !exports.hot() {
+        bail!("component exports no hooks");
+    }
+    let pre = linker()?.instantiate_pre(component).map_err(|e| anyhow!("linking plugin: {e:#}"))?;
+    let idx = Indices {
+        lifecycle: ex::lifecycle::GuestIndices::new(&pre)?,
+        rules: if exports.rules { Some(ex::rules::GuestIndices::new(&pre)?) } else { None },
+        filter: if exports.filter { Some(ex::request_filter::GuestIndices::new(&pre)?) } else { None },
+        resolve: if exports.resolve { Some(ex::request_resolve::GuestIndices::new(&pre)?) } else { None },
+        block: if exports.block { Some(ex::request_block::GuestIndices::new(&pre)?) } else { None },
+        post: if exports.post { Some(ex::response_post::GuestIndices::new(&pre)?) } else { None },
+    };
+    let mut p = HotPlugin {
+        cfg: cfg.clone(),
+        sha256,
+        schema: serde_json::Value::Null,
+        exports,
+        filters: Filters::default(),
+        pre,
+        idx,
+        env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
+        allow_http: Arc::new(cfg.capabilities.allow_http.clone()),
+        allow_net: Arc::new(resolve_allow_net(&cfg.capabilities.allow_net).await?),
+        services,
+        idle: Mutex::new(vec![]),
+        failures: Default::default(),
+        open_until_ms: AtomicU64::new(0),
+        trips: AtomicU64::new(0),
+        epoch0: Instant::now(),
+    };
+    // Schema from a throwaway instance (init not called yet).
+    let mut store = p.new_store(p.bg_ticks())?;
+    let g = p.instantiate(&mut store).await.map_err(|e| anyhow!("{e:#}"))?;
+    let schema_text = g.lifecycle.call_config_schema(&mut store).await.map_err(|e| anyhow!("config-schema: {e:#}"))?;
+    drop(store);
+    let schema: serde_json::Value = serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;
+    super::runtime::validate_config(&schema, &cfg.config)?;
+    p.schema = schema;
+    let (live, f) = p.spawn_live().await?;
+    p.filters = Filters::from_wit(f)?;
+    if p.exports.hot() {
+        let mut idle = vec![live];
+        for _ in 1..cfg.limits.instances {
+            idle.push(p.spawn_live().await?.0);
+        }
+        *p.idle.get_mut().unwrap() = idle;
+    }
+    Ok(p)
+}
+

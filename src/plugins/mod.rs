@@ -12,6 +12,7 @@
 //! otherwise the previous instance keeps running and the error is recorded.
 
 pub mod config;
+pub mod hot;
 pub mod runtime;
 
 use std::collections::BTreeMap;
@@ -34,13 +35,15 @@ pub fn provider_name(plugin: &str) -> String {
 }
 
 struct Running {
-    instance: Arc<runtime::Instance>,
-    task: tokio::task::JoinHandle<()>,
+    instance: Arc<runtime::Loaded>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(t) = &self.task {
+            t.abort();
+        }
     }
 }
 
@@ -59,8 +62,32 @@ pub struct PluginInfo {
     pub hooks: config::HooksConfig,
     pub capabilities: config::CapabilitiesConfig,
     pub limits: config::LimitsConfig,
+    pub failure: config::FailurePolicy,
+    /// WIT package version of the running module (`0.1.0` / `0.2.0`).
+    pub api: Option<&'static str>,
+    /// Hooks the running module exports.
+    pub exports: Vec<&'static str>,
+    /// Hot-hook filters returned by `init` (v0.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filters: Option<hot::Filters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<hot::BreakerStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<serde_json::Value>,
+}
+
+/// Hot plugins in pipeline order (config order), swapped atomically on reload.
+#[derive(Clone, Default)]
+pub struct HotSet(Arc<std::sync::RwLock<Arc<Vec<Arc<runtime::Loaded>>>>>);
+
+impl HotSet {
+    /// Snapshot for one query (one Arc clone; empty when no hot plugins).
+    pub fn get(&self) -> Arc<Vec<Arc<runtime::Loaded>>> {
+        self.0.read().unwrap().clone()
+    }
+    fn set(&self, v: Vec<Arc<runtime::Loaded>>) {
+        *self.0.write().unwrap() = Arc::new(v);
+    }
 }
 
 pub struct PluginManager {
@@ -69,6 +96,8 @@ pub struct PluginManager {
     state_dir: PathBuf,
     base_dir: PathBuf,
     running: tokio::sync::Mutex<BTreeMap<String, Running>>,
+    hot: HotSet,
+    services: std::sync::Mutex<Option<Arc<dyn hot::HostServices>>>,
     configs: std::sync::Mutex<Vec<PluginConfig>>,
     load_errors: std::sync::Mutex<BTreeMap<String, String>>,
 }
@@ -83,8 +112,10 @@ pub fn base_dir(config_path: Option<&Path>) -> PathBuf {
 }
 
 impl PluginManager {
-    pub fn new(store: RewriteStore, statuses: ProviderStatuses, state_dir: PathBuf, base_dir: PathBuf) -> Self {
+    pub fn new(store: RewriteStore, statuses: ProviderStatuses, state_dir: PathBuf, base_dir: PathBuf, hot: HotSet) -> Self {
         Self {
+            hot,
+            services: Default::default(),
             store,
             statuses,
             state_dir,
@@ -93,6 +124,11 @@ impl PluginManager {
             configs: Default::default(),
             load_errors: Default::default(),
         }
+    }
+
+    /// Host services for `dns.resolve` / `node()` (set once the server exists).
+    pub fn set_services(&self, s: Arc<dyn hot::HostServices>) {
+        *self.services.lock().unwrap() = Some(s);
     }
 
     fn cache_for(&self, cfg: &PluginConfig) -> SnapshotCache {
@@ -119,15 +155,15 @@ impl PluginManager {
         for (name, cfg) in wanted {
             let pname = provider_name(name);
             if let Some(r) = running.get(name)
-                && r.instance.cfg == *cfg
-                && file_sha(&runtime::resolve_path(&self.base_dir, &cfg.path)).await.as_deref() == Some(r.instance.sha256.as_str())
+                && r.instance.cfg() == cfg
+                && file_sha(&runtime::resolve_path(&self.base_dir, &cfg.path)).await.as_deref() == Some(r.instance.sha256())
             {
                 continue;
             }
             let first = !running.contains_key(name);
             let sink = self.store.sink(&pname);
             let cache = self.cache_for(cfg);
-            if first {
+            if first && cfg.hooks.rules.is_some() {
                 self.statuses.register(&pname);
                 // Cached rules go live before the (possibly slow or failing) first load.
                 if let Some((rules, fetched_at)) = cache.load() {
@@ -137,23 +173,40 @@ impl PluginManager {
                     tracing::info!(plugin = %name, rules = n, "plugin: serving cached snapshot until first refresh");
                 }
             }
-            match runtime::load(cfg, &self.base_dir, &self.state_dir).await {
+            let services = self.services.lock().unwrap().clone();
+            match runtime::load_any(cfg, &self.base_dir, &self.state_dir, services).await {
                 Ok(inst) => {
                     let inst = Arc::new(inst);
-                    tracing::info!(plugin = %name, sha256 = %inst.sha256, "plugin loaded");
+                    tracing::info!(plugin = %name, sha256 = %inst.sha256(), api = inst.api(), "plugin loaded");
                     self.load_errors.lock().unwrap().remove(name);
-                    let task = tokio::spawn(run_rules(inst.clone(), sink, cache, self.statuses.clone()));
+                    let task = if inst.has_rules() {
+                        if !first || cfg.hooks.rules.is_none() {
+                            self.statuses.register(&pname);
+                        }
+                        Some(tokio::spawn(run_rules(inst.clone(), sink, cache, self.statuses.clone())))
+                    } else {
+                        // Hot-only plugin: no rule provider status, withdraw stale rules.
+                        sink.publish(vec![]);
+                        self.statuses.remove(&pname);
+                        None
+                    };
                     // Replacing drops (aborts) the previous instance's task.
                     running.insert(name.to_string(), Running { instance: inst, task });
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::error!(plugin = %name, "plugin load failed{}: {msg}", if first { "" } else { ", keeping previous instance" });
-                    self.statuses.failed(&pname, &e);
+                    if cfg.hooks.rules.is_some() {
+                        self.statuses.failed(&pname, &e);
+                    }
                     self.load_errors.lock().unwrap().insert(name.to_string(), msg);
                 }
             }
         }
+        // Hot set in config order.
+        let order: Vec<&str> = plugins.iter().filter(|p| p.enabled).map(|p| p.name.as_str()).collect();
+        let hot: Vec<_> = order.iter().filter_map(|n| running.get(*n)).filter(|r| r.instance.hot().is_some()).map(|r| r.instance.clone()).collect();
+        self.hot.set(hot);
     }
 
     pub async fn info(&self) -> Vec<PluginInfo> {
@@ -170,9 +223,19 @@ impl PluginManager {
                     provider,
                     enabled: c.enabled,
                     path: runtime::resolve_path(&self.base_dir, &c.path),
-                    sha256: r.map(|r| r.instance.sha256.clone()),
+                    sha256: r.map(|r| r.instance.sha256().to_string()),
                     load_error: errs.get(&c.name).cloned(),
-                    config_schema: r.map(|r| r.instance.schema.clone()),
+                    config_schema: r.map(|r| r.instance.schema().clone()),
+                    api: r.map(|r| r.instance.api()),
+                    exports: r
+                        .map(|r| match &*r.instance {
+                            runtime::Loaded::V1(_) => vec![hot::RULES],
+                            runtime::Loaded::V2(h) => h.exports.names(),
+                        })
+                        .unwrap_or_default(),
+                    filters: r.and_then(|r| r.instance.hot()).map(|h| h.filters.clone()),
+                    breaker: r.and_then(|r| r.instance.hot()).map(|h| h.breaker()),
+                    failure: c.failure,
                     hooks: c.hooks,
                     capabilities: c.capabilities,
                     limits: c.limits,
@@ -184,6 +247,7 @@ impl PluginManager {
 
     /// Stop all plugin tasks.
     pub async fn shutdown(&self) {
+        self.hot.set(vec![]);
         self.running.lock().await.clear();
     }
 }
@@ -193,10 +257,10 @@ async fn file_sha(p: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&b)))
 }
 
-async fn run_rules(inst: Arc<runtime::Instance>, sink: RewriteSink, cache: SnapshotCache, statuses: ProviderStatuses) {
-    let name = inst.cfg.name.clone();
+async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: SnapshotCache, statuses: ProviderStatuses) {
+    let name = inst.cfg().name.clone();
     let pname = provider_name(&name);
-    let interval = Duration::from_secs(inst.cfg.hooks.rules.as_ref().map(|r| r.interval_secs).unwrap_or(60).max(1));
+    let interval = Duration::from_secs(inst.cfg().hooks.rules.as_ref().map(|r| r.interval_secs).unwrap_or(60).max(1));
     loop {
         let started = std::time::Instant::now();
         match inst.refresh().await {

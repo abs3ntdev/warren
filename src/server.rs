@@ -90,6 +90,7 @@ impl Server {
                 providers,
                 cfg.server.state_dir.clone(),
                 crate::plugins::base_dir(config_path.as_deref()),
+                resolver.plugin_hot_set().clone(),
             ),
             shutdown,
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
@@ -125,6 +126,7 @@ impl Server {
                 }
             });
         }
+        server.plugins.set_services(Arc::new(PluginServices(server.resolver.downgrade())));
         // Plugins register after the built-in providers: static > pangolin > docker > plugins.
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;
@@ -359,6 +361,33 @@ async fn provider_watcher(server: Arc<Server>, mut stop: watch::Receiver<bool>) 
         tokio::select! {
             _ = stop.changed() => return,
             _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+    }
+}
+
+/// `dns.resolve` / `node()` for plugins. Holds a weak resolver handle so plugins never
+/// keep a shut-down server alive.
+struct PluginServices(crate::pipeline::WeakResolver);
+
+impl crate::plugins::hot::HostServices for PluginServices {
+    fn resolve(&self, name: String, qtype: u16) -> futures::future::BoxFuture<'static, Result<Vec<crate::plugins::hot::DnsRecord>, String>> {
+        let r = self.0.upgrade();
+        Box::pin(async move {
+            let r = r.ok_or("server stopped")?;
+            let rt = hickory_proto::rr::RecordType::from(qtype);
+            let m = r.resolve_for_plugin(&name, rt).await.map_err(|e| format!("{e:#}"))?;
+            match m.metadata.response_code {
+                hickory_proto::op::ResponseCode::NoError => Ok(crate::pipeline::to_plugin_records(&m.answers)),
+                rc => Err(rc.to_string()),
+            }
+        })
+    }
+
+    fn node(&self) -> crate::plugins::hot::NodeInfo {
+        crate::plugins::hot::NodeInfo {
+            name: crate::plugins::hot::node_name(),
+            vrrp_state: crate::metrics::global().current_vrrp_state(),
+            config_hash: self.0.upgrade().map(|r| crate::cluster::config_hash(&r.config())).unwrap_or_default(),
         }
     }
 }

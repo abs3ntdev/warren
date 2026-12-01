@@ -29,6 +29,10 @@ pub struct PluginConfig {
     pub secrets: BTreeMap<String, SecretSource>,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// What a failing hot hook (error, timeout, trap, open breaker) does to the query:
+    /// `fail_open` continues as if the plugin passed, `fail_closed` answers SERVFAIL.
+    #[serde(default)]
+    pub failure: FailurePolicy,
     /// Plugin-specific config, validated against the plugin's `config-schema` at load.
     #[serde(default = "empty_object")]
     #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
@@ -43,10 +47,18 @@ fn empty_object() -> serde_json::Value {
     serde_json::Value::Object(Default::default())
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailurePolicy {
+    #[default]
+    FailOpen,
+    FailClosed,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct HooksConfig {
-    /// `rules.refresh` timer. Required for rule-provider plugins.
+    /// `rules.refresh` timer (default 60 s when the plugin exports `rules`).
     pub rules: Option<RulesHook>,
 }
 
@@ -73,6 +85,11 @@ pub struct CapabilitiesConfig {
     pub allow_http: Vec<String>,
     /// Enable the persistent key/value store (`state_dir/plugins/<name>/kv.json`).
     pub kv: bool,
+    /// `wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name, resolved at load).
+    /// Empty = no sockets. Name lookup from inside the plugin is never available.
+    pub allow_net: Vec<String>,
+    /// Allow `dns.resolve` (lookups through this server's pipeline, plugins not re-entered).
+    pub dns_resolve: bool,
 }
 
 /// Where a secret comes from: exactly one of `file` or `env`.
@@ -96,11 +113,20 @@ pub struct LimitsConfig {
     pub bg_timeout_ms: u64,
     /// Optional fuel (instruction budget) per call. Unset: unlimited (timeout still applies).
     pub fuel: Option<u64>,
+    /// Deadline for one hot hook call (request.*, response.post), microseconds.
+    pub hot_timeout_us: u64,
+    /// Pre-instantiated instances kept for hot hooks (concurrent calls beyond this create
+    /// temporary instances).
+    pub instances: usize,
+    /// Consecutive hot-call failures that open the circuit breaker.
+    pub breaker_failures: u32,
+    /// Seconds the breaker stays open (hooks skipped, `failure` policy applied, alert sent).
+    pub breaker_secs: u64,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { memory_mb: 64, bg_timeout_ms: 10_000, fuel: None }
+        Self { memory_mb: 64, bg_timeout_ms: 10_000, fuel: None, hot_timeout_us: 2000, instances: 4, breaker_failures: 5, breaker_secs: 30 }
     }
 }
 
@@ -115,9 +141,6 @@ impl PluginConfig {
         {
             bail!("plugin {n}: sha256 must be 64 hex chars");
         }
-        if self.enabled && self.hooks.rules.is_none() {
-            bail!("plugin {n}: no hooks configured (phase 1 supports `hooks.rules`)");
-        }
         if self.hooks.rules.as_ref().is_some_and(|r| r.interval_secs == 0) {
             bail!("plugin {n}: hooks.rules.interval_secs must be > 0");
         }
@@ -126,8 +149,18 @@ impl PluginConfig {
                 bail!("plugin {n}: secret {k}: set exactly one of `file` or `env`");
             }
         }
-        if self.limits.memory_mb == 0 || self.limits.bg_timeout_ms == 0 {
-            bail!("plugin {n}: limits.memory_mb and limits.bg_timeout_ms must be > 0");
+        let l = &self.limits;
+        if l.memory_mb == 0 || l.bg_timeout_ms == 0 || l.hot_timeout_us == 0 || l.instances == 0 || l.breaker_failures == 0 {
+            bail!("plugin {n}: limits.memory_mb, bg_timeout_ms, hot_timeout_us, instances and breaker_failures must be > 0");
+        }
+        if l.instances > 64 {
+            bail!("plugin {n}: limits.instances must be <= 64");
+        }
+        for a in &self.capabilities.allow_net {
+            match a.rsplit_once(':') {
+                Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0) => {}
+                _ => bail!("plugin {n}: allow_net entry {a:?} must be host:port"),
+            }
         }
         if !self.config.is_object() {
             bail!("plugin {n}: `config` must be an object");

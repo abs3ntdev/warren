@@ -31,6 +31,8 @@ pub enum Stage {
     Cache,
     Upstream,
     Rebinding,
+    /// A WASM plugin hook (`rule` = `plugin:<name>:<hook>`).
+    Plugin,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +119,8 @@ struct Inner {
     top: crate::snapshot::TopNames,
     /// Sandbox resolvers (used by `diff`) never cache, prefetch, count or emit metrics.
     sandbox: bool,
+    /// Hot-hook plugins (empty for sandboxes: `diff` never runs plugins).
+    hot: crate::plugins::HotSet,
 }
 
 /// Cheaply clonable handle to the whole resolver.
@@ -193,6 +197,7 @@ impl Resolver {
                 rewrites,
                 top: Default::default(),
                 sandbox: false,
+                hot: Default::default(),
             }),
         };
         me.publish_static(cfg);
@@ -237,6 +242,25 @@ impl Resolver {
     pub fn top_names(&self) -> &crate::snapshot::TopNames {
         &self.inner.top
     }
+    /// Hot plugins consulted by the pipeline (managed by `PluginManager`).
+    pub fn plugin_hot_set(&self) -> &crate::plugins::HotSet {
+        &self.inner.hot
+    }
+    pub fn downgrade(&self) -> WeakResolver {
+        WeakResolver(Arc::downgrade(&self.inner))
+    }
+
+    /// `dns.resolve` for plugins: full pipeline with plugins disabled (recursion guard:
+    /// a plugin's lookup never re-enters any plugin). Returns the answer records.
+    pub async fn resolve_for_plugin(&self, name: &str, qtype: RecordType) -> Result<Message> {
+        let mut req = Message::query();
+        req.metadata.recursion_desired = true;
+        req.add_query(Query::query(Name::from_ascii(format!("{}.", normalize(name)))?, qtype));
+        match self.handle_with(IpAddr::from([127, 0, 0, 1]), &req, false).await.0 {
+            Outcome::Drop => anyhow::bail!("dropped"),
+            Outcome::Respond(m) => Ok(m),
+        }
+    }
 
     /// Detached resolver for `cfg` that shares nothing mutable with `self`:
     /// copies the live dynamic rewrites (non-static providers), downloaded lists
@@ -257,6 +281,7 @@ impl Resolver {
                 rewrites,
                 top: Default::default(),
                 sandbox: true,
+                hot: Default::default(),
             }),
         };
         me.publish_static(cfg);
@@ -277,6 +302,23 @@ impl Resolver {
 
     /// Run the full pipeline for one request.
     pub async fn handle(&self, client: IpAddr, req: &Message) -> (Outcome, Trace) {
+        self.handle_with(client, req, true).await
+    }
+
+    /// Pipeline with plugins on or off (off for plugin `dns.resolve` lookups).
+    async fn handle_with(&self, client: IpAddr, req: &Message, plugins: bool) -> (Outcome, Trace) {
+        let hot = if plugins { self.inner.hot.get() } else { Arc::new(vec![]) };
+        let (out, mut trace, pq) = self.handle_core(client, req, &hot).await;
+        match (out, pq) {
+            (Outcome::Respond(m), Some(pq)) if !hot.is_empty() => {
+                let m = plugin_post(&hot, &pq, m, req, &mut trace).await;
+                (Outcome::Respond(m), trace)
+            }
+            (out, _) => (out, trace),
+        }
+    }
+
+    async fn handle_core(&self, client: IpAddr, req: &Message, hot: &[Arc<crate::plugins::runtime::Loaded>]) -> (Outcome, Trace, Option<PQuery>) {
         let rt = self.rt();
         let q = req.queries.first().cloned();
         let mut trace = Trace {
@@ -295,27 +337,64 @@ impl Resolver {
         };
         if !rt.acl.iter().any(|n| n.contains(&client)) {
             trace.decide(Stage::Acl, "drop", None, Some("client not in acl.allow".into()));
-            return (Outcome::Drop, trace);
+            return (Outcome::Drop, trace, None);
         }
         let Some(q) = q else {
             trace.decide(Stage::Acl, "drop", None, Some("no question".into()));
-            return (Outcome::Drop, trace);
+            return (Outcome::Drop, trace, None);
         };
         if req.metadata.message_type != MessageType::Query || req.metadata.op_code != OpCode::Query || req.queries.len() != 1 {
             trace.decide(Stage::Acl, "drop", None, Some("malformed or unsupported opcode".into()));
-            return (Outcome::Drop, trace);
+            return (Outcome::Drop, trace, None);
         }
         if rt.cfg.acl.drop_any && q.query_type == RecordType::ANY {
             trace.decide(Stage::Acl, "drop", None, Some("ANY query".into()));
-            return (Outcome::Drop, trace);
+            return (Outcome::Drop, trace, None);
         }
         trace.step(Stage::Acl, "pass", None, None);
+        let group_early = self.inner.blocker.group_for(client);
+        // Query view for plugins (built only when hot plugins exist).
+        let pq = (!hot.is_empty()).then(|| PQuery(crate::plugins::hot::Query {
+            name: trace.name.clone(),
+            qtype: u16::from(q.query_type),
+            client: client.to_string(),
+            group: group_early.clone(),
+        }));
+
+        // 1b. request.filter.
+        if let Some(pq) = &pq {
+            for p in hot.iter().filter_map(|l| l.hot()) {
+                use crate::plugins::hot::{Hot, ex::request_filter::FilterAction as F};
+                match p.filter(&pq.0).await {
+                    Hot::Skipped => {}
+                    Hot::Ok(F::Allow) => trace.step(Stage::Plugin, "allow", Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)), None),
+                    Hot::Ok(F::Drop) => {
+                        trace.decide(Stage::Plugin, "drop", Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)), None);
+                        return (Outcome::Drop, trace, None);
+                    }
+                    Hot::Ok(F::Refuse) => {
+                        trace.decide(Stage::Plugin, "refused", Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)), None);
+                        return (Outcome::Respond(response_for(req, ResponseCode::Refused)), trace, None);
+                    }
+                    Hot::Ok(F::Rcode(c)) => {
+                        let rc = <ResponseCode as From<u16>>::from(c);
+                        trace.decide(Stage::Plugin, &rc.to_string().to_lowercase(), Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)), None);
+                        return (Outcome::Respond(response_for(req, rc)), trace, None);
+                    }
+                    Hot::Failed { error, policy } => {
+                        if let Some(r) = plugin_failed(&mut trace, p.name(), crate::plugins::hot::FILTER, error, policy, req) {
+                            return (r, trace, None);
+                        }
+                    }
+                }
+            }
+        }
 
         let name = trace.name.clone();
         if !self.inner.sandbox {
             self.inner.top.record(&name, q.query_type, client);
         }
-        let group = self.inner.blocker.group_for(client);
+        let group = group_early;
         trace.group = group.clone();
 
         // 2. Temporary rules.
@@ -324,7 +403,7 @@ impl Resolver {
             match r.action {
                 TempAction::Block => {
                     trace.decide(Stage::TempRules, "nxdomain", Some(format!("#{} block {}", r.id, r.domain)), None);
-                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace);
+                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
                 }
                 TempAction::Allow => {
                     temp_allow = true;
@@ -345,13 +424,44 @@ impl Resolver {
                         Some(format!("{}:{}", m.provider, m.rule.pattern)),
                         Some(ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
                     );
-                    return (Outcome::Respond(resp), trace);
+                    return (Outcome::Respond(resp), trace, pq);
                 }
                 RewriteTarget::Upstream => {
                     trace.step(Stage::Rewrite, "upstream", Some(format!("{}:{}", m.provider, m.rule.pattern)), None);
                 }
             },
             None => trace.step(Stage::Rewrite, "pass", None, None),
+        }
+
+        // 3b. request.resolve.
+        if let Some(pq) = &pq {
+            for p in hot.iter().filter_map(|l| l.hot()) {
+                use crate::plugins::hot::{Hot, ex::request_resolve::ResolveAction as R};
+                match p.resolve(&pq.0).await {
+                    Hot::Skipped => {}
+                    Hot::Ok(R::Pass) => trace.step(Stage::Plugin, "pass", Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)), None),
+                    Hot::Ok(R::Answer(r)) => {
+                        let rule = plugin_rule(p.name(), crate::plugins::hot::RESOLVE);
+                        match from_plugin_response(req, &q, &r, &[]) {
+                            Ok(m) => {
+                                let detail = m.answers.iter().map(|a| a.data.to_string()).collect::<Vec<_>>().join(",");
+                                trace.decide(Stage::Plugin, "answer", Some(rule), Some(detail));
+                                return (Outcome::Respond(m), trace, Some(pq.clone()));
+                            }
+                            Err(e) => {
+                                if let Some(r) = plugin_failed(&mut trace, p.name(), crate::plugins::hot::RESOLVE, format!("bad answer: {e:#}"), p.cfg.failure, req) {
+                                    return (r, trace, None);
+                                }
+                            }
+                        }
+                    }
+                    Hot::Failed { error, policy } => {
+                        if let Some(r) = plugin_failed(&mut trace, p.name(), crate::plugins::hot::RESOLVE, error, policy, req) {
+                            return (r, trace, None);
+                        }
+                    }
+                }
+            }
         }
 
         // 4. Conditional forwarders.
@@ -364,12 +474,42 @@ impl Resolver {
             trace.step(Stage::Forwarder, "pass", None, None);
         }
 
-        // 5. Blocking (local zones are never blocked).
-        if rt.cfg.blocking.enabled && !temp_allow && !local {
+        // 5a. request.block (local zones and temp-allowed names are never blocked).
+        let mut plugin_allow = false;
+        if let Some(pq) = &pq
+            && !temp_allow
+            && !local
+        {
+            for p in hot.iter().filter_map(|l| l.hot()) {
+                use crate::plugins::hot::{Hot, ex::request_block::BlockAction as B};
+                let rule = || plugin_rule(p.name(), crate::plugins::hot::BLOCK);
+                match p.block(&pq.0).await {
+                    Hot::Skipped => {}
+                    Hot::Ok(B::Pass) => trace.step(Stage::Plugin, "pass", Some(rule()), None),
+                    Hot::Ok(B::Allow) => {
+                        trace.step(Stage::Plugin, "allow", Some(rule()), Some("built-in blocking skipped".into()));
+                        plugin_allow = true;
+                        break;
+                    }
+                    Hot::Ok(B::Block) => {
+                        trace.decide(Stage::Plugin, "nxdomain", Some(rule()), group.as_ref().map(|g| format!("group {g}")));
+                        return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, Some(pq.clone()));
+                    }
+                    Hot::Failed { error, policy } => {
+                        if let Some(r) = plugin_failed(&mut trace, p.name(), crate::plugins::hot::BLOCK, error, policy, req) {
+                            return (r, trace, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. Built-in blocking (local zones are never blocked).
+        if rt.cfg.blocking.enabled && !temp_allow && !local && !plugin_allow {
             match self.inner.blocker.check(group.as_deref(), &name) {
                 BlockDecision::Blocked { rule, source, group } => {
                     trace.decide(Stage::Blocking, "nxdomain", Some(rule), Some(format!("{source} (group {group})")));
-                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace);
+                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
                 }
                 BlockDecision::Allowed { rule, group } => trace.step(Stage::Blocking, "allow", Some(rule), Some(format!("group {group}"))),
                 BlockDecision::Pass { group } => trace.step(Stage::Blocking, "pass", None, Some(format!("group {group}"))),
@@ -392,7 +532,7 @@ impl Resolver {
             let mut resp = hit.message;
             resp.metadata.id = req.metadata.id;
             resp.metadata.recursion_desired = req.metadata.recursion_desired;
-            return (Outcome::Respond(resp), trace);
+            return (Outcome::Respond(resp), trace, pq);
         }
         trace.step(Stage::Cache, "miss", None, None);
 
@@ -408,11 +548,11 @@ impl Resolver {
                 resp.answers = up.answers;
                 resp.authorities = up.authorities;
                 resp.additionals = up.additionals;
-                (Outcome::Respond(resp), trace)
+                (Outcome::Respond(resp), trace, pq)
             }
             Err(e) => {
                 trace.decide(Stage::Upstream, "servfail", None, Some(format!("{e:#}")));
-                (Outcome::Respond(response_for(req, ResponseCode::ServFail)), trace)
+                (Outcome::Respond(response_for(req, ResponseCode::ServFail)), trace, pq)
             }
         }
     }
@@ -501,6 +641,125 @@ impl Resolver {
         };
         Ok(Explain { trace, rcode, answers })
     }
+}
+
+/// Plugin view of the query (cheap to clone into hooks).
+#[derive(Clone)]
+struct PQuery(crate::plugins::hot::Query);
+
+/// Handle that does not keep the resolver alive (plugins hold it for `dns.resolve`).
+#[derive(Clone)]
+pub struct WeakResolver(std::sync::Weak<Inner>);
+
+impl WeakResolver {
+    pub fn upgrade(&self) -> Option<Resolver> {
+        self.0.upgrade().map(|inner| Resolver { inner })
+    }
+}
+
+fn plugin_rule(name: &str, hook: &str) -> String {
+    format!("plugin:{name}:{hook}")
+}
+
+/// Record a failed hot call; returns the response to send for `fail_closed`.
+fn plugin_failed(trace: &mut Trace, name: &str, hook: &str, error: String, policy: crate::plugins::config::FailurePolicy, req: &Message) -> Option<Outcome> {
+    use crate::plugins::config::FailurePolicy;
+    match policy {
+        FailurePolicy::FailOpen => {
+            trace.step(Stage::Plugin, "error_fail_open", Some(plugin_rule(name, hook)), Some(error));
+            None
+        }
+        FailurePolicy::FailClosed => {
+            trace.decide(Stage::Plugin, "servfail", Some(plugin_rule(name, hook)), Some(format!("fail_closed: {error}")));
+            Some(Outcome::Respond(response_for(req, ResponseCode::ServFail)))
+        }
+    }
+}
+
+/// Final stage: `response.post` for every plugin in order.
+async fn plugin_post(hot: &[Arc<crate::plugins::runtime::Loaded>], pq: &PQuery, mut m: Message, req: &Message, trace: &mut Trace) -> Message {
+    use crate::plugins::hot::{Hot, POST};
+    let Some(q) = req.queries.first().cloned() else { return m };
+    for p in hot.iter().filter_map(|l| l.hot()).filter(|p| p.exports.post) {
+        let view = to_plugin_response(&m);
+        match p.post(&pq.0, &view).await {
+            Hot::Skipped => {}
+            Hot::Ok(None) => trace.step(Stage::Plugin, "unchanged", Some(plugin_rule(p.name(), POST)), None),
+            Hot::Ok(Some(r)) => match from_plugin_response(&m, &q, &r, &m.answers) {
+                Ok(mut new) => {
+                    new.authorities = std::mem::take(&mut m.authorities);
+                    new.additionals = std::mem::take(&mut m.additionals);
+                    new.metadata.authoritative = m.metadata.authoritative;
+                    let detail = format!("rcode {}, {} -> {} answers", new.metadata.response_code, m.answers.len(), new.answers.len());
+                    trace.step(Stage::Plugin, "modified", Some(plugin_rule(p.name(), POST)), Some(detail));
+                    m = new;
+                }
+                Err(e) => {
+                    if let Some(Outcome::Respond(r)) = plugin_failed(trace, p.name(), POST, format!("bad response: {e:#}"), p.cfg.failure, req) {
+                        return r;
+                    }
+                }
+            },
+            Hot::Failed { error, policy } => {
+                if let Some(Outcome::Respond(r)) = plugin_failed(trace, p.name(), POST, error, policy, req) {
+                    return r;
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Presentation form of record data for plugins.
+fn rdata_text(d: &RData) -> String {
+    match d {
+        RData::A(a) => a.0.to_string(),
+        RData::AAAA(a) => a.0.to_string(),
+        RData::CNAME(n) => normalize(&n.0.to_ascii()),
+        RData::NS(n) => normalize(&n.0.to_ascii()),
+        RData::PTR(n) => normalize(&n.0.to_ascii()),
+        RData::TXT(t) => t.txt_data.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect::<Vec<_>>().join(""),
+        other => other.to_string(),
+    }
+}
+
+pub fn to_plugin_records(rs: &[Record]) -> Vec<crate::plugins::hot::DnsRecord> {
+    rs.iter()
+        .map(|r| crate::plugins::hot::DnsRecord { name: normalize(&r.name.to_ascii()), rtype: u16::from(r.record_type()), ttl: r.ttl, data: rdata_text(&r.data) })
+        .collect()
+}
+
+fn to_plugin_response(m: &Message) -> crate::plugins::hot::Response {
+    crate::plugins::hot::Response { rcode: u16::from(m.metadata.response_code), answers: to_plugin_records(&m.answers) }
+}
+
+/// Build a response from a plugin's records. Opaque types must match an `original` record.
+fn from_plugin_response(req: &Message, q: &Query, r: &crate::plugins::hot::Response, original: &[Record]) -> Result<Message> {
+    let mut m = response_for(req, <ResponseCode as From<u16>>::from(r.rcode));
+    m.metadata.authoritative = true;
+    if r.answers.len() > 256 {
+        anyhow::bail!("too many answers ({})", r.answers.len());
+    }
+    for a in &r.answers {
+        let owner = if a.name.is_empty() { q.name.clone() } else { Name::from_ascii(format!("{}.", normalize(&a.name)))? };
+        let rt = RecordType::from(a.rtype);
+        let name_rd = || -> Result<Name> { Ok(Name::from_ascii(format!("{}.", normalize(&a.data)))?) };
+        let data = match rt {
+            RecordType::A => RData::A(A(a.data.parse()?)),
+            RecordType::AAAA => RData::AAAA(AAAA(a.data.parse()?)),
+            RecordType::CNAME => RData::CNAME(hickory_proto::rr::rdata::CNAME(name_rd()?)),
+            RecordType::NS => RData::NS(hickory_proto::rr::rdata::NS(name_rd()?)),
+            RecordType::PTR => RData::PTR(hickory_proto::rr::rdata::PTR(name_rd()?)),
+            RecordType::TXT => RData::TXT(hickory_proto::rr::rdata::TXT::try_new(std::iter::once(a.data.as_bytes().to_vec()))?),
+            _ => original
+                .iter()
+                .find(|o| o.record_type() == rt && rdata_text(&o.data) == a.data)
+                .map(|o| o.data.clone())
+                .ok_or_else(|| anyhow::anyhow!("record type {rt} can only be kept or dropped, not created"))?,
+        };
+        m.add_answer(Record::from_rdata(owner, a.ttl, data));
+    }
+    Ok(m)
 }
 
 #[derive(Debug, Serialize)]

@@ -32,8 +32,8 @@ mod bindings {
 
 use bindings::warren::plugin::{host, kv, types};
 
-/// Epoch tick used for CPU deadlines.
-const TICK: Duration = Duration::from_millis(10);
+/// Epoch tick used for CPU deadlines (hot-hook deadlines round up to this granularity).
+pub(crate) const TICK: Duration = Duration::from_millis(1);
 
 /// Shared engine: async, fuel metering and epoch interruption enabled.
 pub fn engine() -> &'static Engine {
@@ -101,7 +101,7 @@ pub fn render_metrics(o: &mut String) {
 }
 
 /// Per-call host state.
-struct State {
+pub(crate) struct State {
     wasi: WasiCtx,
     http: WasiHttpCtx,
     table: ResourceTable,
@@ -110,13 +110,14 @@ struct State {
     plugin: Arc<PluginEnv>,
 }
 
-/// Immutable per-plugin environment shared by all calls.
+/// Per-plugin environment shared by all calls and instances.
 pub struct PluginEnv {
     pub name: String,
     pub secrets: BTreeMap<String, super::config::SecretSource>,
     pub base_dir: PathBuf,
     pub kv_file: Option<PathBuf>,
-    kv_lock: Mutex<()>,
+    /// In-memory kv (loaded once, written through to `kv_file`), shared by every instance.
+    kv: Mutex<Option<BTreeMap<String, String>>>,
 }
 
 impl WasiView for State {
@@ -132,7 +133,7 @@ impl WasiHttpView for State {
 }
 
 /// `wasi:http` hooks: deny every request whose authority is not allowlisted.
-struct AllowList {
+pub(crate) struct AllowList {
     hosts: Arc<Vec<String>>,
     /// URIs denied during this call; appended to the call's error so the cause is visible
     /// even when the guest only sees a generic stream error.
@@ -149,6 +150,38 @@ impl AllowList {
             e == host && a.port().is_none() || e == host && !e.contains(':') || Some(&e) == with_port.as_ref()
         })
     }
+}
+
+impl AllowList {
+    pub(crate) fn new(hosts: Arc<Vec<String>>) -> Self {
+        Self { hosts, denied: Default::default() }
+    }
+}
+
+pub(crate) fn record_counter(plugin: &str, name: &str, labels: &[(String, String)], n: u64) {
+    let k = series("_total", plugin, name, labels);
+    let mut m = metrics().lock().unwrap();
+    if m.counters.len() < 10_000 || m.counters.contains_key(&k) {
+        *m.counters.entry(k).or_default() += n as f64;
+    }
+}
+
+pub(crate) fn record_gauge(plugin: &str, name: &str, labels: &[(String, String)], value: f64) {
+    let k = series("", plugin, name, labels);
+    let mut m = metrics().lock().unwrap();
+    if m.gauges.len() < 10_000 || m.gauges.contains_key(&k) {
+        m.gauges.insert(k, value);
+    }
+}
+
+/// Validate plugin `config` against the plugin's own JSON Schema.
+pub(crate) fn validate_config(schema: &serde_json::Value, config: &serde_json::Value) -> Result<()> {
+    let validator = jsonschema::validator_for(schema).map_err(|e| anyhow!("plugin config-schema is invalid: {e}"))?;
+    let errs: Vec<String> = validator.iter_errors(config).map(|e| format!("{}: {e}", e.instance_path())).collect();
+    if !errs.is_empty() {
+        bail!("config does not match plugin schema: {}", errs.join("; "));
+    }
+    Ok(())
 }
 
 impl WasiHttpHooks for AllowList {
@@ -198,28 +231,36 @@ impl host::Host for State {
     }
 
     fn counter(&mut self, name: String, labels: Vec<(String, String)>, n: u64) {
-        let k = series("_total", &self.plugin.name, &name, &labels);
-        let mut m = metrics().lock().unwrap();
-        if m.counters.len() < 10_000 || m.counters.contains_key(&k) {
-            *m.counters.entry(k).or_default() += n as f64;
-        }
+        record_counter(&self.plugin.name, &name, &labels, n);
     }
 
     fn gauge(&mut self, name: String, labels: Vec<(String, String)>, value: f64) {
-        let k = series("", &self.plugin.name, &name, &labels);
-        let mut m = metrics().lock().unwrap();
-        if m.gauges.len() < 10_000 || m.gauges.contains_key(&k) {
-            m.gauges.insert(k, value);
-        }
+        record_gauge(&self.plugin.name, &name, &labels, value);
     }
 
     fn secret(&mut self, name: String) -> Option<String> {
-        let s = self.plugin.secrets.get(&name)?;
+        self.plugin.secret(&name)
+    }
+}
+
+impl PluginEnv {
+    pub(crate) fn new(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Self {
+        Self {
+            name: cfg.name.clone(),
+            secrets: cfg.secrets.clone(),
+            base_dir: base_dir.to_path_buf(),
+            kv_file: cfg.capabilities.kv.then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
+            kv: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn secret(&self, name: &str) -> Option<String> {
+        let s = self.secrets.get(name)?;
         let v = match (&s.file, &s.env) {
             (Some(f), _) => {
-                let p = if f.is_absolute() { f.clone() } else { self.plugin.base_dir.join(f) };
+                let p = if f.is_absolute() { f.clone() } else { self.base_dir.join(f) };
                 std::fs::read_to_string(&p)
-                    .map_err(|e| tracing::warn!(target: "warren::plugin", plugin = %self.plugin.name, "secret {name}: reading {}: {e}", p.display()))
+                    .map_err(|e| tracing::warn!(target: "warren::plugin", plugin = %self.name, "secret {name}: reading {}: {e}", p.display()))
                     .ok()?
             }
             (None, Some(e)) => std::env::var(e).ok()?,
@@ -227,23 +268,46 @@ impl host::Host for State {
         };
         Some(v.trim_end().to_string())
     }
-}
 
-impl PluginEnv {
-    fn kv_read(&self) -> BTreeMap<String, String> {
-        let Some(f) = &self.kv_file else { return BTreeMap::new() };
-        std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    fn kv_with<R>(&self, f: impl FnOnce(&BTreeMap<String, String>) -> R) -> R {
+        let mut g = self.kv.lock().unwrap();
+        let m = g.get_or_insert_with(|| {
+            self.kv_file
+                .as_ref()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        });
+        f(m)
     }
 
-    fn kv_update(&self, f: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
+    pub(crate) fn kv_get(&self, key: &str) -> Option<String> {
+        self.kv_file.as_ref()?;
+        self.kv_with(|m| m.get(key).cloned())
+    }
+
+    pub(crate) fn kv_keys(&self, prefix: &str) -> Vec<String> {
+        if self.kv_file.is_none() {
+            return vec![];
+        }
+        self.kv_with(|m| m.keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+    }
+
+    pub(crate) fn kv_update(&self, f: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
         let Some(path) = &self.kv_file else { return Err("kv capability not enabled".into()) };
-        let _g = self.kv_lock.lock().unwrap();
-        let mut m = self.kv_read();
-        f(&mut m);
-        let text = serde_json::to_vec(&m).map_err(|e| e.to_string())?;
+        self.kv_with(|_| ());
+        let mut g = self.kv.lock().unwrap();
+        let m = g.as_mut().expect("kv loaded");
+        let mut next = m.clone();
+        f(&mut next);
+        if next == *m {
+            return Ok(());
+        }
+        let text = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
         if text.len() > 16 << 20 {
             return Err("kv store exceeds 16 MiB".into());
         }
+        *m = next;
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
             let tmp = path.with_extension("json.tmp");
@@ -256,7 +320,7 @@ impl PluginEnv {
 
 impl kv::Host for State {
     fn get(&mut self, key: String) -> Option<String> {
-        self.plugin.kv_read().remove(&key)
+        self.plugin.kv_get(&key)
     }
     fn set(&mut self, key: String, value: String) -> Result<(), String> {
         self.plugin.kv_update(|m| {
@@ -269,7 +333,7 @@ impl kv::Host for State {
         })
     }
     fn keys(&mut self, prefix: String) -> Vec<String> {
-        self.plugin.kv_read().into_keys().filter(|k| k.starts_with(&prefix)).collect()
+        self.plugin.kv_keys(&prefix)
     }
 }
 
@@ -324,8 +388,67 @@ pub fn resolve_path(base_dir: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) }
 }
 
-/// Read + verify the file, compile, validate config against the plugin's schema, run `init`.
-pub async fn load(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Result<Instance> {
+/// A loaded plugin of either WIT version.
+pub enum Loaded {
+    /// `warren:plugin@0.1.0` rule-provider.
+    V1(Box<Instance>),
+    /// `warren:plugin@0.2.0` (hot hooks and/or rules).
+    V2(Box<super::hot::HotPlugin>),
+}
+
+impl Loaded {
+    pub fn cfg(&self) -> &PluginConfig {
+        match self {
+            Loaded::V1(i) => &i.cfg,
+            Loaded::V2(h) => &h.cfg,
+        }
+    }
+    pub fn sha256(&self) -> &str {
+        match self {
+            Loaded::V1(i) => &i.sha256,
+            Loaded::V2(h) => &h.sha256,
+        }
+    }
+    pub fn schema(&self) -> &serde_json::Value {
+        match self {
+            Loaded::V1(i) => &i.schema,
+            Loaded::V2(h) => &h.schema,
+        }
+    }
+    pub fn api(&self) -> &'static str {
+        match self {
+            Loaded::V1(_) => "0.1.0",
+            Loaded::V2(_) => "0.2.0",
+        }
+    }
+    /// Does this plugin have a background `rules` hook?
+    pub fn has_rules(&self) -> bool {
+        match self {
+            Loaded::V1(_) => true,
+            Loaded::V2(h) => h.exports.rules,
+        }
+    }
+    pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
+        match self {
+            Loaded::V1(i) => i.refresh().await,
+            Loaded::V2(h) => h.refresh().await,
+        }
+    }
+    pub fn hot(&self) -> Option<&super::hot::HotPlugin> {
+        match self {
+            Loaded::V2(h) if h.exports.hot() => Some(h),
+            _ => None,
+        }
+    }
+}
+
+/// Read + verify the file, compile, then load as v0.1 or v0.2 by inspecting its exports.
+pub async fn load_any(
+    cfg: &PluginConfig,
+    base_dir: &Path,
+    state_dir: &Path,
+    services: Option<Arc<dyn super::hot::HostServices>>,
+) -> Result<Loaded> {
     let path = resolve_path(base_dir, &cfg.path);
     let bytes = tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?;
     let sha = hex::encode(Sha256::digest(&bytes));
@@ -337,14 +460,18 @@ pub async fn load(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Resu
     let cache_dir = state_dir.join("plugins").join(".modules");
     let sha2 = sha.clone();
     let component = tokio::task::spawn_blocking(move || load_component(&bytes, &sha2, &cache_dir)).await??;
+    if super::hot::is_v2(&component) {
+        return Ok(Loaded::V2(Box::new(super::hot::load(cfg, &component, sha, base_dir, state_dir, services).await?)));
+    }
+    Ok(Loaded::V1(Box::new(load_v1(cfg, component, sha, path, base_dir, state_dir).await?)))
+}
+
+async fn load_v1(cfg: &PluginConfig, component: Component, sha: String, path: PathBuf, base_dir: &Path, state_dir: &Path) -> Result<Instance> {
+    if cfg.hooks.rules.is_none() {
+        bail!("v0.1 rule-provider plugins need `hooks.rules`");
+    }
     let pre = bindings::RuleProviderPre::new(linker()?.instantiate_pre(&component)?)?;
-    let env = Arc::new(PluginEnv {
-        name: cfg.name.clone(),
-        secrets: cfg.secrets.clone(),
-        base_dir: base_dir.to_path_buf(),
-        kv_file: cfg.capabilities.kv.then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
-        kv_lock: Mutex::new(()),
-    });
+    let env = Arc::new(PluginEnv::new(cfg, base_dir, state_dir));
     let mut inst = Instance {
         cfg: cfg.clone(),
         sha256: sha,
@@ -356,11 +483,7 @@ pub async fn load(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Resu
     };
     let schema_text = inst.call(|p, s| Box::pin(async move { p.call_config_schema(s).await })).await.context("config-schema")?;
     let schema: serde_json::Value = serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;
-    let validator = jsonschema::validator_for(&schema).map_err(|e| anyhow!("plugin config-schema is invalid: {e}"))?;
-    let errs: Vec<String> = validator.iter_errors(&cfg.config).map(|e| format!("{}: {e}", e.instance_path())).collect();
-    if !errs.is_empty() {
-        bail!("config does not match plugin schema: {}", errs.join("; "));
-    }
+    validate_config(&schema, &cfg.config)?;
     inst.schema = schema;
     // Probe init once so bad config / bad-init fail the load (and keep the old instance).
     inst.init_store().await?;
@@ -377,7 +500,7 @@ impl Instance {
             wasi: wasi.build(),
             http: WasiHttpCtx::new(),
             table: ResourceTable::new(),
-            hooks: AllowList { hosts: self.allow.clone(), denied: Default::default() },
+            hooks: AllowList::new(self.allow.clone()),
             limits: StoreLimitsBuilder::new()
                 .memory_size((self.cfg.limits.memory_mb as usize) << 20)
                 .instances(64)
