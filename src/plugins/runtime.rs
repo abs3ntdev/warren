@@ -137,7 +137,7 @@ pub(crate) struct AllowList {
     hosts: Arc<Vec<String>>,
     /// URIs denied during this call; appended to the call's error so the cause is visible
     /// even when the guest only sees a generic stream error.
-    denied: Arc<Mutex<Vec<String>>>,
+    pub(crate) denied: Arc<Mutex<Vec<String>>>,
 }
 
 impl AllowList {

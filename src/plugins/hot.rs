@@ -635,9 +635,16 @@ impl HotPlugin {
         let rules = g.rules.as_ref().context("plugin does not export rules")?;
         store.set_epoch_deadline(self.bg_ticks());
         let fut = rules.call_refresh(&mut store);
-        let raw = match tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await {
-            Ok(r) => r.map_err(|e| explain_trap(e, &self.cfg))?.map_err(|e| anyhow!("{e}"))?,
-            Err(_) => bail!("timed out after {} ms", self.cfg.limits.bg_timeout_ms),
+        let r = tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await;
+        let denied = std::mem::take(&mut *store.data().hooks.denied.lock().unwrap());
+        let raw: Result<Vec<_>> = match r {
+            Ok(r) => r.map_err(|e| explain_trap(e, &self.cfg)).and_then(|r| r.map_err(|e| anyhow!("{e}"))),
+            Err(_) => Err(anyhow!("timed out after {} ms", self.cfg.limits.bg_timeout_ms)),
+        };
+        let raw = match raw {
+            // The guest usually sees only a generic stream error; name the denied host.
+            Err(e) if !denied.is_empty() => return Err(e.context(format!("http request denied (not in allow_http): {}", denied.join(", ")))),
+            r => r?,
         };
         convert_rules(raw)
     }
