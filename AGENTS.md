@@ -24,13 +24,19 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 | `splitdns explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
 | `splitdns reload` | Ask the running server to reload config. |
 | `splitdns stats` | Cache/list/rewrite stats (JSON). |
+| `splitdns import-technitium <dir> [-o out.toml]` | Convert a Technitium appdata dir to TOML (see Ops below). |
+| `splitdns allow\|block <domain> [--for 1h] [--group G] [--reason ..]` | Expiring temp rule (suffix match, all groups by default). Persisted in `state_dir/temp_rules.json`. |
+| `splitdns temp list` / `temp remove <id>` | List / delete live temp rules. |
+| `splitdns snapshots` | Stored config snapshots, newest first (`id`, `created_at`, `hash`, `reason`). |
+| `splitdns rollback [id]` | Restore a snapshot's files into the config path and reload. Default: newest snapshot whose hash differs from the running config. |
+| `splitdns diff <candidate> [--top 1000]` | JSON: answers that would change for the top-N queried names if `candidate` (file or dir) were applied. |
 | `splitdns notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `splitdns_vrrp_state` on the server and sends an ntfy alert. |
 
 `--socket PATH` (or `SPLITDNS_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `SPLITDNS_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
 
 ## Control socket
 
-Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs}`, `temp.list`, `temp.remove {id}`.
+Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`, `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config: <toml text>, limit?}`.
 
 ```sh
 echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/run/splitdns/control.sock
@@ -84,10 +90,18 @@ Configured under `[providers.pangolin]` and `[providers.docker]` (each section o
 - `src/cluster.rs`: `[cluster] peers, interval_secs, drift_grace_checks`. `config_hash` excludes `server` and `cluster` (node-local). Drift alerts only after N consecutive mismatches.
 - Tests: `tests/observe.rs` (scrape), `alerts::tests` (mock ntfy HTTP), `cluster::tests` (drift vs mock peer). Never hit real ntfy.
 
+## Ops: import, temp rules, snapshots, diff
+
+- `src/import/`: `import-technitium` reads only `apps/{Advanced Blocking,DNS Rebinding Protection,Drop Requests}/dnsApp.config` and `zones/*.zone`. Other apps (e.g. the Postgres query logger, which holds credentials) are listed as TODOs and **never opened**. Mapping: groups + `networkGroupMap` -> `blocking.groups[].clients`, `blockListUrls`/`adblockListUrls` -> named `blocking.lists`, `allowed`/`blocked` -> `allow`/`block`, `blockingAnswerTtl` -> `nxdomain_ttl`, update interval -> `refresh_secs`, rebinding `privateDomains` -> `rebinding.private_domains`, Drop Requests `allowedNetworks` -> `acl.allow`, blocked `ANY` -> `acl.drop_any`. Unsupported bits (regex lists, `blockAsNxDomain=false`, extra private nets, CNAME/PTR records) become `# TODO:` comments. Zone files are Technitium binary: `import/zone.rs` scans for embedded wire-format RRs (A/AAAA/CNAME/PTR and FWD `0xFF01`). Forwarder zones -> `[[forwarders]]`, primary zones -> `[[rewrites]]`. Review TODOs before applying; zone files can hold several record versions, so check mixed public/private answers.
+- `src/temp_rules.rs`: `TempRules::attach(path)` loads + persists on every change (expired rules are dropped). Server attaches `state_dir/temp_rules.json` at start.
+- `src/snapshot.rs`: `SnapshotStore` in `state_dir/snapshots/<unix_millis>-<hash>.json` stores raw source files (comments kept) + `cluster::config_hash`. Recorded by `Server` on start and every successful `reload_with_reason` (deduped if files unchanged, keeps 100). Rollback refuses snapshots that don't validate and, in directory mode, removes `*.toml` files not in the snapshot.
+- Diff: `Resolver` counts `(name, qtype)` -> last client in `TopNames` (bounded, decays). `snapshot::diff` builds two `Resolver::sandbox`es (current + candidate) that copy live dynamic rewrites, lists and temp rules, **read** the live cache but never write it, never prefetch and are not counted. Cache misses go to upstream like a normal lookup.
+- Tests: `tests/ops.rs` (import on `tests/fixtures/technitium` + validate, temp rule expiry/persistence via the real CLI, rollback roundtrip, diff without side effects).
+
 ## Deploy (`deploy/`, see deploy/README.md)
 
 Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/splitdns.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
 
 ## Not yet implemented (later phases)
 
-temp-rule CLI commands, query log, snapshots/rollback/diff, `import-technitium`, DoH upstreams.
+query log, DoH upstreams.
