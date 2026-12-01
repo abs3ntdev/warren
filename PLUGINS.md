@@ -9,38 +9,65 @@ Plugins can be written in any language with component tooling (Rust, Go, JS, Pyt
 
 ## Status
 
-**Phase 1 implemented** (`src/plugins/`, `wit/warren-plugin.wit`, `plugins/pangolin`, `tests/plugins.rs`):
+WIT packages: `wit/warren-plugin.wit` = `warren:plugin@0.1.0` (phase 1, `rule-provider` world, still loaded
+unchanged) and `wit/v0.2/warren-plugin.wit` = `warren:plugin@0.2.0` (phase 2). The host detects the version from
+the component's exports (`warren:plugin/lifecycle@0.2.0` = v0.2).
 
-- [x] wasmtime host (component model, WASI 0.2), shared engine, compiled-module disk cache (`state_dir/plugins/.modules/`).
-- [x] `rule-provider` world: `config-schema`, `init(config)`, `refresh -> result<list<rule>, string>` (= `rules.refresh`).
-- [x] Imports: `host.log`, `host.counter`, `host.gauge`, `host.secret`, `kv` (get/set/delete/keys; no TTL yet), `wasi:http` outgoing restricted to `allow_http`.
-  No filesystem, env, args, sockets or name lookup.
-- [x] Config: `name`, `path`, `sha256` (verified when set), `enabled`, `hooks.rules.{interval_secs,cache_max_age_secs}`,
-  `capabilities.{allow_http,kv}`, `secrets.<k>.{file|env}`, `limits.{memory_mb,bg_timeout_ms,fuel}`, `config` (validated against `config-schema`).
-- [x] Rules publish as provider `plugin:<name>`, reusing the provider disk cache, `ProviderStatuses` (`/health`) and provider metrics + alerts.
-  Precedence on exact ties: `static` > built-in `pangolin` > `docker` > plugins (config order); more specific patterns still win.
-- [x] Hot reload on config reload; changed plugins swap only after a successful load + init (failed init keeps the previous instance).
-- [x] Limits: memory, fuel, wall-clock timeout (CPU via epoch interruption, I/O via async timeout).
-- [x] `warren plugin list|info <name>`; metrics `warren_plugin_calls_total`, `warren_plugin_call_duration_seconds`, plugin-emitted `warren_plugin_*{plugin="x"}`.
-- [x] Reference plugin `plugins/pangolin` (`just plugins` -> `plugins/dist/pangolin.wasm`, shipped in the image at `/usr/share/warren/plugins/pangolin.wasm`).
-  The built-in pangolin provider stays until side-by-side validation is complete.
+**Phase 1 implemented**: wasmtime host, `rules.refresh` -> rewrite provider `plugin:<name>` (disk cache, `/health`,
+provider metrics/alerts), `host.log/counter/gauge/secret`, `kv`, `wasi:http` restricted to `allow_http`, memory/fuel/
+timeout limits, compiled-module cache, hot reload keeping the previous instance on failure, `warren plugin list|info`,
+reference plugin `plugins/pangolin`.
 
-Not yet: hot-path hooks (`request.*`, `response.post`), `log.batch`, `events.on`, `control.call`, `allow_net` sockets, `dns.resolve`,
-`alert`, `node()`, histograms, kv TTL, `source` (OCI pull), `plugin pull|verify|call`, plugin schemas merged into `warren schema`,
-file-change watching (reload is config-driven), SDK crates, other reference plugins.
+**Phase 2 implemented** (`src/plugins/hot.rs`, `wit/v0.2`, `plugins/rebinding`, `plugins/failover-a`, `tests/hot_plugins.rs`):
 
-Phase 1 config as implemented (`source`, `allow_net`, `dns_resolve`, `hot_timeout_us`, `failure` are not accepted yet):
+- [x] Hot hooks `request.filter` (allow/drop/refuse/rcode), `request.resolve` (answer/pass), `request.block`
+  (block/allow/pass, with the client's group), `response.post` (modify rcode/answers/ttl). Guest worlds:
+  `filter`, `resolver` (+ `rules` for background work), `blocker`, `post-processor`, `rule-provider`, `full`.
+- [x] Pipeline order as specified below; every decision is a `plugin` trace step with `rule = plugin:<name>:<hook>`.
+- [x] `init` returns filters (zones, qtypes, client CIDRs, groups); the host skips WASM unless all non-empty
+  fields match (`warren_plugin_filtered_total`).
+- [x] Instance pool per plugin (`limits.instances`, default 4, pre-instantiated and initialized; extra concurrent
+  calls use a temporary instance; trapped instances are discarded). Epoch deadline `limits.hot_timeout_us`
+  (default 2000, 1 ms epoch tick), `failure: fail_open | fail_closed`, circuit breaker
+  (`limits.breaker_failures` consecutive failures of one hook -> skip the plugin for `limits.breaker_secs`, ntfy alert,
+  `warren_plugin_breaker_trips_total`).
+- [x] Imports: `dns.resolve(name, qtype)` through the server pipeline with plugins disabled (recursion guard,
+  `capabilities.dns_resolve`), `host.alert(title, body, priority)` via ntfy, `host.node()` (name, VRRP state,
+  config hash), clock/random from WASI, `wasi:sockets` TCP/UDP restricted to `capabilities.allow_net` (`host:port`,
+  resolved at load; bind only to the wildcard ephemeral address, no listen/accept, no name lookup).
+- [x] Reference plugins `plugins/rebinding` (response.post) and `plugins/failover-a` (request.resolve + TCP health
+  checks in `rules`, health shared via kv). `just plugins`, CI artifact and the image ship all three at
+  `/usr/share/warren/plugins/`.
+- [x] Measured added latency per hot call (trivial plugin, pooled instance, x86_64 Ryzen 9 5900X, debug test build):
+  p50 ~16 us, p99 ~34 us (`cargo test --test hot_plugins hot_call_latency_bench -- --nocapture`).
+
+Precedence: static rewrites > built-in providers > `plugin:<name>` rule providers (exact ties; more specific patterns
+always win). `request.resolve` runs after all rewrites. Multiple hot plugins run in config order; the first
+non-pass decision wins (all `response.post` hooks run in order).
+
+Not yet: `log.batch`, `events.on`, `control.call`, histograms, kv TTL, `source` (OCI pull),
+`plugin pull|verify|call`, plugin schemas merged into `warren schema`, file-change watching, SDK crates,
+`pg-querylog`, per-plugin fuel accounting metrics.
+
+Config as implemented (all fields `deny_unknown_fields`):
 
 ```jsonc
 "plugins": [{
-  "name": "pangolin",
-  "path": "/usr/share/warren/plugins/pangolin.wasm", // relative paths resolve against the config dir
-  "sha256": "...",                                   // optional, verified when set
-  "hooks": { "rules": { "interval_secs": 60 } },
-  "capabilities": { "allow_http": ["pangolin-api.asdf.cafe"], "kv": false },
+  "name": "failover",
+  "path": "/usr/share/warren/plugins/failover-a.wasm", // relative paths resolve against the config dir
+  "sha256": "...",                                     // optional, verified when set
+  "hooks": { "rules": { "interval_secs": 10 } },       // background timer (v0.1 requires it)
+  "capabilities": {
+    "allow_http": ["pangolin-api.asdf.cafe"],          // wasi:http hosts (host = any port, host:port = exact)
+    "allow_net": ["192.168.0.10:443", "192.168.0.11:443"], // wasi:sockets destinations
+    "kv": true,
+    "dns_resolve": false
+  },
   "secrets": { "api_key": { "file": "pangolin.key" } }, // or { "env": "PANGOLIN_API_KEY" }
-  "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null },
-  "config": { "endpoint": "https://pangolin-api.asdf.cafe", "org_id": "default", "sites": ["Home", "Home Host"], "local_answer": ["192.168.0.229"] }
+  "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null,
+              "hot_timeout_us": 2000, "instances": 4, "breaker_failures": 5, "breaker_secs": 30 },
+  "failure": "fail_open",
+  "config": { "names": { "app.home.arpa": ["192.168.0.10", "192.168.0.11"] }, "check_port": 443 }
 }]
 ```
 

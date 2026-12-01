@@ -34,7 +34,7 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 | `warren snapshots` | Stored config snapshots, newest first (`id`, `created_at`, `hash`, `reason`). |
 | `warren rollback [id]` | Restore a snapshot's files into the config path and reload. Default: newest snapshot whose hash differs from the running config. |
 | `warren diff <candidate> [--top 1000]` | JSON: answers that would change for the top-N queried names if `candidate` (file or dir) were applied. |
-| `warren plugin list` / `plugin info <name>` | WASM plugins: state, rule count, module sha256, last load error; `info` adds limits, capabilities and the plugin's config schema. |
+| `warren plugin list` / `plugin info <name>` | WASM plugins: state, rule count, module sha256, last load error; `info` adds api version, exported hooks, filters, breaker state, limits, capabilities and the plugin's config schema. |
 | `warren notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `warren_vrrp_state` on the server and sends an ntfy alert. |
 
 `--socket PATH` (or `WARREN_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `WARREN_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
@@ -86,9 +86,23 @@ Configured under `providers.pangolin` and `providers.docker` (each object opt-in
 
 ## WASM plugins (src/plugins/, wit/, plugins/)
 
-Phase 1 of PLUGINS.md: the `rule-provider` world from `wit/warren-plugin.wit` (`warren:plugin@0.1.0`). Exports
-`config-schema`, `init(config json)`, `refresh -> result<list<rule>, string>`; imports `host` (log, counter, gauge,
-secret), `kv` and `wasi:http/outgoing-handler`.
+Two WIT packages: `wit/warren-plugin.wit` (`warren:plugin@0.1.0`, phase 1 `rule-provider`: `config-schema`, `init`,
+`refresh`) and `wit/v0.2/warren-plugin.wit` (`warren:plugin@0.2.0`: `lifecycle` + `rules` + hot hooks
+`request-filter`, `request-resolve`, `request-block`, `response-post`; imports `host` incl. `alert`/`node`, `kv`, `dns`).
+`runtime::load_any` compiles the component and picks v0.2 when it exports `warren:plugin/lifecycle@0.2.0`, else v0.1;
+both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend on it); evolve v0.2.
+
+- `hot.rs` (v0.2): per-interface `GuestIndices` resolved once, a pool of initialized instances (`limits.instances`),
+  epoch deadline `limits.hot_timeout_us` (engine epoch tick is 1 ms), `failure` policy, per-hook consecutive-failure
+  breaker (`limits.breaker_failures`/`breaker_secs`, alert + `warren_plugin_breaker_trips_total`). `Filters` from `init`
+  are checked before entering WASM (`warren_plugin_filtered_total`). wasi:sockets go through `socket_addr_check` against
+  `capabilities.allow_net` (resolved at load). `dns.resolve` -> `HostServices` (server.rs `PluginServices`) ->
+  `Resolver::resolve_for_plugin`, which runs the pipeline with plugins disabled (recursion guard).
+- Pipeline (`pipeline.rs`): `handle` -> `handle_with(plugins)` -> `handle_core` + `plugin_post`. Order: ACL ->
+  request.filter -> temp rules -> rewrites -> request.resolve -> forwarders -> request.block -> built-in blocking ->
+  cache/upstream -> rebinding -> response.post. Plugin steps use `Stage::Plugin` with `rule = plugin:<name>:<hook>`;
+  failures add `error_fail_open` steps or decide `servfail` (fail_closed). The hot set is `Resolver::plugin_hot_set()`
+  (an `Arc<Vec<..>>` swapped by `PluginManager::apply`; sandboxes used by `diff` never run plugins).
 
 - `config.rs`: `plugins: [...]` entries (`name`, `path`, `sha256`, `enabled`, `hooks.rules.{interval_secs,cache_max_age_secs}`,
   `capabilities.{allow_http,kv}`, `secrets.<k>.{file|env}`, `limits.{memory_mb,bg_timeout_ms,fuel}`, `config`), all `deny_unknown_fields`.
@@ -108,9 +122,14 @@ secret), `kv` and `wasi:http/outgoing-handler`.
 - Reference plugin `plugins/pangolin` (standalone crate, `wit-bindgen` + `wstd`, `wasm32-wasip2`) mirrors `src/providers/pangolin.rs`; API key from
   secret `api_key`. Build with `just plugins` -> `plugins/dist/pangolin.wasm`. The image ships it at `/usr/share/warren/plugins/pangolin.wasm`.
   The built-in pangolin provider stays until side-by-side validation is done.
-- Tests: `tests/plugins.rs` (pangolin.wasm vs the mock Pangolin with real DNS queries, cache across restart, allowlist denial,
-  fuel/timeout/memory limits via `tests/plugins/misbehave`, hot reload keeping the old instance, sha256 mismatch). Shared mocks are in `tests/common/`.
-- Changing the WIT: update `wit/warren-plugin.wit`, rebuild both guest crates, and keep `bindgen!` in `runtime.rs` in sync.
+- Reference plugins: `plugins/pangolin` (v0.1 rules), `plugins/rebinding` (v0.2 response.post), `plugins/failover-a`
+  (v0.2 request.resolve + TCP health checks in `rules`, shared via kv). `just plugins` builds all three into `plugins/dist/`.
+- Tests: `tests/plugins.rs` (v0.1: pangolin.wasm vs mock Pangolin, cache across restart, http allowlist, fuel/timeout/memory via
+  `tests/plugins/misbehave`, hot reload, sha256). `tests/hot_plugins.rs` (v0.2 via `tests/plugins/hotprobe`, which exports every hook
+  driven by its config: each hook with real DNS + explain, filters skip WASM, fail_open/fail_closed + breaker, dns.resolve guard,
+  allow_net denial, latency bench printing p50/p99, rebinding + failover-a). Guest crates are built by `tests/common/wasm.rs`.
+  Assert on per-call metrics or state, never on wall-clock totals that include compilation (CI runners are slow).
+- Changing the v0.2 WIT: edit `wit/v0.2/warren-plugin.wit`, rebuild the v0.2 guest crates, keep `bindgen!` in `hot.rs` in sync.
 
 ## Workflows
 
