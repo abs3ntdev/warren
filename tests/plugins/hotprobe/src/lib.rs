@@ -19,7 +19,7 @@ use std::cell::RefCell;
 
 wit_bindgen::generate!({ world: "full", path: "../../../wit/v0.2", generate_all });
 
-use exports::warren::plugin::{control, events, lifecycle, manifest, query_log, request_block, request_filter, request_resolve, response_post, rules};
+use exports::warren::plugin::{blocklist_source, control, events, lifecycle, manifest, query_log, request_block, request_filter, request_resolve, response_post, rules};
 use warren::plugin::types::{DnsRecord, Filters, Query, Response, Rule};
 use warren::plugin::{dns, host};
 
@@ -142,6 +142,13 @@ impl response_post::Guest for P {
             })
             .collect();
         Some(Response { rcode: r.rcode, answers })
+    }
+}
+
+// Exported because the `full` world requires it; not in the manifest, so never called.
+impl blocklist_source::Guest for P {
+    fn fetch() -> Result<blocklist_source::ListData, String> {
+        Err("not a blocklist source".into())
     }
 }
 
