@@ -54,6 +54,9 @@ pub const RESOLVE: &str = "request.resolve";
 pub const BLOCK: &str = "request.block";
 pub const POST: &str = "response.post";
 pub const RULES: &str = "rules.refresh";
+pub const LOG: &str = "log.batch";
+pub const EVENTS: &str = "events.on";
+pub const CONTROL: &str = "control.call";
 
 /// Hooks a component exports (detected from the component's exports).
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -63,6 +66,9 @@ pub struct Exports {
     pub resolve: bool,
     pub block: bool,
     pub post: bool,
+    pub log: bool,
+    pub events: bool,
+    pub control: bool,
 }
 
 impl Exports {
@@ -70,7 +76,16 @@ impl Exports {
         self.filter || self.resolve || self.block || self.post
     }
     pub fn names(&self) -> Vec<&'static str> {
-        [(self.rules, RULES), (self.filter, FILTER), (self.resolve, RESOLVE), (self.block, BLOCK), (self.post, POST)]
+        [
+            (self.rules, RULES),
+            (self.filter, FILTER),
+            (self.resolve, RESOLVE),
+            (self.block, BLOCK),
+            (self.post, POST),
+            (self.log, LOG),
+            (self.events, EVENTS),
+            (self.control, CONTROL),
+        ]
             .into_iter()
             .filter_map(|(b, n)| b.then_some(n))
             .collect()
@@ -240,6 +255,9 @@ struct Indices {
     resolve: Option<ex::request_resolve::GuestIndices>,
     block: Option<ex::request_block::GuestIndices>,
     post: Option<ex::response_post::GuestIndices>,
+    log: Option<ex::query_log::GuestIndices>,
+    events: Option<ex::events::GuestIndices>,
+    control: Option<ex::control::GuestIndices>,
 }
 
 /// Bound exports of one instance.
@@ -250,6 +268,9 @@ pub(crate) struct Guests {
     resolve: Option<ex::request_resolve::Guest>,
     block: Option<ex::request_block::Guest>,
     post: Option<ex::response_post::Guest>,
+    log: Option<ex::query_log::Guest>,
+    events: Option<ex::events::Guest>,
+    control: Option<ex::control::Guest>,
 }
 
 /// One live, initialized instance.
@@ -280,6 +301,9 @@ pub struct HotPlugin {
     allow_net: Arc<Vec<SocketAddr>>,
     services: Option<Arc<dyn HostServices>>,
     idle: Mutex<Vec<Live>>,
+    /// Instance for background hooks (log, events, control), created on first use and
+    /// discarded after a trap. Calls are serialized.
+    bg: tokio::sync::Mutex<Option<Live>>,
     // Breaker: consecutive failures per hook (a healthy hook must not mask a failing one);
     // any hook reaching the threshold opens the breaker for the whole plugin.
     failures: [AtomicU32; 4],
@@ -364,6 +388,9 @@ impl HotPlugin {
             resolve: i.resolve.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             block: i.block.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             post: i.post.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            log: i.log.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            events: i.events.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            control: i.control.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
         })
     }
 
@@ -421,6 +448,7 @@ impl HotPlugin {
             let name = &self.cfg.name;
             tracing::error!(target: "warren::plugin", plugin = %name, hook, "circuit breaker open for {}s after {n} failures: {}", self.cfg.limits.breaker_secs, err.unwrap_or(""));
             crate::metrics::global().plugin_breaker_trip(name);
+            super::bg::emit(ex::events::EventKind::PluginBreakerOpen, name.clone(), format!("{hook}: {n} failures: {}", err.unwrap_or("")));
             crate::alerts::fire(
                 format!("plugin-breaker:{name}"),
                 format!("Plugin {name} disabled"),
@@ -546,6 +574,61 @@ impl HotPlugin {
         .await
     }
 
+    /// Run a background hook on the shared bg instance (bounded by `bg_timeout_ms`).
+    async fn bg_call<'q, T: Send>(
+        &self,
+        hook: &'static str,
+        f: impl for<'a> FnOnce(&'a Guests, &'a mut Store<State2>, std::marker::PhantomData<&'a &'q ()>) -> futures::future::BoxFuture<'a, wasmtime::Result<T>> + Send + 'q,
+    ) -> Result<T> {
+        let t0 = Instant::now();
+        let mut slot = self.bg.lock().await;
+        if slot.is_none() {
+            *slot = Some(self.spawn_live().await?.0);
+        }
+        let live = slot.as_mut().expect("bg instance");
+        live.store.set_epoch_deadline(self.bg_ticks());
+        if let Some(f) = self.cfg.limits.fuel {
+            let _ = live.store.set_fuel(f);
+        }
+        let r = {
+            let Live { store, g } = live;
+            tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), f(g, store, std::marker::PhantomData)).await
+        };
+        let (out, result) = match r {
+            Ok(Ok(v)) => (Ok(v), "ok"),
+            Ok(Err(e)) => {
+                *slot = None;
+                let k = trap_kind(&e);
+                (Err(explain_trap(e, &self.cfg)), k)
+            }
+            Err(_) => {
+                *slot = None;
+                (Err(anyhow!("timed out after {} ms", self.cfg.limits.bg_timeout_ms)), "timeout")
+            }
+        };
+        crate::metrics::global().plugin_call(&self.cfg.name, hook, result, t0.elapsed());
+        out
+    }
+
+    pub async fn log_batch(&self, events: &[ex::query_log::QueryEvent]) -> Result<()> {
+        self.bg_call(LOG, |g, s, _| Box::pin(async move { g.log.as_ref().expect("export checked").call_batch(s, events).await }))
+            .await?
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn on_event(&self, e: &ex::events::Event) -> Result<()> {
+        self.bg_call(EVENTS, |g, s, _| Box::pin(async move { g.events.as_ref().expect("export checked").call_on(s, e).await })).await
+    }
+
+    pub async fn control(&self, method: &str, params: &str) -> Result<String> {
+        if !self.exports.control {
+            bail!("plugin {} does not export control", self.cfg.name);
+        }
+        self.bg_call(CONTROL, |g, s, _| Box::pin(async move { g.control.as_ref().expect("export checked").call_call(s, method, params).await }))
+            .await?
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     /// Background `rules.refresh` in a fresh instance (bounded by `bg_timeout_ms`).
     pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
         let (Live { mut store, g }, _) = self.spawn_live().await?;
@@ -581,6 +664,22 @@ fn explain_trap_hot(e: wasmtime::Error, cfg: &PluginConfig) -> anyhow::Error {
         Some(wasmtime::Trap::OutOfFuel) => anyhow!("out of fuel (limits.fuel = {:?})", cfg.limits.fuel),
         Some(wasmtime::Trap::Interrupt) => anyhow!("timed out after {} us (cpu)", cfg.limits.hot_timeout_us),
         _ => anyhow!("{e:#}"),
+    }
+}
+
+/// Minimal sandboxed state (no network) for the manifest probe.
+fn placeholder_state(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> State2 {
+    let mut wasi = wasmtime_wasi::WasiCtxBuilder::new();
+    wasi.allow_ip_name_lookup(false).allow_tcp(false).allow_udp(false);
+    State2 {
+        wasi: wasi.build(),
+        http: WasiHttpCtx::new(),
+        table: ResourceTable::new(),
+        hooks: AllowList::new(Arc::new(vec![])),
+        limits: StoreLimitsBuilder::new().memory_size((cfg.limits.memory_mb as usize) << 20).trap_on_grow_failure(true).build(),
+        env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
+        services: None,
+        dns_allowed: false,
     }
 }
 
@@ -631,12 +730,34 @@ pub async fn load(
     state_dir: &Path,
     services: Option<Arc<dyn HostServices>>,
 ) -> Result<HotPlugin> {
-    let has = |iface: &str| component.get_export_index(None, format!("warren:plugin/{iface}@0.2.0").as_str()).is_some();
-    let exports = Exports { rules: has("rules"), filter: has("request-filter"), resolve: has("request-resolve"), block: has("request-block"), post: has("response-post") };
-    if !exports.rules && !exports.hot() {
+    let exported = |iface: &str| component.get_export_index(None, format!("warren:plugin/{iface}@0.2.0").as_str()).is_some();
+    let pre = linker()?.instantiate_pre(component).map_err(|e| anyhow!("linking plugin: {e:#}"))?;
+    // Components may declare which exported hooks are real (SDK `full` world exports all).
+    let declared: Option<Vec<String>> = if exported("manifest") {
+        let idx = ex::manifest::GuestIndices::new(&pre)?;
+        let mut store = Store::new(engine(), placeholder_state(cfg, base_dir, state_dir));
+        store.set_epoch_deadline(1000);
+        store.epoch_deadline_trap();
+        store.set_fuel(u64::MAX)?;
+        let inst = pre.instantiate_async(&mut store).await.map_err(|e| anyhow!("{e:#}"))?;
+        Some(idx.load(&mut store, &inst)?.call_hooks(&mut store).await.map_err(|e| anyhow!("manifest: {e:#}"))?)
+    } else {
+        None
+    };
+    let has = |iface: &str| exported(iface) && declared.as_ref().is_none_or(|d| d.iter().any(|h| h == iface));
+    let exports = Exports {
+        rules: has("rules"),
+        filter: has("request-filter"),
+        resolve: has("request-resolve"),
+        block: has("request-block"),
+        post: has("response-post"),
+        log: has("query-log"),
+        events: has("events"),
+        control: has("control"),
+    };
+    if !exports.rules && !exports.hot() && !exports.log && !exports.events && !exports.control {
         bail!("component exports no hooks");
     }
-    let pre = linker()?.instantiate_pre(component).map_err(|e| anyhow!("linking plugin: {e:#}"))?;
     let idx = Indices {
         lifecycle: ex::lifecycle::GuestIndices::new(&pre)?,
         rules: if exports.rules { Some(ex::rules::GuestIndices::new(&pre)?) } else { None },
@@ -644,6 +765,9 @@ pub async fn load(
         resolve: if exports.resolve { Some(ex::request_resolve::GuestIndices::new(&pre)?) } else { None },
         block: if exports.block { Some(ex::request_block::GuestIndices::new(&pre)?) } else { None },
         post: if exports.post { Some(ex::response_post::GuestIndices::new(&pre)?) } else { None },
+        log: if exports.log { Some(ex::query_log::GuestIndices::new(&pre)?) } else { None },
+        events: if exports.events { Some(ex::events::GuestIndices::new(&pre)?) } else { None },
+        control: if exports.control { Some(ex::control::GuestIndices::new(&pre)?) } else { None },
     };
     let mut p = HotPlugin {
         cfg: cfg.clone(),
@@ -658,6 +782,7 @@ pub async fn load(
         allow_net: Arc::new(resolve_allow_net(&cfg.capabilities.allow_net).await?),
         services,
         idle: Mutex::new(vec![]),
+        bg: tokio::sync::Mutex::new(None),
         failures: Default::default(),
         open_until_ms: AtomicU64::new(0),
         trips: AtomicU64::new(0),

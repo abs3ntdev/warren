@@ -479,6 +479,15 @@
     "HooksConfig": {
       "type": "object",
       "properties": {
+        "log": {
+          "description": "`query-log.batch` batching (used when the plugin exports `query-log`).",
+          "$ref": "#/$defs/LogHook",
+          "default": {
+            "batch_size": 500,
+            "flush_ms": 1000,
+            "queue": 10000
+          }
+        },
         "rules": {
           "description": "`rules.refresh` timer (default 60 s when the plugin exports `rules`).",
           "anyOf": [
@@ -570,6 +579,33 @@
             "null"
           ],
           "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "LogHook": {
+      "type": "object",
+      "properties": {
+        "batch_size": {
+          "description": "Max events per `batch` call.",
+          "type": "integer",
+          "format": "uint",
+          "default": 500,
+          "minimum": 0
+        },
+        "flush_ms": {
+          "description": "Flush at least this often (milliseconds) when events are pending.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
+        "queue": {
+          "description": "Bounded queue between the query path and the plugin. Full = drop (counted in\n`warren_plugin_log_dropped_total`); queries never wait.",
+          "type": "integer",
+          "format": "uint",
+          "default": 10000,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -748,6 +784,11 @@
         "hooks": {
           "$ref": "#/$defs/HooksConfig",
           "default": {
+            "log": {
+              "batch_size": 500,
+              "flush_ms": 1000,
+              "queue": 10000
+            },
             "rules": null
           }
         },
@@ -768,8 +809,11 @@
           "type": "string"
         },
         "path": {
-          "description": "Component file (`.wasm`, WASI 0.2 component). Relative paths resolve against the\nconfig directory (or the config file's directory).",
-          "type": "string"
+          "description": "Component file (`.wasm`, WASI 0.2 component). Relative paths resolve against the\nconfig directory (or the config file's directory). Exactly one of `path` / `source`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "secrets": {
           "description": "Secrets handed to the plugin via `host.secret(name)`. Never put secret values in `config`.",
@@ -780,7 +824,14 @@
           "default": {}
         },
         "sha256": {
-          "description": "Expected SHA-256 (hex) of the file. Optional, but verified when set.",
+          "description": "Expected SHA-256 (hex) of the module. Optional for `path`, required for `source`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "OCI reference (`ghcr.io/owner/warren-plugin-x:1.0.0`). Requires `sha256`: the module is\npulled once into `state_dir/plugins/store/<sha256>.wasm` and verified against the pin.",
           "type": [
             "string",
             "null"
@@ -789,8 +840,7 @@
       },
       "additionalProperties": false,
       "required": [
-        "name",
-        "path"
+        "name"
       ]
     },
     "ProvidersConfig": {

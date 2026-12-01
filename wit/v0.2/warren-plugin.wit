@@ -170,6 +170,71 @@ interface response-post {
   post: func(q: query, r: response) -> option<response>;
 }
 
+/// One answered query, delivered in batches to `query-log.batch`.
+interface query-log {
+  record query-event {
+    /// Unix time in milliseconds when the response was sent.
+    timestamp-ms: u64,
+    client: string,
+    /// Lowercase, no trailing dot.
+    name: string,
+    qtype: u16,
+    /// DNS RCODE of the response; `none` when the query was dropped.
+    rcode: option<u16>,
+    /// Answer data in presentation form (`ip`, `name`, `text`).
+    answers: list<string>,
+    /// Deciding stage and verdict, e.g. `cache:hit`, `blocking:nxdomain`, `plugin:answer`.
+    decision: string,
+    /// Rule / list / plugin that decided, if any.
+    rule: option<string>,
+    group: option<string>,
+    latency-us: u32,
+  }
+  /// Called from a background task with up to `hooks.log.batch_size` events. Never on the
+  /// query path: when the plugin falls behind, events are dropped (counted), not queued forever.
+  batch: func(events: list<query-event>) -> result<_, string>;
+}
+
+/// Server events (`events.on`).
+interface events {
+  enum event-kind {
+    /// keepalived state change reported via `warren notify-state`. subject = new state.
+    vrrp-state,
+    /// Blocklist download failed. subject = list name.
+    list-update-failed,
+    /// Upstream query failed (rate limited per upstream). subject = upstream.
+    upstream-failed,
+    /// Config reloaded. subject = config hash.
+    config-reloaded,
+    /// A plugin's circuit breaker opened. subject = plugin name.
+    plugin-breaker-open,
+    /// A rewrite provider left `ok`. subject = provider name.
+    provider-failed,
+  }
+  record event {
+    kind: event-kind,
+    subject: string,
+    detail: string,
+    timestamp-ms: u64,
+  }
+  on: func(e: event);
+}
+
+/// Custom commands: `warren plugin call <name> <method> [json]` and control method
+/// `plugins.call {name, method, params}`. `params` and the result are JSON text.
+interface control {
+  call: func(method: string, params: string) -> result<string, string>;
+}
+
+/// Optional: hooks this component actually implements. Components built from a world that
+/// exports more interfaces than they use (e.g. the SDK's `full` world with default no-op
+/// hooks) export this so the host only calls the listed hooks. Names: `rules`,
+/// `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
+/// `events`, `control`.
+interface manifest {
+  hooks: func() -> list<string>;
+}
+
 /// Imports every v0.2 plugin gets. Outgoing `wasi:http` (restricted to
 /// `capabilities.allow_http`) and `wasi:sockets` TCP/UDP (restricted to
 /// `capabilities.allow_net`) are also linked; filesystem, env and name lookup are not.
@@ -212,13 +277,32 @@ world post-processor {
   export response-post;
 }
 
-/// Every hook (the host uses this world; plugins may too).
+world query-logger {
+  include imports;
+  export lifecycle;
+  export query-log;
+  /// Periodic maintenance (e.g. retention).
+  export rules;
+}
+
+world event-handler {
+  include imports;
+  export lifecycle;
+  export events;
+}
+
+/// Every hook (the host and the Rust SDK use this world; plugins built from it should
+/// also export `manifest` so the host knows which hooks are real).
 world full {
   include imports;
   export lifecycle;
+  export manifest;
   export rules;
   export request-filter;
   export request-resolve;
   export request-block;
   export response-post;
+  export query-log;
+  export events;
+  export control;
 }

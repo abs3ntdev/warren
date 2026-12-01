@@ -11,8 +11,10 @@
 //! loaded fresh and swapped in only if load + schema validation + `init` succeed,
 //! otherwise the previous instance keeps running and the error is recorded.
 
+pub mod bg;
 pub mod config;
 pub mod hot;
+pub mod oci;
 pub mod runtime;
 
 use std::collections::BTreeMap;
@@ -37,11 +39,14 @@ pub fn provider_name(plugin: &str) -> String {
 struct Running {
     instance: Arc<runtime::Loaded>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// log.batch / events.on dispatchers.
+    bg: Vec<tokio::task::JoinHandle<()>>,
+    log: Option<bg::LogSink>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(t) = &self.task {
+        for t in self.task.iter().chain(&self.bg) {
             t.abort();
         }
     }
@@ -53,6 +58,8 @@ pub struct PluginInfo {
     pub name: String,
     pub enabled: bool,
     pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// SHA-256 of the running module (None if never loaded).
     pub sha256: Option<String>,
     pub provider: String,
@@ -78,15 +85,19 @@ pub struct PluginInfo {
 
 /// Hot plugins in pipeline order (config order), swapped atomically on reload.
 #[derive(Clone, Default)]
-pub struct HotSet(Arc<std::sync::RwLock<Arc<Vec<Arc<runtime::Loaded>>>>>);
+pub struct HotSet {
+    hooks: Arc<std::sync::RwLock<Arc<Vec<Arc<runtime::Loaded>>>>>,
+    /// `query-log` sinks (fed by the pipeline after each response).
+    pub logs: bg::LogSinks,
+}
 
 impl HotSet {
     /// Snapshot for one query (one Arc clone; empty when no hot plugins).
     pub fn get(&self) -> Arc<Vec<Arc<runtime::Loaded>>> {
-        self.0.read().unwrap().clone()
+        self.hooks.read().unwrap().clone()
     }
     fn set(&self, v: Vec<Arc<runtime::Loaded>>) {
-        *self.0.write().unwrap() = Arc::new(v);
+        *self.hooks.write().unwrap() = Arc::new(v);
     }
 }
 
@@ -156,7 +167,7 @@ impl PluginManager {
             let pname = provider_name(name);
             if let Some(r) = running.get(name)
                 && r.instance.cfg() == cfg
-                && file_sha(&runtime::resolve_path(&self.base_dir, &cfg.path)).await.as_deref() == Some(r.instance.sha256())
+                && file_sha(&cfg.module_path(&self.base_dir, &self.state_dir)).await.as_deref() == Some(r.instance.sha256())
             {
                 continue;
             }
@@ -190,8 +201,20 @@ impl PluginManager {
                         self.statuses.remove(&pname);
                         None
                     };
-                    // Replacing drops (aborts) the previous instance's task.
-                    running.insert(name.to_string(), Running { instance: inst, task });
+                    let mut bgt = vec![];
+                    let mut log = None;
+                    if let Some(h) = inst.v2() {
+                        if h.exports.log {
+                            let (s, t) = bg::start_log(inst.clone(), h);
+                            log = Some(s);
+                            bgt.push(t);
+                        }
+                        if h.exports.events {
+                            bgt.push(bg::start_events(inst.clone()));
+                        }
+                    }
+                    // Replacing drops (aborts) the previous instance's tasks.
+                    running.insert(name.to_string(), Running { instance: inst, task, bg: bgt, log });
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -207,6 +230,15 @@ impl PluginManager {
         let order: Vec<&str> = plugins.iter().filter(|p| p.enabled).map(|p| p.name.as_str()).collect();
         let hot: Vec<_> = order.iter().filter_map(|n| running.get(*n)).filter(|r| r.instance.hot().is_some()).map(|r| r.instance.clone()).collect();
         self.hot.set(hot);
+        self.hot.logs.set(order.iter().filter_map(|n| running.get(*n)?.log.clone()).collect());
+    }
+
+    /// `control.call` on a running plugin.
+    pub async fn call(&self, name: &str, method: &str, params: &str) -> anyhow::Result<String> {
+        let inst = self.running.lock().await.get(name).map(|r| r.instance.clone());
+        let inst = inst.ok_or_else(|| anyhow::anyhow!("plugin {name} is not running"))?;
+        let h = inst.v2().ok_or_else(|| anyhow::anyhow!("plugin {name} uses API 0.1 (no control hook)"))?;
+        h.control(method, params).await
     }
 
     pub async fn info(&self) -> Vec<PluginInfo> {
@@ -222,7 +254,8 @@ impl PluginManager {
                     status: self.statuses.get(&provider),
                     provider,
                     enabled: c.enabled,
-                    path: runtime::resolve_path(&self.base_dir, &c.path),
+                    path: c.module_path(&self.base_dir, &self.state_dir),
+                    source: c.source.clone(),
                     sha256: r.map(|r| r.instance.sha256().to_string()),
                     load_error: errs.get(&c.name).cloned(),
                     config_schema: r.map(|r| r.instance.schema().clone()),
@@ -248,8 +281,36 @@ impl PluginManager {
     /// Stop all plugin tasks.
     pub async fn shutdown(&self) {
         self.hot.set(vec![]);
+        self.hot.logs.set(vec![]);
         self.running.lock().await.clear();
     }
+}
+
+/// `warren plugin verify`: load a component standalone (no network, temp state dir).
+pub async fn verify(path: &Path, plugin_config: Option<&str>, sha256: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    use anyhow::Context;
+    let config: serde_json::Value = match plugin_config {
+        Some(s) => serde_json::from_str(s).context("--plugin-config must be JSON")?,
+        None => serde_json::json!({}),
+    };
+    let cfg: PluginConfig = serde_json::from_value(serde_json::json!({
+        "name": "verify",
+        "path": path.canonicalize().with_context(|| format!("{}", path.display()))?,
+        "sha256": sha256,
+        "config": config,
+    }))?;
+    cfg.validate()?;
+    let tmp = std::env::temp_dir().join(format!("warren-verify-{}", std::process::id()));
+    let r = runtime::load_any(&cfg, Path::new("."), &tmp, None).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let inst = r?;
+    Ok(serde_json::json!({
+        "api": inst.api(),
+        "sha256": inst.sha256(),
+        "exports": match &inst { runtime::Loaded::V1(_) => vec![hot::RULES], runtime::Loaded::V2(h) => h.exports.names() },
+        "filters": inst.v2().map(|h| serde_json::to_value(&h.filters).unwrap_or_default()),
+        "config_schema": inst.schema(),
+    }))
 }
 
 async fn file_sha(p: &Path) -> Option<String> {

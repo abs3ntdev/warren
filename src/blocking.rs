@@ -179,6 +179,7 @@ pub async fn fetch_list(name: &str, cfg: &ListConfig, state_dir: &Path) -> Resul
         Err(e) => {
             tracing::warn!(list = name, "download failed ({e:#}), using cached copy");
             crate::metrics::global().list_failed(name);
+            crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ListUpdateFailed, name, format!("{url}: {e:#}"));
             crate::alerts::fire(format!("list:{name}"), "Blocklist update failed", format!("list {name} ({url}): {e:#}. Serving last cached copy if present."), crate::alerts::Priority::High);
             let text = tokio::fs::read_to_string(&cache).await.with_context(|| format!("list {name}: {e:#}"))?;
             Ok(parse_list(&text))

@@ -76,6 +76,8 @@ struct State {
     alerts_suppressed: u64,
     /// (plugin, hook, result) -> count
     plugin_calls: BTreeMap<(String, String, String), u64>,
+    /// (plugin, reason) -> events: queue_full, batch_failed, events_lagged.
+    plugin_dropped: BTreeMap<(String, &'static str), u64>,
     /// (plugin, hook) -> latency
     plugin_latency: BTreeMap<(String, String), Histogram>,
     /// (plugin, hook) -> calls skipped by filters
@@ -162,6 +164,16 @@ impl Metrics {
         let mut s = self.state.lock().unwrap();
         *s.plugin_calls.entry((plugin.into(), hook.into(), result.into())).or_default() += 1;
         s.plugin_latency.entry((plugin.into(), hook.into())).or_default().observe(elapsed.as_secs_f64());
+    }
+
+    pub fn plugin_log_dropped(&self, plugin: &str) {
+        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "queue_full")).or_default() += 1;
+    }
+    pub fn plugin_log_failed(&self, plugin: &str, n: u64) {
+        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "batch_failed")).or_default() += n;
+    }
+    pub fn plugin_events_dropped(&self, plugin: &str, n: u64) {
+        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "events_lagged")).or_default() += n;
     }
 
     /// Hot hook call (`result`: ok, error, timeout, fuel, breaker_open).
@@ -289,6 +301,10 @@ impl Metrics {
         head(&mut o, "warren_plugin_calls_total", "counter", "Plugin hook calls by result (ok, error, timeout, fuel).");
         for ((p, h, r), n) in &s.plugin_calls {
             let _ = writeln!(o, "warren_plugin_calls_total{{plugin=\"{}\",hook=\"{}\",result=\"{}\"}} {n}", esc(p), esc(h), esc(r));
+        }
+        head(&mut o, "warren_plugin_log_dropped_total", "counter", "Query-log / event deliveries dropped (queue_full, batch_failed, events_lagged).");
+        for ((p, r), n) in &s.plugin_dropped {
+            let _ = writeln!(o, "warren_plugin_log_dropped_total{{plugin=\"{}\",reason=\"{r}\"}} {n}", esc(p));
         }
         head(&mut o, "warren_plugin_call_duration_seconds", "histogram", "Plugin hook call latency.");
         for ((p, h), hist) in &s.plugin_latency {

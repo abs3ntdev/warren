@@ -112,6 +112,30 @@ pub enum PluginCmd {
     List,
     /// Full detail for one plugin (limits, capabilities, config schema, last error).
     Info { name: String },
+    /// Load a component file offline: check it links against the host, run `init` with
+    /// `--config`, and print its API version, hooks, filters and config schema.
+    Verify {
+        path: PathBuf,
+        /// Plugin config JSON passed to `init` (default `{}`).
+        #[arg(long)]
+        plugin_config: Option<String>,
+        /// Fail unless the file has this SHA-256.
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+    /// Pull a plugin from an OCI registry (anonymous) into `state_dir/plugins/store/` and
+    /// print the `source` + `sha256` pin for the config.
+    Pull {
+        reference: String,
+        /// Expected SHA-256 of the wasm layer (recommended).
+        #[arg(long)]
+        sha256: Option<String>,
+        /// State directory (default: `server.state_dir` from config).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Call a running plugin's `control.call` hook. `params` is JSON (default `null`).
+    Call { name: String, method: String, params: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -320,6 +344,36 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Plugin { cmd: PluginCmd::Info { name } } => {
             let v = control::call(&socket_path(&cli), "plugins.info", json!({"name": name})).await?;
+            print(true, &v, |_| String::new());
+        }
+        Cmd::Plugin { cmd: PluginCmd::Verify { path, plugin_config, sha256 } } => {
+            let v = crate::plugins::verify(path, plugin_config.as_deref(), sha256.as_deref()).await?;
+            print(cli.json, &v, |v| {
+                format!(
+                    "ok: {}\napi:     {}\nsha256:  {}\nhooks:   {}\nfilters: {}",
+                    path.display(),
+                    v["api"].as_str().unwrap_or(""),
+                    v["sha256"].as_str().unwrap_or(""),
+                    v["exports"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                    v["filters"],
+                )
+            });
+        }
+        Cmd::Plugin { cmd: PluginCmd::Pull { reference, sha256, state_dir } } => {
+            let state_dir = match state_dir {
+                Some(s) => s.clone(),
+                None => Config::load(&cli.config).map(|c| c.server.state_dir).unwrap_or_else(|_| config::ServerConfig::default().state_dir),
+            };
+            let (sha, path) = crate::plugins::oci::pull(reference, sha256.as_deref(), &state_dir).await?;
+            let v = json!({"source": reference, "sha256": sha, "path": path});
+            print(cli.json, &v, |_| format!("stored {}\nconfig: \"source\": \"{reference}\", \"sha256\": \"{sha}\"", path.display()));
+        }
+        Cmd::Plugin { cmd: PluginCmd::Call { name, method, params } } => {
+            let params: Value = match params {
+                Some(p) => serde_json::from_str(p).context("params must be JSON")?,
+                None => Value::Null,
+            };
+            let v = control::call(&socket_path(&cli), "plugins.call", json!({"name": name, "method": method, "params": params})).await?;
             print(true, &v, |_| String::new());
         }
         Cmd::Stats => {

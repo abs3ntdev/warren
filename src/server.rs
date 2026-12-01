@@ -149,6 +149,7 @@ impl Server {
         self.plugins.apply(&cfg.plugins).await;
         crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
+        crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ConfigReloaded, crate::cluster::config_hash(&self.resolver.config()), reason.to_string());
         self.snapshot(&cfg, reason);
         Ok(())
     }

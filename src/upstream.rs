@@ -135,10 +135,12 @@ pub async fn race(upstreams: &[Upstream], req: &Message, timeout: Duration) -> R
                 }
                 Ok(Err(e)) => {
                     m.upstream_err(&u.label());
+                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, u.label(), e.to_string());
                     Err(anyhow!("{}: {e}", u.label()))
                 }
                 Err(_) => {
                     m.upstream_err(&u.label());
+                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, u.label(), "timeout");
                     Err(anyhow!("{}: timeout", u.label()))
                 }
             }

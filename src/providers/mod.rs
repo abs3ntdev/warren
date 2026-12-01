@@ -65,6 +65,9 @@ impl ProviderStatuses {
     pub fn failed(&self, name: &str, err: &anyhow::Error) {
         let mut m = self.0.write().unwrap();
         let s = m.entry(name.into()).or_default();
+        if s.state != "stale" && s.state != "error" {
+            crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ProviderFailed, name, format!("{err:#}"));
+        }
         s.state = if s.last_success_unix.is_some() || s.cached_at_unix.is_some() { "stale" } else { "error" }.into();
         s.last_attempt_unix = Some(now());
         s.last_error = Some(format!("{err:#}"));

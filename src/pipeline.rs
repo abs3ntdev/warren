@@ -293,7 +293,9 @@ impl Resolver {
         let req = Message::from_vec(bytes).ok()?;
         let t0 = std::time::Instant::now();
         let (out, trace) = self.handle(client, &req).await;
-        crate::metrics::global().query(&trace, t0.elapsed());
+        let elapsed = t0.elapsed();
+        crate::metrics::global().query(&trace, elapsed);
+        self.inner.hot.logs.send(|| query_event(&req, &out, &trace, elapsed));
         match out {
             Outcome::Drop => None,
             Outcome::Respond(m) => m.to_vec().ok(),
@@ -770,6 +772,28 @@ pub struct Explain {
     pub answers: Vec<String>,
 }
 
+
+/// `query-log` record for one handled request.
+fn query_event(req: &Message, out: &Outcome, trace: &Trace, elapsed: std::time::Duration) -> crate::plugins::hot::ex::query_log::QueryEvent {
+    let decided = trace.decided_by.and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d));
+    let stage = trace.decided_by.and_then(|s| serde_json::to_value(s).ok()).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "none".into());
+    let (rcode, answers) = match out {
+        Outcome::Drop => (None, vec![]),
+        Outcome::Respond(m) => (Some(u16::from(m.metadata.response_code)), m.answers.iter().map(|r| r.data.to_string()).collect()),
+    };
+    crate::plugins::hot::ex::query_log::QueryEvent {
+        timestamp_ms: crate::plugins::bg::now_ms(),
+        client: trace.client.to_string(),
+        name: trace.name.clone(),
+        qtype: req.queries.first().map(|q| u16::from(q.query_type())).unwrap_or(0),
+        rcode,
+        answers,
+        decision: format!("{stage}:{}", decided.map(|s| s.decision.as_str()).unwrap_or("none")),
+        rule: decided.and_then(|s| s.rule.clone()),
+        group: trace.group.clone(),
+        latency_us: elapsed.as_micros().min(u32::MAX as u128) as u32,
+    }
+}
 
 #[cfg(test)]
 mod tests {

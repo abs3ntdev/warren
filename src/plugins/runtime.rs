@@ -434,6 +434,14 @@ impl Loaded {
             Loaded::V2(h) => h.refresh().await,
         }
     }
+    /// Any v0.2 plugin (background hooks: log, events, control).
+    pub fn v2(&self) -> Option<&super::hot::HotPlugin> {
+        match self {
+            Loaded::V2(h) => Some(h),
+            _ => None,
+        }
+    }
+    /// v0.2 plugin with at least one hot (per-query) hook.
     pub fn hot(&self) -> Option<&super::hot::HotPlugin> {
         match self {
             Loaded::V2(h) if h.exports.hot() => Some(h),
@@ -449,7 +457,12 @@ pub async fn load_any(
     state_dir: &Path,
     services: Option<Arc<dyn super::hot::HostServices>>,
 ) -> Result<Loaded> {
-    let path = resolve_path(base_dir, &cfg.path);
+    let path = cfg.module_path(base_dir, state_dir);
+    if let (Some(src), Some(sha)) = (&cfg.source, &cfg.sha256)
+        && !path.exists()
+    {
+        super::oci::pull(src, Some(sha), state_dir).await.with_context(|| format!("pulling {src}"))?;
+    }
     let bytes = tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?;
     let sha = hex::encode(Sha256::digest(&bytes));
     if let Some(want) = &cfg.sha256

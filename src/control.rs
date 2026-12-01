@@ -145,6 +145,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         "vrrp.state" => {
             let state = param(&p, "state").context("missing state")?.to_uppercase();
             crate::metrics::global().vrrp_state(&state);
+            crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::VrrpState, state.clone(), "");
             json!({"state": state})
         }
         "snapshots.list" => serde_json::to_value(server.snapshots().list()?)?,
@@ -167,6 +168,16 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             let name = param(&p, "name").context("missing name")?;
             let info = server.plugins.info().await.into_iter().find(|i| i.name == name).with_context(|| format!("no plugin named {name}"))?;
             serde_json::to_value(info)?
+        }
+        "plugins.call" => {
+            let name = param(&p, "name").context("missing name")?;
+            let m = param(&p, "method").context("missing method")?;
+            let params = match p.get("params") {
+                None | Some(serde_json::Value::Null) => "null".to_string(),
+                Some(v) => v.to_string(),
+            };
+            let out = server.plugins.call(name, m, &params).await?;
+            serde_json::from_str(&out).with_context(|| format!("plugin {name} returned invalid JSON: {out}"))?
         }
         "top" => serde_json::to_value(r.top_names().top(p.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize))?,
         "diff" => {

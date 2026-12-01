@@ -13,9 +13,14 @@ pub struct PluginConfig {
     /// Unique plugin name (`[a-z0-9_-]`). Rules publish as provider `plugin:<name>`.
     pub name: String,
     /// Component file (`.wasm`, WASI 0.2 component). Relative paths resolve against the
-    /// config directory (or the config file's directory).
-    pub path: PathBuf,
-    /// Expected SHA-256 (hex) of the file. Optional, but verified when set.
+    /// config directory (or the config file's directory). Exactly one of `path` / `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// OCI reference (`ghcr.io/owner/warren-plugin-x:1.0.0`). Requires `sha256`: the module is
+    /// pulled once into `state_dir/plugins/store/<sha256>.wasm` and verified against the pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Expected SHA-256 (hex) of the module. Optional for `path`, required for `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(default = "yes")]
@@ -60,6 +65,26 @@ pub enum FailurePolicy {
 pub struct HooksConfig {
     /// `rules.refresh` timer (default 60 s when the plugin exports `rules`).
     pub rules: Option<RulesHook>,
+    /// `query-log.batch` batching (used when the plugin exports `query-log`).
+    pub log: LogHook,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogHook {
+    /// Max events per `batch` call.
+    pub batch_size: usize,
+    /// Flush at least this often (milliseconds) when events are pending.
+    pub flush_ms: u64,
+    /// Bounded queue between the query path and the plugin. Full = drop (counted in
+    /// `warren_plugin_log_dropped_total`); queries never wait.
+    pub queue: usize,
+}
+
+impl Default for LogHook {
+    fn default() -> Self {
+        Self { batch_size: 500, flush_ms: 1000, queue: 10_000 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -131,15 +156,34 @@ impl Default for LimitsConfig {
 }
 
 impl PluginConfig {
+    /// File the module is loaded from: `path` (resolved against `base_dir`) or the store
+    /// entry for `source`.
+    pub fn module_path(&self, base_dir: &std::path::Path, state_dir: &std::path::Path) -> PathBuf {
+        match (&self.path, &self.sha256) {
+            (Some(p), _) => super::runtime::resolve_path(base_dir, p),
+            (None, Some(sha)) => super::oci::store_path(state_dir, sha),
+            (None, None) => PathBuf::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let n = &self.name;
         if n.is_empty() || !n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
             bail!("plugin {n:?}: name must be non-empty [a-z0-9_-]");
         }
+        match (&self.path, &self.source) {
+            (Some(_), Some(_)) | (None, None) => bail!("plugin {n}: set exactly one of path or source"),
+            (None, Some(_)) if self.sha256.is_none() => bail!("plugin {n}: source requires a sha256 pin"),
+            _ => {}
+        }
         if let Some(h) = &self.sha256
             && (h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
         {
             bail!("plugin {n}: sha256 must be 64 hex chars");
+        }
+        let lg = &self.hooks.log;
+        if lg.batch_size == 0 || lg.flush_ms == 0 || lg.queue == 0 || lg.batch_size > lg.queue {
+            bail!("plugin {n}: hooks.log batch_size, flush_ms and queue must be > 0 and batch_size <= queue");
         }
         if self.hooks.rules.as_ref().is_some_and(|r| r.interval_secs == 0) {
             bail!("plugin {n}: hooks.rules.interval_secs must be > 0");
