@@ -1,6 +1,8 @@
 //! Shared test helpers: mock Pangolin API, fake upstream, DNS query, polling.
 #![allow(dead_code)]
 
+pub mod wasm;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -144,3 +146,52 @@ pub async fn mock_pangolin_down() -> SocketAddr {
     addr
 }
 
+
+/// Full response for `name`/`qtype` (None = no reply within 3 s, i.e. dropped).
+pub async fn query(server: SocketAddr, name: &str, qtype: RecordType) -> Option<Message> {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut req = Message::query();
+    req.metadata.recursion_desired = true;
+    req.add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
+    sock.send_to(&req.to_vec().unwrap(), server).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.ok()?.ok()?;
+    Some(Message::from_vec(&buf[..n]).unwrap())
+}
+
+/// `(rcode, [(ip, ttl)])` of an A query.
+pub async fn query_rcode(server: SocketAddr, name: &str) -> Option<(String, Vec<(String, u32)>)> {
+    let m = query(server, name, RecordType::A).await?;
+    let ans = m
+        .answers
+        .iter()
+        .filter_map(|r| match &r.data {
+            RData::A(a) => Some((a.0.to_string(), r.ttl)),
+            _ => None,
+        })
+        .collect();
+    Some((m.metadata.response_code.to_string(), ans))
+}
+
+/// Fake upstream answering every A query with the given IPs (TTL 60).
+pub async fn fake_upstream_ips(ips: &'static [&'static str]) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+            let q = req.queries[0].clone();
+            resp.add_query(q.clone());
+            if q.query_type == RecordType::A {
+                for ip in ips {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(q.name.clone(), 60, RData::A(hickory_proto::rr::rdata::A(ip.parse().unwrap()))));
+                }
+            }
+            sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    addr
+}

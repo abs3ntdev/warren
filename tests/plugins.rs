@@ -8,46 +8,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use warren::config::Config;
 use warren::server::Server;
 
 mod common;
+use common::wasm::build_plugin;
 use common::*;
-
-/// Build (once per test binary) a plugin crate and return the .wasm path.
-fn build_plugin(name: &str) -> PathBuf {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static PANGOLIN: OnceLock<PathBuf> = OnceLock::new();
-    static MISBEHAVE: OnceLock<PathBuf> = OnceLock::new();
-    let (cell, dir, artifact) = match name {
-        "pangolin" => (&PANGOLIN, "plugins/pangolin", "warren_plugin_pangolin.wasm"),
-        "misbehave" => (&MISBEHAVE, "tests/plugins/misbehave", "warren_plugin_misbehave.wasm"),
-        _ => unreachable!(),
-    };
-    cell.get_or_init(|| {
-        if let Ok(d) = std::env::var("WARREN_TEST_PLUGINS_DIR") {
-            return Path::new(&d).join(format!("{name}.wasm"));
-        }
-        let _g = LOCK.lock().unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let crate_dir = root.join(dir);
-        let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .args(["build", "--release", "--target", "wasm32-wasip2", "--quiet"])
-            .current_dir(&crate_dir)
-            // Don't inherit the host test build's flags / target dir.
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("CARGO_BUILD_TARGET")
-            .status()
-            .expect("running cargo for plugin");
-        assert!(status.success(), "building {dir} for wasm32-wasip2 failed (rustup target add wasm32-wasip2?)");
-        crate_dir.join("target/wasm32-wasip2/release").join(artifact)
-    })
-    .clone()
-}
 
 fn base(d: &Path, up: Option<std::net::SocketAddr>) -> String {
     let up = up.map(|u| format!("udp://{u}")).unwrap_or_else(|| "udp://127.0.0.1:9".into());
@@ -297,8 +266,14 @@ fn plugin_config_rejects_unknown_fields_and_bad_values() {
     assert!(e.contains("bogus"), "{e}");
     let e = bad(r#"{ "name": "X Y", "path": "x.wasm", "hooks": { "rules": {} } }"#);
     assert!(format!("{e:#}").contains("invalid config"), "{e}");
-    let e = bad(r#"{ "name": "x", "path": "x.wasm" }"#);
+    // Hooks are optional (v0.2 hot-only plugins); bad limits / allow_net / failure are rejected.
+    let e = bad(r#"{ "name": "x", "path": "x.wasm", "limits": { "hot_timeout_us": 0 } }"#);
     assert!(e.contains("invalid config"), "{e}");
+    let e = bad(r#"{ "name": "x", "path": "x.wasm", "capabilities": { "allow_net": ["10.0.0.1"] } }"#);
+    assert!(e.contains("invalid config"), "{e}");
+    let e = bad(r#"{ "name": "x", "path": "x.wasm", "failure": "explode" }"#);
+    assert!(e.contains("explode") || e.contains("unknown variant"), "{e}");
+    Config::from_jsonc(r#"{ "plugins": [ { "name": "x", "path": "x.wasm", "failure": "fail_closed", "capabilities": { "allow_net": ["db:5432"] } } ] }"#, "t").unwrap();
     let e = bad(r#"{ "name": "x", "path": "x.wasm", "hooks": { "rules": {} }, "secrets": { "k": { "file": "a", "env": "B" } } }"#);
     assert!(e.contains("invalid config"), "{e}");
     Config::from_jsonc(r#"{ "plugins": [ { "name": "x", "path": "x.wasm", "hooks": { "rules": {} } } ] }"#, "t").unwrap();
