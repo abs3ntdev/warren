@@ -1,0 +1,71 @@
+# AGENTS.md
+
+splitdns is a Rust DNS server (replacing Technitium) managed by agents through a CLI with `--json`, a Unix control socket and TOML config in git. Read `SPEC.md` for the full roadmap. Phase 1 (this code) is the core server.
+
+## Build and test
+
+```sh
+cargo build
+cargo clippy --all-targets -- -D warnings
+cargo test                      # unit + e2e (tests/e2e.rs starts real servers on random ports)
+```
+
+All three must pass before committing. Use conventional commits (`feat:`, `fix:`, `test:`, `docs:`...).
+
+E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep it that way.
+
+## CLI
+
+| Command | What it does |
+|---|---|
+| `splitdns -c <cfg> serve` | Run the server. SIGHUP reloads config, SIGTERM/Ctrl-C persists cache and exits. |
+| `splitdns -c <cfg> validate [--json]` | Parse + validate config (file or directory of `*.toml`). |
+| `splitdns schema` | Print the config JSON Schema. |
+| `splitdns explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
+| `splitdns reload` | Ask the running server to reload config. |
+| `splitdns stats` | Cache/list/rewrite stats (JSON). |
+
+`--socket PATH` (or `SPLITDNS_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `SPLITDNS_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
+
+## Control socket
+
+Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs}`, `temp.list`, `temp.remove {id}`.
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/run/splitdns/control.sock
+```
+
+HTTP: `GET /health` on `server.http_listen` (`/metrics` comes later).
+
+## Pipeline (src/pipeline.rs)
+
+Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` names the stage that produced the answer.
+
+1. `acl`: drop clients outside `acl.allow`, ANY queries, malformed/non-query opcodes.
+2. `temp_rules`: expiring allow/block per group (`src/temp_rules.rs`).
+3. `rewrite`: most specific wins (exact > longer wildcard > shorter). `answer` IPs or `action = "upstream"` to punch a hole in a wildcard. Ties go to the earliest registered provider (`static` first).
+4. `forwarder`: conditional forwarding by zone suffix (longest zone wins). Forwarded names skip blocking and rebinding.
+5. `blocking`: client -> group by longest CIDR match; group `allow` > `block` > lists. Suffix matching. NXDOMAIN with SOA TTL `blocking.nxdomain_ttl`.
+6. `cache` then `upstream`: moka cache with serve-stale and prefetch (background refresh when stale or near expiry). Upstreams (`udp://`, `tcp://`, `tls://ip:853#sni`) are raced, first success wins.
+7. `rebinding`: strip private A/AAAA from upstream answers unless name is under `rebinding.private_domains`.
+
+## Layout
+
+- `src/config.rs`: TOML structs (schemars), directory merging (tables merge, arrays concatenate), validation.
+- `src/rewrite.rs`: `RewriteProvider` trait, `RewriteStore`, `RewriteSink`. Phase 2 Pangolin/Docker providers implement `RewriteProvider` and call `sink.publish(rules)` with full snapshots; start them with `RewriteStore::spawn`.
+- `src/blocking.rs`: list parsing (plain, `*.d`, `||d^`, hosts), groups, URL fetch with on-disk fallback in `state_dir/lists/`.
+- `src/cache.rs`: cache, persistence to `state_dir/cache.bin` (periodic + on shutdown, loaded at startup).
+- `src/upstream.rs`: UDP (TCP fallback on TC), TCP, DoT, racing.
+- `src/server.rs`: listeners, `/health`, background list refresh and cache persistence.
+- `src/control.rs`: control socket server + client. `src/cli.rs`: clap CLI.
+- `examples/config.toml`: mirrors the production Technitium setup.
+
+## Workflows
+
+- **Add a rewrite**: edit config, `splitdns validate`, commit, `splitdns reload`, verify with `splitdns explain <name> --json`.
+- **Why is X blocked?** `splitdns explain X --client <ip> --json`: look at the `blocking` step's `rule` and `detail` (list name + group).
+- **Add a pipeline stage**: add a `Stage` variant, record `trace.step`/`trace.decide`, add an e2e test in `tests/e2e.rs`.
+
+## Not yet implemented (later phases)
+
+Pangolin + Docker providers, temp-rule CLI commands, `/metrics`, query log, snapshots/rollback/diff, `import-technitium`, ntfy, peer sync, DoH upstreams, deploy artifacts.
