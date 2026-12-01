@@ -24,7 +24,8 @@ RUN case "$TARGETARCH" in \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /warren /usr/local/bin/warren
-COPY --from=build /plugins/ /usr/share/warren/plugins/
+# Directories need +x so the nonroot user can open files inside them.
+COPY --chmod=0755 --from=build /plugins/ /usr/share/warren/plugins/
 # Config (*.jsonc / *.json git checkout) is mounted at /etc/warren, state at /var/lib/warren.
 # Print the editor schema with: docker run --rm warren schema
 ENV WARREN_CONFIG=/etc/warren
