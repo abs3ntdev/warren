@@ -12,7 +12,9 @@ cargo test                      # unit + e2e (tests/e2e.rs starts real servers o
 
 All three must pass before committing. Use conventional commits (`feat:`, `fix:`, `test:`, `docs:`...).
 
-E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep it that way.
+E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep it that way. Exception:
+`tests/bg_plugins.rs::pg_querylog_writes_rows_and_prunes` starts `postgres:17-alpine` via docker (prints SKIPPED
+and passes when docker is unavailable).
 
 `tests/plugins.rs` builds `plugins/pangolin` and `tests/plugins/misbehave` for `wasm32-wasip2` with a nested
 `cargo build` (first run ~10 s), so `rustup target add wasm32-wasip2` is required. Set
@@ -35,6 +37,9 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 | `warren rollback [id]` | Restore a snapshot's files into the config path and reload. Default: newest snapshot whose hash differs from the running config. |
 | `warren diff <candidate> [--top 1000]` | JSON: answers that would change for the top-N queried names if `candidate` (file or dir) were applied. |
 | `warren plugin list` / `plugin info <name>` | WASM plugins: state, rule count, module sha256, last load error; `info` adds api version, exported hooks, filters, breaker state, limits, capabilities and the plugin's config schema. |
+| `warren plugin verify <path> [--plugin-config json] [--sha256 hex]` | Offline load + `init` of a component: API version, hooks, filters, sha256. |
+| `warren plugin pull <oci-ref> [--sha256 hex]` | Anonymous OCI pull into `state_dir/plugins/store/`; prints the `source` + `sha256` for the config. |
+| `warren plugin call <name> <method> [json]` | Plugin `control.call` (JSON in/out), e.g. `pg-querylog stats`. |
 | `warren notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `warren_vrrp_state` on the server and sends an ntfy alert. |
 
 `--socket PATH` (or `WARREN_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `WARREN_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
@@ -122,8 +127,25 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - Reference plugin `plugins/pangolin` (standalone crate, `wit-bindgen` + `wstd`, `wasm32-wasip2`) mirrors `src/providers/pangolin.rs`; API key from
   secret `api_key`. Build with `just plugins` -> `plugins/dist/pangolin.wasm`. The image ships it at `/usr/share/warren/plugins/pangolin.wasm`.
   The built-in pangolin provider stays until side-by-side validation is done.
-- Reference plugins: `plugins/pangolin` (v0.1 rules), `plugins/rebinding` (v0.2 response.post), `plugins/failover-a`
-  (v0.2 request.resolve + TCP health checks in `rules`, shared via kv). `just plugins` builds all three into `plugins/dist/`.
+- Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
+  `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
+  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM). `just plugins` builds all four into `plugins/dist/`.
+  v0.1 loading stays covered by `tests/plugins/misbehave`.
+- Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
+  never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
+  `bg::emit(kind, subject, detail)` from control.rs vrrp, blocking.rs list failure, upstream.rs, server reload,
+  hot.rs breaker, providers `failed`), `control` (`PluginManager::call`, control method `plugins.call`). They run on
+  `HotPlugin::bg_call` (one lazily created instance, tokio mutex, `bg_timeout_ms`). `Loaded::v2()` = any v0.2 plugin;
+  `Loaded::hot()` = has per-query hooks.
+- Optional `manifest` export restricts `Exports` to the listed interfaces (SDK components export the whole `full` world).
+- OCI (`oci.rs`): `pull(ref, pin, state_dir)` anonymous bearer flow, picks the wasm layer, verifies digest + pin,
+  stores `state_dir/plugins/store/<sha>.wasm`. `PluginConfig` has `path` xor `source` (source requires `sha256`);
+  use `cfg.module_path(base_dir, state_dir)`, not `cfg.path`. CLI: `plugin verify|pull|call` (cli.rs), `plugins::verify`.
+- SDKs: `sdk/rust` (wit symlink -> `wit/v0.2`; `export!` macro wires every interface to the `Plugin` trait) and
+  `sdk/go` (generated `gen/` via `just go-bindings`, which copies `wit/v0.2` into `sdk/go/wit/deps`; world
+  `warren:go-sdk/plugin` = wasi:cli imports + `full`). After changing `wit/v0.2`, rerun `just go-bindings`.
+- Tests: `tests/bg_plugins.rs` (log batching/drops, events, control, verify, OCI pull against a fake registry,
+  pg-querylog with docker `postgres:17-alpine`, Go example when `WARREN_TEST_GO_PLUGIN` is set; CI builds it with TinyGo 0.44).
 - Tests: `tests/plugins.rs` (v0.1: pangolin.wasm vs mock Pangolin, cache across restart, http allowlist, fuel/timeout/memory via
   `tests/plugins/misbehave`, hot reload, sha256). `tests/hot_plugins.rs` (v0.2 via `tests/plugins/hotprobe`, which exports every hook
   driven by its config: each hook with real DNS + explain, filters skip WASM, fail_open/fail_closed + breaker, dns.resolve guard,

@@ -41,13 +41,42 @@ reference plugin `plugins/pangolin`.
 - [x] Measured added latency per hot call (trivial plugin, pooled instance, x86_64 Ryzen 9 5900X, debug test build):
   p50 ~16 us, p99 ~34 us (`cargo test --test hot_plugins hot_call_latency_bench -- --nocapture`).
 
+**Phase 3 implemented** (`src/plugins/bg.rs`, `src/plugins/oci.rs`, `sdk/`, `plugins/pg-querylog`, `tests/bg_plugins.rs`):
+
+- [x] `query-log.batch(list<query-event>)`: after every response the pipeline does a non-blocking `try_send` into a
+  bounded per-plugin queue (`hooks.log.queue`, default 10000); a full queue drops the event
+  (`warren_plugin_log_dropped_total{reason="queue_full"}`). A task per plugin sends batches of up to
+  `hooks.log.batch_size` (500) at least every `hooks.log.flush_ms` (1000). Failed batches are dropped and counted
+  (`reason="batch_failed"`). Events carry timestamp, client, name, qtype, rcode, answers, `decision`
+  (`<stage>:<verdict>`, e.g. `upstream:noerror`, `blocking:nxdomain`, `plugin:answer`), rule, group and latency.
+- [x] `events.on(event)`: `vrrp-state` (`warren notify-state`), `list-update-failed`, `upstream-failed` (at most one
+  per upstream per 10 s), `config-reloaded`, `plugin-breaker-open`, `provider-failed` (provider leaves `ok`).
+  Broadcast with a 1024-event buffer per subscriber; a lagging plugin drops events (`reason="events_lagged"`).
+- [x] `control.call(method, params-json) -> json`: `warren plugin call <name> <method> [json]` and control method
+  `plugins.call {name, method, params}`.
+- [x] Background hooks (`query-log`, `events`, `control`) share one dedicated instance per plugin (calls serialized,
+  `limits.bg_timeout_ms`, recreated after a trap). It is separate from the hot pool, so in-memory state is not shared
+  with hot hooks; use `kv` for that.
+- [x] Optional `manifest.hooks() -> list<string>` export: components built from the all-hooks `full` world (both SDKs)
+  declare which hooks are real; the host only calls those.
+- [x] `warren plugin verify <path> [--plugin-config json] [--sha256 hex]` (offline load + init),
+  `warren plugin pull <oci-ref> [--sha256 hex]` (anonymous OCI pull, bearer-token flow, layer digest verified and
+  optionally pinned, stored at `state_dir/plugins/store/<sha256>.wasm`), config `"source": "<oci-ref>"` with a required
+  `sha256` pin (pulled on first load if missing from the store). CI publishes each reference plugin to
+  `ghcr.io/<owner>/warren-plugin-<name>:<version>` with `oras` (layer media type `application/wasm`).
+- [x] `plugins/pg-querylog`: PostgreSQL query log over `allow_net` TCP (simple-query protocol; trust, cleartext, MD5 and
+  SCRAM-SHA-256 auth; no TLS). Tested against `postgres:17-alpine` in docker (skipped with a message when docker is missing).
+- [x] SDKs: `sdk/rust` (`warren-plugin-sdk`: `Plugin` trait with default no-op hooks + `export!`, re-exported types and
+  imports, `norm` / `in_zone` / `parse_config` / `log::*`). All four reference plugins use it. `sdk/go` (TinyGo >= 0.34,
+  wasip2): `warren.Register(warren.Plugin{...})` with func-valued hooks; example `sdk/go/examples/blocklist`
+  built and tested in CI.
+
 Precedence: static rewrites > built-in providers > `plugin:<name>` rule providers (exact ties; more specific patterns
 always win). `request.resolve` runs after all rewrites. Multiple hot plugins run in config order; the first
 non-pass decision wins (all `response.post` hooks run in order).
 
-Not yet: `log.batch`, `events.on`, `control.call`, histograms, kv TTL, `source` (OCI pull),
-`plugin pull|verify|call`, plugin schemas merged into `warren schema`, file-change watching, SDK crates,
-`pg-querylog`, per-plugin fuel accounting metrics.
+Not yet: histograms, kv TTL, plugin schemas merged into `warren schema`, file-change watching, per-plugin fuel
+accounting metrics, private-registry auth for `source`, rules from the Go SDK, TLS for pg-querylog.
 
 Config as implemented (all fields `deny_unknown_fields`):
 
@@ -55,8 +84,10 @@ Config as implemented (all fields `deny_unknown_fields`):
 "plugins": [{
   "name": "failover",
   "path": "/usr/share/warren/plugins/failover-a.wasm", // relative paths resolve against the config dir
-  "sha256": "...",                                     // optional, verified when set
-  "hooks": { "rules": { "interval_secs": 10 } },       // background timer (v0.1 requires it)
+  // or "source": "ghcr.io/abs3ntdev/warren-plugin-failover-a:0.2.0" (exactly one of path/source)
+  "sha256": "...",                                     // optional for path, required for source
+  "hooks": { "rules": { "interval_secs": 10 },         // background timer (v0.1 requires it)
+             "log": { "batch_size": 500, "flush_ms": 1000, "queue": 10000 } }, // query-log batching
   "capabilities": {
     "allow_http": ["pangolin-api.asdf.cafe"],          // wasi:http hosts (host = any port, host:port = exact)
     "allow_net": ["192.168.0.10:443", "192.168.0.11:443"], // wasi:sockets destinations
@@ -108,28 +139,6 @@ ACL -> `request.filter` -> temp rules -> rewrites (static + providers + `rules.r
 
 No filesystem, no env, no process spawning.
 
-## Config (target design)
-
-```jsonc
-"plugins": [{
-  "name": "pangolin",
-  "source": "ghcr.io/abs3ntdev/warren-pangolin:0.1.0", // or "path": "plugins/pangolin.wasm"
-  "sha256": "...",
-  "enabled": true,
-  "hooks": { "rules": { "interval_secs": 60 } },
-  "capabilities": {
-    "allow_http": ["pangolin-api.asdf.cafe"],
-    "allow_net": [],
-    "kv": true,
-    "dns_resolve": false
-  },
-  "secrets": { "api_key": { "file": "pangolin.key" } },
-  "limits": { "memory_mb": 32, "hot_timeout_us": 2000, "bg_timeout_ms": 10000, "fuel": null },
-  "failure": "fail_open",
-  "config": { "org_id": "default", "sites": ["Home", "Home Host"], "local_answer": ["192.168.0.229"] }
-}]
-```
-
 ## Operations (agent friendly)
 
 - `warren plugin list|info <name>|pull <oci>|verify|call <name> <method> [json]`
@@ -138,3 +147,149 @@ No filesystem, no env, no process spawning.
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
 - Reference plugins in-repo: `pangolin` (rules), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks).
+
+## Authoring guide
+
+### Quickstart (Rust)
+
+```sh
+rustup target add wasm32-wasip2
+cargo new --lib my-plugin && cd my-plugin
+```
+
+`Cargo.toml`:
+
+```toml
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+warren-plugin-sdk = { git = "https://github.com/abs3ntdev/warren", subdirectory = "sdk/rust" } # or path = ".../sdk/rust"
+serde = { version = "1", features = ["derive"] }
+```
+
+`src/lib.rs`:
+
+```rust
+use warren_plugin_sdk::prelude::*;
+
+struct P;
+
+impl Plugin for P {
+    // Only these hooks are called; everything else is a no-op default.
+    const HOOKS: &'static [Hook] = &[Hook::RequestBlock, Hook::Control];
+
+    fn init(_config: String) -> Result<Filters, String> {
+        // Filters: the host skips WebAssembly entirely for queries that do not match.
+        Ok(Filters { zones: vec!["ads.example".into()], ..Filters::default() })
+    }
+
+    fn block(q: Query) -> BlockAction {
+        host::counter("blocked", &[], 1);
+        if q.group.as_deref() == Some("kids") { BlockAction::Block } else { BlockAction::Pass }
+    }
+
+    fn control(method: String, params: String) -> Result<String, String> {
+        match method.as_str() {
+            "ping" => Ok(params),
+            m => Err(format!("unknown method {m}")),
+        }
+    }
+}
+
+warren_plugin_sdk::export!(P);
+```
+
+```sh
+cargo build --release --target wasm32-wasip2
+warren plugin verify target/wasm32-wasip2/release/my_plugin.wasm --plugin-config '{}'
+```
+
+`verify` loads the component exactly like the server (linking, config-schema validation, `init`) and prints the API
+version, the hooks it will call, the filters and the module sha256.
+
+### Quickstart (Go / TinyGo)
+
+```go
+package main
+
+import warren "github.com/abs3ntdev/warren/sdk/go"
+
+func init() {
+	warren.Register(warren.Plugin{
+		Init:  func(config string) (warren.Filters, error) { return warren.Filters{Zones: []string{"ads.example"}}, nil },
+		Block: func(q warren.Query) warren.BlockAction { return warren.BlockBlock },
+	})
+}
+
+func main() {}
+```
+
+```sh
+tinygo build -target=wasip2 -no-debug \
+  --wit-package "$(go list -m -f '{{.Dir}}' github.com/abs3ntdev/warren/sdk/go)/wit" --wit-world plugin -o plugin.wasm .
+```
+
+See `sdk/go/examples/blocklist` (`just go-example`). The Go SDK covers every hook except returning rewrite rules
+from `rules.refresh` (use it as a timer). TinyGo components are ~1 MB vs ~100-350 KB for Rust.
+
+### Hooks and worlds
+
+| Hook (WIT interface) | `Plugin` method (Rust) | When | Instance |
+|---|---|---|---|
+| `rules.refresh` | `refresh` | timer `hooks.rules.interval_secs` | fresh per call |
+| `request-filter.filter` | `filter` | hot, after ACL | pool |
+| `request-resolve.resolve` | `resolve` | hot, after rewrites | pool |
+| `request-block.block` | `block` | hot, before built-in blocking | pool |
+| `response-post.post` | `post` | hot, every response | pool |
+| `query-log.batch` | `log_batch` | background, batched | bg |
+| `events.on` | `on_event` | background | bg |
+| `control.call` | `control` | `warren plugin call` | bg |
+
+Without an SDK, pick a narrow world from `wit/v0.2/warren-plugin.wit` (`filter`, `resolver`, `blocker`,
+`post-processor`, `rule-provider`, `query-logger`, `event-handler`) or `full` plus a `manifest` export.
+
+Each pooled instance has its own memory (`init` runs per instance); share state across instances and with the bg
+instance through `kv`. Hot hooks must finish within `limits.hot_timeout_us` (default 2 ms) or the failure policy
+applies; repeated failures open the circuit breaker (`events.on` gets `plugin-breaker-open`).
+
+### Capabilities
+
+Everything is denied unless configured: `capabilities.allow_http` (wasi:http hosts), `allow_net` (wasi:sockets
+`ip:port` destinations; plugins cannot resolve names, so configure IPs or let the host resolve `host:port` at load),
+`kv`, `dns_resolve`. Secrets come from `secrets` (`file` or `env`) via `host::secret(name)`; never put them in `config`.
+No filesystem, no environment variables, no process spawning.
+
+### Testing locally
+
+1. Unit-test pure logic with `cargo test` on the host target (keep WIT calls at the edges).
+2. `warren plugin verify plugin.wasm --plugin-config '{...}'` for load/init/schema errors.
+3. Run a local server with the plugin and query it:
+   `warren serve -c dev.jsonc` then `dig @127.0.0.1 -p 5353 name`, `warren explain name` (shows
+   `plugin:<name>:<hook>` steps), `warren plugin info <name>` (exports, filters, breaker, last error).
+4. Drive custom commands with `warren plugin call <name> <method> '{"json": "params"}'`.
+5. Metrics: `curl :8053/metrics | grep warren_plugin_`.
+
+### Publishing
+
+```sh
+oras push ghcr.io/<you>/warren-plugin-<name>:<version> --artifact-type application/vnd.warren.plugin.v1 plugin.wasm:application/wasm
+warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the source + sha256 pin for the config
+```
+
+### pg-querylog
+
+```jsonc
+{
+  "name": "querylog",
+  "source": "ghcr.io/abs3ntdev/warren-plugin-pg-querylog:0.2.0", "sha256": "<from warren plugin pull>",
+  "capabilities": { "allow_net": ["192.168.0.20:5432"] },
+  "secrets": { "password": { "file": "pg.password" } },
+  "hooks": { "log": { "batch_size": 500, "flush_ms": 2000 }, "rules": { "interval_secs": 3600 } }, // rules = retention tick
+  "config": { "host": "192.168.0.20", "port": 5432, "db": "dns", "user": "warren", "table": "warren_querylog", "retention_days": 30 }
+}
+```
+
+Table (created when `create_table`, default true): `ts timestamptz, client inet, qname text, qtype int, rcode int,
+answer text[], decision text, rule text, client_group text, latency_us int`, indexed on `ts` and `(qname, ts)`.
+Control methods: `stats`, `count`, `prune`. Plain TCP only (no TLS): keep Postgres on a trusted network.
