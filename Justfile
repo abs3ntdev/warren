@@ -35,3 +35,11 @@ install target="aarch64-unknown-linux-musl":
     install -Dm644 deploy/systemd/warren-sync.service /etc/systemd/system/warren-sync.service
     install -Dm644 deploy/systemd/warren-sync.timer /etc/systemd/system/warren-sync.timer
     systemctl daemon-reload
+
+# Build WASM plugins (wasm32-wasip2 components) into plugins/dist/.
+plugins:
+    rustup target add wasm32-wasip2
+    mkdir -p plugins/dist
+    cd plugins/pangolin && cargo build --release --locked --target wasm32-wasip2
+    cp plugins/pangolin/target/wasm32-wasip2/release/warren_plugin_pangolin.wasm plugins/dist/pangolin.wasm
+    sha256sum plugins/dist/*.wasm

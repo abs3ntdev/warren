@@ -6,7 +6,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang python3-pip \
  && pip3 install --break-system-packages ziglang \
  && cargo install --locked cargo-zigbuild \
- && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+ && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl wasm32-wasip2
 WORKDIR /src
 COPY . .
 RUN case "$TARGETARCH" in \
@@ -15,10 +15,13 @@ RUN case "$TARGETARCH" in \
       *) echo "unsupported $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && cargo zigbuild --release --locked --target "$T" \
- && cp "target/$T/release/warren" /warren
+ && cp "target/$T/release/warren" /warren \
+ && cd plugins/pangolin && cargo build --release --locked --target wasm32-wasip2 \
+ && cp target/wasm32-wasip2/release/warren_plugin_pangolin.wasm /pangolin.wasm
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /warren /usr/local/bin/warren
+COPY --from=build /pangolin.wasm /usr/share/warren/plugins/pangolin.wasm
 # Config (*.jsonc / *.json git checkout) is mounted at /etc/warren, state at /var/lib/warren.
 # Print the editor schema with: docker run --rm warren schema
 ENV WARREN_CONFIG=/etc/warren

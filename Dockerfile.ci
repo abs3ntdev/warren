@@ -1,9 +1,11 @@
 # Runtime-only image for CI: copies prebuilt static musl binaries (from the `build` job)
 # so the image job takes seconds instead of recompiling per arch.
-# Expects bin/amd64/warren and bin/arm64/warren in the build context.
+# Expects bin/amd64/warren, bin/arm64/warren and plugins/dist/pangolin.wasm in the build context.
 FROM gcr.io/distroless/static-debian12:nonroot
 ARG TARGETARCH
 COPY --chmod=0755 bin/${TARGETARCH}/warren /usr/local/bin/warren
+# Reference plugins (architecture independent WASM components).
+COPY --chmod=0644 plugins/dist/pangolin.wasm /usr/share/warren/plugins/pangolin.wasm
 ENV WARREN_CONFIG=/etc/warren
 EXPOSE 53/udp 53/tcp 8053/tcp
 ENTRYPOINT ["/usr/local/bin/warren"]
