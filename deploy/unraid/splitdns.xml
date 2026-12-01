@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>splitdns</Name>
+  <Repository>ghcr.io/abs3ntdev/splitdns:latest</Repository>
+  <Registry>https://github.com/abs3ntdev/splitdns/pkgs/container/splitdns</Registry>
+  <Network>br0</Network>
+  <MyIP></MyIP>
+  <Shell></Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/abs3ntdev/splitdns</Support>
+  <Project>https://github.com/abs3ntdev/splitdns</Project>
+  <Overview>Fast split-DNS server with blocking, Pangolin and Docker providers. Managed via config files (JSONC) and the splitdns CLI. No web UI.</Overview>
+  <Category>Network:DNS</Category>
+  <WebUI></WebUI>
+  <Icon></Icon>
+  <ExtraParams>--restart unless-stopped</ExtraParams>
+  <PostArgs>serve</PostArgs>
+  <Config Name="DNS UDP" Target="53" Default="53" Mode="udp" Description="DNS over UDP" Type="Port" Display="always" Required="true" Mask="false">53</Config>
+  <Config Name="DNS TCP" Target="53" Default="53" Mode="tcp" Description="DNS over TCP" Type="Port" Display="always" Required="true" Mask="false">53</Config>
+  <Config Name="Health/Metrics" Target="8053" Default="8053" Mode="tcp" Description="/health and /metrics (set server.http_listen to 0.0.0.0:8053)" Type="Port" Display="always" Required="false" Mask="false">8053</Config>
+  <Config Name="Config" Target="/etc/splitdns" Default="/mnt/user/appdata/splitdns/config" Mode="rw" Description="Directory of *.jsonc config files" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/splitdns/config</Config>
+  <Config Name="State" Target="/var/lib/splitdns" Default="/mnt/user/appdata/splitdns/state" Mode="rw" Description="Cache, snapshots, temp rules, query log" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/splitdns/state</Config>
+  <Config Name="Docker socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Optional: Docker provider" Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="PANGOLIN_API_KEY" Target="PANGOLIN_API_KEY" Default="" Mode="" Description="Optional: Pangolin API key (or use api_key_file)" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
+  <Config Name="TZ" Target="TZ" Default="America/Los_Angeles" Mode="" Description="Timezone" Type="Variable" Display="advanced" Required="false" Mask="false">America/Los_Angeles</Config>
+</Container>
