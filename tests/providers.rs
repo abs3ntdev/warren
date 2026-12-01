@@ -9,14 +9,14 @@ use std::time::Duration;
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RData, RecordType};
 use serde_json::json;
-use splitdns::config::Config;
-use splitdns::server::Server;
+use warren::config::Config;
+use warren::server::Server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket, UnixListener};
 
 fn tmpdir(tag: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let d = std::env::temp_dir().join(format!("splitdns-prov-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("warren-prov-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -93,7 +93,7 @@ async fn mock_docker(path: &Path) {
                 assert!(req.contains("shipyard"), "{req}");
                 let body = json!([
                     { "Names": ["/Jellyfin"], "Labels": {} },
-                    { "Names": ["/grafana-1"], "Labels": { "splitdns.host": "grafana" } },
+                    { "Names": ["/grafana-1"], "Labels": { "warren.host": "grafana" } },
                     { "Names": ["/app"], "Labels": {} },
                     { "Names": ["/remote"], "Labels": {} }
                 ])
@@ -245,14 +245,14 @@ async fn pangolin_missing_key_reports_error() {
     let text = format!(
         r#"{{
   "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
-  "providers": {{ "pangolin": {{ "endpoint": "http://127.0.0.1:9", "api_key_env": "SPLITDNS_TEST_UNSET_PANGOLIN_KEY" }} }},
+  "providers": {{ "pangolin": {{ "endpoint": "http://127.0.0.1:9", "api_key_env": "WARREN_TEST_UNSET_PANGOLIN_KEY" }} }},
 }}"#,
         d = dir.display()
     );
     let server = Server::start(Config::from_jsonc(&text, "test").unwrap(), None).await.unwrap();
     let st = server.providers.clone();
     wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "error")).await;
-    assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("SPLITDNS_TEST_UNSET_PANGOLIN_KEY"));
+    assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("WARREN_TEST_UNSET_PANGOLIN_KEY"));
     server.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -322,8 +322,8 @@ async fn pangolin_disk_cache_survives_restart_during_outage() {
     wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "stale")).await;
     assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
     let metrics = server.render_metrics();
-    assert!(metrics.contains("splitdns_provider_cache_loaded{provider=\"pangolin\"} 1"), "{metrics}");
-    assert!(metrics.contains("splitdns_provider_cache_age_seconds{provider=\"pangolin\"}"), "{metrics}");
+    assert!(metrics.contains("warren_provider_cache_loaded{provider=\"pangolin\"} 1"), "{metrics}");
+    assert!(metrics.contains("warren_provider_cache_age_seconds{provider=\"pangolin\"}"), "{metrics}");
     server.shutdown().await;
 
     // Run 3: 503 endpoint on another address -> hash mismatch -> cache ignored, nothing served.

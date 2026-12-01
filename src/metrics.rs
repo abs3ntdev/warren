@@ -159,93 +159,93 @@ impl Metrics {
             let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
         };
 
-        head(&mut o, "splitdns_build_info", "gauge", "Build and config identity.");
-        let _ = writeln!(o, "splitdns_build_info{{version=\"{}\",config_hash=\"{}\"}} 1", env!("CARGO_PKG_VERSION"), esc(config_hash));
-        head(&mut o, "splitdns_uptime_seconds", "gauge", "Seconds since server start.");
-        let _ = writeln!(o, "splitdns_uptime_seconds {uptime_secs}");
+        head(&mut o, "warren_build_info", "gauge", "Build and config identity.");
+        let _ = writeln!(o, "warren_build_info{{version=\"{}\",config_hash=\"{}\"}} 1", env!("CARGO_PKG_VERSION"), esc(config_hash));
+        head(&mut o, "warren_uptime_seconds", "gauge", "Seconds since server start.");
+        let _ = writeln!(o, "warren_uptime_seconds {uptime_secs}");
 
-        head(&mut o, "splitdns_queries_total", "counter", "Queries by deciding stage, action, client group and qtype.");
+        head(&mut o, "warren_queries_total", "counter", "Queries by deciding stage, action, client group and qtype.");
         for ((stage, action, group, qtype), n) in &s.queries {
-            let _ = writeln!(o, "splitdns_queries_total{{stage=\"{}\",action=\"{}\",group=\"{}\",qtype=\"{}\"}} {n}", esc(stage), esc(action), esc(group), esc(qtype));
+            let _ = writeln!(o, "warren_queries_total{{stage=\"{}\",action=\"{}\",group=\"{}\",qtype=\"{}\"}} {n}", esc(stage), esc(action), esc(group), esc(qtype));
         }
-        head(&mut o, "splitdns_query_duration_seconds", "histogram", "End-to-end query latency.");
-        s.query_latency.render(&mut o, "splitdns_query_duration_seconds", "");
+        head(&mut o, "warren_query_duration_seconds", "histogram", "End-to-end query latency.");
+        s.query_latency.render(&mut o, "warren_query_duration_seconds", "");
 
         if let Some(r) = resolver {
             let c = r.cache().stats();
-            head(&mut o, "splitdns_cache_entries", "gauge", "Entries in the answer cache.");
-            let _ = writeln!(o, "splitdns_cache_entries {}", c.entries);
-            head(&mut o, "splitdns_cache_requests_total", "counter", "Cache lookups by result.");
-            let _ = writeln!(o, "splitdns_cache_requests_total{{result=\"hit\"}} {}", c.hits);
-            let _ = writeln!(o, "splitdns_cache_requests_total{{result=\"stale\"}} {}", c.stale_hits);
-            let _ = writeln!(o, "splitdns_cache_requests_total{{result=\"miss\"}} {}", c.misses);
-            head(&mut o, "splitdns_rewrites", "gauge", "Active rewrite rules.");
-            let _ = writeln!(o, "splitdns_rewrites {}", r.rewrites().len());
-            head(&mut o, "splitdns_blocklist_entries", "gauge", "Domains loaded per blocklist.");
+            head(&mut o, "warren_cache_entries", "gauge", "Entries in the answer cache.");
+            let _ = writeln!(o, "warren_cache_entries {}", c.entries);
+            head(&mut o, "warren_cache_requests_total", "counter", "Cache lookups by result.");
+            let _ = writeln!(o, "warren_cache_requests_total{{result=\"hit\"}} {}", c.hits);
+            let _ = writeln!(o, "warren_cache_requests_total{{result=\"stale\"}} {}", c.stale_hits);
+            let _ = writeln!(o, "warren_cache_requests_total{{result=\"miss\"}} {}", c.misses);
+            head(&mut o, "warren_rewrites", "gauge", "Active rewrite rules.");
+            let _ = writeln!(o, "warren_rewrites {}", r.rewrites().len());
+            head(&mut o, "warren_blocklist_entries", "gauge", "Domains loaded per blocklist.");
             for l in r.blocker().list_status() {
-                let _ = writeln!(o, "splitdns_blocklist_entries{{list=\"{}\"}} {}", esc(&l.name), l.entries);
+                let _ = writeln!(o, "warren_blocklist_entries{{list=\"{}\"}} {}", esc(&l.name), l.entries);
             }
         }
 
-        head(&mut o, "splitdns_blocklist_last_success_timestamp_seconds", "gauge", "Unix time of the last successful list download.");
+        head(&mut o, "warren_blocklist_last_success_timestamp_seconds", "gauge", "Unix time of the last successful list download.");
         for (n, m) in &s.lists {
             if let Some(t) = m.last_success {
-                let _ = writeln!(o, "splitdns_blocklist_last_success_timestamp_seconds{{list=\"{}\"}} {t}", esc(n));
+                let _ = writeln!(o, "warren_blocklist_last_success_timestamp_seconds{{list=\"{}\"}} {t}", esc(n));
             }
         }
-        head(&mut o, "splitdns_blocklist_update_failures_total", "counter", "Failed list downloads.");
+        head(&mut o, "warren_blocklist_update_failures_total", "counter", "Failed list downloads.");
         for (n, m) in &s.lists {
-            let _ = writeln!(o, "splitdns_blocklist_update_failures_total{{list=\"{}\"}} {}", esc(n), m.failures);
+            let _ = writeln!(o, "warren_blocklist_update_failures_total{{list=\"{}\"}} {}", esc(n), m.failures);
         }
 
-        head(&mut o, "splitdns_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
+        head(&mut o, "warren_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
         for (u, n) in &s.upstream_errors {
-            let _ = writeln!(o, "splitdns_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
+            let _ = writeln!(o, "warren_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
         }
-        head(&mut o, "splitdns_upstream_duration_seconds", "histogram", "Successful upstream query latency.");
+        head(&mut o, "warren_upstream_duration_seconds", "histogram", "Successful upstream query latency.");
         for (u, h) in &s.upstream_latency {
-            h.render(&mut o, "splitdns_upstream_duration_seconds", &format!("upstream=\"{}\"", esc(u)));
+            h.render(&mut o, "warren_upstream_duration_seconds", &format!("upstream=\"{}\"", esc(u)));
         }
 
-        head(&mut o, "splitdns_provider_up", "gauge", "Rewrite provider health (1 = last run/publish ok).");
+        head(&mut o, "warren_provider_up", "gauge", "Rewrite provider health (1 = last run/publish ok).");
         for p in providers {
-            let _ = writeln!(o, "splitdns_provider_up{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.up));
+            let _ = writeln!(o, "warren_provider_up{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.up));
         }
-        head(&mut o, "splitdns_provider_last_publish_timestamp_seconds", "gauge", "Unix time of the provider's last successful publish.");
+        head(&mut o, "warren_provider_last_publish_timestamp_seconds", "gauge", "Unix time of the provider's last successful publish.");
         for p in providers {
             let Some(t) = p.last_success_unix else { continue };
-            let _ = writeln!(o, "splitdns_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}", esc(&p.name));
+            let _ = writeln!(o, "warren_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}", esc(&p.name));
         }
-        head(&mut o, "splitdns_provider_cache_loaded", "gauge", "1 if the provider's on-disk snapshot was loaded at startup.");
+        head(&mut o, "warren_provider_cache_loaded", "gauge", "1 if the provider's on-disk snapshot was loaded at startup.");
         for p in providers {
-            let _ = writeln!(o, "splitdns_provider_cache_loaded{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.cached_at_unix.is_some()));
+            let _ = writeln!(o, "warren_provider_cache_loaded{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.cached_at_unix.is_some()));
         }
-        head(&mut o, "splitdns_provider_cache_age_seconds", "gauge", "Age of the loaded on-disk provider snapshot (fetched_at to now).");
+        head(&mut o, "warren_provider_cache_age_seconds", "gauge", "Age of the loaded on-disk provider snapshot (fetched_at to now).");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         for p in providers {
             let Some(t) = p.cached_at_unix else { continue };
-            let _ = writeln!(o, "splitdns_provider_cache_age_seconds{{provider=\"{}\"}} {}", esc(&p.name), now.saturating_sub(t));
+            let _ = writeln!(o, "warren_provider_cache_age_seconds{{provider=\"{}\"}} {}", esc(&p.name), now.saturating_sub(t));
         }
 
-        head(&mut o, "splitdns_peer_up", "gauge", "Peer /health reachable.");
+        head(&mut o, "warren_peer_up", "gauge", "Peer /health reachable.");
         for (p, (up, _)) in &s.peers {
-            let _ = writeln!(o, "splitdns_peer_up{{peer=\"{}\"}} {}", esc(p), u8::from(*up));
+            let _ = writeln!(o, "warren_peer_up{{peer=\"{}\"}} {}", esc(p), u8::from(*up));
         }
-        head(&mut o, "splitdns_peer_config_in_sync", "gauge", "Peer config hash equals ours.");
+        head(&mut o, "warren_peer_config_in_sync", "gauge", "Peer config hash equals ours.");
         for (p, (_, ok)) in &s.peers {
-            let _ = writeln!(o, "splitdns_peer_config_in_sync{{peer=\"{}\"}} {}", esc(p), u8::from(*ok));
+            let _ = writeln!(o, "warren_peer_config_in_sync{{peer=\"{}\"}} {}", esc(p), u8::from(*ok));
         }
 
-        head(&mut o, "splitdns_vrrp_state", "gauge", "Last keepalived state reported via notify-state (1 = current).");
+        head(&mut o, "warren_vrrp_state", "gauge", "Last keepalived state reported via notify-state (1 = current).");
         if let Some(st) = &s.vrrp_state {
             for k in ["MASTER", "BACKUP", "FAULT"] {
-                let _ = writeln!(o, "splitdns_vrrp_state{{state=\"{k}\"}} {}", u8::from(st == k));
+                let _ = writeln!(o, "warren_vrrp_state{{state=\"{k}\"}} {}", u8::from(st == k));
             }
         }
 
-        head(&mut o, "splitdns_alerts_total", "counter", "ntfy alerts by outcome.");
-        let _ = writeln!(o, "splitdns_alerts_total{{result=\"sent\"}} {}", s.alerts_sent);
-        let _ = writeln!(o, "splitdns_alerts_total{{result=\"suppressed\"}} {}", s.alerts_suppressed);
+        head(&mut o, "warren_alerts_total", "counter", "ntfy alerts by outcome.");
+        let _ = writeln!(o, "warren_alerts_total{{result=\"sent\"}} {}", s.alerts_sent);
+        let _ = writeln!(o, "warren_alerts_total{{result=\"suppressed\"}} {}", s.alerts_suppressed);
         o
     }
 }

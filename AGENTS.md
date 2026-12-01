@@ -1,6 +1,6 @@
 # AGENTS.md
 
-splitdns is a Rust DNS server (replacing Technitium) managed by agents through a CLI with `--json`, a Unix control socket and JSONC config in git. Read `SPEC.md` for the full roadmap. Phase 1 (this code) is the core server.
+warren (formerly splitdns) is a Rust DNS server (replacing Technitium) managed by agents through a CLI with `--json`, a Unix control socket and JSONC config in git. Read `SPEC.md` for the full roadmap. Phase 1 (this code) is the core server.
 
 ## Build and test
 
@@ -18,28 +18,28 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 
 | Command | What it does |
 |---|---|
-| `splitdns -c <cfg> serve` | Run the server. SIGHUP reloads config, SIGTERM/Ctrl-C persists cache and exits. |
-| `splitdns -c <cfg> validate [path] [--json]` | Parse + validate config (file, or directory of `*.jsonc` / `*.json`). Errors are `file:line:col: message`. |
-| `splitdns schema [-o path]` | Print / write the config JSON Schema (draft 2020-12, descriptions from doc comments). |
-| `splitdns explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
-| `splitdns reload` | Ask the running server to reload config. |
-| `splitdns stats` | Cache/list/rewrite stats (JSON). |
-| `splitdns import-technitium <dir> [-o out.jsonc]` | Convert a Technitium appdata dir to JSONC (see Ops below). |
-| `splitdns allow\|block <domain> [--for 1h] [--group G] [--reason ..]` | Expiring temp rule (suffix match, all groups by default). Persisted in `state_dir/temp_rules.json`. |
-| `splitdns temp list` / `temp remove <id>` | List / delete live temp rules. |
-| `splitdns snapshots` | Stored config snapshots, newest first (`id`, `created_at`, `hash`, `reason`). |
-| `splitdns rollback [id]` | Restore a snapshot's files into the config path and reload. Default: newest snapshot whose hash differs from the running config. |
-| `splitdns diff <candidate> [--top 1000]` | JSON: answers that would change for the top-N queried names if `candidate` (file or dir) were applied. |
-| `splitdns notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `splitdns_vrrp_state` on the server and sends an ntfy alert. |
+| `warren -c <cfg> serve` | Run the server. SIGHUP reloads config, SIGTERM/Ctrl-C persists cache and exits. |
+| `warren -c <cfg> validate [path] [--json]` | Parse + validate config (file, or directory of `*.jsonc` / `*.json`). Errors are `file:line:col: message`. |
+| `warren schema [-o path]` | Print / write the config JSON Schema (draft 2020-12, descriptions from doc comments). |
+| `warren explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
+| `warren reload` | Ask the running server to reload config. |
+| `warren stats` | Cache/list/rewrite stats (JSON). |
+| `warren import-technitium <dir> [-o out.jsonc]` | Convert a Technitium appdata dir to JSONC (see Ops below). |
+| `warren allow\|block <domain> [--for 1h] [--group G] [--reason ..]` | Expiring temp rule (suffix match, all groups by default). Persisted in `state_dir/temp_rules.json`. |
+| `warren temp list` / `temp remove <id>` | List / delete live temp rules. |
+| `warren snapshots` | Stored config snapshots, newest first (`id`, `created_at`, `hash`, `reason`). |
+| `warren rollback [id]` | Restore a snapshot's files into the config path and reload. Default: newest snapshot whose hash differs from the running config. |
+| `warren diff <candidate> [--top 1000]` | JSON: answers that would change for the top-N queried names if `candidate` (file or dir) were applied. |
+| `warren notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `warren_vrrp_state` on the server and sends an ntfy alert. |
 
-`--socket PATH` (or `SPLITDNS_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `SPLITDNS_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
+`--socket PATH` (or `WARREN_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `WARREN_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
 
 ## Control socket
 
 Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`, `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config: <jsonc text>, limit?}`.
 
 ```sh
-echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/splitdns/control.sock
+echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/warren/control.sock
 ```
 
 HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`) and `GET /metrics` (Prometheus).
@@ -66,23 +66,23 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 - `src/upstream.rs`: UDP (TCP fallback on TC), TCP, DoT, racing.
 - `src/server.rs`: listeners, `/health`, background list refresh and cache persistence.
 - `src/control.rs`: control socket server + client. `src/cli.rs`: clap CLI.
-- `examples/config.jsonc`: mirrors the production Technitium setup. `examples/splitdns.schema.json` is generated: after changing any config struct or doc comment run `cargo run -- schema -o examples/splitdns.schema.json` (`tests/ops.rs::schema_file_is_up_to_date` enforces it).
+- `examples/config.jsonc`: mirrors the production Technitium setup. `examples/warren.schema.json` is generated: after changing any config struct or doc comment run `cargo run -- schema -o examples/warren.schema.json` (`tests/ops.rs::schema_file_is_up_to_date` enforces it).
 
 ## Rewrite providers (src/providers/)
 
 Configured under `providers.pangolin` and `providers.docker` (each object opt-in; `"enabled": false` disables). Exact-name ties: `static` > `pangolin` > `docker`; a more specific pattern always wins over a wildcard, whatever the provider. The `rewrite` trace step's `rule` is `<provider>:<pattern>`.
 
 - **pangolin** (`pangolin.rs`): polls `GET {endpoint}/v1/org/{org_id}/resources` (paginated, Bearer key) every `refresh_secs`. API key comes from `api_key_file` or env `api_key_env` (default `PANGOLIN_API_KEY`); never put it in config. Resources with a site/target named in `sites` (default `Home`, `Home Host`) answer `local_answer` (Caddy 192.168.0.229); others get `action = upstream`. On failure the last-good snapshot stays and status goes `stale`.
-- **docker** (`docker.rs`): `GET /containers/json` filtered by `network` (default `shipyard`) over unix `socket`. Name = label `splitdns.host` or container name lowercased, plus `.suffix`. Optional `caddy_map_out` writes a `map {host} {local_services}` snippet (host -> container name) atomically when it changes.
+- **docker** (`docker.rs`): `GET /containers/json` filtered by `network` (default `shipyard`) over unix `socket`. Name = label `warren.host` or container name lowercased, plus `.suffix`. Optional `caddy_map_out` writes a `map {host} {local_services}` snippet (host -> container name) atomically when it changes.
 - **Disk cache** (`cache.rs`, shared by both): after each successful refresh the rules are written atomically (tmp + rename, only when changed) to `state_dir/providers/<name>.json` as `{version, fetched_at, key_hash, rules}`. `key_hash` is FNV of the source identity (pangolin: endpoint + org_id, docker: socket + network + suffix). On start the file is published before the first fetch; files with unknown version, mismatched hash, bad JSON or older than optional `cache_max_age_secs` (default: no expiry) are ignored with a warning.
-- Status (`state` ok/cached/stale/error/starting, `rules`, `last_error`, `cached_at_unix`, timestamps) is in `GET /health` under `providers` and in `Server::providers`. `cached` = serving the disk snapshot before any live success, `stale` = a fetch failed while serving last-good or cached rules. Metrics: `splitdns_provider_cache_loaded`, `splitdns_provider_cache_age_seconds`.
+- Status (`state` ok/cached/stale/error/starting, `rules`, `last_error`, `cached_at_unix`, timestamps) is in `GET /health` under `providers` and in `Server::providers`. `cached` = serving the disk snapshot before any live success, `stale` = a fetch failed while serving last-good or cached rules. Metrics: `warren_provider_cache_loaded`, `warren_provider_cache_age_seconds`.
 - Tests (`tests/providers.rs`) mock Pangolin over local HTTP and Docker over a unix socket. Never point tests at real Pangolin/Docker.
 
 ## Workflows
 
-- **Add a rewrite**: add `{ "name": "host.example", "answer": "192.168.0.10" }` to `rewrites` in a `*.jsonc` file, `splitdns validate`, commit, `splitdns reload`, verify with `splitdns explain <name> --json`.
-- **Add a config option**: add the field + doc comment to the struct in `src/config.rs`, regenerate `examples/splitdns.schema.json`, update `examples/config.jsonc`.
-- **Why is X blocked?** `splitdns explain X --client <ip> --json`: look at the `blocking` step's `rule` and `detail` (list name + group).
+- **Add a rewrite**: add `{ "name": "host.example", "answer": "192.168.0.10" }` to `rewrites` in a `*.jsonc` file, `warren validate`, commit, `warren reload`, verify with `warren explain <name> --json`.
+- **Add a config option**: add the field + doc comment to the struct in `src/config.rs`, regenerate `examples/warren.schema.json`, update `examples/config.jsonc`.
+- **Why is X blocked?** `warren explain X --client <ip> --json`: look at the `blocking` step's `rule` and `detail` (list name + group).
 - **Add a pipeline stage**: add a `Stage` variant, record `trace.step`/`trace.decide`, add an e2e test in `tests/e2e.rs`.
 
 ## Observability, alerts, cluster
@@ -102,7 +102,7 @@ Configured under `providers.pangolin` and `providers.docker` (each object opt-in
 
 ## Deploy (`deploy/`, see deploy/README.md)
 
-Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/splitdns.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
+Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/warren.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
 
 ## Not yet implemented (later phases)
 

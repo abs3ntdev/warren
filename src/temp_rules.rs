@@ -1,6 +1,6 @@
 //! Temporary, expiring allow/block rules (pipeline stage 2).
 //!
-//! Managed via `splitdns allow|block <domain> --for 1h` and `splitdns temp list|remove`
+//! Managed via `warren allow|block <domain> --for 1h` and `warren temp list|remove`
 //! over the control socket. When attached to a file ([`TempRules::attach`]) every
 //! change is persisted so live rules survive restarts; expired rules are pruned.
 
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn persists_across_restart_and_drops_expired() {
-        let p = std::env::temp_dir().join(format!("splitdns-temp-{}-{}.json", std::process::id(), now()));
+        let p = std::env::temp_dir().join(format!("warren-temp-{}-{}.json", std::process::id(), now()));
         let _ = std::fs::remove_file(&p);
         let a = TempRules::default();
         a.attach(&p).unwrap();

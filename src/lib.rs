@@ -1,4 +1,4 @@
-//! splitdns: split-horizon DNS server with per-group blocking and traceable decisions.
+//! warren: split-horizon DNS server with per-group blocking and traceable decisions.
 
 pub mod alerts;
 pub mod blocking;

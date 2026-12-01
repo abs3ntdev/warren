@@ -101,12 +101,12 @@
     "server": {
       "$ref": "#/$defs/ServerConfig",
       "default": {
-        "control_socket": "/var/lib/splitdns/control.sock",
+        "control_socket": "/var/lib/warren/control.sock",
         "http_listen": "127.0.0.1:8053",
         "listen": [
           "0.0.0.0:53"
         ],
-        "state_dir": "/var/lib/splitdns"
+        "state_dir": "/var/lib/warren"
       }
     },
     "upstream": {
@@ -350,7 +350,7 @@
           "default": "/var/run/docker.sock"
         },
         "suffix": {
-          "description": "Names are `<label splitdns.host or container name>.<suffix>`.",
+          "description": "Names are `<label warren.host or container name>.<suffix>`.",
           "type": "string",
           "default": "asdf.cafe"
         },
@@ -708,7 +708,7 @@
         "control_socket": {
           "description": "Unix control socket path.",
           "type": "string",
-          "default": "/var/lib/splitdns/control.sock"
+          "default": "/var/lib/warren/control.sock"
         },
         "http_listen": {
           "description": "HTTP listener for /health (and /metrics later). Empty disables.",
@@ -731,7 +731,7 @@
         "state_dir": {
           "description": "Directory for persisted cache and downloaded lists.",
           "type": "string",
-          "default": "/var/lib/splitdns"
+          "default": "/var/lib/warren"
         }
       },
       "additionalProperties": false

@@ -1,13 +1,13 @@
-// splitdns example config mirroring the Technitium setup on Tower / DietPi.
+// warren example config mirroring the Technitium setup on Tower / DietPi.
 // Can also be split across several *.jsonc / *.json files in a directory
 // (merged in lexical order: objects merge, arrays append).
 {
-  "$schema": "./splitdns.schema.json",
+  "$schema": "./warren.schema.json",
   "server": {
     "listen": ["0.0.0.0:53", "[::]:53"],
     "http_listen": "127.0.0.1:8053",
-    "control_socket": "/var/lib/splitdns/control.sock",
-    "state_dir": "/var/lib/splitdns",
+    "control_socket": "/var/lib/warren/control.sock",
+    "state_dir": "/var/lib/warren",
   },
   "acl": {
     "allow": ["127.0.0.1/32", "::1/128", "192.168.0.0/16", "100.64.0.0/10"],
@@ -102,8 +102,8 @@
   // "alerts": {
   //   "ntfy": {
   //     "url": "https://ntfy.asdf.cafe",
-  //     "topic": "splitdns",
-  //     "token_file": "/etc/splitdns-secrets/ntfy-token",
+  //     "topic": "warren",
+  //     "token_file": "/etc/warren-secrets/ntfy-token",
   //     "dedupe_secs": 3600, // same alert key at most once per hour
   //     "max_per_hour": 30,  // global cap
   //   },

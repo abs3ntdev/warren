@@ -12,13 +12,13 @@ use crate::control;
 use crate::server::Server;
 
 #[derive(Parser, Debug)]
-#[command(name = "splitdns", version, about = "Split-horizon DNS server")]
+#[command(name = "warren", version, about = "Split-horizon DNS server")]
 pub struct Cli {
     /// Config file or directory of *.jsonc / *.json files.
-    #[arg(short, long, global = true, env = "SPLITDNS_CONFIG", default_value = "/etc/splitdns")]
+    #[arg(short, long, global = true, env = "WARREN_CONFIG", default_value = "/etc/warren")]
     pub config: PathBuf,
     /// Control socket (defaults to `server.control_socket` from config).
-    #[arg(long, global = true, env = "SPLITDNS_SOCKET")]
+    #[arg(long, global = true, env = "WARREN_SOCKET")]
     pub socket: Option<PathBuf>,
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
@@ -52,7 +52,7 @@ pub enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Convert a Technitium appdata directory (apps/*/dnsApp.config, zones/*.zone) to splitdns JSONC.
+    /// Convert a Technitium appdata directory (apps/*/dnsApp.config, zones/*.zone) to warren JSONC.
     ImportTechnitium {
         dir: PathBuf,
         /// Output file (default: stdout).
@@ -223,7 +223,7 @@ async fn run(cli: Cli) -> Result<()> {
             let mut alerted = false;
             if let Some(n) = cfg.as_ref().and_then(|c| c.alerts.ntfy.clone()) {
                 let prio = if state == "MASTER" { crate::alerts::Priority::High } else { crate::alerts::Priority::Urgent };
-                let msg = format!("keepalived: this node is now {state}{}", if recorded { "" } else { " (splitdns server not reachable)" });
+                let msg = format!("keepalived: this node is now {state}{}", if recorded { "" } else { " (warren server not reachable)" });
                 crate::alerts::Alerter::new(n).send(&format!("VRRP {state}"), &msg, prio, &["rotating_light"]).await?;
                 alerted = true;
             }

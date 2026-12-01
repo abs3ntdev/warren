@@ -11,12 +11,12 @@ use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::{Value, json};
-use splitdns::config::Config;
-use splitdns::server::Server;
+use warren::config::Config;
+use warren::server::Server;
 use tokio::net::UdpSocket;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_splitdns")
+    env!("CARGO_BIN_EXE_warren")
 }
 
 fn fixtures() -> PathBuf {
@@ -26,7 +26,7 @@ fn fixtures() -> PathBuf {
 fn tmpdir(tag: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let d = std::env::temp_dir().join(format!(
-        "splitdns-ops-{tag}-{}-{}-{}",
+        "warren-ops-{tag}-{}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
@@ -63,7 +63,7 @@ fn config_text(dir: &Path, up: SocketAddr, rewrite_ip: &str) -> String {
     format!(
         r#"// hand-written comment that rollback must preserve
 {{
-  "$schema": "./splitdns.schema.json",
+  "$schema": "./warren.schema.json",
   "server": {{
     "listen": ["127.0.0.1:0"],
     "http_listen": "127.0.0.1:0",
@@ -178,15 +178,15 @@ fn import_technitium_fixtures_validate() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("// TODO:"));
     assert!(text.starts_with("// Generated"));
-    assert!(text.contains(r#""$schema": "./splitdns.schema.json""#));
+    assert!(text.contains(r#""$schema": "./warren.schema.json""#));
     assert!(!text.to_lowercase().contains("postgres"));
     std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
 fn schema_file_is_up_to_date() {
-    let committed = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/splitdns.schema.json")).unwrap();
-    assert_eq!(committed, splitdns::config::schema_json(), "run `splitdns schema -o examples/splitdns.schema.json`");
+    let committed = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/warren.schema.json")).unwrap();
+    assert_eq!(committed, warren::config::schema_json(), "run `warren schema -o examples/warren.schema.json`");
     let v: Value = serde_json::from_str(&committed).unwrap();
     assert_eq!(v["$schema"], "https://json-schema.org/draft/2020-12/schema");
     assert!(v["properties"]["rewrites"]["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -198,7 +198,7 @@ fn config_errors_name_file_line_and_column() {
     std::fs::write(dir.join("10-ok.jsonc"), "// fine\n{ \"cache\": { \"min_ttl\": 0, }, }\n").unwrap();
     std::fs::write(dir.join("20-bad.json"), "{\n  \"server\": {\n    \"bogus\": 1\n  }\n}\n").unwrap();
     std::fs::write(dir.join("ignored.toml"), "not loaded").unwrap();
-    std::fs::write(dir.join("splitdns.schema.json"), "{ \"title\": \"schema, not config\" }").unwrap();
+    std::fs::write(dir.join("warren.schema.json"), "{ \"title\": \"schema, not config\" }").unwrap();
     let e = format!("{:#}", Config::load(&dir).unwrap_err());
     // Unknown fields are reported at the enclosing object (`"server": {` on line 2).
     assert!(e.contains("20-bad.json:2:") && e.contains("bogus"), "{e}");
@@ -216,7 +216,7 @@ fn import_never_reads_other_apps() {
     let apps = dir.join("apps");
     std::fs::create_dir_all(apps.join("Query Logs (Postgres)")).unwrap();
     std::fs::write(apps.join("Query Logs (Postgres)/dnsApp.config"), r#"{"password":"hunter2"}"#).unwrap();
-    let imp = splitdns::import::import(&dir).unwrap();
+    let imp = warren::import::import(&dir).unwrap();
     let text = imp.to_jsonc().unwrap();
     assert!(!text.contains("hunter2"));
     assert!(text.contains("not imported"));
@@ -323,7 +323,7 @@ async fn diff_reports_changed_answers_without_side_effects() {
     // Names were already cached: no upstream traffic, no cache writes, no extra counting.
     assert_eq!(h.hits.load(Ordering::SeqCst), hits_before);
     assert_eq!(h.server.resolver.cache().stats().entries, cache_before);
-    let top = splitdns::control::call(&h.socket, "top", json!({"limit": 10})).await.unwrap();
+    let top = warren::control::call(&h.socket, "top", json!({"limit": 10})).await.unwrap();
     assert_eq!(top[0]["count"], 3);
     // Live server still uses the current config.
     assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);

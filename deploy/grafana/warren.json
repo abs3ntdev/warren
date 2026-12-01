@@ -1,12 +1,12 @@
 {
-  "title": "splitdns",
-  "uid": "splitdns",
+  "title": "warren",
+  "uid": "warren",
   "schemaVersion": 39,
   "version": 1,
   "editable": true,
   "tags": [
     "dns",
-    "splitdns"
+    "warren"
   ],
   "time": {
     "from": "now-6h",
@@ -28,7 +28,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "query": "label_values(splitdns_build_info, instance)",
+        "query": "label_values(warren_build_info, instance)",
         "includeAll": true,
         "multi": true,
         "current": {
@@ -57,7 +57,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(splitdns_queries_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum(rate(warren_queries_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "qps"
         }
       ],
@@ -86,7 +86,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100*sum(rate(splitdns_queries_total{instance=~\"$instance\",stage=\"blocking\"}[1h]))/sum(rate(splitdns_queries_total{instance=~\"$instance\"}[1h]))",
+          "expr": "100*sum(rate(warren_queries_total{instance=~\"$instance\",stage=\"blocking\"}[1h]))/sum(rate(warren_queries_total{instance=~\"$instance\"}[1h]))",
           "legendFormat": "blocked"
         }
       ],
@@ -115,7 +115,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100*sum(rate(splitdns_cache_requests_total{instance=~\"$instance\",result=~\"hit|stale\"}[1h]))/sum(rate(splitdns_cache_requests_total{instance=~\"$instance\"}[1h]))",
+          "expr": "100*sum(rate(warren_cache_requests_total{instance=~\"$instance\",result=~\"hit|stale\"}[1h]))/sum(rate(warren_cache_requests_total{instance=~\"$instance\"}[1h]))",
           "legendFormat": "hit"
         }
       ],
@@ -144,7 +144,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "splitdns_vrrp_state{instance=~\"$instance\"} == 1",
+          "expr": "warren_vrrp_state{instance=~\"$instance\"} == 1",
           "legendFormat": "{{instance}} {{state}}"
         }
       ],
@@ -176,7 +176,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (stage,action) (rate(splitdns_queries_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (stage,action) (rate(warren_queries_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{stage}}/{{action}}"
         }
       ],
@@ -205,7 +205,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (group) (rate(splitdns_queries_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (group) (rate(warren_queries_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{group}}"
         }
       ],
@@ -234,7 +234,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (qtype) (rate(splitdns_queries_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (qtype) (rate(warren_queries_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{qtype}}"
         }
       ],
@@ -263,17 +263,17 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(splitdns_query_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(warren_query_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
           "legendFormat": "p50"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(splitdns_query_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(warren_query_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
           "legendFormat": "p95"
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(splitdns_query_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(warren_query_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
           "legendFormat": "p99"
         }
       ],
@@ -302,12 +302,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (rate(splitdns_cache_requests_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (result) (rate(warren_cache_requests_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{result}}"
         },
         {
           "refId": "B",
-          "expr": "splitdns_cache_entries{instance=~\"$instance\"}",
+          "expr": "warren_cache_entries{instance=~\"$instance\"}",
           "legendFormat": "entries {{instance}}"
         }
       ],
@@ -336,7 +336,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le,upstream) (rate(splitdns_upstream_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le,upstream) (rate(warren_upstream_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
           "legendFormat": "{{upstream}}"
         }
       ],
@@ -365,7 +365,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (upstream) (rate(splitdns_upstream_errors_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (upstream) (rate(warren_upstream_errors_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{upstream}}"
         }
       ],
@@ -394,7 +394,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "splitdns_blocklist_entries{instance=~\"$instance\"}",
+          "expr": "warren_blocklist_entries{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} {{list}}"
         }
       ],
@@ -423,12 +423,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "time() - splitdns_blocklist_last_success_timestamp_seconds{instance=~\"$instance\"}",
+          "expr": "time() - warren_blocklist_last_success_timestamp_seconds{instance=~\"$instance\"}",
           "legendFormat": "{{list}}"
         },
         {
           "refId": "B",
-          "expr": "increase(splitdns_blocklist_update_failures_total{instance=~\"$instance\"}[24h])",
+          "expr": "increase(warren_blocklist_update_failures_total{instance=~\"$instance\"}[24h])",
           "legendFormat": "failures {{list}}"
         }
       ],
@@ -459,7 +459,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "splitdns_provider_up{instance=~\"$instance\"}",
+          "expr": "warren_provider_up{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} {{provider}}"
         }
       ],
@@ -503,7 +503,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "splitdns_peer_config_in_sync{instance=~\"$instance\"}",
+          "expr": "warren_peer_config_in_sync{instance=~\"$instance\"}",
           "legendFormat": "{{instance}} -> {{peer}}"
         }
       ],
@@ -547,7 +547,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "splitdns_build_info{instance=~\"$instance\"}",
+          "expr": "warren_build_info{instance=~\"$instance\"}",
           "format": "table",
           "instant": true
         }
@@ -577,7 +577,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (increase(splitdns_alerts_total{instance=~\"$instance\"}[1h]))",
+          "expr": "sum by (result) (increase(warren_alerts_total{instance=~\"$instance\"}[1h]))",
           "legendFormat": "{{result}}"
         }
       ],

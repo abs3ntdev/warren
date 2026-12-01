@@ -1,29 +1,29 @@
-# Deploying splitdns
+# Deploying warren
 
 Two nodes behind a keepalived VIP: **Tower** (Unraid, x86_64, Docker) and **DietPi** (Raspberry Pi, aarch64, systemd).
-Config is a git repo checked out at `/etc/splitdns` on both nodes: a directory of `*.jsonc` / `*.json` files
+Config is a git repo checked out at `/etc/warren` on both nodes: a directory of `*.jsonc` / `*.json` files
 (JSON with comments and trailing commas, merged in lexical order), each starting with
-`"$schema": "./splitdns.schema.json"`. Keep `splitdns.schema.json` in the repo root for editor completion and
-refresh it after upgrading the binary: `splitdns schema -o /etc/splitdns/splitdns.schema.json` (sync.sh does this
+`"$schema": "./warren.schema.json"`. Keep `warren.schema.json` in the repo root for editor completion and
+refresh it after upgrading the binary: `warren schema -o /etc/warren/warren.schema.json` (sync.sh does this
 automatically when the repo is writable). Node-local settings (`server`, `cluster`) go in e.g. `99-node.jsonc`.
-Bootstrap from Technitium with `splitdns import-technitium <appdata> -o 10-imported.jsonc`.
+Bootstrap from Technitium with `warren import-technitium <appdata> -o 10-imported.jsonc`.
 
 | Path | Purpose |
 |---|---|
 | `../Dockerfile` | multi-arch static musl image (distroless) |
 | `docker/docker-compose.yml` | Unraid example (host network) |
-| `systemd/splitdns.service` | DietPi unit |
-| `systemd/splitdns-sync.{service,timer}` | git pull + validate + reload every 2 min |
+| `systemd/warren.service` | DietPi unit |
+| `systemd/warren-sync.{service,timer}` | git pull + validate + reload every 2 min |
 | `sync.sh` | the sync logic, rolls back to the previous commit if validate/reload fails |
 | `keepalived/keepalived.conf` | VIP `192.168.0.53`, unicast VRRP |
 | `keepalived/check_dns.sh` | real `dig` against `127.0.0.1` (needs `dnsutils`) |
-| `keepalived/notify.sh` | calls `splitdns notify-state MASTER|BACKUP|FAULT` |
-| `grafana/splitdns.json` | dashboard (import, choose Prometheus datasource) |
+| `keepalived/notify.sh` | calls `warren notify-state MASTER|BACKUP|FAULT` |
+| `grafana/warren.json` | dashboard (import, choose Prometheus datasource) |
 
 ## Build
 
 ```sh
-just cross            # dist/splitdns-{x86_64,aarch64}-unknown-linux-musl (cargo-zigbuild)
+just cross            # dist/warren-{x86_64,aarch64}-unknown-linux-musl (cargo-zigbuild)
 just docker           # buildx linux/amd64 + linux/arm64
 ```
 
@@ -34,33 +34,33 @@ CI (`.github/workflows/ci.yml`) runs clippy/tests/shellcheck, builds both musl t
 ```sh
 apt install keepalived dnsutils git
 just install aarch64-unknown-linux-musl          # or copy dist/ binary + deploy files by hand
-git clone <config-repo> /etc/splitdns
-systemctl enable --now splitdns splitdns-sync.timer keepalived
+git clone <config-repo> /etc/warren
+systemctl enable --now warren warren-sync.timer keepalived
 ```
 
-The service runs as a `DynamicUser` with `CAP_NET_BIND_SERVICE`. The control socket is `/var/lib/splitdns/control.sock`; run CLI commands as root.
-`sync.sh` uses `SPLITDNS_CONFIG_REPO` (default `/etc/splitdns`) and `SPLITDNS_BRANCH` (default `main`).
+The service runs as a `DynamicUser` with `CAP_NET_BIND_SERVICE`. The control socket is `/var/lib/warren/control.sock`; run CLI commands as root.
+`sync.sh` uses `WARREN_CONFIG_REPO` (default `/etc/warren`) and `WARREN_BRANCH` (default `main`).
 
 ## Tower (Unraid)
 
 Use `docker/docker-compose.yml` (or an equivalent Unraid template). Run keepalived and the git sync on the host:
-copy the static x86_64 binary to the host (e.g. `/boot/config/splitdns/splitdns`) and schedule `sync.sh` every 2 min
+copy the static x86_64 binary to the host (e.g. `/boot/config/warren/warren`) and schedule `sync.sh` every 2 min
 with the User Scripts plugin, using
-`SPLITDNS_CONFIG_REPO=/mnt/user/appdata/splitdns/config SPLITDNS_BIN=/boot/config/splitdns/splitdns SPLITDNS_SOCKET=/mnt/user/appdata/splitdns/run/control.sock`.
+`WARREN_CONFIG_REPO=/mnt/user/appdata/warren/config WARREN_BIN=/boot/config/warren/warren WARREN_SOCKET=/mnt/user/appdata/warren/run/control.sock`.
 The host binary only validates and talks to the container over the mounted control socket.
 
 ## keepalived
 
 Copy `keepalived/keepalived.conf`, set `interface`, `priority`, `unicast_src_ip`/`unicast_peer` per node. `check_dns.sh`
-queries `splitdns-health.asdf.cafe` (any name works: NOERROR with answers or NXDOMAIN = healthy; SERVFAIL/timeout = unhealthy).
-Every transition runs `notify.sh`, which records the state on `/metrics` (`splitdns_vrrp_state`) and sends an ntfy alert.
+queries `warren-health.asdf.cafe` (any name works: NOERROR with answers or NXDOMAIN = healthy; SERVFAIL/timeout = unhealthy).
+Every transition runs `notify.sh`, which records the state on `/metrics` (`warren_vrrp_state`) and sends an ntfy alert.
 
 ## Monitoring
 
 Prometheus scrape config:
 
 ```yaml
-- job_name: splitdns
+- job_name: warren
   static_configs:
     - targets: ["tower:8053", "dietpi:8053"]
 ```
@@ -74,13 +74,13 @@ config drift, peer unreachable, VRRP state change. Each alert key is deduped for
 
 ## Tailscale (tailnet DNS)
 
-The default ACL already allows `100.64.0.0/10`, so tailnet clients can query directly. To make splitdns the resolver for
+The default ACL already allows `100.64.0.0/10`, so tailnet clients can query directly. To make warren the resolver for
 `asdf.cafe` on every tailnet device:
 
 1. Make sure the nodes are on the tailnet (`tailscale up` on DietPi; Tailscale plugin on Unraid). Note their `100.x` IPs.
-2. Ensure splitdns listens on those addresses (`"server": { "listen": ["0.0.0.0:53", "[::]:53"] }` covers it).
+2. Ensure warren listens on those addresses (`"server": { "listen": ["0.0.0.0:53", "[::]:53"] }` covers it).
 3. Tailscale admin console -> **DNS** -> **Nameservers** -> **Add nameserver** -> **Custom**: enter both nodes' `100.x` IPs,
    enable **Restrict to domain** (split DNS) with domain `asdf.cafe`. Optionally add `lan` too.
 4. Do not use the LAN VIP here: it is not reachable from off-LAN tailnet devices unless a subnet router advertises it.
-5. Verify from a tailnet device: `dig @100.x.y.z app.asdf.cafe` and `splitdns explain app.asdf.cafe --client 100.x.y.z --json`
+5. Verify from a tailnet device: `dig @100.x.y.z app.asdf.cafe` and `warren explain app.asdf.cafe --client 100.x.y.z --json`
    (the client falls into whatever blocking group covers `100.64.0.0/10`, if any).

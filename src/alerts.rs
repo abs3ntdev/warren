@@ -78,7 +78,7 @@ pub fn hostname() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "splitdns".into())
+        .unwrap_or_else(|| "warren".into())
 }
 
 impl Alerter {
@@ -236,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn sends_to_ntfy_with_dedupe() {
         let (url, mut rx) = mock_ntfy().await;
-        let dir = std::env::temp_dir().join(format!("splitdns-ntfy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("warren-ntfy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tok = dir.join("token");
         std::fs::write(&tok, "tk_secret\n").unwrap();

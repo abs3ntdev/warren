@@ -1,7 +1,7 @@
 //! JSONC configuration (single file or directory of `*.jsonc` / `*.json` fragments).
 //!
 //! JSONC is JSON with `//` and `/* */` comments and trailing commas. Every file may
-//! start with `"$schema": "./splitdns.schema.json"` for editor completion.
+//! start with `"$schema": "./warren.schema.json"` for editor completion.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -64,9 +64,9 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: vec!["0.0.0.0:53".parse().unwrap()],
-            control_socket: "/var/lib/splitdns/control.sock".into(),
+            control_socket: "/var/lib/warren/control.sock".into(),
             http_listen: Some("127.0.0.1:8053".parse().unwrap()),
-            state_dir: "/var/lib/splitdns".into(),
+            state_dir: "/var/lib/warren".into(),
         }
     }
 }
@@ -325,7 +325,7 @@ pub struct DockerConfig {
     pub socket: PathBuf,
     /// Only containers attached to this network are published.
     pub network: String,
-    /// Names are `<label splitdns.host or container name>.<suffix>`.
+    /// Names are `<label warren.host or container name>.<suffix>`.
     pub suffix: String,
     #[schemars(with = "Vec<IpAddr>")]
     pub answer: Vec<IpAddr>,
@@ -359,7 +359,7 @@ fn yes() -> bool {
 }
 
 /// Relative `$schema` reference written at the top of every generated config file.
-pub const SCHEMA_REF: &str = "./splitdns.schema.json";
+pub const SCHEMA_REF: &str = "./warren.schema.json";
 
 /// Config file extensions loaded from a directory.
 pub const CONFIG_EXTENSIONS: &[&str] = &["jsonc", "json"];

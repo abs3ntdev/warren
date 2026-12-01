@@ -1,10 +1,10 @@
 #!/bin/sh
-# keepalived health check: a real DNS query against the local splitdns.
+# keepalived health check: a real DNS query against the local warren.
 # Exit 0 = healthy. Usage: check_dns.sh [name] [server] [port]
 # NOERROR with an answer (e.g. a rewrite) or NXDOMAIN (blocked) both prove the
 # pipeline answered. SERVFAIL, REFUSED and timeouts fail the check.
 set -eu
-NAME="${1:-${SPLITDNS_CHECK_NAME:-splitdns-health.asdf.cafe}}"
+NAME="${1:-${WARREN_CHECK_NAME:-warren-health.asdf.cafe}}"
 SERVER="${2:-127.0.0.1}"
 PORT="${3:-53}"
 

@@ -153,8 +153,8 @@ fn is_private(ip: IpAddr) -> bool {
 
 fn soa_record(zone: &Name, ttl: u32) -> Record {
     let soa = SOA::new(
-        Name::from_ascii("splitdns.invalid.").unwrap(),
-        Name::from_ascii("hostmaster.splitdns.invalid.").unwrap(),
+        Name::from_ascii("warren.invalid.").unwrap(),
+        Name::from_ascii("hostmaster.warren.invalid.").unwrap(),
         1,
         3600,
         600,

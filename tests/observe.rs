@@ -5,8 +5,8 @@ use std::time::Duration;
 use hickory_proto::op::{Message, OpCode, Query};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use splitdns::config::Config;
-use splitdns::server::Server;
+use warren::config::Config;
+use warren::server::Server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -49,7 +49,7 @@ async fn query(dns: std::net::SocketAddr, name: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_endpoint_scrape() {
     let up = fake_upstream().await;
-    let dir = std::env::temp_dir().join(format!("splitdns-obs-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("warren-obs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("bl.txt"), "ads.example\n").unwrap();
     let text = format!(
@@ -79,15 +79,15 @@ async fn metrics_endpoint_scrape() {
     assert!(m.starts_with("HTTP/1.1 200"), "{m}");
     assert!(m.contains("Content-Type: text/plain; version=0.0.4"));
     for needle in [
-        r#"splitdns_queries_total{stage="rewrite",action="answer",group="lan",qtype="A"} 1"#,
-        r#"splitdns_queries_total{stage="blocking",action="nxdomain",group="lan",qtype="A"} 1"#,
-        r#"splitdns_queries_total{stage="cache",action="hit",group="lan",qtype="A"} 1"#,
-        r#"splitdns_cache_requests_total{result="miss"} 1"#,
-        r#"splitdns_cache_requests_total{result="hit"} 1"#,
-        r#"splitdns_blocklist_entries{list="bl"} 1"#,
-        &format!(r#"splitdns_upstream_duration_seconds_count{{upstream="udp://{up}"}}"#),
-        "# TYPE splitdns_query_duration_seconds histogram",
-        r#"splitdns_query_duration_seconds_bucket{le="+Inf"}"#,
+        r#"warren_queries_total{stage="rewrite",action="answer",group="lan",qtype="A"} 1"#,
+        r#"warren_queries_total{stage="blocking",action="nxdomain",group="lan",qtype="A"} 1"#,
+        r#"warren_queries_total{stage="cache",action="hit",group="lan",qtype="A"} 1"#,
+        r#"warren_cache_requests_total{result="miss"} 1"#,
+        r#"warren_cache_requests_total{result="hit"} 1"#,
+        r#"warren_blocklist_entries{list="bl"} 1"#,
+        &format!(r#"warren_upstream_duration_seconds_count{{upstream="udp://{up}"}}"#),
+        "# TYPE warren_query_duration_seconds histogram",
+        r#"warren_query_duration_seconds_bucket{le="+Inf"}"#,
     ] {
         assert!(m.contains(needle), "missing {needle}\n{m}");
     }
@@ -99,7 +99,7 @@ async fn metrics_endpoint_scrape() {
 
     let h = http_get(http, "/health").await;
     let body: serde_json::Value = serde_json::from_str(h.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(body["config_hash"].as_str().unwrap(), splitdns::cluster::config_hash(&server.resolver.config()));
+    assert_eq!(body["config_hash"].as_str().unwrap(), warren::cluster::config_hash(&server.resolver.config()));
 
     server.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();

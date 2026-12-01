@@ -1,5 +1,5 @@
 [Unit]
-Description=Pull splitdns config from git every 2 minutes
+Description=Pull warren config from git every 2 minutes
 
 [Timer]
 OnBootSec=1min

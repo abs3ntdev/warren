@@ -1,0 +1,8 @@
+[Unit]
+Description=warren config git sync
+After=network-online.target warren.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/warren/sync.sh

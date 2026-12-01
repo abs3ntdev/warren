@@ -243,7 +243,7 @@ fn id_millis(id: &str) -> u128 {
 
 fn write_atomic(p: &Path, s: &str) -> Result<()> {
     let mut tmp = p.as_os_str().to_owned();
-    tmp.push(".splitdns-tmp");
+    tmp.push(".warren-tmp");
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, s).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))?;
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn snapshot_roundtrip() {
-        let base = std::env::temp_dir().join(format!("splitdns-snap-{}-{}", std::process::id(), now()));
+        let base = std::env::temp_dir().join(format!("warren-snap-{}-{}", std::process::id(), now()));
         let cfgdir = base.join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
         let a = "// keep me\n{\"rewrites\": [{\"name\": \"a.test\", \"answer\": \"10.0.0.1\"},]}\n";

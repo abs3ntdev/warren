@@ -113,7 +113,7 @@ mod tests {
     use crate::rewrite::RewriteTarget;
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("splitdns-pcache-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("warren-pcache-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

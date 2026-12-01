@@ -1,6 +1,6 @@
 # Multi-arch static musl build. Cross-compiles on the build platform with
 # cargo-zigbuild (no QEMU), then copies the static binary into distroless.
-#   docker buildx build --platform linux/amd64,linux/arm64 -t splitdns .
+#   docker buildx build --platform linux/amd64,linux/arm64 -t warren .
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang python3-pip \
@@ -15,13 +15,13 @@ RUN case "$TARGETARCH" in \
       *) echo "unsupported $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && cargo zigbuild --release --locked --target "$T" \
- && cp "target/$T/release/splitdns" /splitdns
+ && cp "target/$T/release/warren" /warren
 
 FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /splitdns /usr/local/bin/splitdns
-# Config (*.jsonc / *.json git checkout) is mounted at /etc/splitdns, state at /var/lib/splitdns.
-# Print the editor schema with: docker run --rm splitdns schema
-ENV SPLITDNS_CONFIG=/etc/splitdns
+COPY --from=build /warren /usr/local/bin/warren
+# Config (*.jsonc / *.json git checkout) is mounted at /etc/warren, state at /var/lib/warren.
+# Print the editor schema with: docker run --rm warren schema
+ENV WARREN_CONFIG=/etc/warren
 EXPOSE 53/udp 53/tcp 8053/tcp
-ENTRYPOINT ["/usr/local/bin/splitdns"]
+ENTRYPOINT ["/usr/local/bin/warren"]
 CMD ["serve"]

@@ -1,22 +1,22 @@
 [Unit]
-Description=splitdns DNS server
-Documentation=https://github.com/abs3nt/splitdns
+Description=warren DNS server
+Documentation=https://github.com/abs3ntdev/warren
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-# /etc/splitdns: git checkout of *.jsonc / *.json config files.
-ExecStartPre=/usr/local/bin/splitdns -c /etc/splitdns validate
-ExecStart=/usr/local/bin/splitdns -c /etc/splitdns serve
+# /etc/warren: git checkout of *.jsonc / *.json config files.
+ExecStartPre=/usr/local/bin/warren -c /etc/warren validate
+ExecStart=/usr/local/bin/warren -c /etc/warren serve
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 Environment=RUST_LOG=info
-# EnvironmentFile=-/etc/default/splitdns   # e.g. PANGOLIN_API_KEY=...
+# EnvironmentFile=-/etc/default/warren   # e.g. PANGOLIN_API_KEY=...
 DynamicUser=yes
-StateDirectory=splitdns
-RuntimeDirectory=splitdns
+StateDirectory=warren
+RuntimeDirectory=warren
 RuntimeDirectoryPreserve=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

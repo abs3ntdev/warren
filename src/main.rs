@@ -1,4 +1,4 @@
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    splitdns::cli::main().await
+    warren::cli::main().await
 }

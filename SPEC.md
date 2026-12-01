@@ -1,4 +1,4 @@
-# splitdns spec (working name)
+# warren spec (working name)
 
 Rust DNS server replacing Technitium on Tower (UnPlex, Unraid, x86_64) and DietPi (Raspberry Pi, aarch64), behind keepalived VIP. No UI. Managed by agents via CLI (`--json`) + local control socket + optional MCP.
 

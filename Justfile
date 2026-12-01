@@ -1,4 +1,4 @@
-# splitdns task runner. Cross builds use cargo-zigbuild (`cargo install cargo-zigbuild`, needs zig).
+# warren task runner. Cross builds use cargo-zigbuild (`cargo install cargo-zigbuild`, needs zig).
 
 targets := "x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 
@@ -19,19 +19,19 @@ cross:
     for t in {{targets}}; do \
       rustup target add $t; \
       cargo zigbuild --release --locked --target $t; \
-      cp target/$t/release/splitdns dist/splitdns-$t; \
+      cp target/$t/release/warren dist/warren-$t; \
     done
 
-docker tag="splitdns:dev":
+docker tag="warren:dev":
     docker buildx build --platform linux/amd64,linux/arm64 -t {{tag}} .
 
 # Install binary, scripts and units on the local machine (run on the node itself).
 install target="aarch64-unknown-linux-musl":
-    install -Dm755 dist/splitdns-{{target}} /usr/local/bin/splitdns
-    install -Dm755 deploy/sync.sh /usr/local/libexec/splitdns/sync.sh
-    install -Dm755 deploy/keepalived/check_dns.sh /usr/local/libexec/splitdns/check_dns.sh
-    install -Dm755 deploy/keepalived/notify.sh /usr/local/libexec/splitdns/notify.sh
-    install -Dm644 deploy/systemd/splitdns.service /etc/systemd/system/splitdns.service
-    install -Dm644 deploy/systemd/splitdns-sync.service /etc/systemd/system/splitdns-sync.service
-    install -Dm644 deploy/systemd/splitdns-sync.timer /etc/systemd/system/splitdns-sync.timer
+    install -Dm755 dist/warren-{{target}} /usr/local/bin/warren
+    install -Dm755 deploy/sync.sh /usr/local/libexec/warren/sync.sh
+    install -Dm755 deploy/keepalived/check_dns.sh /usr/local/libexec/warren/check_dns.sh
+    install -Dm755 deploy/keepalived/notify.sh /usr/local/libexec/warren/notify.sh
+    install -Dm644 deploy/systemd/warren.service /etc/systemd/system/warren.service
+    install -Dm644 deploy/systemd/warren-sync.service /etc/systemd/system/warren-sync.service
+    install -Dm644 deploy/systemd/warren-sync.timer /etc/systemd/system/warren-sync.timer
     systemctl daemon-reload

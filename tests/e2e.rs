@@ -10,8 +10,8 @@ use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::json;
-use splitdns::config::Config;
-use splitdns::server::Server;
+use warren::config::Config;
+use warren::server::Server;
 use tokio::net::UdpSocket;
 
 /// Fake upstream: answers every A query with a fixed IP; `private.test` gets 10.0.0.5.
@@ -51,14 +51,14 @@ impl Harness {
     async fn start(extra: &str) -> Self {
         let (up, upstream_hits) = fake_upstream("93.184.216.34").await;
         let (lan, _) = fake_upstream("192.168.0.10").await;
-        let dir = std::env::temp_dir().join(format!("splitdns-it-{}-{}", std::process::id(), rand_suffix()));
+        let dir = std::env::temp_dir().join(format!("warren-it-{}-{}", std::process::id(), rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("blocklist.txt"), "*.ads.example\n||tracker.example^\n").unwrap();
         let socket = dir.join("control.sock");
         let text = format!(
             r#"// e2e harness config
 {{
-  "$schema": "./splitdns.schema.json",
+  "$schema": "./warren.schema.json",
   "server": {{
     "listen": ["127.0.0.1:0"],
     "http_listen": "127.0.0.1:0",
@@ -186,21 +186,21 @@ async fn any_queries_and_acl_are_dropped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explain_over_control_socket_and_health() {
     let h = Harness::start("").await;
-    let v = splitdns::control::call(&h.socket, "explain", json!({"name": "app.asdf.cafe", "client": "127.0.0.1"})).await.unwrap();
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "app.asdf.cafe", "client": "127.0.0.1"})).await.unwrap();
     assert_eq!(v["decided_by"], "rewrite");
     assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["rule"], "static:*.asdf.cafe");
-    let v = splitdns::control::call(&h.socket, "explain", json!({"name": "x.ads.example", "client": "127.0.0.1"})).await.unwrap();
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "x.ads.example", "client": "127.0.0.1"})).await.unwrap();
     assert_eq!(v["decided_by"], "blocking");
     assert_eq!(v["group"], "default-lan");
     assert_eq!(v["rcode"], "Non-Existent Domain");
-    let v = splitdns::control::call(&h.socket, "explain", json!({"name": "pangolin.asdf.cafe"})).await.unwrap();
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "pangolin.asdf.cafe"})).await.unwrap();
     assert_eq!(v["decided_by"], "upstream");
 
-    let stats = splitdns::control::call(&h.socket, "stats", json!(null)).await.unwrap();
+    let stats = warren::control::call(&h.socket, "stats", json!(null)).await.unwrap();
     assert_eq!(stats["lists"][0]["entries"], 2);
 
     // CLI binary end-to-end.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_splitdns"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren"))
         .args(["--socket", h.socket.to_str().unwrap(), "--json", "explain", "app.asdf.cafe", "--client", "127.0.0.1"])
         .output()
         .unwrap();
@@ -244,14 +244,14 @@ async fn reload_and_cache_persistence() {
     let path = h.dir.join("config.jsonc");
     let cfg = std::fs::read_to_string(&path).unwrap().replace("192.168.0.229", "192.168.0.230");
     std::fs::write(&path, cfg).unwrap();
-    splitdns::control::call(&h.socket, "reload", json!(null)).await.unwrap();
+    warren::control::call(&h.socket, "reload", json!(null)).await.unwrap();
     assert_eq!(ips(&h.query("app.asdf.cafe.").await), vec!["192.168.0.230".parse::<IpAddr>().unwrap()]);
 
     let dir = h.dir.clone();
     h.server.shutdown().await;
     assert!(dir.join("cache.bin").exists());
     let cfg = Config::load(&path).unwrap();
-    let c = splitdns::cache::Cache::new(&cfg.cache);
+    let c = warren::cache::Cache::new(&cfg.cache);
     assert!(c.load(&dir.join("cache.bin")).unwrap() >= 1);
     std::fs::remove_dir_all(dir).ok();
 }

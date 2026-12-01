@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn persist_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("splitdns-cache-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("warren-cache-{}", std::process::id()));
         let path = dir.join("cache.bin");
         let c = Cache::new(&CacheConfig::default());
         c.insert("a|A".into(), &msg(300));
