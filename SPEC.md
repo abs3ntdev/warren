@@ -5,7 +5,7 @@ Rust DNS server replacing Technitium on Tower (UnPlex, Unraid, x86_64) and DietP
 ## Stack
 - tokio, hickory-proto / hickory-server / hickory-resolver 0.26.x
 - Cache: moka or quick_cache, serve-stale (RFC 8767), prefetch, persisted to disk + restored on boot (cache warming), top-N domain warm on boot.
-- Config: TOML directory, JSON Schema published (schemars), git is source of truth on both nodes.
+- Config: JSONC directory (`*.jsonc` / `*.json`, comments + trailing commas, deep-merged), JSON Schema published (schemars, `$schema` reference in every file), git is source of truth on both nodes.
 - Control: Unix socket JSON-RPC used by CLI; `/metrics` + `/health` HTTP on a separate port.
 
 ## Resolution pipeline (in order)
@@ -23,7 +23,7 @@ Rust DNS server replacing Technitium on Tower (UnPlex, Unraid, x86_64) and DietP
 Every decision is recorded in a `Trace` so `explain <name> --client <ip>` returns which stage/rule decided.
 
 ## Ops features
-- `import-technitium <dir>`: convert Technitium config dir (apps/*/dnsApp.config, zones) to our TOML.
+- `import-technitium <dir>`: convert Technitium config dir (apps/*/dnsApp.config, zones) to our JSONC.
 - Snapshots: every apply stores config snapshot; `rollback`, `diff` (compare answers for top-1000 queried domains between current and candidate config).
 - Temp rules: `allow youtube.com --for 1h --group iot`.
 - ntfy alerts: failover, list update failure, upstream failure, node config drift.
