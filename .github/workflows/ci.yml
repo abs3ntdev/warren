@@ -27,6 +27,10 @@ jobs:
       - uses: acifani/setup-tinygo@v2
         with:
           tinygo-version: "0.44.0"
+      # TinyGo's wasip2 target shells out to wasm-tools for component embed/new.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-tools@1.263.0
       - run: |
           cd sdk/go/examples/blocklist
           tinygo build -target=wasip2 -no-debug --wit-package ../../wit --wit-world plugin -o "$RUNNER_TEMP/go-blocklist.wasm" .
