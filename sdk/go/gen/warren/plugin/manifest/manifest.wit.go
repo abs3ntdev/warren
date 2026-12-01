@@ -8,5 +8,5 @@
 // no-op
 // hooks) export this so the host only calls the listed hooks. Names: `rules`,
 // `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
-// `events`, `control`.
+// `events`, `control`, `blocklist-source`.
 package manifest

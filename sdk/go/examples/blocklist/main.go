@@ -40,6 +40,15 @@ func init() {
 			warren.Counter("blocked", 1)
 			return warren.BlockBlock
 		},
+		// Also publish the zones as a named blocklist (hooks.blocklist) groups can reference.
+		FetchBlocklist: func() (warren.ListData, error) {
+			var d warren.ListData
+			for _, z := range zones {
+				d.Entries = append(d.Entries, warren.ListEntry{Domain: z})
+			}
+			d.Raw = append(d.Raw, warren.RawList{Text: "0.0.0.0 go-raw.test\n", Format: "hosts"})
+			return d, nil
+		},
 		Control: func(method, params string) (string, error) {
 			if method != "stats" {
 				return "", fmt.Errorf("%w %s", warren.ErrUnknownMethod, method)

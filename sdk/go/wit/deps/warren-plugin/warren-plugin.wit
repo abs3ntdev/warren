@@ -195,6 +195,42 @@ interface query-log {
   batch: func(events: list<query-event>) -> result<_, string>;
 }
 
+/// Background timer (`hooks.blocklist.interval_secs`, default 3600): the returned list becomes the
+/// named blocklist `hooks.blocklist.list_name` (default: the plugin name) that blocking groups
+/// reference like any configured list. Cached on disk; a failed fetch keeps the last list.
+interface blocklist-source {
+  enum entry-kind {
+    block,
+    allow,
+  }
+  enum match-kind {
+    /// The domain and every name below it.
+    suffix,
+    /// Only the domain itself.
+    exact,
+    /// Names below the domain, not the domain itself.
+    subdomains-only,
+  }
+  record entry {
+    /// Lowercase, no trailing dot.
+    domain: string,
+    kind: entry-kind,
+    %match: match-kind,
+  }
+  /// List text for the host's parser (hosts, adblock, plain domains). Lets a plugin just
+  /// fetch a list and hand it off.
+  record raw-list {
+    text: string,
+    /// `hosts`, `adblock`, `domains`; `none` = auto-detect.
+    format: option<string>,
+  }
+  record list-data {
+    entries: list<entry>,
+    raw: list<raw-list>,
+  }
+  fetch: func() -> result<list-data, string>;
+}
+
 /// Server events (`events.on`).
 interface events {
   enum event-kind {
@@ -230,7 +266,7 @@ interface control {
 /// exports more interfaces than they use (e.g. the SDK's `full` world with default no-op
 /// hooks) export this so the host only calls the listed hooks. Names: `rules`,
 /// `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
-/// `events`, `control`.
+/// `events`, `control`, `blocklist-source`.
 interface manifest {
   hooks: func() -> list<string>;
 }
@@ -285,6 +321,12 @@ world query-logger {
   export rules;
 }
 
+world blocklist-provider {
+  include imports;
+  export lifecycle;
+  export blocklist-source;
+}
+
 world event-handler {
   include imports;
   export lifecycle;
@@ -305,4 +347,5 @@ world full {
   export query-log;
   export events;
   export control;
+  export blocklist-source;
 }

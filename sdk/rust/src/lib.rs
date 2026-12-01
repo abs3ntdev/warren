@@ -40,6 +40,7 @@ pub mod bindings {
 #[doc(hidden)]
 pub use wit_bindgen;
 
+pub use bindings::exports::warren::plugin::blocklist_source::{Entry as ListEntry, EntryKind, ListData, MatchKind, RawList};
 pub use bindings::exports::warren::plugin::events::{Event, EventKind};
 pub use bindings::exports::warren::plugin::query_log::QueryEvent;
 pub use bindings::exports::warren::plugin::request_block::BlockAction;
@@ -48,6 +49,31 @@ pub use bindings::exports::warren::plugin::request_resolve::ResolveAction;
 pub use bindings::warren::plugin::types::{Answer, DnsRecord, Filters, Query, Response, Rule, Target};
 /// Host imports: `host::log`, `host::secret`, `host::alert`, `host::node`, `host::counter`, ...
 pub use bindings::warren::plugin::{dns, host, kv};
+
+#[allow(clippy::derivable_impls)]
+impl Default for ListData {
+    fn default() -> Self {
+        ListData { entries: vec![], raw: vec![] }
+    }
+}
+
+impl ListEntry {
+    /// Block `domain` and everything below it.
+    pub fn block(domain: impl Into<String>) -> Self {
+        ListEntry { domain: domain.into(), kind: EntryKind::Block, match_: MatchKind::Suffix }
+    }
+    /// Allow `domain` and everything below it (overrides blocks in the same group).
+    pub fn allow(domain: impl Into<String>) -> Self {
+        ListEntry { domain: domain.into(), kind: EntryKind::Allow, match_: MatchKind::Suffix }
+    }
+}
+
+impl RawList {
+    /// List text for the host parser (`format`: `hosts`, `adblock`, `domains`, or auto-detect).
+    pub fn new(text: impl Into<String>, format: Option<&str>) -> Self {
+        RawList { text: text.into(), format: format.map(String::from) }
+    }
+}
 
 #[allow(clippy::derivable_impls)]
 impl Default for Filters {
@@ -71,6 +97,8 @@ pub enum Hook {
     Events,
     /// `control.call`.
     Control,
+    /// `blocklist-source.fetch` (named blocklist on `hooks.blocklist.interval_secs`).
+    BlocklistSource,
 }
 
 impl Hook {
@@ -84,6 +112,7 @@ impl Hook {
             Hook::QueryLog => "query-log",
             Hook::Events => "events",
             Hook::Control => "control",
+            Hook::BlocklistSource => "blocklist-source",
         }
     }
 }
@@ -120,6 +149,10 @@ pub trait Plugin {
         Ok(())
     }
     fn on_event(_e: Event) {}
+    /// Entries and/or raw list text for the plugin's blocklist (`Hook::BlocklistSource`).
+    fn fetch_blocklist() -> Result<ListData, String> {
+        Ok(ListData::default())
+    }
     /// `warren plugin call <name> <method> [json]`. `params` and the result are JSON text.
     fn control(method: String, _params: String) -> Result<String, String> {
         Err(format!("unknown method {method}"))
@@ -187,6 +220,11 @@ macro_rules! export {
                     <$t as __P>::control(m, p)
                 }
             }
+            impl __ex::blocklist_source::Guest for __Shim {
+                fn fetch() -> ::std::result::Result<$crate::ListData, ::std::string::String> {
+                    <$t as __P>::fetch_blocklist()
+                }
+            }
             $crate::bindings::__export_full!(__Shim with_types_in $crate::bindings);
         };
     };
@@ -226,7 +264,7 @@ pub mod log {
 
 pub mod prelude {
     pub use crate::{
-        Answer, BlockAction, DnsRecord, Event, EventKind, FilterAction, Filters, Hook, Plugin, Query, QueryEvent, ResolveAction, Response, Rule,
+        Answer, BlockAction, EntryKind, ListData, ListEntry, MatchKind, RawList, DnsRecord, Event, EventKind, FilterAction, Filters, Hook, Plugin, Query, QueryEvent, ResolveAction, Response, Rule,
         Target, dns, host, in_zone, kv, norm, parse_config,
     };
 }

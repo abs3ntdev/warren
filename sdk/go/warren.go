@@ -29,6 +29,7 @@ import (
 
 	"go.bytecodealliance.org/cm"
 
+	blocklistsource "github.com/abs3ntdev/warren/sdk/go/gen/warren/plugin/blocklist-source"
 	"github.com/abs3ntdev/warren/sdk/go/gen/warren/plugin/control"
 	"github.com/abs3ntdev/warren/sdk/go/gen/warren/plugin/events"
 	"github.com/abs3ntdev/warren/sdk/go/gen/warren/plugin/host"
@@ -87,6 +88,25 @@ type (
 	}
 )
 
+// ListEntry is one structured blocklist entry.
+type ListEntry struct {
+	Domain string
+	Allow  bool   // false = block
+	Match  string // "suffix" (default), "exact", "subdomains-only"
+}
+
+// RawList is list text for warren's parser. Format: "hosts", "adblock", "domains" or "" (auto).
+type RawList struct {
+	Text   string
+	Format string
+}
+
+// ListData is what FetchBlocklist returns.
+type ListData struct {
+	Entries []ListEntry
+	Raw     []RawList
+}
+
 type BlockAction uint8
 
 const (
@@ -121,6 +141,8 @@ type Plugin struct {
 	LogBatch     func(events []QueryEvent) error
 	OnEvent      func(e Event)
 	Control      func(method, params string) (string, error)
+	// FetchBlocklist supplies the named blocklist (`hooks.blocklist` in the plugin config).
+	FetchBlocklist func() (ListData, error)
 }
 
 func list[T any](s []T) cm.List[T] { return cm.ToList(s) }
@@ -291,6 +313,45 @@ func Register(p Plugin) {
 	}
 	if p.Control != nil {
 		hooks = append(hooks, "control")
+	}
+	blocklistsource.Exports.Fetch = func() (r cm.Result[blocklistsource.ListDataShape, blocklistsource.ListData, string]) {
+		if p.FetchBlocklist == nil {
+			r.SetOK(blocklistsource.ListData{})
+			return
+		}
+		d, err := p.FetchBlocklist()
+		if err != nil {
+			r.SetErr(err.Error())
+			return
+		}
+		entries := make([]blocklistsource.Entry, 0, len(d.Entries))
+		for _, e := range d.Entries {
+			k := blocklistsource.EntryKindBlock
+			if e.Allow {
+				k = blocklistsource.EntryKindAllow
+			}
+			m := blocklistsource.MatchKindSuffix
+			switch e.Match {
+			case "exact":
+				m = blocklistsource.MatchKindExact
+			case "subdomains-only":
+				m = blocklistsource.MatchKindSubdomainsOnly
+			}
+			entries = append(entries, blocklistsource.Entry{Domain: e.Domain, Kind: k, Match: m})
+		}
+		raw := make([]blocklistsource.RawList, 0, len(d.Raw))
+		for _, x := range d.Raw {
+			f := cm.None[string]()
+			if x.Format != "" {
+				f = cm.Some(x.Format)
+			}
+			raw = append(raw, blocklistsource.RawList{Text: x.Text, Format: f})
+		}
+		r.SetOK(blocklistsource.ListData{Entries: list(entries), Raw: list(raw)})
+		return
+	}
+	if p.FetchBlocklist != nil {
+		hooks = append(hooks, "blocklist-source")
 	}
 	manifest.Exports.Hooks = func() cm.List[string] { return list(hooks) }
 }
