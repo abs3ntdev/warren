@@ -1,0 +1,293 @@
+//! WASM plugin tests: real components (built from plugins/pangolin and
+//! tests/plugins/misbehave for wasm32-wasip2) running against the mock Pangolin API,
+//! verified with real DNS queries.
+//!
+//! Needs the `wasm32-wasip2` rustup target (`rustup target add wasm32-wasip2`).
+//! Set `WARREN_TEST_PLUGINS_DIR` to a directory with prebuilt `pangolin.wasm` and
+//! `misbehave.wasm` to skip the nested cargo builds.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use warren::config::Config;
+use warren::server::Server;
+
+mod common;
+use common::*;
+
+/// Build (once per test binary) a plugin crate and return the .wasm path.
+fn build_plugin(name: &str) -> PathBuf {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static PANGOLIN: OnceLock<PathBuf> = OnceLock::new();
+    static MISBEHAVE: OnceLock<PathBuf> = OnceLock::new();
+    let (cell, dir, artifact) = match name {
+        "pangolin" => (&PANGOLIN, "plugins/pangolin", "warren_plugin_pangolin.wasm"),
+        "misbehave" => (&MISBEHAVE, "tests/plugins/misbehave", "warren_plugin_misbehave.wasm"),
+        _ => unreachable!(),
+    };
+    cell.get_or_init(|| {
+        if let Ok(d) = std::env::var("WARREN_TEST_PLUGINS_DIR") {
+            return Path::new(&d).join(format!("{name}.wasm"));
+        }
+        let _g = LOCK.lock().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crate_dir = root.join(dir);
+        let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--quiet"])
+            .current_dir(&crate_dir)
+            // Don't inherit the host test build's flags / target dir.
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET")
+            .status()
+            .expect("running cargo for plugin");
+        assert!(status.success(), "building {dir} for wasm32-wasip2 failed (rustup target add wasm32-wasip2?)");
+        crate_dir.join("target/wasm32-wasip2/release").join(artifact)
+    })
+    .clone()
+}
+
+fn base(d: &Path, up: Option<std::net::SocketAddr>) -> String {
+    let up = up.map(|u| format!("udp://{u}")).unwrap_or_else(|| "udp://127.0.0.1:9".into());
+    format!(
+        r#""server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["{up}"], "timeout_ms": 500 }},
+  "cache": {{ "enabled": false }},
+  "rebinding": {{ "enabled": false }},"#,
+        d = d.display()
+    )
+}
+
+fn pangolin_plugin(wasm: &Path, pangolin: std::net::SocketAddr, allow: &str, extra: &str) -> String {
+    format!(
+        r#"{{
+      "name": "pangolin",
+      "path": "{wasm}",
+      "hooks": {{ "rules": {{ "interval_secs": 1 }} }},
+      "capabilities": {{ "allow_http": ["{allow}"] }},
+      "secrets": {{ "api_key": {{ "file": "pangolin.key" }} }},
+      "limits": {{ "memory_mb": 32, "bg_timeout_ms": 5000 }},
+      "config": {{ "endpoint": "http://{pangolin}", "local_answer": ["192.168.0.229"] }}{extra}
+    }}"#,
+        wasm = wasm.display()
+    )
+}
+
+fn write_cfg(d: &Path, body: &str) -> PathBuf {
+    let p = d.join("config.jsonc");
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+async fn start(path: &Path) -> Arc<Server> {
+    let cfg = Config::load(path).unwrap();
+    Server::start(cfg, Some(path.to_path_buf())).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pangolin_plugin_end_to_end_and_cache_survives_restart() {
+    let wasm = build_plugin("pangolin");
+    let d = tmpdir("plugin-e2e");
+    std::fs::write(d.join("pangolin.key"), "test-key\n").unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let pangolin = mock_pangolin(fail.clone()).await;
+    let up = fake_upstream().await;
+    let path = write_cfg(
+        &d,
+        &format!(
+            r#"{{ {base}
+  "rewrites": [ {{ "name": "*.asdf.cafe", "answer": "192.168.0.1" }} ],
+  "plugins": [ {p} ],
+}}"#,
+            base = base(&d, Some(up)),
+            p = pangolin_plugin(&wasm, pangolin, "127.0.0.1", "")
+        ),
+    );
+
+    let server = start(&path).await;
+    let dns = server.dns_addrs[0];
+    let st = server.providers.clone();
+    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "ok")).await;
+    assert_eq!(st.get("plugin:pangolin").unwrap().rules, 101, "plugin paginated through both pages over wasi:http");
+
+    // Local site -> local_answer; remote -> upstream (beats the static wildcard: exact > wildcard).
+    assert_eq!(query_a(dns, "app.asdf.cafe").await, ["192.168.0.229"]);
+    assert_eq!(query_a(dns, "remote.asdf.cafe").await, ["203.0.113.7"]);
+    assert_eq!(query_a(dns, "nothing.asdf.cafe").await, ["192.168.0.1"]);
+    let trace = server.resolver.explain("app.asdf.cafe", hickory_proto::rr::RecordType::A, "127.0.0.1".parse().unwrap()).await.unwrap();
+    assert!(serde_json::to_string(&trace).unwrap().contains("plugin:pangolin:app.asdf.cafe"));
+
+    // Metrics: plugin call counter + plugin-emitted gauge + provider metrics.
+    let m = server.render_metrics();
+    assert!(m.contains(r#"warren_plugin_calls_total{plugin="pangolin",hook="rules.refresh",result="ok"}"#), "{m}");
+    assert!(m.contains(r#"warren_plugin_resources{plugin="pangolin"} 101"#), "{m}");
+    assert!(m.contains(r#"warren_provider_up{provider="plugin:pangolin"} 1"#), "{m}");
+
+    // plugin list via control socket.
+    let v = warren::control::call(&d.join("control.sock"), "plugins.list", serde_json::Value::Null).await.unwrap();
+    assert_eq!(v[0]["name"], "pangolin");
+    assert_eq!(v[0]["status"]["state"], "ok");
+    assert_eq!(v[0]["sha256"].as_str().unwrap().len(), 64);
+    let v = warren::control::call(&d.join("control.sock"), "plugins.info", serde_json::json!({"name": "pangolin"})).await.unwrap();
+    assert_eq!(v["config_schema"]["required"][0], "endpoint");
+
+    // Compiled module cached on disk.
+    let modules: Vec<_> = std::fs::read_dir(d.join("plugins/.modules")).unwrap().collect();
+    assert_eq!(modules.len(), 1);
+
+    // Outage: last-good stays, state stale.
+    fail.store(true, Ordering::SeqCst);
+    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "stale")).await;
+    assert!(st.get("plugin:pangolin").unwrap().last_error.unwrap().contains("503"));
+    assert_eq!(query_a(dns, "app.asdf.cafe").await, ["192.168.0.229"]);
+    server.shutdown().await;
+    drop(server);
+
+    // Restart during the outage: rules come from state_dir/providers/plugin-pangolin.json
+    // and are live as soon as start() returns. Module load uses the on-disk cache (fast).
+    assert!(d.join("providers/plugin-pangolin.json").exists());
+    let t = Instant::now();
+    let server = start(&path).await;
+    let restart = t.elapsed();
+    let st = server.providers.clone();
+    assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
+    let s0 = st.get("plugin:pangolin").unwrap();
+    assert!(s0.cached_at_unix.is_some(), "{s0:?}");
+    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "stale")).await;
+    assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
+    assert!(restart < Duration::from_secs(5), "restart with cached module took {restart:?}");
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_outside_allowlist_is_denied() {
+    let wasm = build_plugin("pangolin");
+    let d = tmpdir("plugin-deny");
+    std::fs::write(d.join("pangolin.key"), "test-key\n").unwrap();
+    let pangolin = mock_pangolin(Arc::new(AtomicBool::new(false))).await;
+    // Allow only a different host: the request to 127.0.0.1 must never leave the sandbox.
+    let path = write_cfg(
+        &d,
+        &format!(r#"{{ {base} "plugins": [ {p} ] }}"#, base = base(&d, None), p = pangolin_plugin(&wasm, pangolin, "pangolin-api.example.com", "")),
+    );
+    let server = start(&path).await;
+    let st = server.providers.clone();
+    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "error")).await;
+    let err = st.get("plugin:pangolin").unwrap().last_error.unwrap();
+    assert!(err.to_lowercase().contains("denied"), "{err}");
+    assert!(server.resolver.rewrites().lookup("app.asdf.cafe").is_none());
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
+fn misbehave(wasm: &Path, name: &str, mode: &str, limits: &str, extra: &str) -> String {
+    format!(
+        r#"{{ "name": "{name}", "path": "{w}", "hooks": {{ "rules": {{ "interval_secs": 1 }} }},
+           "limits": {limits}, "config": {{ "mode": "{mode}" }}{extra} }}"#,
+        w = wasm.display()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runaway_plugins_are_stopped_by_fuel_timeout_and_memory_limits() {
+    let wasm = build_plugin("misbehave");
+    let d = tmpdir("plugin-limits");
+    let plugins = [
+        misbehave(&wasm, "fuel", "spin", r#"{ "memory_mb": 16, "bg_timeout_ms": 30000, "fuel": 50000000 }"#, ""),
+        misbehave(&wasm, "slow", "spin", r#"{ "memory_mb": 16, "bg_timeout_ms": 300 }"#, ""),
+        misbehave(&wasm, "hog", "alloc", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, ""),
+        misbehave(&wasm, "good", "ok", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, r#", "capabilities": { "kv": true }"#),
+    ];
+    let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, plugins.join(","), base = base(&d, None)));
+    let t = Instant::now();
+    let server = start(&path).await;
+    let st = server.providers.clone();
+    wait_for(|| ["fuel", "slow", "hog", "good"].iter().all(|n| st.get(&format!("plugin:{n}")).is_some_and(|s| s.last_attempt_unix.is_some()))).await;
+    assert!(t.elapsed() < Duration::from_secs(10), "limits must stop runaway plugins quickly: {:?}", t.elapsed());
+
+    let err = |n: &str| st.get(&format!("plugin:{n}")).unwrap().last_error.unwrap_or_default();
+    assert!(err("fuel").contains("out of fuel"), "{}", err("fuel"));
+    assert!(err("slow").contains("timed out"), "{}", err("slow"));
+    assert!(!err("hog").is_empty(), "memory hog must fail");
+    // The well-behaved plugin is unaffected and the server keeps answering.
+    assert_eq!(st.get("plugin:good").unwrap().state, "ok");
+    assert_eq!(query_a(server.dns_addrs[0], "ok.test").await, ["10.9.9.9"]);
+    // kv persisted under state_dir/plugins/<name>/.
+    let kv = std::fs::read_to_string(d.join("plugins/good/kv.json")).unwrap();
+    assert!(kv.contains("refreshes"), "{kv}");
+    let m = server.render_metrics();
+    assert!(m.contains(r#"warren_plugin_calls_total{plugin="fuel",hook="rules.refresh",result="fuel"}"#), "{m}");
+    assert!(m.contains(r#"warren_plugin_calls_total{plugin="slow",hook="rules.refresh",result="timeout"}"#), "{m}");
+    assert!(m.contains(r#"warren_plugin_refreshes_total{plugin="good",kind="ok"}"#), "{m}");
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hot_reload_swaps_plugins_and_failed_init_keeps_previous() {
+    let wasm = build_plugin("misbehave");
+    let d = tmpdir("plugin-reload");
+    let lim = r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#;
+    let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, misbehave(&wasm, "p", "ok", lim, ""), base = base(&d, None)));
+    let server = start(&path).await;
+    let st = server.providers.clone();
+    wait_for(|| st.get("plugin:p").is_some_and(|s| s.state == "ok")).await;
+    let sha = |v: &serde_json::Value| v[0]["sha256"].as_str().unwrap().to_string();
+    let sock = d.join("control.sock");
+    let before = warren::control::call(&sock, "plugins.list", serde_json::Value::Null).await.unwrap();
+
+    // Bad new version (init fails): reload succeeds, previous instance keeps serving.
+    write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, misbehave(&wasm, "p", "bad-init", lim, ""), base = base(&d, None)));
+    server.reload().await.unwrap();
+    let v = warren::control::call(&sock, "plugins.list", serde_json::Value::Null).await.unwrap();
+    assert!(v[0]["load_error"].as_str().unwrap().contains("bad-init requested"), "{v}");
+    assert_eq!(sha(&v), sha(&before));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(query_a(server.dns_addrs[0], "ok.test").await, ["10.9.9.9"]);
+    assert_eq!(st.get("plugin:p").unwrap().state, "ok", "old instance keeps refreshing");
+
+    // Schema-invalid config is rejected at load too.
+    write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, misbehave(&wasm, "p", "nope", lim, ""), base = base(&d, None)));
+    server.reload().await.unwrap();
+    let v = warren::control::call(&sock, "plugins.list", serde_json::Value::Null).await.unwrap();
+    assert!(v[0]["load_error"].as_str().unwrap().contains("schema"), "{v}");
+
+    // Removing the plugin withdraws its rules.
+    write_cfg(&d, &format!(r#"{{ {base} "plugins": [] }}"#, base = base(&d, None)));
+    server.reload().await.unwrap();
+    assert!(server.resolver.rewrites().lookup("ok.test").is_none());
+    assert!(st.get("plugin:p").is_none());
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sha256_mismatch_refuses_to_load() {
+    let wasm = build_plugin("misbehave");
+    let d = tmpdir("plugin-sha");
+    let p = misbehave(&wasm, "p", "ok", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, &format!(r#", "sha256": "{}""#, "0".repeat(64)));
+    let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {p} ] }}"#, base = base(&d, None)));
+    let server = start(&path).await;
+    let v = warren::control::call(&d.join("control.sock"), "plugins.list", serde_json::Value::Null).await.unwrap();
+    assert!(v[0]["load_error"].as_str().unwrap().contains("sha256 mismatch"), "{v}");
+    assert_eq!(server.providers.get("plugin:p").unwrap().state, "error");
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn plugin_config_rejects_unknown_fields_and_bad_values() {
+    let bad = |p: &str| Config::from_jsonc(&format!(r#"{{ "plugins": [ {p} ] }}"#), "t").unwrap_err().to_string();
+    let e = bad(r#"{ "name": "x", "path": "x.wasm", "hooks": { "rules": {} }, "bogus": 1 }"#);
+    assert!(e.contains("bogus"), "{e}");
+    let e = bad(r#"{ "name": "X Y", "path": "x.wasm", "hooks": { "rules": {} } }"#);
+    assert!(format!("{e:#}").contains("invalid config"), "{e}");
+    let e = bad(r#"{ "name": "x", "path": "x.wasm" }"#);
+    assert!(e.contains("invalid config"), "{e}");
+    let e = bad(r#"{ "name": "x", "path": "x.wasm", "hooks": { "rules": {} }, "secrets": { "k": { "file": "a", "env": "B" } } }"#);
+    assert!(e.contains("invalid config"), "{e}");
+    Config::from_jsonc(r#"{ "plugins": [ { "name": "x", "path": "x.wasm", "hooks": { "rules": {} } } ] }"#, "t").unwrap();
+}
