@@ -1,0 +1,23 @@
+# Unraid (Tower) example. Host networking so splitdns sees real client IPs
+# (needed for ACL + per-group blocking) and keepalived's VIP on br0 works.
+services:
+  splitdns:
+    image: ghcr.io/abs3nt/splitdns:latest
+    container_name: splitdns
+    network_mode: host
+    restart: unless-stopped
+    user: "0:0"   # bind :53 and read /var/run/docker.sock (Docker provider)
+    environment:
+      RUST_LOG: info
+      SPLITDNS_CONFIG: /etc/splitdns
+      # PANGOLIN_API_KEY: set via Unraid template / .env, never in config
+    volumes:
+      - /mnt/user/appdata/splitdns/config:/etc/splitdns:ro        # git checkout, synced by sync.sh
+      - /mnt/user/appdata/splitdns/state:/var/lib/splitdns
+      - /mnt/user/appdata/splitdns/run:/run/splitdns              # control socket for host CLI
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      # distroless has no shell/dig: validate the config via the binary itself.
+      # The real DNS check is deploy/keepalived/check_dns.sh on the host.
+      test: ["CMD", "/usr/local/bin/splitdns", "validate"]
+      interval: 60s

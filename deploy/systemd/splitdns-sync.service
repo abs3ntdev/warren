@@ -1,0 +1,8 @@
+[Unit]
+Description=splitdns config git sync
+After=network-online.target splitdns.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/splitdns/sync.sh

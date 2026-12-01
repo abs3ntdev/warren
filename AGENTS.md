@@ -24,6 +24,7 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 | `splitdns explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
 | `splitdns reload` | Ask the running server to reload config. |
 | `splitdns stats` | Cache/list/rewrite stats (JSON). |
+| `splitdns notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `splitdns_vrrp_state` on the server and sends an ntfy alert. |
 
 `--socket PATH` (or `SPLITDNS_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `SPLITDNS_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
 
@@ -35,7 +36,8 @@ Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `relo
 echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/run/splitdns/control.sock
 ```
 
-HTTP: `GET /health` on `server.http_listen` (`/metrics` comes later).
+HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`) and `GET /metrics` (Prometheus).
+Control method `vrrp.state {state}` backs `notify-state`.
 
 ## Pipeline (src/pipeline.rs)
 
@@ -75,6 +77,17 @@ Configured under `[providers.pangolin]` and `[providers.docker]` (each section o
 - **Why is X blocked?** `splitdns explain X --client <ip> --json`: look at the `blocking` step's `rule` and `detail` (list name + group).
 - **Add a pipeline stage**: add a `Stage` variant, record `trace.step`/`trace.decide`, add an e2e test in `tests/e2e.rs`.
 
+## Observability, alerts, cluster
+
+- `src/metrics.rs`: global registry (`metrics::global()`), hand-rolled text exposition (no deps). Recorded in `Resolver::handle_bytes` (per-query stage/action/group/qtype + latency), `upstream::race` (per-upstream latency/errors), `blocking::fetch_list` (last success/failures). Cache, list sizes and provider status are read live at scrape time (`Server::render_metrics`). New metric: add a field + render block, assert it in `tests/observe.rs`.
+- `src/alerts.rs`: `[alerts.ntfy] url, topic, token_file, dedupe_secs, max_per_hour, node`. Call `alerts::fire(key, title, msg, prio)` anywhere (no-op if unconfigured); `alerts::resolved(key)` on recovery resets dedupe. Keys in use: `list:<name>`, `upstreams:<set>`, `provider:<name>`, `drift:<peer>`, `peer:<peer>`.
+- `src/cluster.rs`: `[cluster] peers, interval_secs, drift_grace_checks`. `config_hash` excludes `server` and `cluster` (node-local). Drift alerts only after N consecutive mismatches.
+- Tests: `tests/observe.rs` (scrape), `alerts::tests` (mock ntfy HTTP), `cluster::tests` (drift vs mock peer). Never hit real ntfy.
+
+## Deploy (`deploy/`, see deploy/README.md)
+
+Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/splitdns.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
+
 ## Not yet implemented (later phases)
 
-temp-rule CLI commands, `/metrics`, query log, snapshots/rollback/diff, `import-technitium`, ntfy, peer sync, DoH upstreams, deploy artifacts.
+temp-rule CLI commands, query log, snapshots/rollback/diff, `import-technitium`, DoH upstreams.
