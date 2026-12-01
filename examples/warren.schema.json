@@ -211,6 +211,37 @@
       },
       "additionalProperties": false
     },
+    "BlocklistHook": {
+      "type": "object",
+      "properties": {
+        "cache_max_age_secs": {
+          "description": "Ignore the on-disk list cache at startup when older than this. Unset: no expiry.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "interval_secs": {
+          "description": "Seconds between `fetch` calls.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 3600,
+          "minimum": 0
+        },
+        "list_name": {
+          "description": "Blocklist name groups reference in `blocking.groups[].lists` (default: the plugin name).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "CacheConfig": {
       "type": "object",
       "properties": {
@@ -479,6 +510,18 @@
     "HooksConfig": {
       "type": "object",
       "properties": {
+        "blocklist": {
+          "description": "`blocklist-source.fetch` timer and target list (used when the plugin exports it).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlocklistHook"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "log": {
           "description": "`query-log.batch` batching (used when the plugin exports `query-log`).",
           "$ref": "#/$defs/LogHook",
@@ -784,6 +827,7 @@
         "hooks": {
           "$ref": "#/$defs/HooksConfig",
           "default": {
+            "blocklist": null,
             "log": {
               "batch_size": 500,
               "flush_ms": 1000,

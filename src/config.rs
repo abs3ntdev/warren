@@ -494,9 +494,11 @@ impl Config {
         for s in self.upstream.servers.iter().chain(self.forwarders.iter().flat_map(|f| f.servers.iter())) {
             crate::upstream::Upstream::parse(s).with_context(|| format!("upstream {s}"))?;
         }
+        // Lists may also come from `blocklist-source` plugins (`hooks.blocklist`).
+        let plugin_lists: Vec<String> = self.plugins.iter().filter(|p| p.enabled && p.hooks.blocklist.is_some()).map(|p| p.blocklist_name()).collect();
         for g in &self.blocking.groups {
             for l in &g.lists {
-                if !self.blocking.lists.contains_key(l) {
+                if !self.blocking.lists.contains_key(l) && !plugin_lists.contains(l) {
                     bail!("group {}: unknown list {l}", g.name);
                 }
             }

@@ -55,6 +55,7 @@ pub const BLOCK: &str = "request.block";
 pub const POST: &str = "response.post";
 pub const RULES: &str = "rules.refresh";
 pub const LOG: &str = "log.batch";
+pub const BLOCKLIST: &str = "blocklist.fetch";
 pub const EVENTS: &str = "events.on";
 pub const CONTROL: &str = "control.call";
 
@@ -67,6 +68,7 @@ pub struct Exports {
     pub block: bool,
     pub post: bool,
     pub log: bool,
+    pub blocklist: bool,
     pub events: bool,
     pub control: bool,
 }
@@ -83,6 +85,7 @@ impl Exports {
             (self.block, BLOCK),
             (self.post, POST),
             (self.log, LOG),
+            (self.blocklist, BLOCKLIST),
             (self.events, EVENTS),
             (self.control, CONTROL),
         ]
@@ -256,6 +259,7 @@ struct Indices {
     block: Option<ex::request_block::GuestIndices>,
     post: Option<ex::response_post::GuestIndices>,
     log: Option<ex::query_log::GuestIndices>,
+    blocklist: Option<ex::blocklist_source::GuestIndices>,
     events: Option<ex::events::GuestIndices>,
     control: Option<ex::control::GuestIndices>,
 }
@@ -269,6 +273,7 @@ pub(crate) struct Guests {
     block: Option<ex::request_block::Guest>,
     post: Option<ex::response_post::Guest>,
     log: Option<ex::query_log::Guest>,
+    blocklist: Option<ex::blocklist_source::Guest>,
     events: Option<ex::events::Guest>,
     control: Option<ex::control::Guest>,
 }
@@ -389,6 +394,7 @@ impl HotPlugin {
             block: i.block.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             post: i.post.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             log: i.log.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            blocklist: i.blocklist.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             events: i.events.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             control: i.control.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
         })
@@ -629,6 +635,24 @@ impl HotPlugin {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// Background `blocklist-source.fetch` in a fresh instance (bounded by `bg_timeout_ms`).
+    pub async fn fetch_blocklist(&self) -> Result<ex::blocklist_source::ListData> {
+        let (Live { mut store, g }, _) = self.spawn_live().await?;
+        let bl = g.blocklist.as_ref().context("plugin does not export blocklist-source")?;
+        store.set_epoch_deadline(self.bg_ticks());
+        let fut = bl.call_fetch(&mut store);
+        let r = tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await;
+        let denied = std::mem::take(&mut *store.data().hooks.denied.lock().unwrap());
+        let out: Result<_> = match r {
+            Ok(r) => r.map_err(|e| explain_trap(e, &self.cfg)).and_then(|r| r.map_err(|e| anyhow!("{e}"))),
+            Err(_) => Err(anyhow!("timed out after {} ms", self.cfg.limits.bg_timeout_ms)),
+        };
+        match out {
+            Err(e) if !denied.is_empty() => Err(e.context(format!("http request denied (not in allow_http): {}", denied.join(", ")))),
+            r => r,
+        }
+    }
+
     /// Background `rules.refresh` in a fresh instance (bounded by `bg_timeout_ms`).
     pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
         let (Live { mut store, g }, _) = self.spawn_live().await?;
@@ -759,10 +783,11 @@ pub async fn load(
         block: has("request-block"),
         post: has("response-post"),
         log: has("query-log"),
+        blocklist: has("blocklist-source"),
         events: has("events"),
         control: has("control"),
     };
-    if !exports.rules && !exports.hot() && !exports.log && !exports.events && !exports.control {
+    if !exports.rules && !exports.hot() && !exports.log && !exports.events && !exports.control && !exports.blocklist {
         bail!("component exports no hooks");
     }
     let idx = Indices {
@@ -773,6 +798,7 @@ pub async fn load(
         block: if exports.block { Some(ex::request_block::GuestIndices::new(&pre)?) } else { None },
         post: if exports.post { Some(ex::response_post::GuestIndices::new(&pre)?) } else { None },
         log: if exports.log { Some(ex::query_log::GuestIndices::new(&pre)?) } else { None },
+        blocklist: if exports.blocklist { Some(ex::blocklist_source::GuestIndices::new(&pre)?) } else { None },
         events: if exports.events { Some(ex::events::GuestIndices::new(&pre)?) } else { None },
         control: if exports.control { Some(ex::control::GuestIndices::new(&pre)?) } else { None },
     };

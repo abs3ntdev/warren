@@ -12,6 +12,7 @@
 //! otherwise the previous instance keeps running and the error is recorded.
 
 pub mod bg;
+pub mod blocklist;
 pub mod config;
 pub mod hot;
 pub mod oci;
@@ -111,6 +112,7 @@ pub struct PluginManager {
     services: std::sync::Mutex<Option<Arc<dyn hot::HostServices>>>,
     configs: std::sync::Mutex<Vec<PluginConfig>>,
     load_errors: std::sync::Mutex<BTreeMap<String, String>>,
+    list_sink: std::sync::Mutex<Option<Arc<dyn blocklist::ListSink>>>,
 }
 
 /// Directory relative plugin paths and secret files resolve against.
@@ -134,12 +136,24 @@ impl PluginManager {
             running: Default::default(),
             configs: Default::default(),
             load_errors: Default::default(),
+            list_sink: Default::default(),
         }
     }
 
     /// Host services for `dns.resolve` / `node()` (set once the server exists).
     pub fn set_services(&self, s: Arc<dyn hot::HostServices>) {
         *self.services.lock().unwrap() = Some(s);
+    }
+
+    /// Where `blocklist-source` plugins publish their lists (set once the resolver exists).
+    pub fn set_list_sink(&self, s: Arc<dyn blocklist::ListSink>) {
+        *self.list_sink.lock().unwrap() = Some(s);
+    }
+
+    fn list_cache_for(&self, cfg: &PluginConfig) -> blocklist::ListCache {
+        let cfg_json = serde_json::to_string(&cfg.config).unwrap_or_default();
+        let max_age = cfg.hooks.blocklist.as_ref().and_then(|b| b.cache_max_age_secs);
+        blocklist::ListCache::new(&self.state_dir, &cfg.name, key_hash(&[&cfg.name, &cfg.blocklist_name(), &cfg_json]), max_age)
     }
 
     fn cache_for(&self, cfg: &PluginConfig) -> SnapshotCache {
@@ -157,7 +171,15 @@ impl PluginManager {
         // Stop removed / disabled plugins and withdraw their rules.
         let gone: Vec<String> = running.keys().filter(|n| !wanted.contains_key(n.as_str())).cloned().collect();
         for n in gone {
-            running.remove(&n);
+            if let Some(r) = running.remove(&n)
+                && r.instance.v2().is_some_and(|h| h.exports.blocklist)
+            {
+                let list = r.instance.cfg().blocklist_name();
+                if let Some(s) = self.list_sink.lock().unwrap().clone() {
+                    s.set_plugin_list(&list, &blocklist::ListData::default());
+                }
+                self.statuses.remove(&blocklist::status_name(&list));
+            }
             self.store.sink(&provider_name(&n)).publish(vec![]);
             self.statuses.remove(&provider_name(&n));
             tracing::info!(plugin = %n, "plugin stopped");
@@ -173,6 +195,20 @@ impl PluginManager {
             }
             let first = !running.contains_key(name);
             let sink = self.store.sink(&pname);
+            let list_sink = self.list_sink.lock().unwrap().clone();
+            if first
+                && cfg.hooks.blocklist.is_some()
+                && let Some(ls) = &list_sink
+            {
+                let sname = blocklist::status_name(&cfg.blocklist_name());
+                self.statuses.register(&sname);
+                // Cached list is live before the first (possibly slow or failing) fetch.
+                if let Some((data, at)) = self.list_cache_for(cfg).load() {
+                    let n = ls.set_plugin_list(&cfg.blocklist_name(), &data);
+                    self.statuses.cached(&sname, n, at);
+                    tracing::info!(plugin = %name, entries = n, "plugin: serving cached blocklist until first fetch");
+                }
+            }
             let cache = self.cache_for(cfg);
             if first && cfg.hooks.rules.is_some() {
                 self.statuses.register(&pname);
@@ -211,6 +247,17 @@ impl PluginManager {
                         }
                         if h.exports.events {
                             bgt.push(bg::start_events(inst.clone()));
+                        }
+                        if h.exports.blocklist {
+                            match &list_sink {
+                                Some(ls) => {
+                                    if !first {
+                                        self.statuses.register(&blocklist::status_name(&cfg.blocklist_name()));
+                                    }
+                                    bgt.push(tokio::spawn(blocklist::run(inst.clone(), ls.clone(), self.list_cache_for(cfg), self.statuses.clone())));
+                                }
+                                None => tracing::warn!(plugin = %name, "blocklist-source export ignored: no blocking engine attached"),
+                            }
                         }
                     }
                     // Replacing drops (aborts) the previous instance's tasks.

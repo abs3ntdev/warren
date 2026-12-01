@@ -67,6 +67,32 @@ pub struct HooksConfig {
     pub rules: Option<RulesHook>,
     /// `query-log.batch` batching (used when the plugin exports `query-log`).
     pub log: LogHook,
+    /// `blocklist-source.fetch` timer and target list (used when the plugin exports it).
+    pub blocklist: Option<BlocklistHook>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BlocklistHook {
+    /// Seconds between `fetch` calls.
+    pub interval_secs: u64,
+    /// Blocklist name groups reference in `blocking.groups[].lists` (default: the plugin name).
+    pub list_name: Option<String>,
+    /// Ignore the on-disk list cache at startup when older than this. Unset: no expiry.
+    pub cache_max_age_secs: Option<u64>,
+}
+
+impl Default for BlocklistHook {
+    fn default() -> Self {
+        Self { interval_secs: 3600, list_name: None, cache_max_age_secs: None }
+    }
+}
+
+impl PluginConfig {
+    /// Name of the blocklist this plugin feeds (`hooks.blocklist.list_name` or the plugin name).
+    pub fn blocklist_name(&self) -> String {
+        self.hooks.blocklist.as_ref().and_then(|b| b.list_name.clone()).unwrap_or_else(|| self.name.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -184,6 +210,14 @@ impl PluginConfig {
         let lg = &self.hooks.log;
         if lg.batch_size == 0 || lg.flush_ms == 0 || lg.queue == 0 || lg.batch_size > lg.queue {
             bail!("plugin {n}: hooks.log batch_size, flush_ms and queue must be > 0 and batch_size <= queue");
+        }
+        if let Some(b) = &self.hooks.blocklist {
+            if b.interval_secs == 0 {
+                bail!("plugin {n}: hooks.blocklist.interval_secs must be > 0");
+            }
+            if b.list_name.as_ref().is_some_and(|l| l.is_empty() || !l.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))) {
+                bail!("plugin {n}: hooks.blocklist.list_name must be non-empty [A-Za-z0-9-_.:]");
+            }
         }
         if self.hooks.rules.as_ref().is_some_and(|r| r.interval_secs == 0) {
             bail!("plugin {n}: hooks.rules.interval_secs must be > 0");
