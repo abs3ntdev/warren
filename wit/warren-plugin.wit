@@ -1,0 +1,65 @@
+package warren:plugin@0.1.0;
+
+/// Shared types.
+interface types {
+  /// Answer with these IPs (v4 and/or v6 literals) and TTL.
+  record answer {
+    ips: list<string>,
+    ttl: u32,
+  }
+
+  variant target {
+    /// Answer locally.
+    answer(answer),
+    /// Resolve upstream (overrides lower-precedence rewrites).
+    upstream,
+  }
+
+  /// One rewrite rule: `pattern` is `host.example.com` or `*.example.com`.
+  record rule {
+    pattern: string,
+    target: target,
+  }
+}
+
+/// Host services available to every plugin.
+interface host {
+  enum level { trace, debug, info, warn, error }
+
+  /// Log through the server's tracing (target `warren::plugin`, field `plugin`).
+  log: func(level: level, msg: string);
+  /// Add `n` to counter `warren_plugin_<name>_total{plugin="..",labels..}`.
+  counter: func(name: string, labels: list<tuple<string, string>>, n: u64);
+  /// Set gauge `warren_plugin_<name>{plugin="..",labels..}`.
+  gauge: func(name: string, labels: list<tuple<string, string>>, value: f64);
+  /// Secret declared under the plugin's `secrets` in config (file or env, read by the host).
+  secret: func(name: string) -> option<string>;
+}
+
+/// Persistent per-plugin key/value store (`state_dir/plugins/<name>/kv.json`).
+/// Requires `capabilities.kv: true`, otherwise every call returns an error / none.
+interface kv {
+  get: func(key: string) -> option<string>;
+  set: func(key: string, value: string) -> result<_, string>;
+  delete: func(key: string) -> result<_, string>;
+  /// Keys starting with `prefix`, sorted.
+  keys: func(prefix: string) -> list<string>;
+}
+
+/// A plugin that publishes rewrite rules on a timer (`hooks.rules.interval_secs`).
+///
+/// Outgoing HTTP uses `wasi:http/outgoing-handler@0.2.x`, which the host provides restricted
+/// to `capabilities.allow_http` hosts. Filesystem, environment, sockets and DNS lookups
+/// are linked but empty / denied.
+world rule-provider {
+  use types.{rule};
+  import host;
+  import kv;
+
+  /// JSON Schema (as a JSON string) for the plugin's `config` object. Validated at load.
+  export config-schema: func() -> string;
+  /// Called once per instance with the plugin's `config` serialized as JSON.
+  export init: func(config: string) -> result<_, string>;
+  /// Full rule snapshot. On error the last-good snapshot stays published.
+  export refresh: func() -> result<list<rule>, string>;
+}

@@ -1,6 +1,7 @@
 //! Dynamic rewrite providers (phase 2): Pangolin and Docker.
 //!
-//! Precedence on exact ties is registration order: `static` > `pangolin` > `docker`.
+//! Precedence on exact ties is registration order: `static` > `pangolin` > `docker` >
+//! `plugin:<name>` (WASM plugins, see [`crate::plugins`]).
 //! More specific patterns still win regardless of provider (exact > wildcard).
 
 pub mod cache;
@@ -67,6 +68,9 @@ impl ProviderStatuses {
         s.state = if s.last_success_unix.is_some() || s.cached_at_unix.is_some() { "stale" } else { "error" }.into();
         s.last_attempt_unix = Some(now());
         s.last_error = Some(format!("{err:#}"));
+    }
+    pub fn remove(&self, name: &str) {
+        self.0.write().unwrap().remove(name);
     }
     pub fn get(&self, name: &str) -> Option<ProviderStatus> {
         self.0.read().unwrap().get(name).cloned()

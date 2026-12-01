@@ -3,7 +3,8 @@
 //! Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`,
 //! `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`,
 //! `temp.add {domain, action, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`,
-//! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`.
+//! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`,
+//! `plugins.list`, `plugins.info {name}`.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -99,7 +100,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             "temp_rules": r.temp_rules().list().len(),
         }),
         "reload" => {
-            server.reload()?;
+            server.reload().await?;
             json!({"reloaded": true})
         }
         "explain" => {
@@ -152,8 +153,20 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             let current = crate::cluster::config_hash(&r.config());
             let snap = server.snapshots().target(param(&p, "id"), &current)?;
             snap.restore(path)?;
-            server.reload_with_reason(&format!("rollback to {}", snap.meta.id))?;
+            server.reload_with_reason(&format!("rollback to {}", snap.meta.id)).await?;
             json!({"rolled_back_to": snap.meta, "config_hash": crate::cluster::config_hash(&r.config())})
+        }
+        "plugins.list" => {
+            let mut v = server.plugins.info().await;
+            for p in &mut v {
+                p.config_schema = None;
+            }
+            serde_json::to_value(v)?
+        }
+        "plugins.info" => {
+            let name = param(&p, "name").context("missing name")?;
+            let info = server.plugins.info().await.into_iter().find(|i| i.name == name).with_context(|| format!("no plugin named {name}"))?;
+            serde_json::to_value(info)?
         }
         "top" => serde_json::to_value(r.top_names().top(p.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize))?,
         "diff" => {

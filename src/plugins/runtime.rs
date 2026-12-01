@@ -1,0 +1,488 @@
+//! wasmtime host for `rule-provider` components (WASI 0.2 + restricted `wasi:http`).
+//!
+//! Sandbox: no preopened dirs, no env, no args, no sockets / name lookup. `wasi:http`
+//! outgoing requests are checked against `capabilities.allow_http` before any connection.
+//! Every call runs in a fresh store with a memory limit, an optional fuel budget and a
+//! wall-clock deadline (epoch interruption for CPU, tokio timeout for awaited I/O).
+
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
+use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::{Config as WtConfig, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
+
+use super::config::PluginConfig;
+use crate::rewrite::{RewriteRule, RewriteTarget, normalize};
+
+mod bindings {
+    wasmtime::component::bindgen!({
+        world: "rule-provider",
+        path: "wit",
+        exports: { default: async },
+    });
+}
+
+use bindings::warren::plugin::{host, kv, types};
+
+/// Epoch tick used for CPU deadlines.
+const TICK: Duration = Duration::from_millis(10);
+
+/// Shared engine: async, fuel metering and epoch interruption enabled.
+pub fn engine() -> &'static Engine {
+    static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+        let mut c = WtConfig::new();
+        c.consume_fuel(true).epoch_interruption(true);
+        let e = Engine::new(&c).expect("wasmtime engine");
+        let weak = e.weak();
+        std::thread::Builder::new()
+            .name("warren-wasm-epoch".into())
+            .spawn(move || {
+                while let Some(e) = weak.upgrade() {
+                    e.increment_epoch();
+                    drop(e);
+                    std::thread::sleep(TICK);
+                }
+            })
+            .expect("epoch thread");
+        e
+    });
+    &ENGINE
+}
+
+/// Plugin-emitted metric series: rendered text key -> value.
+#[derive(Default)]
+pub struct PluginMetrics {
+    counters: BTreeMap<String, f64>,
+    gauges: BTreeMap<String, f64>,
+}
+
+pub fn metrics() -> &'static Mutex<PluginMetrics> {
+    static M: LazyLock<Mutex<PluginMetrics>> = LazyLock::new(Default::default);
+    &M
+}
+
+fn metric_ident(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn series(prefix: &str, plugin: &str, name: &str, labels: &[(String, String)]) -> String {
+    let mut l = format!("plugin=\"{}\"", esc(plugin));
+    for (k, v) in labels {
+        let k = metric_ident(k);
+        if k != "plugin" && !k.is_empty() {
+            l += &format!(",{k}=\"{}\"", esc(v));
+        }
+    }
+    format!("warren_plugin_{}{prefix}{{{l}}}", metric_ident(name))
+}
+
+/// Prometheus text for all plugin metrics.
+pub fn render_metrics(o: &mut String) {
+    use std::fmt::Write;
+    let m = metrics().lock().unwrap();
+    for (k, v) in &m.counters {
+        let _ = writeln!(o, "{k} {v}");
+    }
+    for (k, v) in &m.gauges {
+        let _ = writeln!(o, "{k} {v}");
+    }
+}
+
+/// Per-call host state.
+struct State {
+    wasi: WasiCtx,
+    http: WasiHttpCtx,
+    table: ResourceTable,
+    hooks: AllowList,
+    limits: StoreLimits,
+    plugin: Arc<PluginEnv>,
+}
+
+/// Immutable per-plugin environment shared by all calls.
+pub struct PluginEnv {
+    pub name: String,
+    pub secrets: BTreeMap<String, super::config::SecretSource>,
+    pub base_dir: PathBuf,
+    pub kv_file: Option<PathBuf>,
+    kv_lock: Mutex<()>,
+}
+
+impl WasiView for State {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+impl WasiHttpView for State {
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView { ctx: &mut self.http, table: &mut self.table, hooks: &mut self.hooks }
+    }
+}
+
+/// `wasi:http` hooks: deny every request whose authority is not allowlisted.
+struct AllowList {
+    hosts: Arc<Vec<String>>,
+    /// URIs denied during this call; appended to the call's error so the cause is visible
+    /// even when the guest only sees a generic stream error.
+    denied: Arc<Mutex<Vec<String>>>,
+}
+
+impl AllowList {
+    fn allows(&self, uri: &http::Uri) -> bool {
+        let Some(a) = uri.authority() else { return false };
+        let host = a.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let with_port = a.port_u16().map(|p| format!("{host}:{p}"));
+        self.hosts.iter().any(|e| {
+            let e = e.to_ascii_lowercase();
+            e == host && a.port().is_none() || e == host && !e.contains(':') || Some(&e) == with_port.as_ref()
+        })
+    }
+}
+
+impl WasiHttpHooks for AllowList {
+    fn send_request(
+        &mut self,
+        request: http::Request<wasmtime_wasi_http::WasiBody>,
+        options: Option<wasmtime_wasi_http::RequestOptions>,
+        fut: Box<dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send>,
+    ) -> Box<
+        dyn Future<
+                Output = wasmtime_wasi_http::Result<(
+                    http::Response<wasmtime_wasi_http::WasiBody>,
+                    Box<dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send>,
+                )>,
+            > + Send,
+    > {
+        _ = fut;
+        if !self.allows(request.uri()) {
+            tracing::warn!(target: "warren::plugin", uri = %request.uri(), "plugin http request denied (not in allow_http)");
+            let mut d = self.denied.lock().unwrap();
+            if d.len() < 8 {
+                d.push(request.uri().authority().map(|a| a.to_string()).unwrap_or_default());
+            }
+            return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
+        }
+        Box::new(async move {
+            use http_body_util::BodyExt;
+            let (res, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
+            Ok((res.map(BodyExt::boxed_unsync), Box::new(io) as Box<dyn Future<Output = _> + Send>))
+        })
+    }
+}
+
+impl types::Host for State {}
+
+impl host::Host for State {
+    fn log(&mut self, level: host::Level, msg: String) {
+        let p = &self.plugin.name;
+        let msg: String = msg.chars().take(4096).collect();
+        match level {
+            host::Level::Trace => tracing::trace!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Debug => tracing::debug!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Info => tracing::info!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Warn => tracing::warn!(target: "warren::plugin", plugin = %p, "{msg}"),
+            host::Level::Error => tracing::error!(target: "warren::plugin", plugin = %p, "{msg}"),
+        }
+    }
+
+    fn counter(&mut self, name: String, labels: Vec<(String, String)>, n: u64) {
+        let k = series("_total", &self.plugin.name, &name, &labels);
+        let mut m = metrics().lock().unwrap();
+        if m.counters.len() < 10_000 || m.counters.contains_key(&k) {
+            *m.counters.entry(k).or_default() += n as f64;
+        }
+    }
+
+    fn gauge(&mut self, name: String, labels: Vec<(String, String)>, value: f64) {
+        let k = series("", &self.plugin.name, &name, &labels);
+        let mut m = metrics().lock().unwrap();
+        if m.gauges.len() < 10_000 || m.gauges.contains_key(&k) {
+            m.gauges.insert(k, value);
+        }
+    }
+
+    fn secret(&mut self, name: String) -> Option<String> {
+        let s = self.plugin.secrets.get(&name)?;
+        let v = match (&s.file, &s.env) {
+            (Some(f), _) => {
+                let p = if f.is_absolute() { f.clone() } else { self.plugin.base_dir.join(f) };
+                std::fs::read_to_string(&p)
+                    .map_err(|e| tracing::warn!(target: "warren::plugin", plugin = %self.plugin.name, "secret {name}: reading {}: {e}", p.display()))
+                    .ok()?
+            }
+            (None, Some(e)) => std::env::var(e).ok()?,
+            (None, None) => return None,
+        };
+        Some(v.trim_end().to_string())
+    }
+}
+
+impl PluginEnv {
+    fn kv_read(&self) -> BTreeMap<String, String> {
+        let Some(f) = &self.kv_file else { return BTreeMap::new() };
+        std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn kv_update(&self, f: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
+        let Some(path) = &self.kv_file else { return Err("kv capability not enabled".into()) };
+        let _g = self.kv_lock.lock().unwrap();
+        let mut m = self.kv_read();
+        f(&mut m);
+        let text = serde_json::to_vec(&m).map_err(|e| e.to_string())?;
+        if text.len() > 16 << 20 {
+            return Err("kv store exceeds 16 MiB".into());
+        }
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &text)?;
+            std::fs::rename(&tmp, path)
+        };
+        write().map_err(|e| format!("kv write: {e}"))
+    }
+}
+
+impl kv::Host for State {
+    fn get(&mut self, key: String) -> Option<String> {
+        self.plugin.kv_read().remove(&key)
+    }
+    fn set(&mut self, key: String, value: String) -> Result<(), String> {
+        self.plugin.kv_update(|m| {
+            m.insert(key, value);
+        })
+    }
+    fn delete(&mut self, key: String) -> Result<(), String> {
+        self.plugin.kv_update(|m| {
+            m.remove(&key);
+        })
+    }
+    fn keys(&mut self, prefix: String) -> Vec<String> {
+        self.plugin.kv_read().into_keys().filter(|k| k.starts_with(&prefix)).collect()
+    }
+}
+
+fn linker() -> Result<Linker<State>> {
+    let mut l = Linker::new(engine());
+    wasmtime_wasi::p2::add_to_linker_async(&mut l)?;
+    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut l)?;
+    bindings::RuleProvider::add_to_linker::<_, HasSelf<State>>(&mut l, |s| s)?;
+    Ok(l)
+}
+
+/// Compile (or load the precompiled artifact from `cache_dir`) a component.
+fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component> {
+    let e = engine();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.precompile_compatibility_hash().hash(&mut h);
+    let file = cache_dir.join(format!("{sha}-{:016x}.cwasm", h.finish()));
+    if file.exists() {
+        // SAFETY: the file was produced by `Component::serialize` from this engine config
+        // (compatibility hash in the name) inside our own state dir.
+        match unsafe { Component::deserialize_file(e, &file) } {
+            Ok(c) => return Ok(c),
+            Err(err) => tracing::warn!("plugin module cache {} unusable, recompiling: {err:#}", file.display()),
+        }
+    }
+    let c = Component::new(e, bytes).map_err(anyhow::Error::from).context("compiling plugin component")?;
+    let store = || -> Result<()> {
+        std::fs::create_dir_all(cache_dir)?;
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, c.serialize()?)?;
+        std::fs::rename(&tmp, &file)?;
+        Ok(())
+    };
+    if let Err(err) = store() {
+        tracing::warn!("writing plugin module cache {} failed: {err:#}", file.display());
+    }
+    Ok(c)
+}
+
+/// A compiled, validated, initialized-once plugin ready for calls.
+pub struct Instance {
+    pub cfg: PluginConfig,
+    pub sha256: String,
+    pub path: PathBuf,
+    pub schema: serde_json::Value,
+    pre: bindings::RuleProviderPre<State>,
+    env: Arc<PluginEnv>,
+    allow: Arc<Vec<String>>,
+}
+
+pub fn resolve_path(base_dir: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) }
+}
+
+/// Read + verify the file, compile, validate config against the plugin's schema, run `init`.
+pub async fn load(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Result<Instance> {
+    let path = resolve_path(base_dir, &cfg.path);
+    let bytes = tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    if let Some(want) = &cfg.sha256
+        && !want.eq_ignore_ascii_case(&sha)
+    {
+        bail!("sha256 mismatch for {}: expected {want}, got {sha}", path.display());
+    }
+    let cache_dir = state_dir.join("plugins").join(".modules");
+    let sha2 = sha.clone();
+    let component = tokio::task::spawn_blocking(move || load_component(&bytes, &sha2, &cache_dir)).await??;
+    let pre = bindings::RuleProviderPre::new(linker()?.instantiate_pre(&component)?)?;
+    let env = Arc::new(PluginEnv {
+        name: cfg.name.clone(),
+        secrets: cfg.secrets.clone(),
+        base_dir: base_dir.to_path_buf(),
+        kv_file: cfg.capabilities.kv.then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
+        kv_lock: Mutex::new(()),
+    });
+    let mut inst = Instance {
+        cfg: cfg.clone(),
+        sha256: sha,
+        path,
+        schema: serde_json::Value::Null,
+        pre,
+        env,
+        allow: Arc::new(cfg.capabilities.allow_http.clone()),
+    };
+    let schema_text = inst.call(|p, s| Box::pin(async move { p.call_config_schema(s).await })).await.context("config-schema")?;
+    let schema: serde_json::Value = serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;
+    let validator = jsonschema::validator_for(&schema).map_err(|e| anyhow!("plugin config-schema is invalid: {e}"))?;
+    let errs: Vec<String> = validator.iter_errors(&cfg.config).map(|e| format!("{}: {e}", e.instance_path())).collect();
+    if !errs.is_empty() {
+        bail!("config does not match plugin schema: {}", errs.join("; "));
+    }
+    inst.schema = schema;
+    // Probe init once so bad config / bad-init fail the load (and keep the old instance).
+    inst.init_store().await?;
+    Ok(inst)
+}
+
+type CallFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = wasmtime::Result<T>> + Send + 'a>>;
+
+impl Instance {
+    fn new_store(&self) -> Result<Store<State>> {
+        let mut wasi = wasmtime_wasi::WasiCtxBuilder::new();
+        wasi.allow_tcp(false).allow_udp(false).allow_ip_name_lookup(false);
+        let state = State {
+            wasi: wasi.build(),
+            http: WasiHttpCtx::new(),
+            table: ResourceTable::new(),
+            hooks: AllowList { hosts: self.allow.clone(), denied: Default::default() },
+            limits: StoreLimitsBuilder::new()
+                .memory_size((self.cfg.limits.memory_mb as usize) << 20)
+                .instances(64)
+                .trap_on_grow_failure(true)
+                .build(),
+            plugin: self.env.clone(),
+        };
+        let mut store = Store::new(engine(), state);
+        store.limiter(|s| &mut s.limits);
+        store.set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX))?;
+        let ticks = self.cfg.limits.bg_timeout_ms.div_ceil(TICK.as_millis() as u64).max(1);
+        store.set_epoch_deadline(ticks);
+        store.epoch_deadline_trap();
+        Ok(store)
+    }
+
+    /// Instantiate in a fresh store and run `f`, bounded by `bg_timeout_ms`.
+    async fn call<T: Send + 'static>(
+        &self,
+        f: impl for<'a> FnOnce(&'a bindings::RuleProvider, &'a mut Store<State>) -> CallFut<'a, T> + Send,
+    ) -> Result<T> {
+        let mut store = self.new_store()?;
+        let denied = store.data().hooks.denied.clone();
+        let timeout = Duration::from_millis(self.cfg.limits.bg_timeout_ms);
+        let fut = async {
+            let p = self.pre.instantiate_async(&mut store).await?;
+            f(&p, &mut store).await
+        };
+        let r = match tokio::time::timeout(timeout, fut).await {
+            Ok(r) => r.map_err(|e| self.explain_trap(e)),
+            Err(_) => Err(anyhow!("timed out after {} ms", self.cfg.limits.bg_timeout_ms)),
+        };
+        let denied = std::mem::take(&mut *denied.lock().unwrap());
+        match r {
+            Err(e) if !denied.is_empty() => Err(e.context(format!("http request denied (not in allow_http): {}", denied.join(", ")))),
+            r => r,
+        }
+    }
+
+    fn explain_trap(&self, e: wasmtime::Error) -> anyhow::Error {
+        match e.downcast_ref::<wasmtime::Trap>() {
+            Some(wasmtime::Trap::OutOfFuel) => anyhow!("out of fuel (limits.fuel = {:?})", self.cfg.limits.fuel),
+            Some(wasmtime::Trap::Interrupt) => anyhow!("timed out after {} ms (cpu)", self.cfg.limits.bg_timeout_ms),
+            _ => anyhow!("{e:#}"),
+        }
+    }
+
+    async fn init_store(&self) -> Result<()> {
+        let cfg = serde_json::to_string(&self.cfg.config)?;
+        self.call(move |p, s| Box::pin(async move { p.call_init(s, &cfg).await?.map_err(|e| wasmtime::Error::msg(format!("init failed: {e}"))) }))
+            .await
+    }
+
+    /// `init` + `refresh` in a fresh instance; returns validated rules.
+    pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
+        let cfg = serde_json::to_string(&self.cfg.config)?;
+        // Guest `Err`s become call errors so `call` can attach denial context.
+        let raw = self
+            .call(move |p, s| {
+                Box::pin(async move {
+                    if let Err(e) = p.call_init(&mut *s, &cfg).await? {
+                        return Err(wasmtime::Error::msg(format!("init failed: {e}")));
+                    }
+                    p.call_refresh(&mut *s).await?.map_err(wasmtime::Error::msg)
+                })
+            })
+            .await?;
+        convert(raw)
+    }
+}
+
+fn convert(raw: Vec<types::Rule>) -> Result<Vec<RewriteRule>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for r in raw {
+        let pattern = normalize(&r.pattern);
+        if pattern.is_empty() || pattern.trim_start_matches("*.").contains('*') {
+            bail!("invalid rule pattern {:?}", r.pattern);
+        }
+        let target = match r.target {
+            types::Target::Upstream => RewriteTarget::Upstream,
+            types::Target::Answer(a) => {
+                let ips = a.ips.iter().map(|s| s.parse::<IpAddr>().with_context(|| format!("rule {pattern}: bad ip {s:?}"))).collect::<Result<Vec<_>>>()?;
+                if ips.is_empty() {
+                    bail!("rule {pattern}: answer has no ips");
+                }
+                RewriteTarget::Answer { ips, ttl: a.ttl }
+            }
+        };
+        out.push(RewriteRule { pattern, target });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_matching() {
+        let a = AllowList { hosts: Arc::new(vec!["api.example.com".into(), "127.0.0.1:8080".into()]), denied: Default::default() };
+        assert!(a.allows(&"https://api.example.com/v1".parse().unwrap()));
+        assert!(a.allows(&"http://API.example.com:9000/x".parse().unwrap()), "bare host allows any port");
+        assert!(a.allows(&"http://127.0.0.1:8080/".parse().unwrap()));
+        assert!(!a.allows(&"http://127.0.0.1:8081/".parse().unwrap()));
+        assert!(!a.allows(&"https://evil.example.com/".parse().unwrap()));
+        assert!(!a.allows(&"https://api.example.com.evil.net/".parse().unwrap()));
+    }
+}

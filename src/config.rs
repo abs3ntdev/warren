@@ -45,6 +45,10 @@ pub struct Config {
     /// Peer nodes for config-drift detection.
     #[serde(default)]
     pub cluster: crate::cluster::ClusterConfig,
+    /// Sandboxed WebAssembly plugins (see PLUGINS.md). Rule output ranks below static
+    /// rewrites and built-in providers: `static` > `pangolin` > `docker` > `plugin:<name>`.
+    #[serde(default)]
+    pub plugins: Vec<crate::plugins::PluginConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -514,6 +518,13 @@ impl Config {
             && d.answer.is_empty()
         {
             bail!("providers.docker: `answer` must not be empty");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.plugins {
+            p.validate()?;
+            if !seen.insert(p.name.as_str()) {
+                bail!("plugins: duplicate name {}", p.name);
+            }
         }
         Ok(())
     }

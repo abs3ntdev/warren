@@ -72,6 +72,14 @@
         "$ref": "#/$defs/ForwarderConfig"
       }
     },
+    "plugins": {
+      "description": "Sandboxed WebAssembly plugins (see PLUGINS.md). Rule output ranks below static\nrewrites and built-in providers: `static` > `pangolin` > `docker` > `plugin:<name>`.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PluginConfig"
+      }
+    },
     "providers": {
       "description": "Dynamic rewrite providers (Pangolin, Docker).",
       "$ref": "#/$defs/ProvidersConfig",
@@ -270,6 +278,25 @@
       },
       "additionalProperties": false
     },
+    "CapabilitiesConfig": {
+      "type": "object",
+      "properties": {
+        "allow_http": {
+          "description": "Hosts reachable through `wasi:http` (`host` or `host:port`, case-insensitive).\nEverything else is denied with `HTTP-request-denied`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "kv": {
+          "description": "Enable the persistent key/value store (`state_dir/plugins/<name>/kv.json`).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
     "ClusterConfig": {
       "type": "object",
       "properties": {
@@ -428,6 +455,54 @@
         "name",
         "clients"
       ]
+    },
+    "HooksConfig": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "description": "`rules.refresh` timer. Required for rule-provider plugins.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RulesHook"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "LimitsConfig": {
+      "type": "object",
+      "properties": {
+        "bg_timeout_ms": {
+          "description": "Wall-clock limit for one background call (init + refresh), including HTTP.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 10000,
+          "minimum": 0
+        },
+        "fuel": {
+          "description": "Optional fuel (instruction budget) per call. Unset: unlimited (timeout still applies).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "memory_mb": {
+          "description": "Max linear memory per instance.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 64,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "ListConfig": {
       "type": "object",
@@ -595,6 +670,70 @@
       },
       "additionalProperties": false
     },
+    "PluginConfig": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/CapabilitiesConfig",
+          "default": {
+            "allow_http": [],
+            "kv": false
+          }
+        },
+        "config": {
+          "description": "Plugin-specific config, validated against the plugin's `config-schema` at load.",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "hooks": {
+          "$ref": "#/$defs/HooksConfig",
+          "default": {
+            "rules": null
+          }
+        },
+        "limits": {
+          "$ref": "#/$defs/LimitsConfig",
+          "default": {
+            "bg_timeout_ms": 10000,
+            "fuel": null,
+            "memory_mb": 64
+          }
+        },
+        "name": {
+          "description": "Unique plugin name (`[a-z0-9_-]`). Rules publish as provider `plugin:<name>`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Component file (`.wasm`, WASI 0.2 component). Relative paths resolve against the\nconfig directory (or the config file's directory).",
+          "type": "string"
+        },
+        "secrets": {
+          "description": "Secrets handed to the plugin via `host.secret(name)`. Never put secret values in `config`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretSource"
+          },
+          "default": {}
+        },
+        "sha256": {
+          "description": "Expected SHA-256 (hex) of the file. Optional, but verified when set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "path"
+      ]
+    },
     "ProvidersConfig": {
       "type": "object",
       "properties": {
@@ -701,6 +840,50 @@
       "required": [
         "name"
       ]
+    },
+    "RulesHook": {
+      "type": "object",
+      "properties": {
+        "cache_max_age_secs": {
+          "description": "Ignore the on-disk rule cache at startup when older than this. Unset: no expiry.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "interval_secs": {
+          "description": "Seconds between `refresh` calls.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "SecretSource": {
+      "description": "Where a secret comes from: exactly one of `file` or `env`.",
+      "type": "object",
+      "properties": {
+        "env": {
+          "description": "Environment variable of the warren process.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "description": "File path (relative to the config directory). Trailing whitespace is trimmed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "ServerConfig": {
       "type": "object",

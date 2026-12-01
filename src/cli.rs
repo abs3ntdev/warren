@@ -79,6 +79,11 @@ pub enum Cmd {
         #[arg(long, default_value_t = 1000)]
         top: usize,
     },
+    /// Inspect WASM plugins on the running server.
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
     /// Report a keepalived VRRP transition (call from keepalived `notify`).
     /// Sends an ntfy alert directly and records the state on the running server.
     NotifyState {
@@ -99,6 +104,14 @@ pub struct TempArgs {
     /// Free-text note stored with the rule.
     #[arg(long)]
     reason: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginCmd {
+    /// List configured plugins with state, rule count and module hash.
+    List,
+    /// Full detail for one plugin (limits, capabilities, config schema, last error).
+    Info { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -180,7 +193,7 @@ async fn serve(cli: &Cli) -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
-            _ = hup.recv() => if let Err(e) = server.reload() { tracing::error!("reload failed: {e:#}") },
+            _ = hup.recv() => if let Err(e) = server.reload().await { tracing::error!("reload failed: {e:#}") },
         }
     }
     tracing::info!("shutting down");
@@ -282,6 +295,31 @@ async fn run(cli: Cli) -> Result<()> {
             let cand = Config::load(candidate).context("candidate config invalid")?;
             let text = serde_json::to_string(&cand)?;
             let v = control::call(&socket_path(&cli), "diff", json!({"config": text, "limit": top})).await?;
+            print(true, &v, |_| String::new());
+        }
+        Cmd::Plugin { cmd: PluginCmd::List } => {
+            let v = control::call(&socket_path(&cli), "plugins.list", Value::Null).await?;
+            print(cli.json, &v, |v| {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| {
+                        let st = &p["status"];
+                        format!(
+                            "{:<20} {:<8} rules={:<5} sha256={}{}",
+                            p["name"].as_str().unwrap_or(""),
+                            if p["enabled"] == true { st["state"].as_str().unwrap_or("-") } else { "disabled" },
+                            st["rules"].as_u64().unwrap_or(0),
+                            p["sha256"].as_str().map(|s| &s[..12.min(s.len())]).unwrap_or("-"),
+                            p["load_error"].as_str().map(|e| format!("  load_error: {e}")).unwrap_or_default(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        }
+        Cmd::Plugin { cmd: PluginCmd::Info { name } } => {
+            let v = control::call(&socket_path(&cli), "plugins.info", json!({"name": name})).await?;
             print(true, &v, |_| String::new());
         }
         Cmd::Stats => {

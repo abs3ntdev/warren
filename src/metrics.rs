@@ -74,6 +74,10 @@ struct State {
     vrrp_state: Option<String>,
     alerts_sent: u64,
     alerts_suppressed: u64,
+    /// (plugin, hook, result) -> count
+    plugin_calls: BTreeMap<(String, String, String), u64>,
+    /// (plugin, hook) -> latency
+    plugin_latency: BTreeMap<(String, String), Histogram>,
 }
 
 #[derive(Default)]
@@ -143,6 +147,13 @@ impl Metrics {
 
     pub fn vrrp_state(&self, state: &str) {
         self.state.lock().unwrap().vrrp_state = Some(state.to_uppercase());
+    }
+
+    /// One plugin hook call. `result`: ok, error, timeout, fuel.
+    pub fn plugin_call(&self, plugin: &str, hook: &str, result: &str, elapsed: Duration) {
+        let mut s = self.state.lock().unwrap();
+        *s.plugin_calls.entry((plugin.into(), hook.into(), result.into())).or_default() += 1;
+        s.plugin_latency.entry((plugin.into(), hook.into())).or_default().observe(elapsed.as_secs_f64());
     }
 
     pub fn alert(&self, sent: bool) {
@@ -246,6 +257,16 @@ impl Metrics {
         head(&mut o, "warren_alerts_total", "counter", "ntfy alerts by outcome.");
         let _ = writeln!(o, "warren_alerts_total{{result=\"sent\"}} {}", s.alerts_sent);
         let _ = writeln!(o, "warren_alerts_total{{result=\"suppressed\"}} {}", s.alerts_suppressed);
+
+        head(&mut o, "warren_plugin_calls_total", "counter", "Plugin hook calls by result (ok, error, timeout, fuel).");
+        for ((p, h, r), n) in &s.plugin_calls {
+            let _ = writeln!(o, "warren_plugin_calls_total{{plugin=\"{}\",hook=\"{}\",result=\"{}\"}} {n}", esc(p), esc(h), esc(r));
+        }
+        head(&mut o, "warren_plugin_call_duration_seconds", "histogram", "Plugin hook call latency.");
+        for ((p, h), hist) in &s.plugin_latency {
+            hist.render(&mut o, "warren_plugin_call_duration_seconds", &format!("plugin=\"{}\",hook=\"{}\"", esc(p), esc(h)));
+        }
+        crate::plugins::runtime::render_metrics(&mut o);
         o
     }
 }

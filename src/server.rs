@@ -24,6 +24,8 @@ pub struct Server {
     pub http_addr: Option<SocketAddr>,
     /// Dynamic rewrite provider health (Pangolin, Docker).
     pub providers: crate::providers::ProviderStatuses,
+    /// WASM plugins (rule providers), hot reloaded with the config.
+    pub plugins: crate::plugins::PluginManager,
     shutdown: watch::Sender<bool>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
@@ -75,13 +77,20 @@ impl Server {
             None => None,
         };
 
+        let providers = crate::providers::ProviderStatuses::default();
         let server = Arc::new(Self {
             resolver: resolver.clone(),
-            config_path,
+            config_path: config_path.clone(),
             started: Instant::now(),
             dns_addrs,
             http_addr: http_addr.as_ref().map(|(_, a)| *a),
-            providers: crate::providers::ProviderStatuses::default(),
+            providers: providers.clone(),
+            plugins: crate::plugins::PluginManager::new(
+                resolver.rewrites().clone(),
+                providers,
+                cfg.server.state_dir.clone(),
+                crate::plugins::base_dir(config_path.as_deref()),
+            ),
             shutdown,
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
@@ -116,21 +125,26 @@ impl Server {
                 }
             });
         }
+        // Plugins register after the built-in providers: static > pangolin > docker > plugins.
+        // Cached plugin rules are published before the first (slower) WASM load.
+        server.plugins.apply(&cfg.plugins).await;
         *server.tasks.lock().await = tasks;
         server.snapshot(&cfg, "start");
         Ok(server)
     }
 
     /// Re-read config from disk and apply it.
-    pub fn reload(&self) -> Result<()> {
-        self.reload_with_reason("reload")
+    pub async fn reload(&self) -> Result<()> {
+        self.reload_with_reason("reload").await
     }
 
     /// Reload and, on success, store a config snapshot tagged with `reason`.
-    pub fn reload_with_reason(&self, reason: &str) -> Result<()> {
+    pub async fn reload_with_reason(&self, reason: &str) -> Result<()> {
         let path = self.config_path.as_ref().context("server started without a config path")?;
         let cfg = Config::load(path)?;
         self.resolver.reload(&cfg)?;
+        // A plugin whose new version fails to load keeps its previous instance.
+        self.plugins.apply(&cfg.plugins).await;
         crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
         self.snapshot(&cfg, reason);
@@ -171,6 +185,7 @@ impl Server {
     /// Stop listeners, persist cache, remove control socket.
     pub async fn shutdown(&self) {
         let _ = self.shutdown.send(true);
+        self.plugins.shutdown().await;
         let mut tasks = std::mem::take(&mut *self.tasks.lock().await);
         let _ = tokio::time::timeout(Duration::from_secs(2), async { while tasks.join_next().await.is_some() {} }).await;
         tasks.abort_all();

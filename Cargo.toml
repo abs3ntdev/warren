@@ -21,3 +21,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webpki-roots = "1"
 moka = { version = "0.12", features = ["sync"] }
 jsonc-parser = { version = "0.34", features = ["serde"] }
+wasmtime = { version = "51", default-features = false, features = ["anyhow", "cranelift", "component-model", "async", "runtime", "std", "parallel-compilation"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "51", default-features = false, features = ["p2", "default-send-request"] }
+jsonschema = { version = "0.64", default-features = false }
+sha2 = "0.11.3"
+hex = "0.4.3"
+http = "1"
+http-body-util = "0.1"
