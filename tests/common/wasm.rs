@@ -13,6 +13,7 @@ pub fn build_plugin(name: &str) -> PathBuf {
         "rebinding" => ("plugins/rebinding", "warren_plugin_rebinding.wasm"),
         "failover-a" => ("plugins/failover-a", "warren_plugin_failover_a.wasm"),
         "misbehave" => ("tests/plugins/misbehave", "warren_plugin_misbehave.wasm"),
+        "pg-querylog" => ("plugins/pg-querylog", "warren_plugin_pg_querylog.wasm"),
         "hotprobe" => ("tests/plugins/hotprobe", "warren_plugin_hotprobe.wasm"),
         _ => panic!("unknown plugin {name}"),
     };

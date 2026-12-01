@@ -8,17 +8,24 @@
 //!   "post_ttl": 7,                                   // set every answer ttl
 //!   "post_drop_ip": "203.0.113.7",                   // drop answers with this IP
 //!   "spin": ["<name>"],                              // infinite loop in resolve
-//!   "connect": "127.0.0.1:9" }                       // TCP connect in rules.refresh
+//!   "connect": "127.0.0.1:9",                       // TCP connect in rules.refresh
+//!   "log_fail": true,                               // query-log.batch returns an error
+//!   "log_sleep_ms": 50 }                            // query-log.batch sleeps (backpressure)
 //! ```
+//! query-log / events are recorded in memory of the bg instance; `control.call` methods:
+//! `log` (names seen + batch sizes), `events` (kind:subject list), `echo` (returns params),
+//! `fail` (returns an error).
 use std::cell::RefCell;
 
 wit_bindgen::generate!({ world: "full", path: "../../../wit/v0.2", generate_all });
 
-use exports::warren::plugin::{lifecycle, request_block, request_filter, request_resolve, response_post, rules};
+use exports::warren::plugin::{control, events, lifecycle, manifest, query_log, request_block, request_filter, request_resolve, response_post, rules};
 use warren::plugin::types::{DnsRecord, Filters, Query, Response, Rule};
 use warren::plugin::{dns, host};
 
 thread_local! {
+    static LOG: RefCell<(Vec<String>, Vec<usize>)> = const { RefCell::new((vec![], vec![])) };
+    static EVENTS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
     static CFG: RefCell<serde_json::Value> = const { RefCell::new(serde_json::Value::Null) };
 }
 
@@ -135,6 +142,58 @@ impl response_post::Guest for P {
             })
             .collect();
         Some(Response { rcode: r.rcode, answers })
+    }
+}
+
+impl manifest::Guest for P {
+    fn hooks() -> Vec<String> {
+        ["rules", "request-filter", "request-resolve", "request-block", "response-post", "query-log", "events", "control"].map(String::from).to_vec()
+    }
+}
+
+impl query_log::Guest for P {
+    fn batch(events: Vec<query_log::QueryEvent>) -> Result<(), String> {
+        let c = cfg();
+        if let Some(ms) = c["log_sleep_ms"].as_u64() {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        if c["log_fail"] == true {
+            return Err("log_fail set".into());
+        }
+        LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            l.1.push(events.len());
+            for e in events {
+                l.0.push(format!("{} {} {} {} {}", e.name, e.qtype, e.rcode.map(|r| r.to_string()).unwrap_or("-".into()), e.decision, e.answers.join(",")));
+            }
+        });
+        Ok(())
+    }
+}
+
+impl events::Guest for P {
+    fn on(e: events::Event) {
+        let k = match e.kind {
+            events::EventKind::VrrpState => "vrrp-state",
+            events::EventKind::ListUpdateFailed => "list-update-failed",
+            events::EventKind::UpstreamFailed => "upstream-failed",
+            events::EventKind::ConfigReloaded => "config-reloaded",
+            events::EventKind::PluginBreakerOpen => "plugin-breaker-open",
+            events::EventKind::ProviderFailed => "provider-failed",
+        };
+        EVENTS.with(|v| v.borrow_mut().push(format!("{k}:{}", e.subject)));
+    }
+}
+
+impl control::Guest for P {
+    fn call(method: String, params: String) -> Result<String, String> {
+        match method.as_str() {
+            "echo" => Ok(params),
+            "fail" => Err("asked to fail".into()),
+            "log" => Ok(LOG.with(|l| serde_json::json!({ "lines": l.borrow().0, "batches": l.borrow().1 })).to_string()),
+            "events" => Ok(EVENTS.with(|v| serde_json::json!(*v.borrow())).to_string()),
+            m => Err(format!("unknown method {m}")),
+        }
     }
 }
 
