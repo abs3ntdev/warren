@@ -1,0 +1,308 @@
+package warren:plugin@0.2.0;
+
+/// Shared types.
+interface types {
+  /// Answer with these IPs (v4 and/or v6 literals) and TTL.
+  record answer {
+    ips: list<string>,
+    ttl: u32,
+  }
+
+  variant target {
+    /// Answer locally.
+    answer(answer),
+    /// Resolve upstream (overrides lower-precedence rewrites).
+    upstream,
+  }
+
+  /// One rewrite rule: `pattern` is `host.example.com` or `*.example.com`.
+  record rule {
+    pattern: string,
+    target: target,
+  }
+
+  /// One DNS question as seen by hot hooks.
+  record query {
+    /// Lowercase, no trailing dot.
+    name: string,
+    /// Numeric RR type (1 = A, 28 = AAAA, ...).
+    qtype: u16,
+    /// Client IP literal.
+    client: string,
+    /// Blocking group of the client, if any.
+    group: option<string>,
+  }
+
+  /// A resource record. `data` is presentation format: an IP for A/AAAA, a name for
+  /// CNAME/PTR/NS, the text for TXT. Other types are opaque (only keep / drop / change ttl).
+  record dns-record {
+    /// Owner name; empty = the query name.
+    name: string,
+    rtype: u16,
+    ttl: u32,
+    data: string,
+  }
+
+  /// A response the plugin produces or modifies.
+  record response {
+    /// DNS RCODE (0 NOERROR, 2 SERVFAIL, 3 NXDOMAIN, 5 REFUSED).
+    rcode: u16,
+    answers: list<dns-record>,
+  }
+
+  /// Which queries a plugin's hot hooks see. Empty list = no restriction on that field.
+  /// The host only enters WebAssembly when all non-empty fields match.
+  record filters {
+    /// Zone suffixes (`example.com` matches itself and every name below it).
+    zones: list<string>,
+    qtypes: list<u16>,
+    /// Client CIDRs (`192.168.0.0/24`, `::1/128`).
+    clients: list<string>,
+    /// Blocking group names.
+    groups: list<string>,
+  }
+}
+
+/// Host services available to every plugin.
+interface host {
+  enum level { trace, debug, info, warn, error }
+  enum priority { low, default, high, urgent }
+
+  record node-info {
+    /// Host name of the node.
+    name: string,
+    /// Last keepalived state reported via `warren notify-state`, if any.
+    vrrp-state: option<string>,
+    /// Hash of the running config (same as `/health` `config_hash`).
+    config-hash: string,
+  }
+
+  log: func(level: level, msg: string);
+  /// Add `n` to counter `warren_plugin_<name>_total{plugin="..",labels..}`.
+  counter: func(name: string, labels: list<tuple<string, string>>, n: u64);
+  /// Set gauge `warren_plugin_<name>{plugin="..",labels..}`.
+  gauge: func(name: string, labels: list<tuple<string, string>>, value: f64);
+  /// Secret declared under the plugin's `secrets` in config (file or env, read by the host).
+  secret: func(name: string) -> option<string>;
+  /// Send an ntfy alert through the server's `alerts` config (rate limited per title).
+  alert: func(title: string, body: string, priority: priority);
+  node: func() -> node-info;
+}
+
+/// Persistent per-plugin key/value store shared by all instances of the plugin
+/// (`state_dir/plugins/<name>/kv.json`). Requires `capabilities.kv: true`.
+interface kv {
+  get: func(key: string) -> option<string>;
+  set: func(key: string, value: string) -> result<_, string>;
+  delete: func(key: string) -> result<_, string>;
+  /// Keys starting with `prefix`, sorted.
+  keys: func(prefix: string) -> list<string>;
+}
+
+/// Resolve through the server's own pipeline (temp rules, rewrites, forwarders, blocking,
+/// cache, upstreams). Plugins are not re-entered by these lookups.
+/// Requires `capabilities.dns_resolve: true`.
+interface dns {
+  use types.{dns-record};
+  resolve: func(name: string, qtype: u16) -> result<list<dns-record>, string>;
+}
+
+/// Always exported.
+interface lifecycle {
+  use types.{filters};
+  /// JSON Schema (as a JSON string) for the plugin's `config` object. Validated at load.
+  config-schema: func() -> string;
+  /// Called once per instance with the plugin's `config` as JSON. Returns the hot-hook filters.
+  init: func(config: string) -> result<filters, string>;
+}
+
+/// Background timer (`hooks.rules.interval_secs`, default 60). Also usable for health checks
+/// (return an empty list and share results with hot instances through `kv`).
+interface rules {
+  use types.{rule};
+  refresh: func() -> result<list<rule>, string>;
+}
+
+/// Hot: right after the ACL.
+interface request-filter {
+  use types.{query};
+  variant filter-action {
+    /// Continue the pipeline.
+    allow,
+    /// Silently drop.
+    drop,
+    /// Answer REFUSED.
+    refuse,
+    /// Answer with this RCODE and no records.
+    rcode(u16),
+  }
+  filter: func(q: query) -> filter-action;
+}
+
+/// Hot: after rewrites, before forwarders.
+interface request-resolve {
+  use types.{query, response};
+  variant resolve-action {
+    pass,
+    answer(response),
+  }
+  resolve: func(q: query) -> resolve-action;
+}
+
+/// Hot: before built-in blocking (`q.group` is the client's group).
+interface request-block {
+  use types.{query};
+  enum block-action {
+    /// Continue with built-in blocking.
+    pass,
+    /// Skip built-in blocking.
+    allow,
+    /// Answer NXDOMAIN.
+    block,
+  }
+  block: func(q: query) -> block-action;
+}
+
+/// Hot: last stage, sees every response the server sends.
+interface response-post {
+  use types.{query, response};
+  /// Return `none` to leave the response unchanged.
+  post: func(q: query, r: response) -> option<response>;
+}
+
+/// One answered query, delivered in batches to `query-log.batch`.
+interface query-log {
+  record query-event {
+    /// Unix time in milliseconds when the response was sent.
+    timestamp-ms: u64,
+    client: string,
+    /// Lowercase, no trailing dot.
+    name: string,
+    qtype: u16,
+    /// DNS RCODE of the response; `none` when the query was dropped.
+    rcode: option<u16>,
+    /// Answer data in presentation form (`ip`, `name`, `text`).
+    answers: list<string>,
+    /// Deciding stage and verdict, e.g. `cache:hit`, `blocking:nxdomain`, `plugin:answer`.
+    decision: string,
+    /// Rule / list / plugin that decided, if any.
+    rule: option<string>,
+    group: option<string>,
+    latency-us: u32,
+  }
+  /// Called from a background task with up to `hooks.log.batch_size` events. Never on the
+  /// query path: when the plugin falls behind, events are dropped (counted), not queued forever.
+  batch: func(events: list<query-event>) -> result<_, string>;
+}
+
+/// Server events (`events.on`).
+interface events {
+  enum event-kind {
+    /// keepalived state change reported via `warren notify-state`. subject = new state.
+    vrrp-state,
+    /// Blocklist download failed. subject = list name.
+    list-update-failed,
+    /// Upstream query failed (rate limited per upstream). subject = upstream.
+    upstream-failed,
+    /// Config reloaded. subject = config hash.
+    config-reloaded,
+    /// A plugin's circuit breaker opened. subject = plugin name.
+    plugin-breaker-open,
+    /// A rewrite provider left `ok`. subject = provider name.
+    provider-failed,
+  }
+  record event {
+    kind: event-kind,
+    subject: string,
+    detail: string,
+    timestamp-ms: u64,
+  }
+  on: func(e: event);
+}
+
+/// Custom commands: `warren plugin call <name> <method> [json]` and control method
+/// `plugins.call {name, method, params}`. `params` and the result are JSON text.
+interface control {
+  call: func(method: string, params: string) -> result<string, string>;
+}
+
+/// Optional: hooks this component actually implements. Components built from a world that
+/// exports more interfaces than they use (e.g. the SDK's `full` world with default no-op
+/// hooks) export this so the host only calls the listed hooks. Names: `rules`,
+/// `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
+/// `events`, `control`.
+interface manifest {
+  hooks: func() -> list<string>;
+}
+
+/// Imports every v0.2 plugin gets. Outgoing `wasi:http` (restricted to
+/// `capabilities.allow_http`) and `wasi:sockets` TCP/UDP (restricted to
+/// `capabilities.allow_net`) are also linked; filesystem, env and name lookup are not.
+world imports {
+  import host;
+  import kv;
+  import dns;
+}
+
+/// Guest worlds: pick the one matching the hooks you implement.
+world rule-provider {
+  include imports;
+  export lifecycle;
+  export rules;
+}
+
+world filter {
+  include imports;
+  export lifecycle;
+  export request-filter;
+}
+
+world resolver {
+  include imports;
+  export lifecycle;
+  export request-resolve;
+  /// Background health checks etc.
+  export rules;
+}
+
+world blocker {
+  include imports;
+  export lifecycle;
+  export request-block;
+}
+
+world post-processor {
+  include imports;
+  export lifecycle;
+  export response-post;
+}
+
+world query-logger {
+  include imports;
+  export lifecycle;
+  export query-log;
+  /// Periodic maintenance (e.g. retention).
+  export rules;
+}
+
+world event-handler {
+  include imports;
+  export lifecycle;
+  export events;
+}
+
+/// Every hook (the host and the Rust SDK use this world; plugins built from it should
+/// also export `manifest` so the host knows which hooks are real).
+world full {
+  include imports;
+  export lifecycle;
+  export manifest;
+  export rules;
+  export request-filter;
+  export request-resolve;
+  export request-block;
+  export response-post;
+  export query-log;
+  export events;
+  export control;
+}

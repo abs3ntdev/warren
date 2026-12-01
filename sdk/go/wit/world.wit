@@ -1,0 +1,8 @@
+// TinyGo's wasip2 runtime imports wasi:cli (env, stdio, exit); warren links those with
+// an empty sandbox (no env, no preopens), so this world adds them to warren:plugin/full.
+package warren:go-sdk@0.2.0;
+
+world plugin {
+  include wasi:cli/imports@0.2.0;
+  include warren:plugin/full@0.2.0;
+}
