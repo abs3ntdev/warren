@@ -1,0 +1,275 @@
+//! Query log to PostgreSQL. Receives `query-log.batch` events from warren and inserts them
+//! with one multi-row INSERT per batch over the simple-query protocol (plain TCP via
+//! `capabilities.allow_net`; no TLS, so keep the database on a trusted network).
+//!
+//! Retention: `rules.refresh` (hooks.rules.interval_secs, e.g. 3600) deletes rows older than
+//! `retention_days`. The table is created on first use when `create_table` is true.
+//!
+//! Control methods (`warren plugin call pg-querylog <method>`):
+//! - `stats`: inserted / failed counters and the last error.
+//! - `prune`: run retention now.
+//! - `count`: rows in the table.
+
+mod pg;
+
+use std::cell::RefCell;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use serde::Deserialize;
+use warren_plugin_sdk::log;
+use warren_plugin_sdk::prelude::*;
+
+const SCHEMA: &str = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["host", "db", "user"],
+  "properties": {
+    "host": { "type": "string", "description": "PostgreSQL IP literal (sockets cannot resolve names). Must match an allow_net entry." },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 5432 },
+    "db": { "type": "string" },
+    "user": { "type": "string" },
+    "table": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$", "default": "warren_querylog" },
+    "retention_days": { "type": "integer", "minimum": 0, "default": 30, "description": "Rows older than this are deleted on each rules.refresh tick. 0 = keep forever." },
+    "create_table": { "type": "boolean", "default": true },
+    "connect_timeout_ms": { "type": "integer", "minimum": 100, "default": 3000 }
+  }
+}"#;
+
+fn d_port() -> u16 {
+    5432
+}
+fn d_table() -> String {
+    "warren_querylog".into()
+}
+fn d_ret() -> u32 {
+    30
+}
+fn yes() -> bool {
+    true
+}
+fn d_to() -> u64 {
+    3000
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Cfg {
+    host: String,
+    #[serde(default = "d_port")]
+    port: u16,
+    db: String,
+    user: String,
+    #[serde(default = "d_table")]
+    table: String,
+    #[serde(default = "d_ret")]
+    retention_days: u32,
+    #[serde(default = "yes")]
+    create_table: bool,
+    #[serde(default = "d_to")]
+    connect_timeout_ms: u64,
+}
+
+#[derive(Default)]
+struct St {
+    cfg: Option<Cfg>,
+    addr: Option<SocketAddr>,
+    conn: Option<pg::Conn>,
+    table_ready: bool,
+    inserted: u64,
+    failed: u64,
+    pruned: u64,
+    last_error: Option<String>,
+}
+
+thread_local! {
+    static ST: RefCell<St> = RefCell::new(St::default());
+}
+
+fn valid_ident(t: &str) -> bool {
+    !t.is_empty()
+        && t.split('.').count() <= 2
+        && t.split('.').all(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Run `f` with a live connection (connect lazily, reconnect once on failure).
+fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String>) -> Result<T, String> {
+    let cfg = st.cfg.clone().ok_or("not initialized")?;
+    for attempt in 0..2 {
+        if st.conn.is_none() {
+            let pw = host::secret("password").unwrap_or_default();
+            let pw = pw.trim_end_matches(['\n', '\r']);
+            let addr = st.addr.ok_or("not initialized")?;
+            let mut c = pg::Conn::connect(addr, &cfg.user, pw, &cfg.db, Duration::from_millis(cfg.connect_timeout_ms))?;
+            if cfg.create_table && !st.table_ready {
+                c.query(&ddl(&cfg.table))?;
+            }
+            st.table_ready = true;
+            st.conn = Some(c);
+        }
+        match f(st.conn.as_mut().expect("connected"), &cfg) {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt == 0 && (e.starts_with("read") || e.starts_with("write")) => {
+                st.conn = None;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn ddl(table: &str) -> String {
+    let idx = table.replace('.', "_");
+    format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            ts timestamptz NOT NULL,
+            client inet NOT NULL,
+            qname text NOT NULL,
+            qtype integer NOT NULL,
+            rcode integer,
+            answer text[] NOT NULL DEFAULT '{{}}',
+            decision text NOT NULL,
+            rule text,
+            client_group text,
+            latency_us integer NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS {idx}_ts ON {table} (ts);
+        CREATE INDEX IF NOT EXISTS {idx}_qname ON {table} (qname, ts)"
+    )
+}
+
+fn opt(s: &Option<String>) -> String {
+    s.as_deref().map(pg::lit).unwrap_or_else(|| "NULL".into())
+}
+
+fn insert_sql(table: &str, events: &[QueryEvent]) -> String {
+    let mut sql = format!("INSERT INTO {table} (ts, client, qname, qtype, rcode, answer, decision, rule, client_group, latency_us) VALUES ");
+    for (i, e) in events.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        let answers = if e.answers.is_empty() {
+            "'{}'::text[]".to_string()
+        } else {
+            format!("ARRAY[{}]::text[]", e.answers.iter().map(|a| pg::lit(a)).collect::<Vec<_>>().join(","))
+        };
+        // client is validated as an IP so the inet cast cannot fail on garbage.
+        let client = e.client.parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_else(|_| "0.0.0.0".into());
+        sql.push_str(&format!(
+            "(to_timestamp({}::double precision / 1000),{},{},{},{},{},{},{},{},{})",
+            e.timestamp_ms,
+            pg::lit(&client),
+            pg::lit(&e.name),
+            e.qtype,
+            e.rcode.map(|r| r.to_string()).unwrap_or_else(|| "NULL".into()),
+            answers,
+            pg::lit(&e.decision),
+            opt(&e.rule),
+            opt(&e.group),
+            e.latency_us,
+        ));
+    }
+    sql
+}
+
+fn prune(st: &mut St) -> Result<u64, String> {
+    let days = st.cfg.as_ref().map(|c| c.retention_days).unwrap_or(0);
+    if days == 0 {
+        return Ok(0);
+    }
+    let r = with_conn(st, |c, cfg| c.query(&format!("DELETE FROM {} WHERE ts < now() - interval '{days} days'", cfg.table)))?;
+    let n = r.tags.first().and_then(|t| t.strip_prefix("DELETE ")).and_then(|n| n.parse().ok()).unwrap_or(0);
+    st.pruned += n;
+    Ok(n)
+}
+
+struct P;
+
+impl Plugin for P {
+    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::Rules, Hook::Control];
+
+    fn config_schema() -> String {
+        SCHEMA.into()
+    }
+
+    fn init(config: String) -> Result<Filters, String> {
+        let cfg: Cfg = parse_config(&config)?;
+        if !valid_ident(&cfg.table) {
+            return Err(format!("invalid table name {:?}", cfg.table));
+        }
+        let ip: IpAddr = cfg.host.parse().map_err(|_| format!("host must be an IP literal, got {:?}", cfg.host))?;
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            s.addr = Some(SocketAddr::new(ip, cfg.port));
+            s.cfg = Some(cfg);
+        });
+        Ok(Filters::default())
+    }
+
+    fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            let n = events.len() as u64;
+            match with_conn(&mut s, |c, cfg| c.query(&insert_sql(&cfg.table, &events))) {
+                Ok(_) => {
+                    s.inserted += n;
+                    host::counter("rows_inserted", &[], n);
+                    Ok(())
+                }
+                Err(e) => {
+                    s.failed += n;
+                    s.last_error = Some(e.clone());
+                    s.conn = None;
+                    host::counter("rows_failed", &[], n);
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    /// Retention tick. Publishes no rules.
+    fn refresh() -> Result<Vec<Rule>, String> {
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            match prune(&mut s) {
+                Ok(n) => {
+                    if n > 0 {
+                        log::info(format!("retention: deleted {n} rows"));
+                    }
+                    Ok(vec![])
+                }
+                Err(e) => {
+                    s.last_error = Some(e.clone());
+                    s.conn = None;
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn control(method: String, _params: String) -> Result<String, String> {
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            let v = match method.as_str() {
+                "stats" => serde_json::json!({
+                    "inserted": s.inserted, "failed": s.failed, "pruned": s.pruned,
+                    "connected": s.conn.is_some(), "last_error": s.last_error,
+                }),
+                "prune" => serde_json::json!({ "deleted": prune(&mut s)? }),
+                "count" => {
+                    let r = with_conn(&mut s, |c, cfg| c.query(&format!("SELECT count(*) FROM {}", cfg.table)))?;
+                    let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    serde_json::json!({ "rows": n })
+                }
+                m => return Err(format!("unknown method {m} (stats, prune, count)")),
+            };
+            Ok(v.to_string())
+        })
+    }
+}
+
+warren_plugin_sdk::export!(P);

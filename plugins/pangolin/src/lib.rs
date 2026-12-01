@@ -9,10 +9,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-wit_bindgen::generate!({ world: "rule-provider", path: "../../wit" });
-
-use warren::plugin::host::{self, Level};
-use warren::plugin::types::{Answer, Target};
+use warren_plugin_sdk::host::{self, Level};
+use warren_plugin_sdk::prelude::*;
 
 const PAGE_SIZE: usize = 100;
 
@@ -168,16 +166,18 @@ fn rules(cfg: &Cfg, resources: &[Resource]) -> Vec<Rule> {
 
 struct Pangolin;
 
-impl Guest for Pangolin {
+impl Plugin for Pangolin {
+    const HOOKS: &'static [Hook] = &[Hook::Rules];
+
     fn config_schema() -> String {
         SCHEMA.into()
     }
 
-    fn init(config: String) -> Result<(), String> {
-        let cfg: Cfg = serde_json::from_str(&config).map_err(|e| format!("config: {e}"))?;
+    fn init(config: String) -> Result<Filters, String> {
+        let cfg: Cfg = parse_config(&config)?;
         host::log(Level::Info, &format!("pangolin plugin: endpoint {} org {}", cfg.endpoint, cfg.org_id));
         CFG.with(|c| *c.borrow_mut() = Some(cfg));
-        Ok(())
+        Ok(Filters::default())
     }
 
     fn refresh() -> Result<Vec<Rule>, String> {
@@ -190,4 +190,4 @@ impl Guest for Pangolin {
     }
 }
 
-export!(Pangolin);
+warren_plugin_sdk::export!(Pangolin);

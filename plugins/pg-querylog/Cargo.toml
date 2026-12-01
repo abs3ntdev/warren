@@ -1,0 +1,28 @@
+[package]
+name = "warren-plugin-pg-querylog"
+version = "0.2.0"
+edition = "2024"
+description = "warren query-log plugin: batch query events into PostgreSQL"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+warren-plugin-sdk = { path = "../../sdk/rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+md-5 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

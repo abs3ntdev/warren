@@ -1,6 +1,6 @@
 [package]
 name = "warren-plugin-rebinding"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "warren response.post plugin: DNS rebinding protection (strip private IPs from public answers)"
 
@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wit-bindgen = "0.63"
+warren-plugin-sdk = { path = "../../sdk/rust" }
 
 [profile.release]
 opt-level = 3

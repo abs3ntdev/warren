@@ -1,0 +1,13 @@
+[package]
+name = "warren-plugin-sdk"
+version = "0.2.0"
+edition = "2024"
+description = "Write warren DNS server plugins (warren:plugin@0.2.0 WASI components) in Rust"
+license = "MIT"
+
+[dependencies]
+wit-bindgen = "0.63"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]

@@ -321,12 +321,21 @@ checksum = "317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7"
 
 [[package]]
 name = "warren-plugin-pangolin"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "warren-plugin-sdk",
+ "wstd",
+]
+
+[[package]]
+name = "warren-plugin-sdk"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen 0.63.0",
- "wstd",
 ]
 
 [[package]]
