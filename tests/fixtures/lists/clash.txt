@@ -1,0 +1,6 @@
+# surge / clash classical rules
+DOMAIN,exact.example.com
+DOMAIN-SUFFIX,suffix.example.com
+DOMAIN-KEYWORD,adservice
+IP-CIDR,10.0.0.0/8,no-resolve
+DOMAIN-SUFFIX,.lead-dot.example.org

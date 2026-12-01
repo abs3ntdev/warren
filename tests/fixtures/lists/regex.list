@@ -1,0 +1,5 @@
+# pi-hole regex
+^ad([sxv]?[0-9]*|system)[_.-]([^.[:space:]]+\.){1,}|[_.-]ad([sxv]?[0-9]*|system)[_.-]
+(^|\.)doubleclick\.net$
+^(.+[_.-])?telemetry[_.-]
+(^|\.)broken(\.com$

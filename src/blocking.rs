@@ -12,6 +12,9 @@ use serde::Serialize;
 use crate::config::{BlockingConfig, GroupConfig, ListConfig};
 use crate::rewrite::{normalize, suffixes};
 
+pub mod fetch;
+pub mod parse;
+
 /// Parse a domain list. Supports plain domains, `*.domain` (hagezi wildcard),
 /// `||domain^` (adblock), and hosts-file lines (`0.0.0.0 domain`). All entries
 /// are suffix-matched.

@@ -1,0 +1,7 @@
+# clash rule-provider (domain behavior)
+payload:
+  - '+.suffix.example.com'
+  - '.subs.example.com'
+  - 'exact.example.com'
+  - "dq.example.org"
+  - 'DOMAIN-SUFFIX,classical.example.net'
