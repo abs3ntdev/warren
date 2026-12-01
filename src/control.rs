@@ -157,8 +157,8 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         }
         "top" => serde_json::to_value(r.top_names().top(p.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize))?,
         "diff" => {
-            let toml = param(&p, "config").context("missing config (TOML text)")?;
-            let cand = crate::config::Config::from_toml(toml).context("candidate config invalid")?;
+            let text = param(&p, "config").context("missing config (JSONC text)")?;
+            let cand = crate::config::Config::from_jsonc(text, "candidate").context("candidate config invalid")?;
             let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
             serde_json::to_value(crate::snapshot::diff(r, &cand, limit).await?)?
         }

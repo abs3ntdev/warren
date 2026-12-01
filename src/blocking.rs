@@ -218,20 +218,16 @@ mod tests {
 
     #[test]
     fn group_and_allow() {
-        let cfg: BlockingConfig = toml::from_str(
-            r#"
-            [[groups]]
-            name = "lan"
-            clients = ["192.168.0.0/24", "0.0.0.0/0"]
-            lists = ["l"]
-            allow = ["ok.ads.com"]
-            [[groups]]
-            name = "iot"
-            clients = ["192.168.0.40/32"]
-            block = ["tv.com"]
-            [lists.l]
-            path = "/dev/null"
-            "#,
+        let cfg: BlockingConfig = crate::config::parse_jsonc(
+            r#"{
+              // trailing commas and comments are fine
+              "groups": [
+                {"name": "lan", "clients": ["192.168.0.0/24", "0.0.0.0/0"], "lists": ["l"], "allow": ["ok.ads.com"]},
+                {"name": "iot", "clients": ["192.168.0.40/32"], "block": ["tv.com"],},
+              ],
+              "lists": {"l": {"path": "/dev/null"}},
+            }"#,
+            "test",
         )
         .unwrap();
         let b = Blocker::new(&cfg);

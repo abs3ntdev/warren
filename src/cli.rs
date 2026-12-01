@@ -14,7 +14,7 @@ use crate::server::Server;
 #[derive(Parser, Debug)]
 #[command(name = "splitdns", version, about = "Split-horizon DNS server")]
 pub struct Cli {
-    /// Config file or directory of *.toml files.
+    /// Config file or directory of *.jsonc / *.json files.
     #[arg(short, long, global = true, env = "SPLITDNS_CONFIG", default_value = "/etc/splitdns")]
     pub config: PathBuf,
     /// Control socket (defaults to `server.control_socket` from config).
@@ -31,8 +31,8 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the DNS server.
     Serve,
-    /// Validate the config and exit.
-    Validate,
+    /// Validate the config and exit (path defaults to `-c`).
+    Validate { path: Option<PathBuf> },
     /// Explain how a name resolves for a client (stage-by-stage trace).
     Explain {
         name: String,
@@ -47,9 +47,12 @@ pub enum Cmd {
     Reload,
     /// Show server statistics.
     Stats,
-    /// Print the config JSON Schema.
-    Schema,
-    /// Convert a Technitium appdata directory (apps/*/dnsApp.config, zones/*.zone) to splitdns TOML.
+    /// Print (or write with `-o`) the config JSON Schema (draft 2020-12).
+    Schema {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Convert a Technitium appdata directory (apps/*/dnsApp.config, zones/*.zone) to splitdns JSONC.
     ImportTechnitium {
         dir: PathBuf,
         /// Output file (default: stdout).
@@ -188,8 +191,9 @@ async fn serve(cli: &Cli) -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Serve => serve(&cli).await?,
-        Cmd::Validate => {
-            let cfg = Config::load(&cli.config)?;
+        Cmd::Validate { path } => {
+            let p = path.as_ref().unwrap_or(&cli.config);
+            let cfg = Config::load(p)?;
             let v = json!({
                 "valid": true,
                 "rewrites": cfg.rewrites.len(),
@@ -197,9 +201,13 @@ async fn run(cli: Cli) -> Result<()> {
                 "groups": cfg.blocking.groups.len(),
                 "lists": cfg.blocking.lists.len(),
             });
-            print(cli.json, &v, |_| format!("{}: ok", cli.config.display()));
+            print(cli.json, &v, |_| format!("{}: ok", p.display()));
         }
-        Cmd::Schema => println!("{}", config::schema_json()),
+        Cmd::Schema { output: None } => print!("{}", config::schema_json()),
+        Cmd::Schema { output: Some(o) } => {
+            std::fs::write(o, config::schema_json()).with_context(|| format!("writing {}", o.display()))?;
+            print(cli.json, &json!({"output": o}), |_| format!("wrote {}", o.display()));
+        }
         Cmd::Explain { name, client, qtype } => {
             let v = control::call(&socket_path(&cli), "explain", json!({"name": name, "client": client, "qtype": qtype})).await?;
             print(cli.json, &v, human_explain);
@@ -224,8 +232,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::ImportTechnitium { dir, output } => {
             let imp = crate::import::import(dir)?;
-            let text = imp.to_toml()?;
-            Config::from_toml(&text).context("generated TOML does not validate")?;
+            let text = imp.to_jsonc()?;
+            Config::from_jsonc(&text, "generated").context("generated config does not validate")?;
             match output {
                 Some(o) => {
                     std::fs::write(o, &text).with_context(|| format!("writing {}", o.display()))?;
@@ -272,7 +280,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Diff { candidate, top } => {
             let cand = Config::load(candidate).context("candidate config invalid")?;
-            let text = toml::to_string(&cand)?;
+            let text = serde_json::to_string(&cand)?;
             let v = control::call(&socket_path(&cli), "diff", json!({"config": text, "limit": top})).await?;
             print(true, &v, |_| String::new());
         }

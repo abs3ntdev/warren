@@ -61,34 +61,26 @@ async fn fake_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 
 fn config_text(dir: &Path, up: SocketAddr, rewrite_ip: &str) -> String {
     format!(
-        r#"# hand-written comment that rollback must preserve
-[server]
-listen = ["127.0.0.1:0"]
-http_listen = "127.0.0.1:0"
-control_socket = "{dir}/control.sock"
-state_dir = "{dir}/state"
-
-[acl]
-allow = ["127.0.0.0/8"]
-
-[upstream]
-servers = ["udp://{up}"]
-timeout_ms = 1000
-
-[cache]
-min_ttl = 0
-
-[[rewrites]]
-name = "app.test"
-answer = "{rewrite_ip}"
-
-[[blocking.groups]]
-name = "default-lan"
-clients = ["127.0.0.0/8"]
-
-[[blocking.groups]]
-name = "iot"
-clients = ["127.0.0.40/32"]
+        r#"// hand-written comment that rollback must preserve
+{{
+  "$schema": "./splitdns.schema.json",
+  "server": {{
+    "listen": ["127.0.0.1:0"],
+    "http_listen": "127.0.0.1:0",
+    "control_socket": "{dir}/control.sock",
+    "state_dir": "{dir}/state",
+  }},
+  "acl": {{ "allow": ["127.0.0.0/8"] }},
+  "upstream": {{ "servers": ["udp://{up}"], "timeout_ms": 1000 }},
+  "cache": {{ "min_ttl": 0 }},
+  "rewrites": [{{ "name": "app.test", "answer": "{rewrite_ip}" }}],
+  "blocking": {{
+    "groups": [
+      {{ "name": "default-lan", "clients": ["127.0.0.0/8"] }},
+      {{ "name": "iot", "clients": ["127.0.0.40/32"] }},
+    ],
+  }},
+}}
 "#,
         dir = dir.display()
     )
@@ -111,7 +103,7 @@ impl H {
     }
 
     async fn start_in(dir: PathBuf, up: SocketAddr, hits: Arc<AtomicUsize>) -> Self {
-        let cfg = dir.join("config.toml");
+        let cfg = dir.join("config.jsonc");
         if !cfg.exists() {
             std::fs::write(&cfg, config_text(&dir, up, "10.0.0.1")).unwrap();
         }
@@ -148,7 +140,7 @@ fn ips(m: &Message) -> Vec<IpAddr> {
 #[test]
 fn import_technitium_fixtures_validate() {
     let dir = tmpdir("import");
-    let out = dir.join("imported.toml");
+    let out = dir.join("imported.jsonc");
     let o = Command::new(bin()).args(["--json", "import-technitium"]).arg(fixtures()).arg("-o").arg(&out).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 
@@ -184,8 +176,36 @@ fn import_technitium_fixtures_validate() {
     let rw = cfg.rewrites.iter().find(|r| r.name == "*.asdf.cafe").expect("wildcard rewrite");
     assert_eq!(rw.answer.as_ref().unwrap().to_vec(), vec!["192.168.0.229".parse::<IpAddr>().unwrap()]);
     let text = std::fs::read_to_string(&out).unwrap();
-    assert!(text.contains("# TODO:"));
+    assert!(text.contains("// TODO:"));
+    assert!(text.starts_with("// Generated"));
+    assert!(text.contains(r#""$schema": "./splitdns.schema.json""#));
     assert!(!text.to_lowercase().contains("postgres"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn schema_file_is_up_to_date() {
+    let committed = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/splitdns.schema.json")).unwrap();
+    assert_eq!(committed, splitdns::config::schema_json(), "run `splitdns schema -o examples/splitdns.schema.json`");
+    let v: Value = serde_json::from_str(&committed).unwrap();
+    assert_eq!(v["$schema"], "https://json-schema.org/draft/2020-12/schema");
+    assert!(v["properties"]["rewrites"]["description"].as_str().is_some_and(|d| !d.is_empty()));
+}
+
+#[test]
+fn config_errors_name_file_line_and_column() {
+    let dir = tmpdir("errs");
+    std::fs::write(dir.join("10-ok.jsonc"), "// fine\n{ \"cache\": { \"min_ttl\": 0, }, }\n").unwrap();
+    std::fs::write(dir.join("20-bad.json"), "{\n  \"server\": {\n    \"bogus\": 1\n  }\n}\n").unwrap();
+    std::fs::write(dir.join("ignored.toml"), "not loaded").unwrap();
+    let e = format!("{:#}", Config::load(&dir).unwrap_err());
+    // Unknown fields are reported at the enclosing object (`"server": {` on line 2).
+    assert!(e.contains("20-bad.json:2:") && e.contains("bogus"), "{e}");
+    std::fs::write(dir.join("20-bad.json"), "{ \"rewrites\": [ \n").unwrap();
+    let e = format!("{:#}", Config::load(&dir).unwrap_err());
+    assert!(e.contains("20-bad.json:2:"), "{e}");
+    std::fs::remove_file(dir.join("20-bad.json")).unwrap();
+    assert_eq!(Config::load(&dir).unwrap().cache.min_ttl, 0);
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -196,7 +216,7 @@ fn import_never_reads_other_apps() {
     std::fs::create_dir_all(apps.join("Query Logs (Postgres)")).unwrap();
     std::fs::write(apps.join("Query Logs (Postgres)/dnsApp.config"), r#"{"password":"hunter2"}"#).unwrap();
     let imp = splitdns::import::import(&dir).unwrap();
-    let text = imp.to_toml().unwrap();
+    let text = imp.to_jsonc().unwrap();
     assert!(!text.contains("hunter2"));
     assert!(text.contains("not imported"));
     std::fs::remove_dir_all(dir).ok();
@@ -282,9 +302,10 @@ async fn diff_reports_changed_answers_without_side_effects() {
     let hits_before = h.hits.load(Ordering::SeqCst);
     let cache_before = h.server.resolver.cache().stats().entries;
 
-    let cand = h.dir.join("candidate.toml");
-    let text = config_text(&h.dir, h.up, "10.0.0.9") + "\n[[blocking.groups]]\nname = \"x\"\nclients = [\"10.99.0.0/16\"]\n";
-    let text = text.replace("name = \"default-lan\"\nclients = [\"127.0.0.0/8\"]", "name = \"default-lan\"\nclients = [\"127.0.0.0/8\"]\nblock = [\"public.example\"]");
+    let cand = h.dir.join("candidate.jsonc");
+    let text = config_text(&h.dir, h.up, "10.0.0.9")
+        .replace(r#""clients": ["127.0.0.0/8"] }"#, r#""clients": ["127.0.0.0/8"], "block": ["public.example"] }"#);
+    assert!(text.contains("public.example"));
     std::fs::write(&cand, text).unwrap();
 
     let d = h.cli(&["diff", cand.to_str().unwrap()]).await;

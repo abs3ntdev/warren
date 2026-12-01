@@ -1,0 +1,743 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Config",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "JSON Schema reference for editors (ignored).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "writeOnly": true
+    },
+    "acl": {
+      "$ref": "#/$defs/AclConfig",
+      "default": {
+        "allow": [
+          "127.0.0.1/32",
+          "::1/128",
+          "192.168.0.0/16",
+          "100.64.0.0/10"
+        ],
+        "drop_any": true
+      }
+    },
+    "alerts": {
+      "description": "ntfy alerting.",
+      "$ref": "#/$defs/AlertsConfig",
+      "default": {
+        "ntfy": null
+      }
+    },
+    "blocking": {
+      "$ref": "#/$defs/BlockingConfig",
+      "default": {
+        "enabled": true,
+        "groups": [],
+        "lists": {},
+        "nxdomain_ttl": 30,
+        "refresh_secs": 86400
+      }
+    },
+    "cache": {
+      "$ref": "#/$defs/CacheConfig",
+      "default": {
+        "enabled": true,
+        "max_entries": 100000,
+        "max_ttl": 86400,
+        "min_ttl": 10,
+        "negative_ttl": 300,
+        "persist": true,
+        "persist_interval_secs": 300,
+        "prefetch_secs": 10,
+        "serve_stale_secs": 259200,
+        "stale_answer_ttl": 30
+      }
+    },
+    "cluster": {
+      "description": "Peer nodes for config-drift detection.",
+      "$ref": "#/$defs/ClusterConfig",
+      "default": {
+        "drift_grace_checks": 3,
+        "interval_secs": 60,
+        "peers": []
+      }
+    },
+    "forwarders": {
+      "description": "Conditional forwarders: zone suffix -> servers.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ForwarderConfig"
+      }
+    },
+    "providers": {
+      "description": "Dynamic rewrite providers (Pangolin, Docker).",
+      "$ref": "#/$defs/ProvidersConfig",
+      "default": {
+        "docker": null,
+        "pangolin": null
+      }
+    },
+    "rebinding": {
+      "$ref": "#/$defs/RebindingConfig",
+      "default": {
+        "enabled": true,
+        "private_domains": [
+          "home.arpa",
+          "lan"
+        ]
+      }
+    },
+    "rewrites": {
+      "description": "Static split-DNS rewrites. Most specific wins (exact > longer wildcard).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RewriteConfig"
+      }
+    },
+    "server": {
+      "$ref": "#/$defs/ServerConfig",
+      "default": {
+        "control_socket": "/run/splitdns/control.sock",
+        "http_listen": "127.0.0.1:8053",
+        "listen": [
+          "0.0.0.0:53"
+        ],
+        "state_dir": "/var/lib/splitdns"
+      }
+    },
+    "upstream": {
+      "$ref": "#/$defs/UpstreamConfig",
+      "default": {
+        "servers": [
+          "tls://1.1.1.1:853#cloudflare-dns.com",
+          "tls://9.9.9.9:853#dns.quad9.net"
+        ],
+        "timeout_ms": 3000
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "AclConfig": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Client networks allowed to query. Everything else is silently dropped.",
+          "type": "array",
+          "default": [
+            "127.0.0.1/32",
+            "::1/128",
+            "192.168.0.0/16",
+            "100.64.0.0/10"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "drop_any": {
+          "description": "Silently drop ANY queries.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "AlertsConfig": {
+      "type": "object",
+      "properties": {
+        "ntfy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NtfyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "BlockingConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "groups": {
+          "description": "Client groups; the longest matching CIDR selects the group.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/GroupConfig"
+          }
+        },
+        "lists": {
+          "description": "Named domain lists referenced by groups.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ListConfig"
+          },
+          "default": {}
+        },
+        "nxdomain_ttl": {
+          "description": "TTL of the synthetic NXDOMAIN (SOA minimum).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        },
+        "refresh_secs": {
+          "description": "List refresh interval.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 86400,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "max_entries": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 100000,
+          "minimum": 0
+        },
+        "max_ttl": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 86400,
+          "minimum": 0
+        },
+        "min_ttl": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 10,
+          "minimum": 0
+        },
+        "negative_ttl": {
+          "description": "TTL for cached negative answers without SOA.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 300,
+          "minimum": 0
+        },
+        "persist": {
+          "description": "Persist cache to `state_dir/cache.bin` periodically and on shutdown.",
+          "type": "boolean",
+          "default": true
+        },
+        "persist_interval_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 300,
+          "minimum": 0
+        },
+        "prefetch_secs": {
+          "description": "Refresh entries in background when remaining TTL drops below this.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 10,
+          "minimum": 0
+        },
+        "serve_stale_secs": {
+          "description": "How long past expiry an entry may be served stale (RFC 8767).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 259200,
+          "minimum": 0
+        },
+        "stale_answer_ttl": {
+          "description": "TTL given to clients for stale answers.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClusterConfig": {
+      "type": "object",
+      "properties": {
+        "drift_grace_checks": {
+          "description": "Consecutive mismatches before alerting.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3,
+          "minimum": 0
+        },
+        "interval_secs": {
+          "description": "Seconds between drift checks.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        },
+        "peers": {
+          "description": "Peer HTTP base URLs, e.g. `[\"http://dietpi:8053\"]`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DockerConfig": {
+      "type": "object",
+      "properties": {
+        "answer": {
+          "type": "array",
+          "default": [
+            "192.168.0.229"
+          ],
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
+        "caddy_map_out": {
+          "description": "Opt-in: write a Caddy `map` snippet (`{local_services}`) to this file on change.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "network": {
+          "description": "Only containers attached to this network are published.",
+          "type": "string",
+          "default": "shipyard"
+        },
+        "refresh_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "minimum": 0
+        },
+        "socket": {
+          "description": "Docker Engine API unix socket.",
+          "type": "string",
+          "default": "/var/run/docker.sock"
+        },
+        "suffix": {
+          "description": "Names are `<label splitdns.host or container name>.<suffix>`.",
+          "type": "string",
+          "default": "asdf.cafe"
+        },
+        "ttl": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ForwarderConfig": {
+      "type": "object",
+      "properties": {
+        "servers": {
+          "description": "Upstream URLs (same syntax as `upstream.servers`); bare `ip` or `ip:port` means UDP.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "zone": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "zone",
+        "servers"
+      ]
+    },
+    "GroupConfig": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Domains (suffix match) never blocked for this group.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "block": {
+          "description": "Domains (suffix match) always blocked for this group.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "clients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "lists": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "clients"
+      ]
+    },
+    "ListConfig": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Local file path alternative to `url`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "url": {
+          "description": "HTTP(S) URL of a domain list (plain, hosts, `*.domain` or `||domain^` formats).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "NtfyConfig": {
+      "type": "object",
+      "properties": {
+        "dedupe_secs": {
+          "description": "Suppress repeats of the same alert key within this window.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 3600,
+          "minimum": 0
+        },
+        "max_per_hour": {
+          "description": "Global cap on alerts per rolling hour.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        },
+        "node": {
+          "description": "Prefix for titles (defaults to the hostname).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "token_file": {
+          "description": "File containing a bearer token (access token). Optional.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "topic": {
+          "type": "string"
+        },
+        "url": {
+          "description": "ntfy server base URL, e.g. `https://ntfy.sh`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "topic"
+      ]
+    },
+    "OneOrMany": {
+      "anyOf": [
+        {
+          "type": "string",
+          "format": "ip"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        }
+      ]
+    },
+    "PangolinConfig": {
+      "type": "object",
+      "properties": {
+        "api_key_env": {
+          "description": "Environment variable holding the API key.",
+          "type": "string",
+          "default": "PANGOLIN_API_KEY"
+        },
+        "api_key_file": {
+          "description": "File containing the API key. Otherwise `api_key_env` is read. Never put the key in config.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "endpoint": {
+          "description": "Integration API base URL, e.g. `https://pangolin-api.asdf.cafe` (`/v1` is appended).",
+          "type": "string",
+          "default": "https://pangolin-api.asdf.cafe"
+        },
+        "local_answer": {
+          "description": "IP(s) answered for resources on local sites (the local Caddy).",
+          "type": "array",
+          "default": [
+            "192.168.0.229"
+          ],
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
+        "org_id": {
+          "type": "string",
+          "default": "default"
+        },
+        "refresh_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        },
+        "sites": {
+          "description": "Site names considered local: their resources answer `local_answer`.",
+          "type": "array",
+          "default": [
+            "Home",
+            "Home Host"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 10000,
+          "minimum": 0
+        },
+        "ttl": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProvidersConfig": {
+      "type": "object",
+      "properties": {
+        "docker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DockerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pangolin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PangolinConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "RebindingConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "private_domains": {
+          "description": "Domains (suffix match) allowed to resolve to private addresses.",
+          "type": "array",
+          "default": [
+            "home.arpa",
+            "lan"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RewriteAction": {
+      "oneOf": [
+        {
+          "description": "Answer with the configured IPs.",
+          "type": "string",
+          "const": "answer"
+        },
+        {
+          "description": "Skip remaining rewrites and resolve normally (overrides a wildcard).",
+          "type": "string",
+          "const": "upstream"
+        }
+      ]
+    },
+    "RewriteConfig": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RewriteAction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "description": "`host.example.com` or `*.example.com`.",
+          "type": "string"
+        },
+        "ttl": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "ServerConfig": {
+      "type": "object",
+      "properties": {
+        "control_socket": {
+          "description": "Unix control socket path.",
+          "type": "string",
+          "default": "/run/splitdns/control.sock"
+        },
+        "http_listen": {
+          "description": "HTTP listener for /health (and /metrics later). Empty disables.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "127.0.0.1:8053"
+        },
+        "listen": {
+          "description": "UDP+TCP listen addresses.",
+          "type": "array",
+          "default": [
+            "0.0.0.0:53"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "state_dir": {
+          "description": "Directory for persisted cache and downloaded lists.",
+          "type": "string",
+          "default": "/var/lib/splitdns"
+        }
+      },
+      "additionalProperties": false
+    },
+    "UpstreamConfig": {
+      "type": "object",
+      "properties": {
+        "servers": {
+          "description": "Upstream URLs raced in parallel: `udp://1.1.1.1:53`, `tcp://...`, `tls://1.1.1.1:853#cloudflare-dns.com`.",
+          "type": "array",
+          "default": [
+            "tls://1.1.1.1:853#cloudflare-dns.com",
+            "tls://9.9.9.9:853#dns.quad9.net"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 3000,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

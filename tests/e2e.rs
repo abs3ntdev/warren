@@ -55,54 +55,39 @@ impl Harness {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("blocklist.txt"), "*.ads.example\n||tracker.example^\n").unwrap();
         let socket = dir.join("control.sock");
-        let toml = format!(
-            r#"
-[server]
-listen = ["127.0.0.1:0"]
-http_listen = "127.0.0.1:0"
-control_socket = "{sock}"
-state_dir = "{dir}"
-
-[upstream]
-servers = ["udp://{up}"]
-timeout_ms = 1000
-
-[cache]
-min_ttl = 0
-
-[[rewrites]]
-name = "*.asdf.cafe"
-answer = "192.168.0.229"
-
-[[rewrites]]
-name = "pangolin.asdf.cafe"
-action = "upstream"
-
-[[forwarders]]
-zone = "lan"
-servers = ["udp://{lan}"]
-
-[blocking.lists.test]
-path = "{dir}/blocklist.txt"
-
-[[blocking.groups]]
-name = "default-lan"
-clients = ["127.0.0.0/8"]
-lists = ["test"]
-allow = ["ok.ads.example"]
-
-[[blocking.groups]]
-name = "iot"
-clients = ["127.0.0.40/32"]
-block = ["blocked-for-iot.example"]
-{extra}
+        let text = format!(
+            r#"// e2e harness config
+{{
+  "$schema": "./splitdns.schema.json",
+  "server": {{
+    "listen": ["127.0.0.1:0"],
+    "http_listen": "127.0.0.1:0",
+    "control_socket": "{sock}",
+    "state_dir": "{dir}",
+  }},
+  "upstream": {{ "servers": ["udp://{up}"], "timeout_ms": 1000 }},
+  "cache": {{ "min_ttl": 0 }},
+  "rewrites": [
+    {{ "name": "*.asdf.cafe", "answer": "192.168.0.229" }},
+    {{ "name": "pangolin.asdf.cafe", "action": "upstream" }},
+  ],
+  "forwarders": [{{ "zone": "lan", "servers": ["udp://{lan}"] }}],
+  "blocking": {{
+    "lists": {{ "test": {{ "path": "{dir}/blocklist.txt" }} }},
+    "groups": [
+      {{ "name": "default-lan", "clients": ["127.0.0.0/8"], "lists": ["test"], "allow": ["ok.ads.example"] }},
+      {{ "name": "iot", "clients": ["127.0.0.40/32"], "block": ["blocked-for-iot.example"] }},
+    ],
+  }},
+  {extra}
+}}
 "#,
             sock = socket.display(),
             dir = dir.display(),
         );
-        std::fs::write(dir.join("config.toml"), toml).unwrap();
-        let cfg = Config::load(&dir.join("config.toml")).unwrap();
-        let server = Server::start(cfg, Some(dir.join("config.toml"))).await.unwrap();
+        std::fs::write(dir.join("config.jsonc"), text).unwrap();
+        let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
+        let server = Server::start(cfg, Some(dir.join("config.jsonc"))).await.unwrap();
         Self { server, dir, socket, upstream_hits }
     }
 
@@ -163,7 +148,7 @@ async fn rewrite_upstream_override_goes_upstream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocking_lists_allow_and_groups() {
-    let h = Harness::start("[acl]\nallow = [\"127.0.0.0/8\"]\n").await;
+    let h = Harness::start(r#""acl": { "allow": ["127.0.0.0/8"] },"#).await;
     let r = h.query("x.ads.example.").await;
     assert_eq!(r.metadata.response_code, ResponseCode::NXDomain);
     assert_eq!(r.authorities[0].ttl, 30);
@@ -192,7 +177,7 @@ async fn cache_and_conditional_forwarder_and_rebinding() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn any_queries_and_acl_are_dropped() {
-    let h = Harness::start("[acl]\nallow = [\"127.0.0.1/32\"]\n").await;
+    let h = Harness::start(r#""acl": { "allow": ["127.0.0.1/32"] },"#).await;
     assert!(h.query_from("127.0.0.1", "example.com.", RecordType::ANY).await.is_none());
     assert!(h.query_from("127.0.0.2", "example.com.", RecordType::A).await.is_none());
     h.stop().await;
@@ -256,7 +241,7 @@ async fn reload_and_cache_persistence() {
     let h = Harness::start("").await;
     h.query("example.com.").await;
     // Change rewrites on disk, reload via control socket.
-    let path = h.dir.join("config.toml");
+    let path = h.dir.join("config.jsonc");
     let cfg = std::fs::read_to_string(&path).unwrap().replace("192.168.0.229", "192.168.0.230");
     std::fs::write(&path, cfg).unwrap();
     splitdns::control::call(&h.socket, "reload", json!(null)).await.unwrap();
@@ -273,7 +258,7 @@ async fn reload_and_cache_persistence() {
 
 #[test]
 fn example_config_validates() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml");
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/config.jsonc");
     let cfg = Config::load(&p).unwrap();
     assert!(cfg.rewrites.iter().any(|r| r.name == "*.asdf.cafe"));
     assert_eq!(cfg.blocking.groups.len(), 4);

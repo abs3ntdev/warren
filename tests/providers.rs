@@ -164,46 +164,34 @@ async fn providers_end_to_end() {
     mock_docker(&docker_sock).await;
     let up = fake_upstream().await;
     std::fs::write(dir.join("pangolin.key"), "test-key\n").unwrap();
-    let toml = format!(
-        r#"
-[server]
-listen = ["127.0.0.1:0"]
-http_listen = "127.0.0.1:0"
-control_socket = "{d}/control.sock"
-state_dir = "{d}"
-
-[upstream]
-servers = ["udp://{up}"]
-
-[cache]
-enabled = false
-
-[rebinding]
-enabled = false
-
-[[rewrites]]
-name = "*.asdf.cafe"
-answer = "192.168.0.1"
-
-[[rewrites]]
-name = "grafana.asdf.cafe"
-answer = "10.9.9.9"
-
-[providers.pangolin]
-endpoint = "http://{pangolin}"
-api_key_file = "{d}/pangolin.key"
-refresh_secs = 1
-local_answer = ["192.168.0.229"]
-
-[providers.docker]
-socket = "{d}/docker.sock"
-answer = ["192.168.0.230"]
-refresh_secs = 1
-caddy_map_out = "{d}/caddy/local_services.caddy"
-"#,
+    let text = format!(
+        r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://{up}"] }},
+  "cache": {{ "enabled": false }},
+  "rebinding": {{ "enabled": false }},
+  "rewrites": [
+    {{ "name": "*.asdf.cafe", "answer": "192.168.0.1" }},
+    {{ "name": "grafana.asdf.cafe", "answer": "10.9.9.9" }},
+  ],
+  "providers": {{
+    "pangolin": {{
+      "endpoint": "http://{pangolin}",
+      "api_key_file": "{d}/pangolin.key",
+      "refresh_secs": 1,
+      "local_answer": ["192.168.0.229"],
+    }},
+    "docker": {{
+      "socket": "{d}/docker.sock",
+      "answer": ["192.168.0.230"],
+      "refresh_secs": 1,
+      "caddy_map_out": "{d}/caddy/local_services.caddy",
+    }},
+  }},
+}}"#,
         d = dir.display()
     );
-    let cfg = Config::from_toml(&toml).unwrap();
+    let cfg = Config::from_jsonc(&text, "test").unwrap();
     let server = Server::start(cfg, None).await.unwrap();
     let dns = server.dns_addrs[0];
     let st = server.providers.clone();
@@ -254,21 +242,14 @@ caddy_map_out = "{d}/caddy/local_services.caddy"
 #[tokio::test]
 async fn pangolin_missing_key_reports_error() {
     let dir = tmpdir("nokey");
-    let toml = format!(
-        r#"
-[server]
-listen = ["127.0.0.1:0"]
-http_listen = "127.0.0.1:0"
-control_socket = "{d}/control.sock"
-state_dir = "{d}"
-
-[providers.pangolin]
-endpoint = "http://127.0.0.1:9"
-api_key_env = "SPLITDNS_TEST_UNSET_PANGOLIN_KEY"
-"#,
+    let text = format!(
+        r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
+  "providers": {{ "pangolin": {{ "endpoint": "http://127.0.0.1:9", "api_key_env": "SPLITDNS_TEST_UNSET_PANGOLIN_KEY" }} }},
+}}"#,
         d = dir.display()
     );
-    let server = Server::start(Config::from_toml(&toml).unwrap(), None).await.unwrap();
+    let server = Server::start(Config::from_jsonc(&text, "test").unwrap(), None).await.unwrap();
     let st = server.providers.clone();
     wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "error")).await;
     assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("SPLITDNS_TEST_UNSET_PANGOLIN_KEY"));

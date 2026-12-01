@@ -89,7 +89,7 @@ pub trait RewriteProvider: Send + Sync + 'static {
     fn run(self: Arc<Self>, sink: RewriteSink) -> BoxFuture<'static, anyhow::Result<()>>;
 }
 
-/// Provider name used for rules from the TOML config. Registered first, so it wins ties.
+/// Provider name used for rules from the config file. Registered first, so it wins ties.
 pub const STATIC_PROVIDER: &str = "static";
 
 /// Static rules as a provider (reference implementation of the trait; the

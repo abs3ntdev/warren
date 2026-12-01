@@ -1,0 +1,119 @@
+// splitdns example config mirroring the Technitium setup on Tower / DietPi.
+// Can also be split across several *.jsonc / *.json files in a directory
+// (merged in lexical order: objects merge, arrays append).
+{
+  "$schema": "./splitdns.schema.json",
+  "server": {
+    "listen": ["0.0.0.0:53", "[::]:53"],
+    "http_listen": "127.0.0.1:8053",
+    "control_socket": "/run/splitdns/control.sock",
+    "state_dir": "/var/lib/splitdns",
+  },
+  "acl": {
+    "allow": ["127.0.0.1/32", "::1/128", "192.168.0.0/16", "100.64.0.0/10"],
+    "drop_any": true,
+  },
+  "upstream": {
+    "servers": [
+      "tls://1.1.1.1:853#cloudflare-dns.com",
+      "tls://1.0.0.1:853#cloudflare-dns.com",
+      "tls://9.9.9.9:853#dns.quad9.net",
+    ],
+    "timeout_ms": 3000,
+  },
+  "cache": {
+    "max_entries": 100000,
+    "serve_stale_secs": 259200, // 3 days
+    "prefetch_secs": 10,
+    "persist": true,
+    "persist_interval_secs": 300,
+  },
+  "rebinding": {
+    "enabled": true,
+    "private_domains": ["home.arpa", "lan", "asdf.cafe"],
+  },
+  "rewrites": [
+    // Split DNS: everything under asdf.cafe goes to Caddy on Tower...
+    { "name": "*.asdf.cafe", "answer": "192.168.0.229" },
+    // ...except Pangolin itself, which must resolve publicly.
+    { "name": "pangolin.asdf.cafe", "action": "upstream" },
+  ],
+  // Local zones -> router.
+  "forwarders": [
+    { "zone": "lan", "servers": ["192.168.0.1"] },
+    { "zone": "0.168.192.in-addr.arpa", "servers": ["192.168.0.1"] },
+  ],
+  "blocking": {
+    "enabled": true,
+    "nxdomain_ttl": 30,
+    "refresh_secs": 86400,
+    "lists": {
+      "hagezi-pro-plus": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt" },
+      "hagezi-tif": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif-onlydomains.txt" },
+      "hagezi-hoster": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/hoster-onlydomains.txt" },
+      "smart-tv": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.samsung-onlydomains.txt" },
+    },
+    // Groups: the longest matching CIDR wins, 0.0.0.0/0 and ::/0 are catch-alls.
+    "groups": [
+      {
+        "name": "default-lan",
+        "clients": ["192.168.0.0/24", "0.0.0.0/0", "::/0"],
+        "lists": ["hagezi-pro-plus", "hagezi-tif", "hagezi-hoster", "smart-tv"],
+        "allow": ["api.enso.finance"],
+      },
+      {
+        "name": "guests",
+        "clients": ["192.168.20.0/24"],
+        "lists": ["hagezi-pro-plus", "hagezi-tif", "hagezi-hoster"],
+        "allow": ["api.enso.finance"],
+      },
+      {
+        "name": "cameras",
+        "clients": ["192.168.30.0/24"],
+        "lists": ["hagezi-pro-plus", "hagezi-tif", "hagezi-hoster"],
+        "allow": ["api.enso.finance"],
+      },
+      {
+        "name": "iot",
+        "clients": ["192.168.40.0/24"],
+        "lists": ["hagezi-pro-plus", "hagezi-tif", "hagezi-hoster"],
+        "allow": ["api.enso.finance"],
+      },
+    ],
+  },
+  // Dynamic rewrite providers. API key: env PANGOLIN_API_KEY or api_key_file.
+  "providers": {
+    "pangolin": {
+      "endpoint": "https://pangolin-api.asdf.cafe",
+      "org_id": "default",
+      "refresh_secs": 60,
+      "sites": ["Home", "Home Host"],
+      "local_answer": ["192.168.0.229"],
+    },
+    "docker": {
+      "socket": "/var/run/docker.sock",
+      "network": "shipyard",
+      "suffix": "asdf.cafe",
+      "answer": ["192.168.0.229"],
+      // "caddy_map_out": "/etc/caddy/local_services.caddy",
+    },
+  },
+  // --- Alerts (ntfy). Token lives in a file, never in git. ---
+  // "alerts": {
+  //   "ntfy": {
+  //     "url": "https://ntfy.asdf.cafe",
+  //     "topic": "splitdns",
+  //     "token_file": "/etc/splitdns-secrets/ntfy-token",
+  //     "dedupe_secs": 3600, // same alert key at most once per hour
+  //     "max_per_hour": 30,  // global cap
+  //   },
+  // },
+
+  // --- Peer drift detection. Node-local: put in a per-node file (e.g. 99-node.jsonc, not shared). ---
+  // `server` and `cluster` are excluded from the config hash, so peers can differ there.
+  // "cluster": {
+  //   "peers": ["http://dietpi:8053"], // on DietPi: ["http://tower:8053"]
+  //   "interval_secs": 60,
+  //   "drift_grace_checks": 3,
+  // },
+}

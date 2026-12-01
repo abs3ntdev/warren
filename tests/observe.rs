@@ -52,30 +52,22 @@ async fn metrics_endpoint_scrape() {
     let dir = std::env::temp_dir().join(format!("splitdns-obs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("bl.txt"), "ads.example\n").unwrap();
-    let toml = format!(
-        r#"
-[server]
-listen = ["127.0.0.1:0"]
-http_listen = "127.0.0.1:0"
-control_socket = "{d}/c.sock"
-state_dir = "{d}"
-[upstream]
-servers = ["udp://{up}"]
-[[rewrites]]
-name = "app.asdf.cafe"
-answer = "192.168.0.229"
-[blocking.lists.bl]
-path = "{d}/bl.txt"
-[[blocking.groups]]
-name = "lan"
-clients = ["127.0.0.0/8"]
-lists = ["bl"]
+    let text = format!(
+        r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/c.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://{up}"] }},
+  "rewrites": [{{ "name": "app.asdf.cafe", "answer": "192.168.0.229" }}],
+  "blocking": {{
+    "lists": {{ "bl": {{ "path": "{d}/bl.txt" }} }},
+    "groups": [{{ "name": "lan", "clients": ["127.0.0.0/8"], "lists": ["bl"] }}],
+  }},
+}}
 "#,
         d = dir.display()
     );
-    std::fs::write(dir.join("config.toml"), toml).unwrap();
-    let cfg = Config::load(&dir.join("config.toml")).unwrap();
-    let server = Server::start(cfg, Some(dir.join("config.toml"))).await.unwrap();
+    std::fs::write(dir.join("config.jsonc"), text).unwrap();
+    let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
+    let server = Server::start(cfg, Some(dir.join("config.jsonc"))).await.unwrap();
     let dns = server.dns_addrs[0];
     query(dns, "app.asdf.cafe.").await;
     query(dns, "x.ads.example.").await;

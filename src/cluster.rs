@@ -164,10 +164,10 @@ mod tests {
 
     #[test]
     fn hash_ignores_node_local_sections() {
-        let a = Config::from_toml("[server]\nstate_dir = \"/a\"\n[cluster]\npeers = [\"http://b:1\"]\n").unwrap();
-        let b = Config::from_toml("[server]\nstate_dir = \"/b\"\n[cluster]\npeers = [\"http://a:1\"]\n").unwrap();
+        let a = Config::from_jsonc(r#"{"server": {"state_dir": "/a"}, "cluster": {"peers": ["http://b:1"]}}"#, "a").unwrap();
+        let b = Config::from_jsonc(r#"{"server": {"state_dir": "/b"}, "cluster": {"peers": ["http://a:1"]}}"#, "b").unwrap();
         assert_eq!(config_hash(&a), config_hash(&b));
-        let c = Config::from_toml("[[rewrites]]\nname = \"x.lan\"\nanswer = \"1.2.3.4\"\n").unwrap();
+        let c = Config::from_jsonc(r#"{"rewrites": [{"name": "x.lan", "answer": "1.2.3.4"}]}"#, "c").unwrap();
         assert_ne!(config_hash(&a), config_hash(&c));
     }
 
@@ -199,7 +199,7 @@ mod tests {
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
-        let cfg = Config::from_toml(&format!("[cluster]\npeers = [\"http://{addr}\"]\ndrift_grace_checks = 1\n")).unwrap();
+        let cfg = Config::from_jsonc(&format!(r#"{{"cluster": {{"peers": ["http://{addr}"], "drift_grace_checks": 1}}}}"#), "test").unwrap();
         let client = reqwest::Client::new();
         let mut t = DriftTracker::default();
         let r = check_once(&client, &mut t, &cfg).await;

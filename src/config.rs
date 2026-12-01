@@ -1,4 +1,7 @@
-//! TOML configuration (single file or directory of `*.toml` fragments).
+//! JSONC configuration (single file or directory of `*.jsonc` / `*.json` fragments).
+//!
+//! JSONC is JSON with `//` and `/* */` comments and trailing commas. Every file may
+//! start with `"$schema": "./splitdns.schema.json"` for editor completion.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -12,6 +15,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// JSON Schema reference for editors (ignored).
+    #[serde(rename = "$schema", default, skip_serializing)]
+    pub schema: Option<String>,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -344,37 +350,83 @@ fn yes() -> bool {
     true
 }
 
-/// Same merge rule `Config::load` applies to directory fragments.
-pub fn merge_values(a: &mut toml::Value, b: toml::Value) {
-    merge(a, b)
+/// Relative `$schema` reference written at the top of every generated config file.
+pub const SCHEMA_REF: &str = "./splitdns.schema.json";
+
+/// Config file extensions loaded from a directory.
+pub const CONFIG_EXTENSIONS: &[&str] = &["jsonc", "json"];
+
+pub fn is_config_file(p: &Path) -> bool {
+    p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| CONFIG_EXTENSIONS.contains(&e))
 }
 
-/// Recursively merge `b` into `a`: tables merge, arrays concatenate, scalars override.
-fn merge(a: &mut toml::Value, b: toml::Value) {
+fn parse_options() -> jsonc_parser::ParseOptions {
+    // JSONC = JSON + comments + trailing commas. Everything else JSON5-ish stays off.
+    jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+    }
+}
+
+/// Parse JSONC text into `T`. Errors read `<origin>:<line>:<col>: <message>`.
+pub fn parse_jsonc<T: serde::de::DeserializeOwned>(text: &str, origin: &str) -> Result<T> {
+    jsonc_parser::parse_to_serde_value::<T>(text, &parse_options())
+        .map_err(|e| anyhow::anyhow!("{origin}:{}:{}: {}", e.line_display(), e.column_display(), e.kind()))
+}
+
+/// Recursively merge `b` into `a`: objects merge, arrays concatenate, scalars override.
+pub fn merge_values(a: &mut serde_json::Value, b: serde_json::Value) {
+    use serde_json::Value;
     match (a, b) {
-        (toml::Value::Table(a), toml::Value::Table(b)) => {
+        (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
                 match a.get_mut(&k) {
-                    Some(existing) => merge(existing, v),
+                    Some(existing) => merge_values(existing, v),
                     None => {
                         a.insert(k, v);
                     }
                 }
             }
         }
-        (toml::Value::Array(a), toml::Value::Array(b)) => a.extend(b),
+        (Value::Array(a), Value::Array(b)) => a.extend(b),
         (a, b) => *a = b,
     }
 }
 
+/// Render a config as JSONC: `//` header comments, then `$schema` first.
+pub fn to_jsonc(cfg: &Config, header: &[String]) -> Result<String> {
+    let mut out = String::new();
+    for h in header {
+        for line in h.lines() {
+            out += &format!("// {}\n", line.trim_end());
+        }
+    }
+    let mut v = serde_json::to_value(cfg)?;
+    let obj = v.as_object_mut().context("config is not an object")?;
+    let mut ordered = serde_json::Map::new();
+    ordered.insert("$schema".into(), SCHEMA_REF.into());
+    ordered.append(obj);
+    out += &serde_json::to_string_pretty(&serde_json::Value::Object(ordered))?;
+    out.push('\n');
+    Ok(out)
+}
+
 impl Config {
-    /// Load from a file or a directory (all `*.toml` merged in lexical order).
+    /// Load from a file or a directory (all `*.jsonc` / `*.json` merged in lexical order).
     pub fn load(path: &Path) -> Result<Self> {
         let files: Vec<PathBuf> = if path.is_dir() {
             let mut v: Vec<PathBuf> = std::fs::read_dir(path)
                 .with_context(|| format!("reading {}", path.display()))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+                .filter(|p| is_config_file(p))
                 .collect();
             v.sort();
             v
@@ -382,30 +434,44 @@ impl Config {
             vec![path.to_path_buf()]
         };
         if files.is_empty() {
-            bail!("no *.toml files in {}", path.display());
+            bail!("no *.jsonc or *.json files in {}", path.display());
         }
-        let mut merged = toml::Value::Table(Default::default());
+        let mut sources = vec![];
         for f in files {
             let s = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
-            let v: toml::Value = toml::from_str(&s).with_context(|| format!("parsing {}", f.display()))?;
-            merge(&mut merged, v);
+            sources.push((f.display().to_string(), s));
         }
-        let cfg: Config = merged.try_into().context("invalid config")?;
-        cfg.validate()?;
+        Self::from_sources(&sources)
+    }
+
+    /// Parse and merge `(origin, text)` fragments in order, then validate.
+    pub fn from_sources(sources: &[(String, String)]) -> Result<Self> {
+        let mut merged = serde_json::Value::Object(Default::default());
+        for (origin, text) in sources {
+            // Typed pass per file: unknown fields / wrong types are reported with line:column.
+            let _: Config = parse_jsonc(text, origin)?;
+            let v: serde_json::Value = parse_jsonc(text, origin)?;
+            merge_values(&mut merged, v);
+        }
+        if let Some(o) = merged.as_object_mut() {
+            o.remove("$schema");
+        }
+        let origin = sources.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>().join(", ");
+        let cfg: Config = serde_json::from_value(merged).with_context(|| format!("{origin}: invalid merged config"))?;
+        cfg.validate().with_context(|| format!("{origin}: invalid config"))?;
         Ok(cfg)
     }
 
-    pub fn from_toml(s: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(s)?;
-        cfg.validate()?;
-        Ok(cfg)
+    /// Parse one JSONC document (e.g. sent over the control socket).
+    pub fn from_jsonc(s: &str, origin: &str) -> Result<Self> {
+        Self::from_sources(&[(origin.to_string(), s.to_string())])
     }
 
     pub fn validate(&self) -> Result<()> {
         for r in &self.rewrites {
             let action = r.action.unwrap_or(RewriteAction::Answer);
             if action == RewriteAction::Answer && r.answer.is_none() {
-                bail!("rewrite {}: needs `answer` or `action = \"upstream\"`", r.name);
+                bail!("rewrite {}: needs `answer` or `\"action\": \"upstream\"`", r.name);
             }
             if r.name.trim_start_matches("*.").contains('*') {
                 bail!("rewrite {}: only a leading `*.` wildcard is supported", r.name);
@@ -443,6 +509,9 @@ impl Config {
     }
 }
 
+/// JSON Schema (draft 2020-12) for the config, descriptions from doc comments.
 pub fn schema_json() -> String {
-    serde_json::to_string_pretty(&schemars::schema_for!(Config)).unwrap()
+    let mut s = serde_json::to_string_pretty(&schemars::schema_for!(Config)).unwrap();
+    s.push('\n');
+    s
 }

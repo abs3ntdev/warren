@@ -110,13 +110,13 @@ pub struct SnapshotStore {
     keep: usize,
 }
 
-/// Raw `*.toml` sources for a config path.
+/// Raw `*.jsonc` / `*.json` sources for a config path.
 fn read_sources(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
     let mut files = BTreeMap::new();
     if path.is_dir() {
         for e in std::fs::read_dir(path)? {
             let p = e?.path();
-            if p.extension().is_some_and(|x| x == "toml") && p.is_file() {
+            if crate::config::is_config_file(&p) {
                 let n = p.file_name().unwrap().to_string_lossy().into_owned();
                 files.insert(n, std::fs::read_to_string(&p)?);
             }
@@ -207,18 +207,12 @@ impl SnapshotStore {
 impl Snapshot {
     /// Parse the snapshot's config without touching disk.
     pub fn config(&self) -> Result<Config> {
-        let mut merged = toml::Value::Table(Default::default());
-        for s in self.files.values() {
-            let v: toml::Value = toml::from_str(s)?;
-            crate::config::merge_values(&mut merged, v);
-        }
-        let cfg: Config = merged.try_into()?;
-        cfg.validate()?;
-        Ok(cfg)
+        let sources: Vec<(String, String)> = self.files.iter().map(|(n, s)| (format!("snapshot {}/{n}", self.meta.id), s.clone())).collect();
+        Config::from_sources(&sources)
     }
 
     /// Write this snapshot's sources back to `path` (a file or directory).
-    /// In directory mode, `*.toml` files absent from the snapshot are removed.
+    /// In directory mode, config files absent from the snapshot are removed.
     pub fn restore(&self, path: &Path) -> Result<()> {
         self.config().context("snapshot does not validate, refusing to restore")?;
         if self.dir {
@@ -228,7 +222,7 @@ impl Snapshot {
             for e in std::fs::read_dir(path)? {
                 let p = e?.path();
                 let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                if p.extension().is_some_and(|x| x == "toml") && !self.files.contains_key(&n) {
+                if crate::config::is_config_file(&p) && !self.files.contains_key(&n) {
                     std::fs::remove_file(&p)?;
                 }
             }
@@ -248,7 +242,9 @@ fn id_millis(id: &str) -> u128 {
 }
 
 fn write_atomic(p: &Path, s: &str) -> Result<()> {
-    let tmp = p.with_extension("toml.splitdns-tmp");
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".splitdns-tmp");
+    let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, s).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))?;
     Ok(())
@@ -356,15 +352,15 @@ mod tests {
         let base = std::env::temp_dir().join(format!("splitdns-snap-{}-{}", std::process::id(), now()));
         let cfgdir = base.join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
-        let a = "# keep me\n[[rewrites]]\nname = \"a.test\"\nanswer = \"10.0.0.1\"\n";
-        std::fs::write(cfgdir.join("10-rw.toml"), a).unwrap();
+        let a = "// keep me\n{\"rewrites\": [{\"name\": \"a.test\", \"answer\": \"10.0.0.1\"},]}\n";
+        std::fs::write(cfgdir.join("10-rw.jsonc"), a).unwrap();
         let store = SnapshotStore::new(&base.join("state"));
         let c1 = Config::load(&cfgdir).unwrap();
         let m1 = store.record(&cfgdir, &c1, "start").unwrap().unwrap();
         assert!(store.record(&cfgdir, &c1, "reload").unwrap().is_none(), "unchanged config is deduped");
 
-        std::fs::write(cfgdir.join("10-rw.toml"), a.replace("10.0.0.1", "10.0.0.2")).unwrap();
-        std::fs::write(cfgdir.join("20-extra.toml"), "[blocking]\nnxdomain_ttl = 5\n").unwrap();
+        std::fs::write(cfgdir.join("10-rw.jsonc"), a.replace("10.0.0.1", "10.0.0.2")).unwrap();
+        std::fs::write(cfgdir.join("20-extra.json"), "{\"blocking\": {\"nxdomain_ttl\": 5}}\n").unwrap();
         let c2 = Config::load(&cfgdir).unwrap();
         let m2 = store.record(&cfgdir, &c2, "reload").unwrap().unwrap();
         assert_ne!(m1.hash, m2.hash);
@@ -373,8 +369,8 @@ mod tests {
         let t = store.target(None, &m2.hash).unwrap();
         assert_eq!(t.meta.id, m1.id);
         t.restore(&cfgdir).unwrap();
-        assert_eq!(std::fs::read_to_string(cfgdir.join("10-rw.toml")).unwrap(), a);
-        assert!(!cfgdir.join("20-extra.toml").exists());
+        assert_eq!(std::fs::read_to_string(cfgdir.join("10-rw.jsonc")).unwrap(), a);
+        assert!(!cfgdir.join("20-extra.json").exists());
         assert_eq!(crate::cluster::config_hash(&Config::load(&cfgdir).unwrap()), m1.hash);
         std::fs::remove_dir_all(&base).unwrap();
     }
