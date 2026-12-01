@@ -101,7 +101,7 @@
     "server": {
       "$ref": "#/$defs/ServerConfig",
       "default": {
-        "control_socket": "/run/splitdns/control.sock",
+        "control_socket": "/var/lib/splitdns/control.sock",
         "http_listen": "127.0.0.1:8053",
         "listen": [
           "0.0.0.0:53"
@@ -688,7 +688,7 @@
         "control_socket": {
           "description": "Unix control socket path.",
           "type": "string",
-          "default": "/run/splitdns/control.sock"
+          "default": "/var/lib/splitdns/control.sock"
         },
         "http_listen": {
           "description": "HTTP listener for /health (and /metrics later). Empty disables.",

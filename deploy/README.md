@@ -38,7 +38,7 @@ git clone <config-repo> /etc/splitdns
 systemctl enable --now splitdns splitdns-sync.timer keepalived
 ```
 
-The service runs as a `DynamicUser` with `CAP_NET_BIND_SERVICE`. The control socket is `/run/splitdns/control.sock`; run CLI commands as root.
+The service runs as a `DynamicUser` with `CAP_NET_BIND_SERVICE`. The control socket is `/var/lib/splitdns/control.sock`; run CLI commands as root.
 `sync.sh` uses `SPLITDNS_CONFIG_REPO` (default `/etc/splitdns`) and `SPLITDNS_BRANCH` (default `main`).
 
 ## Tower (Unraid)

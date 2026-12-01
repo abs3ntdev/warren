@@ -6,7 +6,7 @@
   "server": {
     "listen": ["0.0.0.0:53", "[::]:53"],
     "http_listen": "127.0.0.1:8053",
-    "control_socket": "/run/splitdns/control.sock",
+    "control_socket": "/var/lib/splitdns/control.sock",
     "state_dir": "/var/lib/splitdns",
   },
   "acl": {

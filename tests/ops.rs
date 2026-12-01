@@ -198,6 +198,7 @@ fn config_errors_name_file_line_and_column() {
     std::fs::write(dir.join("10-ok.jsonc"), "// fine\n{ \"cache\": { \"min_ttl\": 0, }, }\n").unwrap();
     std::fs::write(dir.join("20-bad.json"), "{\n  \"server\": {\n    \"bogus\": 1\n  }\n}\n").unwrap();
     std::fs::write(dir.join("ignored.toml"), "not loaded").unwrap();
+    std::fs::write(dir.join("splitdns.schema.json"), "{ \"title\": \"schema, not config\" }").unwrap();
     let e = format!("{:#}", Config::load(&dir).unwrap_err());
     // Unknown fields are reported at the enclosing object (`"server": {` on line 2).
     assert!(e.contains("20-bad.json:2:") && e.contains("bogus"), "{e}");

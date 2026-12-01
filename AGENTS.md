@@ -39,7 +39,7 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`, `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config: <jsonc text>, limit?}`.
 
 ```sh
-echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/run/splitdns/control.sock
+echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/splitdns/control.sock
 ```
 
 HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`) and `GET /metrics` (Prometheus).

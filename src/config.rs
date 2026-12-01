@@ -64,7 +64,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: vec!["0.0.0.0:53".parse().unwrap()],
-            control_socket: "/run/splitdns/control.sock".into(),
+            control_socket: "/var/lib/splitdns/control.sock".into(),
             http_listen: Some("127.0.0.1:8053".parse().unwrap()),
             state_dir: "/var/lib/splitdns".into(),
         }
@@ -357,7 +357,9 @@ pub const SCHEMA_REF: &str = "./splitdns.schema.json";
 pub const CONFIG_EXTENSIONS: &[&str] = &["jsonc", "json"];
 
 pub fn is_config_file(p: &Path) -> bool {
-    p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| CONFIG_EXTENSIONS.contains(&e))
+    // Schema files (`*.schema.json`) live next to the config for editors but are not config.
+    let is_schema = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".schema.json"));
+    p.is_file() && !is_schema && p.extension().and_then(|e| e.to_str()).is_some_and(|e| CONFIG_EXTENSIONS.contains(&e))
 }
 
 fn parse_options() -> jsonc_parser::ParseOptions {
