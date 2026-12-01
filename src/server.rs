@@ -1,0 +1,259 @@
+//! Network listeners (UDP/TCP DNS, HTTP health), background jobs and lifecycle.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::blocking;
+use crate::config::Config;
+use crate::control;
+use crate::pipeline::Resolver;
+
+pub struct Server {
+    pub resolver: Resolver,
+    pub config_path: Option<PathBuf>,
+    pub started: Instant,
+    pub dns_addrs: Vec<SocketAddr>,
+    pub http_addr: Option<SocketAddr>,
+    shutdown: watch::Sender<bool>,
+    tasks: tokio::sync::Mutex<JoinSet<()>>,
+}
+
+impl Server {
+    fn cache_file(cfg: &Config) -> PathBuf {
+        cfg.server.state_dir.join("cache.bin")
+    }
+
+    /// Bind all listeners and start background jobs.
+    pub async fn start(cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
+        let resolver = Resolver::new(&cfg)?;
+        if cfg.cache.persist {
+            match resolver.cache().load(&Self::cache_file(&cfg)) {
+                Ok(n) => tracing::info!("restored {n} cache entries"),
+                Err(e) => tracing::debug!("no cache restored: {e:#}"),
+            }
+        }
+        // Local-file lists load before serving; URL lists load in the background refresher.
+        let mut local_lists = cfg.blocking.clone();
+        local_lists.lists.retain(|_, l| l.path.is_some());
+        blocking::refresh_all(resolver.blocker(), &local_lists, &cfg.server.state_dir).await;
+        let (shutdown, rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+
+        let mut dns_addrs = vec![];
+        for addr in &cfg.server.listen {
+            let (udp, tcp) = bind_pair(*addr).await?;
+            let local = udp.local_addr()?;
+            tracing::info!("dns listening on {local} (udp+tcp)");
+            dns_addrs.push(local);
+            tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), rx.clone()));
+            tasks.spawn(serve_tcp(tcp, resolver.clone(), rx.clone()));
+        }
+
+        let http_addr = match cfg.server.http_listen {
+            Some(a) => {
+                let l = TcpListener::bind(a).await.with_context(|| format!("binding http {a}"))?;
+                let local = l.local_addr()?;
+                tracing::info!("http listening on {local}");
+                Some((l, local))
+            }
+            None => None,
+        };
+
+        let server = Arc::new(Self {
+            resolver: resolver.clone(),
+            config_path,
+            started: Instant::now(),
+            dns_addrs,
+            http_addr: http_addr.as_ref().map(|(_, a)| *a),
+            shutdown,
+            tasks: tokio::sync::Mutex::new(JoinSet::new()),
+        });
+
+        if let Some((l, _)) = http_addr {
+            tasks.spawn(serve_http(l, server.clone(), rx.clone()));
+        }
+        let ctl = control::bind(&cfg.server.control_socket)?;
+        tasks.spawn(control::serve(ctl, server.clone(), rx.clone()));
+        tasks.spawn(list_refresher(server.clone(), rx.clone()));
+        if cfg.cache.enabled && cfg.cache.persist {
+            tasks.spawn(cache_persister(server.clone(), rx.clone()));
+        }
+        *server.tasks.lock().await = tasks;
+        Ok(server)
+    }
+
+    /// Re-read config from disk and apply it.
+    pub fn reload(&self) -> Result<()> {
+        let path = self.config_path.as_ref().context("server started without a config path")?;
+        let cfg = Config::load(path)?;
+        self.resolver.reload(&cfg)?;
+        tracing::info!("config reloaded");
+        Ok(())
+    }
+
+    pub fn save_cache(&self) -> Result<usize> {
+        let cfg = self.resolver.config();
+        self.resolver.cache().save(&Self::cache_file(&cfg))
+    }
+
+    /// Stop listeners, persist cache, remove control socket.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().await);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async { while tasks.join_next().await.is_some() {} }).await;
+        tasks.abort_all();
+        let cfg = self.resolver.config();
+        if cfg.cache.enabled && cfg.cache.persist {
+            match self.save_cache() {
+                Ok(n) => tracing::info!("persisted {n} cache entries"),
+                Err(e) => tracing::error!("cache persist failed: {e:#}"),
+            }
+        }
+        let _ = std::fs::remove_file(&cfg.server.control_socket);
+    }
+}
+
+/// Bind UDP and TCP on the same port (handles port 0 by retrying).
+async fn bind_pair(addr: SocketAddr) -> Result<(UdpSocket, TcpListener)> {
+    for _ in 0..20 {
+        let udp = UdpSocket::bind(addr).await.with_context(|| format!("binding udp {addr}"))?;
+        let local = udp.local_addr()?;
+        match TcpListener::bind(local).await {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e) if addr.port() == 0 => {
+                tracing::debug!("tcp port {local} busy ({e}), retrying");
+            }
+            Err(e) => return Err(e).with_context(|| format!("binding tcp {addr}")),
+        }
+    }
+    anyhow::bail!("could not bind udp+tcp pair on {addr}")
+}
+
+async fn serve_udp(sock: Arc<UdpSocket>, resolver: Resolver, mut stop: watch::Receiver<bool>) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            r = sock.recv_from(&mut buf) => {
+                let Ok((n, peer)) = r else { continue };
+                let data = buf[..n].to_vec();
+                let sock = sock.clone();
+                let resolver = resolver.clone();
+                tokio::spawn(async move {
+                    if let Some(mut resp) = resolver.handle_bytes(peer.ip(), &data).await {
+                        let max = udp_limit(&data);
+                        if resp.len() > max {
+                            resp = truncate(&resp);
+                        }
+                        let _ = sock.send_to(&resp, peer).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn udp_limit(req: &[u8]) -> usize {
+    hickory_proto::op::Message::from_vec(req)
+        .ok()
+        .and_then(|m| m.edns.map(|e| e.max_payload() as usize))
+        .unwrap_or(512)
+        .clamp(512, 1232)
+}
+
+fn truncate(resp: &[u8]) -> Vec<u8> {
+    match hickory_proto::op::Message::from_vec(resp) {
+        Ok(m) => m.truncate().to_vec().unwrap_or_default(),
+        Err(_) => vec![],
+    }
+}
+
+async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            r = l.accept() => {
+                let Ok((mut s, peer)) = r else { continue };
+                let resolver = resolver.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(10), s.read_u16()).await else { return };
+                        let mut buf = vec![0u8; len as usize];
+                        if s.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        let Some(resp) = resolver.handle_bytes(peer.ip(), &buf).await else { return };
+                        let mut out = (resp.len() as u16).to_be_bytes().to_vec();
+                        out.extend_from_slice(&resp);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn serve_http(l: TcpListener, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            r = l.accept() => {
+                let Ok((mut s, _)) = r else { continue };
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, body) = match path {
+                        "/health" => ("200 OK", serde_json::json!({
+                            "status": "ok",
+                            "uptime_secs": server.started.elapsed().as_secs(),
+                        }).to_string()),
+                        _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    }
+}
+
+async fn list_refresher(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    loop {
+        let cfg = server.resolver.config();
+        blocking::refresh_all(server.resolver.blocker(), &cfg.blocking, &cfg.server.state_dir).await;
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(cfg.blocking.refresh_secs.max(60))) => {}
+        }
+    }
+}
+
+async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    loop {
+        let secs = server.resolver.config().cache.persist_interval_secs.max(10);
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                if let Err(e) = server.save_cache() {
+                    tracing::warn!("periodic cache persist failed: {e:#}");
+                }
+            }
+        }
+    }
+}

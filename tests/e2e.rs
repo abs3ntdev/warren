@@ -1,0 +1,280 @@
+//! End-to-end tests: start the server on random ports, send real DNS queries.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{Name, RData, Record, RecordType};
+use serde_json::json;
+use splitdns::config::Config;
+use splitdns::server::Server;
+use tokio::net::UdpSocket;
+
+/// Fake upstream: answers every A query with a fixed IP; `private.test` gets 10.0.0.5.
+async fn fake_upstream(answer: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = count.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            c.fetch_add(1, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+            resp.metadata.recursion_available = true;
+            let q = req.queries[0].clone();
+            let ip = if q.name.to_ascii().starts_with("private.") { "10.0.0.5" } else { answer };
+            resp.add_query(q.clone());
+            if q.query_type == RecordType::A {
+                resp.add_answer(Record::from_rdata(q.name.clone(), 120, RData::A(A(ip.parse().unwrap()))));
+            }
+            sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    (addr, count)
+}
+
+struct Harness {
+    server: Arc<Server>,
+    dir: PathBuf,
+    socket: PathBuf,
+    upstream_hits: Arc<AtomicUsize>,
+}
+
+impl Harness {
+    async fn start(extra: &str) -> Self {
+        let (up, upstream_hits) = fake_upstream("93.184.216.34").await;
+        let (lan, _) = fake_upstream("192.168.0.10").await;
+        let dir = std::env::temp_dir().join(format!("splitdns-it-{}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blocklist.txt"), "*.ads.example\n||tracker.example^\n").unwrap();
+        let socket = dir.join("control.sock");
+        let toml = format!(
+            r#"
+[server]
+listen = ["127.0.0.1:0"]
+http_listen = "127.0.0.1:0"
+control_socket = "{sock}"
+state_dir = "{dir}"
+
+[upstream]
+servers = ["udp://{up}"]
+timeout_ms = 1000
+
+[cache]
+min_ttl = 0
+
+[[rewrites]]
+name = "*.asdf.cafe"
+answer = "192.168.0.229"
+
+[[rewrites]]
+name = "pangolin.asdf.cafe"
+action = "upstream"
+
+[[forwarders]]
+zone = "lan"
+servers = ["udp://{lan}"]
+
+[blocking.lists.test]
+path = "{dir}/blocklist.txt"
+
+[[blocking.groups]]
+name = "default-lan"
+clients = ["127.0.0.0/8"]
+lists = ["test"]
+allow = ["ok.ads.example"]
+
+[[blocking.groups]]
+name = "iot"
+clients = ["127.0.0.40/32"]
+block = ["blocked-for-iot.example"]
+{extra}
+"#,
+            sock = socket.display(),
+            dir = dir.display(),
+        );
+        std::fs::write(dir.join("config.toml"), toml).unwrap();
+        let cfg = Config::load(&dir.join("config.toml")).unwrap();
+        let server = Server::start(cfg, Some(dir.join("config.toml"))).await.unwrap();
+        Self { server, dir, socket, upstream_hits }
+    }
+
+    fn dns(&self) -> SocketAddr {
+        self.server.dns_addrs[0]
+    }
+
+    async fn query_from(&self, src: &str, name: &str, qtype: RecordType) -> Option<Message> {
+        let sock = UdpSocket::bind(format!("{src}:0")).await.unwrap();
+        let mut req = Message::query();
+        req.metadata.recursion_desired = true;
+        req.add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
+        sock.send_to(&req.to_vec().unwrap(), self.dns()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.ok()?.unwrap();
+        let resp = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(resp.metadata.id, req.metadata.id);
+        Some(resp)
+    }
+
+    async fn query(&self, name: &str) -> Message {
+        self.query_from("127.0.0.1", name, RecordType::A).await.expect("no response")
+    }
+
+    async fn stop(self) {
+        self.server.shutdown().await;
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn rand_suffix() -> u64 {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64 + N.fetch_add(1, Ordering::SeqCst) as u64
+}
+
+fn ips(m: &Message) -> Vec<IpAddr> {
+    m.answers.iter().filter_map(|r| r.data.ip_addr()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewrite_wildcard_answers_locally() {
+    let h = Harness::start("").await;
+    let r = h.query("app.asdf.cafe.").await;
+    assert_eq!(r.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(ips(&r), vec!["192.168.0.229".parse::<IpAddr>().unwrap()]);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewrite_upstream_override_goes_upstream() {
+    let h = Harness::start("").await;
+    let r = h.query("pangolin.asdf.cafe.").await;
+    assert_eq!(ips(&r), vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_lists_allow_and_groups() {
+    let h = Harness::start("[acl]\nallow = [\"127.0.0.0/8\"]\n").await;
+    let r = h.query("x.ads.example.").await;
+    assert_eq!(r.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(r.authorities[0].ttl, 30);
+    assert_eq!(h.query("tracker.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(h.query("ok.ads.example.").await.metadata.response_code, ResponseCode::NoError);
+    // iot group: list not applied, own block entry applied.
+    let iot = h.query_from("127.0.0.40", "x.ads.example.", RecordType::A).await.unwrap();
+    assert_eq!(iot.metadata.response_code, ResponseCode::NoError);
+    let iot = h.query_from("127.0.0.40", "a.blocked-for-iot.example.", RecordType::A).await.unwrap();
+    assert_eq!(iot.metadata.response_code, ResponseCode::NXDomain);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_and_conditional_forwarder_and_rebinding() {
+    let h = Harness::start("").await;
+    h.query("example.com.").await;
+    h.query("example.com.").await;
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1, "second query served from cache");
+    // `.lan` goes to the LAN forwarder and keeps its private answer.
+    assert_eq!(ips(&h.query("nas.lan.").await), vec!["192.168.0.10".parse::<IpAddr>().unwrap()]);
+    // Public name resolving to a private IP is stripped.
+    assert!(ips(&h.query("private.evil.example.").await).is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_queries_and_acl_are_dropped() {
+    let h = Harness::start("[acl]\nallow = [\"127.0.0.1/32\"]\n").await;
+    assert!(h.query_from("127.0.0.1", "example.com.", RecordType::ANY).await.is_none());
+    assert!(h.query_from("127.0.0.2", "example.com.", RecordType::A).await.is_none());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_over_control_socket_and_health() {
+    let h = Harness::start("").await;
+    let v = splitdns::control::call(&h.socket, "explain", json!({"name": "app.asdf.cafe", "client": "127.0.0.1"})).await.unwrap();
+    assert_eq!(v["decided_by"], "rewrite");
+    assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["rule"], "static:*.asdf.cafe");
+    let v = splitdns::control::call(&h.socket, "explain", json!({"name": "x.ads.example", "client": "127.0.0.1"})).await.unwrap();
+    assert_eq!(v["decided_by"], "blocking");
+    assert_eq!(v["group"], "default-lan");
+    assert_eq!(v["rcode"], "Non-Existent Domain");
+    let v = splitdns::control::call(&h.socket, "explain", json!({"name": "pangolin.asdf.cafe"})).await.unwrap();
+    assert_eq!(v["decided_by"], "upstream");
+
+    let stats = splitdns::control::call(&h.socket, "stats", json!(null)).await.unwrap();
+    assert_eq!(stats["lists"][0]["entries"], 2);
+
+    // CLI binary end-to-end.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_splitdns"))
+        .args(["--socket", h.socket.to_str().unwrap(), "--json", "explain", "app.asdf.cafe", "--client", "127.0.0.1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["decided_by"], "rewrite");
+
+    // /health
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(h.server.http_addr.unwrap()).await.unwrap();
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut body = String::new();
+    s.read_to_string(&mut body).await.unwrap();
+    assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+    assert!(body.contains("\"ok\""));
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_queries_work() {
+    let h = Harness::start("").await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(h.dns()).await.unwrap();
+    let mut req = Message::query();
+    req.add_query(Query::query(Name::from_ascii("app.asdf.cafe.").unwrap(), RecordType::A));
+    let b = req.to_vec().unwrap();
+    s.write_all(&(b.len() as u16).to_be_bytes()).await.unwrap();
+    s.write_all(&b).await.unwrap();
+    let len = s.read_u16().await.unwrap();
+    let mut buf = vec![0u8; len as usize];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(ips(&Message::from_vec(&buf).unwrap()), vec!["192.168.0.229".parse::<IpAddr>().unwrap()]);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_and_cache_persistence() {
+    let h = Harness::start("").await;
+    h.query("example.com.").await;
+    // Change rewrites on disk, reload via control socket.
+    let path = h.dir.join("config.toml");
+    let cfg = std::fs::read_to_string(&path).unwrap().replace("192.168.0.229", "192.168.0.230");
+    std::fs::write(&path, cfg).unwrap();
+    splitdns::control::call(&h.socket, "reload", json!(null)).await.unwrap();
+    assert_eq!(ips(&h.query("app.asdf.cafe.").await), vec!["192.168.0.230".parse::<IpAddr>().unwrap()]);
+
+    let dir = h.dir.clone();
+    h.server.shutdown().await;
+    assert!(dir.join("cache.bin").exists());
+    let cfg = Config::load(&path).unwrap();
+    let c = splitdns::cache::Cache::new(&cfg.cache);
+    assert!(c.load(&dir.join("cache.bin")).unwrap() >= 1);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn example_config_validates() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml");
+    let cfg = Config::load(&p).unwrap();
+    assert!(cfg.rewrites.iter().any(|r| r.name == "*.asdf.cafe"));
+    assert_eq!(cfg.blocking.groups.len(), 4);
+}
