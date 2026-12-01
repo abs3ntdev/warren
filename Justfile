@@ -40,8 +40,19 @@ install target="aarch64-unknown-linux-musl":
 plugins:
     rustup target add wasm32-wasip2
     mkdir -p plugins/dist
-    for p in pangolin rebinding failover-a; do \
+    for p in pangolin rebinding failover-a pg-querylog; do \
       (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2) && \
       cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_$(echo $p | tr - _).wasm plugins/dist/$p.wasm; \
     done
     sha256sum plugins/dist/*.wasm
+
+# Build the TinyGo SDK example (needs tinygo >= 0.34; `mise x tinygo@0.44.0 -- just go-example`).
+go-example:
+    mkdir -p plugins/dist
+    cd sdk/go/examples/blocklist && tinygo build -target=wasip2 -no-debug --wit-package ../../wit --wit-world plugin -o ../../../../plugins/dist/go-blocklist.wasm .
+    sha256sum plugins/dist/go-blocklist.wasm
+
+# Regenerate the Go SDK bindings after a WIT change (needs wit-bindgen-go; copies wit/v0.2 into sdk/go/wit/deps).
+go-bindings:
+    cp wit/v0.2/warren-plugin.wit sdk/go/wit/deps/warren-plugin/
+    cd sdk/go && rm -rf gen && wit-bindgen-go generate --world plugin --out gen --package-root github.com/abs3ntdev/warren/sdk/go/gen ./wit
