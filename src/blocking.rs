@@ -14,6 +14,7 @@ use crate::rewrite::{normalize, suffixes};
 
 pub mod fetch;
 pub mod parse;
+pub mod set;
 
 /// Parse a domain list. Supports plain domains, `*.domain` (hagezi wildcard),
 /// `||domain^` (adblock), and hosts-file lines (`0.0.0.0 domain`). All entries
