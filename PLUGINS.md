@@ -7,6 +7,43 @@ able to crash or slow the server.
 Runtime: wasmtime + WebAssembly Component Model (WIT, `warren:plugin@0.1.0`).
 Plugins can be written in any language with component tooling (Rust, Go, JS, Python, C#).
 
+## Status
+
+**Phase 1 implemented** (`src/plugins/`, `wit/warren-plugin.wit`, `plugins/pangolin`, `tests/plugins.rs`):
+
+- [x] wasmtime host (component model, WASI 0.2), shared engine, compiled-module disk cache (`state_dir/plugins/.modules/`).
+- [x] `rule-provider` world: `config-schema`, `init(config)`, `refresh -> result<list<rule>, string>` (= `rules.refresh`).
+- [x] Imports: `host.log`, `host.counter`, `host.gauge`, `host.secret`, `kv` (get/set/delete/keys; no TTL yet), `wasi:http` outgoing restricted to `allow_http`.
+  No filesystem, env, args, sockets or name lookup.
+- [x] Config: `name`, `path`, `sha256` (verified when set), `enabled`, `hooks.rules.{interval_secs,cache_max_age_secs}`,
+  `capabilities.{allow_http,kv}`, `secrets.<k>.{file|env}`, `limits.{memory_mb,bg_timeout_ms,fuel}`, `config` (validated against `config-schema`).
+- [x] Rules publish as provider `plugin:<name>`, reusing the provider disk cache, `ProviderStatuses` (`/health`) and provider metrics + alerts.
+  Precedence on exact ties: `static` > built-in `pangolin` > `docker` > plugins (config order); more specific patterns still win.
+- [x] Hot reload on config reload; changed plugins swap only after a successful load + init (failed init keeps the previous instance).
+- [x] Limits: memory, fuel, wall-clock timeout (CPU via epoch interruption, I/O via async timeout).
+- [x] `warren plugin list|info <name>`; metrics `warren_plugin_calls_total`, `warren_plugin_call_duration_seconds`, plugin-emitted `warren_plugin_*{plugin="x"}`.
+- [x] Reference plugin `plugins/pangolin` (`just plugins` -> `plugins/dist/pangolin.wasm`, shipped in the image at `/usr/share/warren/plugins/pangolin.wasm`).
+  The built-in pangolin provider stays until side-by-side validation is complete.
+
+Not yet: hot-path hooks (`request.*`, `response.post`), `log.batch`, `events.on`, `control.call`, `allow_net` sockets, `dns.resolve`,
+`alert`, `node()`, histograms, kv TTL, `source` (OCI pull), `plugin pull|verify|call`, plugin schemas merged into `warren schema`,
+file-change watching (reload is config-driven), SDK crates, other reference plugins.
+
+Phase 1 config as implemented (`source`, `allow_net`, `dns_resolve`, `hot_timeout_us`, `failure` are not accepted yet):
+
+```jsonc
+"plugins": [{
+  "name": "pangolin",
+  "path": "/usr/share/warren/plugins/pangolin.wasm", // relative paths resolve against the config dir
+  "sha256": "...",                                   // optional, verified when set
+  "hooks": { "rules": { "interval_secs": 60 } },
+  "capabilities": { "allow_http": ["pangolin-api.asdf.cafe"], "kv": false },
+  "secrets": { "api_key": { "file": "pangolin.key" } }, // or { "env": "PANGOLIN_API_KEY" }
+  "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null },
+  "config": { "endpoint": "https://pangolin-api.asdf.cafe", "org_id": "default", "sites": ["Home", "Home Host"], "local_answer": ["192.168.0.229"] }
+}]
+```
+
 ## Hooks (a plugin exports any subset)
 
 | Hook | Path | Technitium analog | Example plugins |
@@ -44,7 +81,7 @@ ACL -> `request.filter` -> temp rules -> rewrites (static + providers + `rules.r
 
 No filesystem, no env, no process spawning.
 
-## Config
+## Config (target design)
 
 ```jsonc
 "plugins": [{

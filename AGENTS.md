@@ -14,6 +14,10 @@ All three must pass before committing. Use conventional commits (`feat:`, `fix:`
 
 E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep it that way.
 
+`tests/plugins.rs` builds `plugins/pangolin` and `tests/plugins/misbehave` for `wasm32-wasip2` with a nested
+`cargo build` (first run ~10 s), so `rustup target add wasm32-wasip2` is required. Set
+`WARREN_TEST_PLUGINS_DIR=<dir with pangolin.wasm, misbehave.wasm>` to use prebuilt components instead.
+
 ## CLI
 
 | Command | What it does |
@@ -30,6 +34,7 @@ E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep 
 | `warren snapshots` | Stored config snapshots, newest first (`id`, `created_at`, `hash`, `reason`). |
 | `warren rollback [id]` | Restore a snapshot's files into the config path and reload. Default: newest snapshot whose hash differs from the running config. |
 | `warren diff <candidate> [--top 1000]` | JSON: answers that would change for the top-N queried names if `candidate` (file or dir) were applied. |
+| `warren plugin list` / `plugin info <name>` | WASM plugins: state, rule count, module sha256, last load error; `info` adds limits, capabilities and the plugin's config schema. |
 | `warren notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `warren_vrrp_state` on the server and sends an ntfy alert. |
 
 `--socket PATH` (or `WARREN_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `WARREN_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
@@ -60,6 +65,7 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 ## Layout
 
 - `src/config.rs`: config structs (serde `deny_unknown_fields` + schemars; top-level `$schema` key allowed), JSONC parsing via `jsonc-parser` (comments + trailing commas only), directory merging (objects merge, arrays concatenate), validation, `to_jsonc` writer (`$schema` first, `//` header).
+- `src/plugins/`: WASM plugin host (see WASM plugins below). `wit/`: plugin interface. `plugins/`: reference plugins (separate crates).
 - `src/rewrite.rs`: `RewriteProvider` trait, `RewriteStore`, `RewriteSink`. Phase 2 Pangolin/Docker providers implement `RewriteProvider` and call `sink.publish(rules)` with full snapshots; start them with `RewriteStore::spawn`.
 - `src/blocking.rs`: list parsing (plain, `*.d`, `||d^`, hosts), groups, URL fetch with on-disk fallback in `state_dir/lists/`.
 - `src/cache.rs`: cache, persistence to `state_dir/cache.bin` (periodic + on shutdown, loaded at startup).
@@ -77,6 +83,34 @@ Configured under `providers.pangolin` and `providers.docker` (each object opt-in
 - **Disk cache** (`cache.rs`, shared by both): after each successful refresh the rules are written atomically (tmp + rename, only when changed) to `state_dir/providers/<name>.json` as `{version, fetched_at, key_hash, rules}`. `key_hash` is FNV of the source identity (pangolin: endpoint + org_id, docker: socket + network + suffix). On start the file is published before the first fetch; files with unknown version, mismatched hash, bad JSON or older than optional `cache_max_age_secs` (default: no expiry) are ignored with a warning.
 - Status (`state` ok/cached/stale/error/starting, `rules`, `last_error`, `cached_at_unix`, timestamps) is in `GET /health` under `providers` and in `Server::providers`. `cached` = serving the disk snapshot before any live success, `stale` = a fetch failed while serving last-good or cached rules. Metrics: `warren_provider_cache_loaded`, `warren_provider_cache_age_seconds`.
 - Tests (`tests/providers.rs`) mock Pangolin over local HTTP and Docker over a unix socket. Never point tests at real Pangolin/Docker.
+
+## WASM plugins (src/plugins/, wit/, plugins/)
+
+Phase 1 of PLUGINS.md: the `rule-provider` world from `wit/warren-plugin.wit` (`warren:plugin@0.1.0`). Exports
+`config-schema`, `init(config json)`, `refresh -> result<list<rule>, string>`; imports `host` (log, counter, gauge,
+secret), `kv` and `wasi:http/outgoing-handler`.
+
+- `config.rs`: `plugins: [...]` entries (`name`, `path`, `sha256`, `enabled`, `hooks.rules.{interval_secs,cache_max_age_secs}`,
+  `capabilities.{allow_http,kv}`, `secrets.<k>.{file|env}`, `limits.{memory_mb,bg_timeout_ms,fuel}`, `config`), all `deny_unknown_fields`.
+  Relative `path` / secret files resolve against the config dir. `config` is validated against the plugin's own `config-schema` at load.
+- `runtime.rs`: one shared wasmtime engine (fuel + epoch interruption, 10 ms epoch thread). Every call
+  instantiates a fresh store (`init` then `refresh`), with a memory limit, optional fuel and a wall-clock deadline (epoch trap for CPU,
+  tokio timeout for awaited I/O). WASI is linked with no dirs/env/args and TCP/UDP/name lookup disabled. `wasi:http` goes through
+  `AllowList::send_request`, which denies any authority not in `allow_http` (`host` = any port, `host:port` = exact); denials are logged and added to the call error.
+  Compiled components are cached at `state_dir/plugins/.modules/<sha256>-<engine hash>.cwasm`. kv is a JSON map in `state_dir/plugins/<name>/kv.json`.
+- `mod.rs` (`PluginManager`): rules publish as provider `plugin:<name>`, registered after the built-ins, so exact ties go
+  `static` > `pangolin` > `docker` > plugins (config order). It reuses `providers::cache::SnapshotCache` (`state_dir/providers/plugin-<name>.json`,
+  key = name + config JSON) and `ProviderStatuses` (so `/health`, `warren_provider_*` and provider alerts work). Cached rules are published
+  before the first load. `apply()` runs at start and on every reload (reload awaits it): unchanged plugins (same config + same file sha) keep running,
+  changed ones are loaded fresh and swapped only on success, and a failed load keeps the previous instance (`load_error` in `plugin list`). Removed plugins withdraw their rules.
+- Metrics: `warren_plugin_calls_total{plugin,hook,result=ok|error|timeout|fuel}`, `warren_plugin_call_duration_seconds`, and plugin-emitted
+  `warren_plugin_<name>_total{plugin,..}` (counter) / `warren_plugin_<name>{plugin,..}` (gauge).
+- Reference plugin `plugins/pangolin` (standalone crate, `wit-bindgen` + `wstd`, `wasm32-wasip2`) mirrors `src/providers/pangolin.rs`; API key from
+  secret `api_key`. Build with `just plugins` -> `plugins/dist/pangolin.wasm`. The image ships it at `/usr/share/warren/plugins/pangolin.wasm`.
+  The built-in pangolin provider stays until side-by-side validation is done.
+- Tests: `tests/plugins.rs` (pangolin.wasm vs the mock Pangolin with real DNS queries, cache across restart, allowlist denial,
+  fuel/timeout/memory limits via `tests/plugins/misbehave`, hot reload keeping the old instance, sha256 mismatch). Shared mocks are in `tests/common/`.
+- Changing the WIT: update `wit/warren-plugin.wit`, rebuild both guest crates, and keep `bindgen!` in `runtime.rs` in sync.
 
 ## Workflows
 
@@ -102,7 +136,7 @@ Configured under `providers.pangolin` and `providers.docker` (each object opt-in
 
 ## Deploy (`deploy/`, see deploy/README.md)
 
-Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/warren.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
+Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/warren.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets, `just plugins` builds the WASM plugins into `plugins/dist/`. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
 
 ## Not yet implemented (later phases)
 
