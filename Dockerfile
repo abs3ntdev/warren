@@ -16,12 +16,15 @@ RUN case "$TARGETARCH" in \
     esac \
  && cargo zigbuild --release --locked --target "$T" \
  && cp "target/$T/release/warren" /warren \
- && cd plugins/pangolin && cargo build --release --locked --target wasm32-wasip2 \
- && cp target/wasm32-wasip2/release/warren_plugin_pangolin.wasm /pangolin.wasm
+ && mkdir -p /plugins \
+ && for p in pangolin rebinding failover-a; do \
+      (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2) \
+      && cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_$(echo $p | tr - _).wasm /plugins/$p.wasm || exit 1; \
+    done
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /warren /usr/local/bin/warren
-COPY --from=build /pangolin.wasm /usr/share/warren/plugins/pangolin.wasm
+COPY --from=build /plugins/ /usr/share/warren/plugins/
 # Config (*.jsonc / *.json git checkout) is mounted at /etc/warren, state at /var/lib/warren.
 # Print the editor schema with: docker run --rm warren schema
 ENV WARREN_CONFIG=/etc/warren

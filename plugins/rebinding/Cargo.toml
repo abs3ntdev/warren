@@ -1,0 +1,22 @@
+[package]
+name = "warren-plugin-rebinding"
+version = "0.1.0"
+edition = "2024"
+description = "warren response.post plugin: DNS rebinding protection (strip private IPs from public answers)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wit-bindgen = "0.63"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

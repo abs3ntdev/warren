@@ -40,6 +40,8 @@ install target="aarch64-unknown-linux-musl":
 plugins:
     rustup target add wasm32-wasip2
     mkdir -p plugins/dist
-    cd plugins/pangolin && cargo build --release --locked --target wasm32-wasip2
-    cp plugins/pangolin/target/wasm32-wasip2/release/warren_plugin_pangolin.wasm plugins/dist/pangolin.wasm
+    for p in pangolin rebinding failover-a; do \
+      (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2) && \
+      cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_$(echo $p | tr - _).wasm plugins/dist/$p.wasm; \
+    done
     sha256sum plugins/dist/*.wasm

@@ -19,7 +19,10 @@ jobs:
           workspaces: |
             .
             plugins/pangolin
+            plugins/rebinding
+            plugins/failover-a
             tests/plugins/misbehave
+            tests/plugins/hotprobe
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: shellcheck deploy/sync.sh deploy/keepalived/*.sh
@@ -33,11 +36,17 @@ jobs:
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/pangolin
+          workspaces: |
+            plugins/pangolin
+            plugins/rebinding
+            plugins/failover-a
       - run: |
-          cd plugins/pangolin && cargo build --release --locked --target wasm32-wasip2
-          mkdir -p ../dist && cp target/wasm32-wasip2/release/warren_plugin_pangolin.wasm ../dist/pangolin.wasm
-          sha256sum ../dist/pangolin.wasm
+          mkdir -p plugins/dist
+          for p in pangolin rebinding failover-a; do
+            (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2)
+            cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_${p//-/_}.wasm plugins/dist/$p.wasm
+          done
+          sha256sum plugins/dist/*.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: warren-plugins
