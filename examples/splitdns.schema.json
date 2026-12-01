@@ -311,6 +311,16 @@
             "format": "ip"
           }
         },
+        "cache_max_age_secs": {
+          "description": "Ignore the on-disk snapshot cache (`state_dir/providers/<name>.json`) at startup when\nit is older than this many seconds. Unset: no expiry.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "caddy_map_out": {
           "description": "Opt-in: write a Caddy `map` snippet (`{local_services}`) to this file on change.",
           "type": [
@@ -518,6 +528,16 @@
             "null"
           ],
           "default": null
+        },
+        "cache_max_age_secs": {
+          "description": "Ignore the on-disk snapshot cache (`state_dir/providers/<name>.json`) at startup when\nit is older than this many seconds. Unset: no expiry.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
         },
         "enabled": {
           "type": "boolean",

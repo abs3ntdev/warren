@@ -294,6 +294,9 @@ pub struct PangolinConfig {
     pub local_answer: Vec<IpAddr>,
     pub ttl: u32,
     pub timeout_ms: u64,
+    /// Ignore the on-disk snapshot cache (`state_dir/providers/<name>.json`) at startup when
+    /// it is older than this many seconds. Unset: no expiry.
+    pub cache_max_age_secs: Option<u64>,
 }
 
 impl Default for PangolinConfig {
@@ -309,6 +312,7 @@ impl Default for PangolinConfig {
             local_answer: vec!["192.168.0.229".parse().unwrap()],
             ttl: 60,
             timeout_ms: 10_000,
+            cache_max_age_secs: None,
         }
     }
 }
@@ -329,6 +333,9 @@ pub struct DockerConfig {
     pub refresh_secs: u64,
     /// Opt-in: write a Caddy `map` snippet (`{local_services}`) to this file on change.
     pub caddy_map_out: Option<PathBuf>,
+    /// Ignore the on-disk snapshot cache (`state_dir/providers/<name>.json`) at startup when
+    /// it is older than this many seconds. Unset: no expiry.
+    pub cache_max_age_secs: Option<u64>,
 }
 
 impl Default for DockerConfig {
@@ -342,6 +349,7 @@ impl Default for DockerConfig {
             ttl: 60,
             refresh_secs: 30,
             caddy_map_out: None,
+            cache_max_age_secs: None,
         }
     }
 }

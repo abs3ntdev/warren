@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 use futures::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{RewriteAction, RewriteConfig};
 
@@ -34,14 +34,14 @@ pub fn in_zone(name: &str, zone: &str) -> bool {
     name == zone || (name.len() > zone.len() && name.ends_with(zone) && name.as_bytes()[name.len() - zone.len() - 1] == b'.')
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum RewriteTarget {
     Answer { ips: Vec<IpAddr>, ttl: u32 },
     Upstream,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RewriteRule {
     /// Pattern as written: `host.example.com` or `*.example.com`.
     pub pattern: String,

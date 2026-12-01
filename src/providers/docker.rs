@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::ProviderStatuses;
+use super::cache::{SnapshotCache, key_hash};
 use crate::config::DockerConfig;
 use crate::rewrite::{RewriteProvider, RewriteRule, RewriteSink, RewriteTarget, normalize};
 
@@ -82,11 +83,29 @@ fn dechunk(mut body: &str) -> String {
 pub struct DockerProvider {
     cfg: DockerConfig,
     statuses: ProviderStatuses,
+    cache: Option<SnapshotCache>,
 }
 
 impl DockerProvider {
     pub fn new(cfg: DockerConfig, statuses: ProviderStatuses) -> Self {
-        Self { cfg, statuses }
+        Self { cfg, statuses, cache: None }
+    }
+
+    /// Enable the on-disk snapshot cache under `state_dir/providers/`.
+    pub fn with_cache(mut self, state_dir: &Path) -> Self {
+        let socket = self.cfg.socket.to_string_lossy().into_owned();
+        let h = key_hash(&[&socket, &self.cfg.network, &self.cfg.suffix]);
+        self.cache = Some(SnapshotCache::new(state_dir, NAME, h, self.cfg.cache_max_age_secs));
+        self
+    }
+
+    /// Publish the cached snapshot, if a valid one exists.
+    pub fn load_cache(&self, sink: &RewriteSink) -> Option<usize> {
+        let (rules, fetched_at) = self.cache.as_ref()?.load()?;
+        let n = rules.len();
+        sink.publish(rules);
+        self.statuses.cached(NAME, n, fetched_at);
+        Some(n)
     }
 
     pub async fn fetch(&self) -> Result<Vec<Container>> {
@@ -124,6 +143,11 @@ impl DockerProvider {
                 let hosts = self.hosts(&cs);
                 let rules = self.rules(&hosts);
                 let n = rules.len();
+                if let Some(c) = &self.cache
+                    && let Err(e) = c.store(&rules)
+                {
+                    tracing::warn!("docker: writing snapshot cache {} failed: {e:#}", c.path().display());
+                }
                 sink.publish(rules);
                 self.statuses.ok(NAME, n);
                 if let Some(out) = &self.cfg.caddy_map_out {

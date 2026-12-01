@@ -45,6 +45,16 @@ impl Histogram {
     }
 }
 
+/// Per-provider values read at scrape time.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderMetric {
+    pub name: String,
+    pub up: bool,
+    pub last_success_unix: Option<u64>,
+    /// `fetched_at` of the on-disk snapshot loaded at startup.
+    pub cached_at_unix: Option<u64>,
+}
+
 #[derive(Default, Clone)]
 pub struct ListMeta {
     pub last_success: Option<u64>,
@@ -141,8 +151,8 @@ impl Metrics {
     }
 
     /// Render all metrics. `resolver` supplies live cache/list gauges,
-    /// `providers` is `(name, up, last_success_unix)` per rewrite provider.
-    pub fn render(&self, resolver: Option<&Resolver>, providers: &[(String, bool, Option<u64>)], config_hash: &str, uptime_secs: u64) -> String {
+    /// `providers` is one entry per rewrite provider.
+    pub fn render(&self, resolver: Option<&Resolver>, providers: &[ProviderMetric], config_hash: &str, uptime_secs: u64) -> String {
         let mut o = String::with_capacity(8192);
         let s = self.state.lock().unwrap();
         let head = |o: &mut String, name: &str, kind: &str, help: &str| {
@@ -198,13 +208,23 @@ impl Metrics {
         }
 
         head(&mut o, "splitdns_provider_up", "gauge", "Rewrite provider health (1 = last run/publish ok).");
-        for (p, up, _) in providers {
-            let _ = writeln!(o, "splitdns_provider_up{{provider=\"{}\"}} {}", esc(p), u8::from(*up));
+        for p in providers {
+            let _ = writeln!(o, "splitdns_provider_up{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.up));
         }
         head(&mut o, "splitdns_provider_last_publish_timestamp_seconds", "gauge", "Unix time of the provider's last successful publish.");
-        for (p, _, t) in providers {
-            let Some(t) = t else { continue };
-            let _ = writeln!(o, "splitdns_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}", esc(p));
+        for p in providers {
+            let Some(t) = p.last_success_unix else { continue };
+            let _ = writeln!(o, "splitdns_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}", esc(&p.name));
+        }
+        head(&mut o, "splitdns_provider_cache_loaded", "gauge", "1 if the provider's on-disk snapshot was loaded at startup.");
+        for p in providers {
+            let _ = writeln!(o, "splitdns_provider_cache_loaded{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.cached_at_unix.is_some()));
+        }
+        head(&mut o, "splitdns_provider_cache_age_seconds", "gauge", "Age of the loaded on-disk provider snapshot (fetched_at to now).");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        for p in providers {
+            let Some(t) = p.cached_at_unix else { continue };
+            let _ = writeln!(o, "splitdns_provider_cache_age_seconds{{provider=\"{}\"}} {}", esc(&p.name), now.saturating_sub(t));
         }
 
         head(&mut o, "splitdns_peer_up", "gauge", "Peer /health reachable.");

@@ -39,7 +39,7 @@ fn http_resp(status: &str, body: &str) -> String {
     format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
-/// Mock Pangolin: two pages of resources; `fail` toggles HTTP 500. Checks bearer auth.
+/// Mock Pangolin: two pages of resources; `fail` toggles HTTP 503. Checks bearer auth.
 async fn mock_pangolin(fail: Arc<AtomicBool>) -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -53,7 +53,7 @@ async fn mock_pangolin(fail: Arc<AtomicBool>) -> SocketAddr {
                 let resp = if !req.to_lowercase().contains("authorization: bearer test-key") {
                     http_resp("401 Unauthorized", r#"{"message":"bad key"}"#)
                 } else if fail.load(Ordering::SeqCst) {
-                    http_resp("500 Internal Server Error", r#"{"message":"boom"}"#)
+                    http_resp("503 Service Unavailable", r#"{"message":"boom"}"#)
                 } else if !line.contains("/v1/org/default/resources") {
                     http_resp("404 Not Found", "{}")
                 } else {
@@ -225,7 +225,7 @@ async fn providers_end_to_end() {
     // API failure: keep last-good snapshot, status stale.
     fail.store(true, Ordering::SeqCst);
     wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "stale")).await;
-    assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("500"));
+    assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("503"));
     assert_eq!(query_a(dns, "app.asdf.cafe").await, ["192.168.0.229"]);
 
     // /health exposes provider status.
@@ -253,6 +253,95 @@ async fn pangolin_missing_key_reports_error() {
     let st = server.providers.clone();
     wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "error")).await;
     assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("SPLITDNS_TEST_UNSET_PANGOLIN_KEY"));
+    server.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn pangolin_cfg(d: &Path, pangolin: SocketAddr, org: &str) -> Config {
+    let text = format!(
+        r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://127.0.0.1:9"], "timeout_ms": 300 }},
+  "cache": {{ "enabled": false }},
+  "rebinding": {{ "enabled": false }},
+  "providers": {{ "pangolin": {{ "endpoint": "http://{pangolin}", "org_id": "{org}", "api_key_file": "{d}/pangolin.key", "refresh_secs": 1, "timeout_ms": 500, "local_answer": ["192.168.0.229"] }} }},
+}}"#,
+        d = d.display()
+    );
+    Config::from_jsonc(&text, "test").unwrap()
+}
+
+/// Mock Pangolin that only ever returns 503.
+async fn mock_pangolin_down() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                read_request(&mut s).await;
+                let _ = s.write_all(http_resp("503 Service Unavailable", r#"{"message":"down"}"#).as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn pangolin_disk_cache_survives_restart_during_outage() {
+    let dir = tmpdir("cache");
+    std::fs::write(dir.join("pangolin.key"), "test-key\n").unwrap();
+    let cache_file = dir.join("providers/pangolin.json");
+
+    // Run 1: live success writes the cache.
+    let fail = Arc::new(AtomicBool::new(false));
+    let live = mock_pangolin(fail.clone()).await;
+    let server = Server::start(pangolin_cfg(&dir, live, "default"), None).await.unwrap();
+    let st = server.providers.clone();
+    wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "ok")).await;
+    wait_for(|| cache_file.exists()).await;
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+    assert_eq!(f["version"], 1);
+    assert!(f["fetched_at"].as_u64().unwrap() > 0);
+    assert_eq!(f["rules"].as_array().unwrap().len(), 101);
+    // Unchanged snapshot: no rewrite of the file.
+    let mtime = std::fs::metadata(&cache_file).unwrap().modified().unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(std::fs::metadata(&cache_file).unwrap().modified().unwrap(), mtime);
+    server.shutdown().await;
+
+    // Run 2: restart while the same Pangolin (same endpoint+org hash) returns 503.
+    fail.store(true, Ordering::SeqCst);
+    let server = Server::start(pangolin_cfg(&dir, live, "default"), None).await.unwrap();
+    let st = server.providers.clone();
+    let s0 = st.get("pangolin").unwrap();
+    assert!(s0.state == "cached" || s0.state == "stale", "{s0:?}");
+    assert!(s0.cached_at_unix.is_some());
+    // Served from cache before and after the failed fetch.
+    assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
+    wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "stale")).await;
+    assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
+    let metrics = server.render_metrics();
+    assert!(metrics.contains("splitdns_provider_cache_loaded{provider=\"pangolin\"} 1"), "{metrics}");
+    assert!(metrics.contains("splitdns_provider_cache_age_seconds{provider=\"pangolin\"}"), "{metrics}");
+    server.shutdown().await;
+
+    // Run 3: 503 endpoint on another address -> hash mismatch -> cache ignored, nothing served.
+    let down = mock_pangolin_down().await;
+    let server = Server::start(pangolin_cfg(&dir, down, "default"), None).await.unwrap();
+    let st = server.providers.clone();
+    wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "error")).await;
+    assert!(st.get("pangolin").unwrap().cached_at_unix.is_none());
+    assert!(st.get("pangolin").unwrap().last_error.unwrap().contains("503"));
+    assert!(server.resolver.rewrites().lookup("app.asdf.cafe").is_none());
+    server.shutdown().await;
+
+    // Run 4: corrupt file is ignored.
+    std::fs::write(&cache_file, "{ corrupt").unwrap();
+    let server = Server::start(pangolin_cfg(&dir, live, "default"), None).await.unwrap();
+    let st = server.providers.clone();
+    wait_for(|| st.get("pangolin").is_some_and(|s| s.state == "error")).await;
+    assert!(server.resolver.rewrites().lookup("app.asdf.cafe").is_none());
     server.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }

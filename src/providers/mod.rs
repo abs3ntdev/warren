@@ -3,10 +3,12 @@
 //! Precedence on exact ties is registration order: `static` > `pangolin` > `docker`.
 //! More specific patterns still win regardless of provider (exact > wildcard).
 
+pub mod cache;
 pub mod docker;
 pub mod pangolin;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,19 +20,22 @@ use crate::rewrite::RewriteStore;
 /// Health of one provider, shown in `/health` and `stats`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ProviderStatus {
-    /// `ok`, `stale` (last refresh failed, serving last-good snapshot) or `starting`.
+    /// `ok`, `cached` (serving the on-disk snapshot, no live success yet), `stale` (last
+    /// refresh failed, serving last-good or cached snapshot), `error` or `starting`.
     pub state: String,
     pub rules: usize,
     pub last_success_unix: Option<u64>,
     pub last_attempt_unix: Option<u64>,
     pub last_error: Option<String>,
+    /// `fetched_at` of the on-disk snapshot loaded at startup, if any.
+    pub cached_at_unix: Option<u64>,
 }
 
 /// Shared status map for all providers.
 #[derive(Clone, Default)]
 pub struct ProviderStatuses(Arc<RwLock<BTreeMap<String, ProviderStatus>>>);
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -48,10 +53,18 @@ impl ProviderStatuses {
         s.last_attempt_unix = Some(t);
         s.last_error = None;
     }
+    /// Rules were loaded from the on-disk cache before the first fetch.
+    pub fn cached(&self, name: &str, rules: usize, fetched_at: u64) {
+        let mut m = self.0.write().unwrap();
+        let s = m.entry(name.into()).or_default();
+        s.state = "cached".into();
+        s.rules = rules;
+        s.cached_at_unix = Some(fetched_at);
+    }
     pub fn failed(&self, name: &str, err: &anyhow::Error) {
         let mut m = self.0.write().unwrap();
         let s = m.entry(name.into()).or_default();
-        s.state = if s.last_success_unix.is_some() { "stale" } else { "error" }.into();
+        s.state = if s.last_success_unix.is_some() || s.cached_at_unix.is_some() { "stale" } else { "error" }.into();
         s.last_attempt_unix = Some(now());
         s.last_error = Some(format!("{err:#}"));
     }
@@ -64,18 +77,23 @@ impl ProviderStatuses {
 }
 
 /// Register enabled providers (in precedence order) and spawn them.
-pub fn start(cfg: &ProvidersConfig, store: &RewriteStore, statuses: &ProviderStatuses) -> Vec<tokio::task::JoinHandle<()>> {
+pub fn start(cfg: &ProvidersConfig, state_dir: &Path, store: &RewriteStore, statuses: &ProviderStatuses) -> Vec<tokio::task::JoinHandle<()>> {
     // Register sinks up front so ordering is deterministic even if docker publishes first.
     let mut handles = vec![];
     if let Some(p) = cfg.pangolin.as_ref().filter(|p| p.enabled) {
-        store.sink(pangolin::NAME);
+        let sink = store.sink(pangolin::NAME);
         statuses.register(pangolin::NAME);
-        handles.push(store.spawn(Arc::new(pangolin::PangolinProvider::new(p.clone(), statuses.clone()))));
+        let prov = pangolin::PangolinProvider::new(p.clone(), statuses.clone()).with_cache(state_dir);
+        // Synchronous: cached rules are live before the server starts answering.
+        prov.load_cache(&sink);
+        handles.push(store.spawn(Arc::new(prov)));
     }
     if let Some(d) = cfg.docker.as_ref().filter(|d| d.enabled) {
-        store.sink(docker::NAME);
+        let sink = store.sink(docker::NAME);
         statuses.register(docker::NAME);
-        handles.push(store.spawn(Arc::new(docker::DockerProvider::new(d.clone(), statuses.clone()))));
+        let prov = docker::DockerProvider::new(d.clone(), statuses.clone()).with_cache(state_dir);
+        prov.load_cache(&sink);
+        handles.push(store.spawn(Arc::new(prov)));
     }
     handles
 }

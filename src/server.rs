@@ -99,7 +99,7 @@ impl Server {
         }
         // Providers register after `static` (done in Resolver::new), giving static > pangolin > docker.
         // They stop on shutdown; config reload does not restart them.
-        for h in crate::providers::start(&cfg.providers, server.resolver.rewrites(), &server.providers) {
+        for h in crate::providers::start(&cfg.providers, &cfg.server.state_dir, server.resolver.rewrites(), &server.providers) {
             // Abort the provider when the server's task set is aborted on shutdown.
             struct AbortOnDrop(tokio::task::AbortHandle);
             impl Drop for AbortOnDrop {
@@ -157,7 +157,7 @@ impl Server {
             .providers
             .snapshot()
             .into_iter()
-            .map(|(n, s)| (n, s.state == "ok", s.last_success_unix))
+            .map(|(n, s)| crate::metrics::ProviderMetric { up: s.state == "ok", last_success_unix: s.last_success_unix, cached_at_unix: s.cached_at_unix, name: n })
             .collect();
         let hash = crate::cluster::config_hash(&self.resolver.config());
         crate::metrics::global().render(Some(&self.resolver), &providers, &hash, self.started.elapsed().as_secs())

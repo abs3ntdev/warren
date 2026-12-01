@@ -4,6 +4,8 @@
 //! paginated). Resources with a target on a local site (`sites`) answer `local_answer`
 //! (the local Caddy); all other resources resolve upstream (the public Pangolin edge).
 //! On API failure the last-good snapshot stays published and status becomes `stale`.
+//! Snapshots are cached on disk (`state_dir/providers/pangolin.json`, see [`super::cache`])
+//! and loaded before the first fetch, so a Pangolin outage at restart keeps rules live.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 
 use super::ProviderStatuses;
+use super::cache::{SnapshotCache, key_hash};
 use crate::config::PangolinConfig;
 use crate::rewrite::{RewriteProvider, RewriteRule, RewriteSink, RewriteTarget, normalize};
 
@@ -74,6 +77,7 @@ pub struct PangolinProvider {
     cfg: PangolinConfig,
     statuses: ProviderStatuses,
     http: reqwest::Client,
+    cache: Option<SnapshotCache>,
 }
 
 impl PangolinProvider {
@@ -82,7 +86,24 @@ impl PangolinProvider {
             .timeout(Duration::from_millis(cfg.timeout_ms.max(500)))
             .build()
             .unwrap_or_default();
-        Self { cfg, statuses, http }
+        Self { cfg, statuses, http, cache: None }
+    }
+
+    /// Enable the on-disk snapshot cache under `state_dir/providers/`.
+    pub fn with_cache(mut self, state_dir: &std::path::Path) -> Self {
+        let h = key_hash(&[self.cfg.endpoint.trim_end_matches('/'), &self.cfg.org_id]);
+        self.cache = Some(SnapshotCache::new(state_dir, NAME, h, self.cfg.cache_max_age_secs));
+        self
+    }
+
+    /// Publish the cached snapshot, if a valid one exists. Returns the rule count.
+    pub fn load_cache(&self, sink: &RewriteSink) -> Option<usize> {
+        let (rules, fetched_at) = self.cache.as_ref()?.load()?;
+        let n = rules.len();
+        sink.publish(rules);
+        self.statuses.cached(NAME, n, fetched_at);
+        tracing::info!(rules = n, fetched_at, "pangolin: serving cached snapshot until first live fetch");
+        Some(n)
     }
 
     fn api_key(&self) -> Result<String> {
@@ -153,6 +174,11 @@ impl PangolinProvider {
             Ok(res) => {
                 let rules = self.rules(&res);
                 let n = rules.len();
+                if let Some(c) = &self.cache
+                    && let Err(e) = c.store(&rules)
+                {
+                    tracing::warn!("pangolin: writing snapshot cache {} failed: {e:#}", c.path().display());
+                }
                 sink.publish(rules);
                 self.statuses.ok(NAME, n);
                 Ok(n)
