@@ -22,6 +22,8 @@ pub struct Server {
     pub started: Instant,
     pub dns_addrs: Vec<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
+    /// Dynamic rewrite provider health (Pangolin, Docker).
+    pub providers: crate::providers::ProviderStatuses,
     shutdown: watch::Sender<bool>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
@@ -73,6 +75,7 @@ impl Server {
             started: Instant::now(),
             dns_addrs,
             http_addr: http_addr.as_ref().map(|(_, a)| *a),
+            providers: crate::providers::ProviderStatuses::default(),
             shutdown,
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
@@ -85,6 +88,25 @@ impl Server {
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
         if cfg.cache.enabled && cfg.cache.persist {
             tasks.spawn(cache_persister(server.clone(), rx.clone()));
+        }
+        // Providers register after `static` (done in Resolver::new), giving static > pangolin > docker.
+        // They stop on shutdown; config reload does not restart them.
+        for h in crate::providers::start(&cfg.providers, server.resolver.rewrites(), &server.providers) {
+            // Abort the provider when the server's task set is aborted on shutdown.
+            struct AbortOnDrop(tokio::task::AbortHandle);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let mut stop = rx.clone();
+            tasks.spawn(async move {
+                let _guard = AbortOnDrop(h.abort_handle());
+                tokio::select! {
+                    _ = h => {}
+                    _ = stop.changed() => {}
+                }
+            });
         }
         *server.tasks.lock().await = tasks;
         Ok(server)
@@ -219,6 +241,7 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, mut stop: watch::Receiv
                         "/health" => ("200 OK", serde_json::json!({
                             "status": "ok",
                             "uptime_secs": server.started.elapsed().as_secs(),
+                            "providers": server.providers.snapshot(),
                         }).to_string()),
                         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
                     };

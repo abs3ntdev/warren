@@ -1,0 +1,181 @@
+//! Pangolin provider: publishes rewrites for every Pangolin resource with a `fullDomain`.
+//!
+//! Uses the integration API `GET {endpoint}/v1/org/{org_id}/resources` (Bearer API key,
+//! paginated). Resources with a target on a local site (`sites`) answer `local_answer`
+//! (the local Caddy); all other resources resolve upstream (the public Pangolin edge).
+//! On API failure the last-good snapshot stays published and status becomes `stale`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures::future::BoxFuture;
+use serde::Deserialize;
+
+use super::ProviderStatuses;
+use crate::config::PangolinConfig;
+use crate::rewrite::{RewriteProvider, RewriteRule, RewriteSink, RewriteTarget, normalize};
+
+pub const NAME: &str = "pangolin";
+const PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct Envelope {
+    data: Option<Data>,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Data {
+    #[serde(default)]
+    resources: Vec<Resource>,
+    pagination: Option<Pagination>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Pagination {
+    total: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resource {
+    #[serde(default)]
+    pub full_domain: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    #[serde(default)]
+    pub targets: Vec<Target>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Site {
+    #[serde(default)]
+    pub site_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    #[serde(default)]
+    pub site_name: Option<String>,
+}
+
+pub struct PangolinProvider {
+    cfg: PangolinConfig,
+    statuses: ProviderStatuses,
+    http: reqwest::Client,
+}
+
+impl PangolinProvider {
+    pub fn new(cfg: PangolinConfig, statuses: ProviderStatuses) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(cfg.timeout_ms.max(500)))
+            .build()
+            .unwrap_or_default();
+        Self { cfg, statuses, http }
+    }
+
+    fn api_key(&self) -> Result<String> {
+        let key = match &self.cfg.api_key_file {
+            Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading api_key_file {}", f.display()))?,
+            None => std::env::var(&self.cfg.api_key_env).with_context(|| format!("env {} not set", self.cfg.api_key_env))?,
+        };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            bail!("pangolin api key is empty");
+        }
+        Ok(key)
+    }
+
+    pub async fn fetch(&self) -> Result<Vec<Resource>> {
+        let key = self.api_key()?;
+        let base = self.cfg.endpoint.trim_end_matches('/');
+        let mut out = vec![];
+        for page in 1.. {
+            let url = format!("{base}/v1/org/{}/resources?pageSize={PAGE_SIZE}&page={page}", self.cfg.org_id);
+            let resp = self.http.get(&url).bearer_auth(&key).send().await.context("pangolin request")?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                bail!("pangolin HTTP {status}: {}", body.chars().take(200).collect::<String>());
+            }
+            let env: Envelope = serde_json::from_str(&body).context("decoding pangolin response")?;
+            let data = env.data.with_context(|| format!("pangolin: no data ({})", env.message))?;
+            let n = data.resources.len();
+            out.extend(data.resources);
+            let total = data.pagination.map(|p| p.total).unwrap_or(0);
+            if n < PAGE_SIZE || out.len() >= total || page > 1000 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Turn resources into rules. Deterministic (sorted by domain).
+    pub fn rules(&self, resources: &[Resource]) -> Vec<RewriteRule> {
+        let local: Vec<String> = self.cfg.sites.iter().map(|s| s.to_lowercase()).collect();
+        let mut map: BTreeMap<String, bool> = BTreeMap::new();
+        for r in resources.iter().filter(|r| r.enabled) {
+            let Some(d) = r.full_domain.as_deref().map(normalize).filter(|d| !d.is_empty()) else { continue };
+            let is_local = r
+                .sites
+                .iter()
+                .map(|s| s.site_name.as_str())
+                .chain(r.targets.iter().filter_map(|t| t.site_name.as_deref()))
+                .any(|n| local.contains(&n.to_lowercase()));
+            *map.entry(d).or_default() |= is_local;
+        }
+        map.into_iter()
+            .map(|(pattern, is_local)| RewriteRule {
+                pattern,
+                target: if is_local {
+                    RewriteTarget::Answer { ips: self.cfg.local_answer.clone(), ttl: self.cfg.ttl }
+                } else {
+                    RewriteTarget::Upstream
+                },
+            })
+            .collect()
+    }
+
+    /// One refresh cycle: publish on success, keep last-good on failure.
+    pub async fn refresh(&self, sink: &RewriteSink) -> Result<usize> {
+        match self.fetch().await {
+            Ok(res) => {
+                let rules = self.rules(&res);
+                let n = rules.len();
+                sink.publish(rules);
+                self.statuses.ok(NAME, n);
+                Ok(n)
+            }
+            Err(e) => {
+                tracing::warn!("pangolin refresh failed, keeping last snapshot: {e:#}");
+                self.statuses.failed(NAME, &e);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl RewriteProvider for PangolinProvider {
+    fn name(&self) -> &str {
+        NAME
+    }
+    fn run(self: Arc<Self>, sink: RewriteSink) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            loop {
+                let _ = self.refresh(&sink).await;
+                tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1))).await;
+            }
+        })
+    }
+}

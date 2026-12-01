@@ -90,3 +90,18 @@ name = "iot"
 clients = ["192.168.40.0/24"]
 lists = ["hagezi-pro-plus", "hagezi-tif", "hagezi-hoster"]
 allow = ["api.enso.finance"]
+
+# Dynamic rewrite providers. API key: env PANGOLIN_API_KEY or api_key_file.
+[providers.pangolin]
+endpoint = "https://pangolin-api.asdf.cafe"
+org_id = "default"
+refresh_secs = 60
+sites = ["Home", "Home Host"]
+local_answer = ["192.168.0.229"]
+
+[providers.docker]
+socket = "/var/run/docker.sock"
+network = "shipyard"
+suffix = "asdf.cafe"
+answer = ["192.168.0.229"]
+# caddy_map_out = "/etc/caddy/local_services.caddy"

@@ -60,6 +60,15 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 - `src/control.rs`: control socket server + client. `src/cli.rs`: clap CLI.
 - `examples/config.toml`: mirrors the production Technitium setup.
 
+## Rewrite providers (src/providers/)
+
+Configured under `[providers.pangolin]` and `[providers.docker]` (each section opt-in; `enabled = false` disables). Exact-name ties: `static` > `pangolin` > `docker`; a more specific pattern always wins over a wildcard, whatever the provider. The `rewrite` trace step's `rule` is `<provider>:<pattern>`.
+
+- **pangolin** (`pangolin.rs`): polls `GET {endpoint}/v1/org/{org_id}/resources` (paginated, Bearer key) every `refresh_secs`. API key comes from `api_key_file` or env `api_key_env` (default `PANGOLIN_API_KEY`); never put it in config. Resources with a site/target named in `sites` (default `Home`, `Home Host`) answer `local_answer` (Caddy 192.168.0.229); others get `action = upstream`. On failure the last-good snapshot stays and status goes `stale`.
+- **docker** (`docker.rs`): `GET /containers/json` filtered by `network` (default `shipyard`) over unix `socket`. Name = label `splitdns.host` or container name lowercased, plus `.suffix`. Optional `caddy_map_out` writes a `map {host} {local_services}` snippet (host -> container name) atomically when it changes.
+- Status (`state` ok/stale/error/starting, `rules`, `last_error`, timestamps) is in `GET /health` under `providers` and in `Server::providers`.
+- Tests (`tests/providers.rs`) mock Pangolin over local HTTP and Docker over a unix socket. Never point tests at real Pangolin/Docker.
+
 ## Workflows
 
 - **Add a rewrite**: edit config, `splitdns validate`, commit, `splitdns reload`, verify with `splitdns explain <name> --json`.
@@ -68,4 +77,4 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 
 ## Not yet implemented (later phases)
 
-Pangolin + Docker providers, temp-rule CLI commands, `/metrics`, query log, snapshots/rollback/diff, `import-technitium`, ntfy, peer sync, DoH upstreams, deploy artifacts.
+temp-rule CLI commands, `/metrics`, query log, snapshots/rollback/diff, `import-technitium`, ntfy, peer sync, DoH upstreams, deploy artifacts.

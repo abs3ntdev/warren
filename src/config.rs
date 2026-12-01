@@ -30,6 +30,15 @@ pub struct Config {
     pub forwarders: Vec<ForwarderConfig>,
     #[serde(default)]
     pub blocking: BlockingConfig,
+    /// Dynamic rewrite providers (Pangolin, Docker).
+    #[serde(default)]
+    pub providers: ProvidersConfig,
+    /// ntfy alerting.
+    #[serde(default)]
+    pub alerts: crate::alerts::AlertsConfig,
+    /// Peer nodes for config-drift detection.
+    #[serde(default)]
+    pub cluster: crate::cluster::ClusterConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -253,6 +262,84 @@ pub struct GroupConfig {
     pub block: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProvidersConfig {
+    pub pangolin: Option<PangolinConfig>,
+    pub docker: Option<DockerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PangolinConfig {
+    pub enabled: bool,
+    /// Integration API base URL, e.g. `https://pangolin-api.asdf.cafe` (`/v1` is appended).
+    pub endpoint: String,
+    /// File containing the API key. Otherwise `api_key_env` is read. Never put the key in config.
+    pub api_key_file: Option<PathBuf>,
+    /// Environment variable holding the API key.
+    pub api_key_env: String,
+    pub org_id: String,
+    pub refresh_secs: u64,
+    /// Site names considered local: their resources answer `local_answer`.
+    pub sites: Vec<String>,
+    /// IP(s) answered for resources on local sites (the local Caddy).
+    #[schemars(with = "Vec<IpAddr>")]
+    pub local_answer: Vec<IpAddr>,
+    pub ttl: u32,
+    pub timeout_ms: u64,
+}
+
+impl Default for PangolinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint: "https://pangolin-api.asdf.cafe".into(),
+            api_key_file: None,
+            api_key_env: "PANGOLIN_API_KEY".into(),
+            org_id: "default".into(),
+            refresh_secs: 60,
+            sites: vec!["Home".into(), "Home Host".into()],
+            local_answer: vec!["192.168.0.229".parse().unwrap()],
+            ttl: 60,
+            timeout_ms: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct DockerConfig {
+    pub enabled: bool,
+    /// Docker Engine API unix socket.
+    pub socket: PathBuf,
+    /// Only containers attached to this network are published.
+    pub network: String,
+    /// Names are `<label splitdns.host or container name>.<suffix>`.
+    pub suffix: String,
+    #[schemars(with = "Vec<IpAddr>")]
+    pub answer: Vec<IpAddr>,
+    pub ttl: u32,
+    pub refresh_secs: u64,
+    /// Opt-in: write a Caddy `map` snippet (`{local_services}`) to this file on change.
+    pub caddy_map_out: Option<PathBuf>,
+}
+
+impl Default for DockerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket: "/var/run/docker.sock".into(),
+            network: "shipyard".into(),
+            suffix: "asdf.cafe".into(),
+            answer: vec!["192.168.0.229".parse().unwrap()],
+            ttl: 60,
+            refresh_secs: 30,
+            caddy_map_out: None,
+        }
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -333,6 +420,19 @@ impl Config {
             if l.url.is_none() == l.path.is_none() {
                 bail!("list {n}: set exactly one of `url` or `path`");
             }
+        }
+        if let Some(p) = self.providers.pangolin.as_ref().filter(|p| p.enabled) {
+            if p.local_answer.is_empty() {
+                bail!("providers.pangolin: `local_answer` must not be empty");
+            }
+            if !p.endpoint.starts_with("http://") && !p.endpoint.starts_with("https://") {
+                bail!("providers.pangolin: endpoint must be an http(s) URL");
+            }
+        }
+        if let Some(d) = self.providers.docker.as_ref().filter(|d| d.enabled)
+            && d.answer.is_empty()
+        {
+            bail!("providers.docker: `answer` must not be empty");
         }
         Ok(())
     }

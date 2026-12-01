@@ -1,11 +1,15 @@
 //! splitdns: split-horizon DNS server with per-group blocking and traceable decisions.
 
+pub mod alerts;
 pub mod blocking;
 pub mod cache;
 pub mod cli;
+pub mod cluster;
 pub mod config;
 pub mod control;
+pub mod metrics;
 pub mod pipeline;
+pub mod providers;
 pub mod rewrite;
 pub mod server;
 pub mod temp_rules;
