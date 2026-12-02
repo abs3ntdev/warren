@@ -105,6 +105,29 @@ pub struct UpstreamConfig {
     pub timeout_ms: u64,
     /// How long an idle pooled TCP/TLS upstream connection is kept for reuse (0 disables pooling).
     pub idle_timeout_ms: u64,
+    /// `race_all`: query every upstream, first answer wins. `fastest_n`: query only the
+    /// `fastest_n` best-scored upstreams (EWMA latency weighted by error/timeout/divergence).
+    pub strategy: UpstreamStrategy,
+    /// Upstreams raced per query with `strategy: fastest_n`.
+    pub fastest_n: usize,
+    /// `fastest_n`: probability of adding one random lower-ranked upstream (keeps scores fresh).
+    pub explore: f64,
+    /// Eject (circuit open) an upstream after this many consecutive failures. 0 (default) disables.
+    pub eject_after: u32,
+    /// Seconds an ejected upstream is skipped before a single half-open probe.
+    pub eject_secs: u64,
+    /// Fraction of upstream queries (0..1) raced against every upstream to compare answers
+    /// (rcode, answer present, record types, 0.0.0.0 sinkholes; IPs/TTLs ignored for CDNs).
+    /// Divergence raises an alert. 0 (default) disables; ~0.01 is a good value.
+    pub consistency_sample: f64,
+}
+
+/// Upstream routing strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamStrategy {
+    RaceAll,
+    FastestN,
 }
 
 impl Default for UpstreamConfig {
@@ -116,6 +139,12 @@ impl Default for UpstreamConfig {
             ],
             timeout_ms: 3000,
             idle_timeout_ms: 30_000,
+            strategy: UpstreamStrategy::RaceAll,
+            fastest_n: 2,
+            explore: 0.05,
+            eject_after: 0,
+            eject_secs: 30,
+            consistency_sample: 0.0,
         }
     }
 }
@@ -730,6 +759,13 @@ impl Config {
             if r.name.trim_start_matches("*.").contains('*') {
                 bail!("rewrite {}: only a leading `*.` wildcard is supported", r.name);
             }
+        }
+        let u = &self.upstream;
+        if !(0.0..=1.0).contains(&u.explore) || !(0.0..=1.0).contains(&u.consistency_sample) {
+            bail!("upstream: `explore` and `consistency_sample` must be within 0..1");
+        }
+        if u.fastest_n == 0 {
+            bail!("upstream: `fastest_n` must be at least 1");
         }
         for s in self.upstream.servers.iter().chain(self.forwarders.iter().flat_map(|f| f.servers.iter())) {
             crate::upstream::Upstream::parse(s).with_context(|| format!("upstream {s}"))?;

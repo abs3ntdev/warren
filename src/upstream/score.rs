@@ -1,0 +1,523 @@
+//! Adaptive upstream scoreboard: EWMA latency / error / timeout / divergence per upstream,
+//! circuit breaker (eject after K consecutive failures, half-open probe after a cool-off),
+//! `fastest_n` selection and answer-consistency sampling.
+//!
+//! State is process-global (keyed by upstream label) like the connection pool, so it
+//! survives config reloads for upstreams that stay configured.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::rr::RData;
+use serde::Serialize;
+
+use crate::config::{UpstreamConfig, UpstreamStrategy};
+
+/// EWMA smoothing factor for each new observation.
+const ALPHA: f64 = 0.1;
+/// Latency assumed for upstreams without samples (ms); low so new upstreams get tried.
+const UNKNOWN_MS: f64 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+impl BreakerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Stats {
+    latency_ms: Option<f64>,
+    error_rate: f64,
+    timeout_rate: f64,
+    divergence_rate: f64,
+    queries: u64,
+    failures: u64,
+    consecutive_failures: u32,
+    state: BreakerState,
+    open_until: Option<Instant>,
+    /// A half-open probe is in flight; others skip this upstream until it resolves.
+    probing: bool,
+    ejections: u64,
+    divergences: u64,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            latency_ms: None,
+            error_rate: 0.0,
+            timeout_rate: 0.0,
+            divergence_rate: 0.0,
+            queries: 0,
+            failures: 0,
+            consecutive_failures: 0,
+            state: BreakerState::Closed,
+            open_until: None,
+            probing: false,
+            ejections: 0,
+            divergences: 0,
+        }
+    }
+}
+
+impl Stats {
+    /// Lower is better: latency inflated by error, timeout and divergence rates.
+    fn score(&self) -> f64 {
+        self.latency_ms.unwrap_or(UNKNOWN_MS)
+            * (1.0 + 5.0 * self.error_rate + 5.0 * self.timeout_rate + 3.0 * self.divergence_rate)
+    }
+}
+
+fn ewma(old: f64, x: f64) -> f64 {
+    old + ALPHA * (x - old)
+}
+
+/// One upstream's row for `warren upstreams` / metrics.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamRow {
+    pub upstream: String,
+    pub state: BreakerState,
+    pub score: f64,
+    pub latency_ms: Option<f64>,
+    pub error_rate: f64,
+    pub timeout_rate: f64,
+    pub divergence_rate: f64,
+    pub queries: u64,
+    pub failures: u64,
+    pub consecutive_failures: u32,
+    pub ejections: u64,
+    pub divergences: u64,
+}
+
+#[derive(Default)]
+pub struct Scoreboard {
+    stats: Mutex<HashMap<String, Stats>>,
+    divergence_total: AtomicU64,
+}
+
+pub fn board() -> &'static Scoreboard {
+    static B: OnceLock<Scoreboard> = OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+fn cfg_slot() -> &'static RwLock<UpstreamConfig> {
+    static C: OnceLock<RwLock<UpstreamConfig>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// Install routing / breaker settings (called on config load and reload).
+pub fn configure(cfg: &UpstreamConfig) {
+    *cfg_slot().write().unwrap() = cfg.clone();
+}
+
+pub fn config() -> UpstreamConfig {
+    cfg_slot().read().unwrap().clone()
+}
+
+/// Cheap thread-safe xorshift; good enough for sampling / exploration.
+pub fn rand_f64() -> f64 {
+    static S: AtomicU64 = AtomicU64::new(0);
+    let mut x = S.load(Ordering::Relaxed);
+    if x == 0 {
+        x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    S.store(x, Ordering::Relaxed);
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+impl Scoreboard {
+    pub fn record_ok(&self, label: &str, elapsed: Duration) {
+        let ms = elapsed.as_secs_f64() * 1e3;
+        let recovered = {
+            let mut m = self.stats.lock().unwrap();
+            let s = m.entry(label.to_string()).or_default();
+            s.queries += 1;
+            s.latency_ms = Some(s.latency_ms.map_or(ms, |l| ewma(l, ms)));
+            s.error_rate = ewma(s.error_rate, 0.0);
+            s.timeout_rate = ewma(s.timeout_rate, 0.0);
+            s.consecutive_failures = 0;
+            s.probing = false;
+            let was = s.state;
+            s.state = BreakerState::Closed;
+            s.open_until = None;
+            was != BreakerState::Closed
+        };
+        if recovered {
+            tracing::info!(upstream = label, "upstream recovered, circuit closed");
+            crate::alerts::resolved(&format!("upstream-ejected:{label}"));
+        }
+    }
+
+    pub fn record_err(&self, label: &str, timeout: bool, cfg: &UpstreamConfig) {
+        let ejected = {
+            let mut m = self.stats.lock().unwrap();
+            let s = m.entry(label.to_string()).or_default();
+            s.queries += 1;
+            s.failures += 1;
+            s.error_rate = ewma(s.error_rate, (!timeout) as u8 as f64);
+            s.timeout_rate = ewma(s.timeout_rate, timeout as u8 as f64);
+            s.consecutive_failures += 1;
+            s.probing = false;
+            let trip = cfg.eject_after > 0
+                && (s.state == BreakerState::HalfOpen
+                    || (s.state == BreakerState::Closed && s.consecutive_failures >= cfg.eject_after));
+            if trip {
+                s.state = BreakerState::Open;
+                s.open_until = Some(Instant::now() + Duration::from_secs(cfg.eject_secs.max(1)));
+                s.ejections += 1;
+            }
+            trip.then_some(s.consecutive_failures)
+        };
+        if let Some(n) = ejected {
+            tracing::warn!(upstream = label, consecutive_failures = n, "upstream ejected (circuit open)");
+            crate::alerts::fire(
+                format!("upstream-ejected:{label}"),
+                format!("Upstream {label} ejected"),
+                format!("{label} failed {n} times in a row; ejected for {}s, then probed", cfg.eject_secs),
+                crate::alerts::Priority::High,
+            );
+        }
+    }
+
+    /// Whether `label` may receive a query now. Open circuits past their cool-off become
+    /// half-open and admit exactly one probe.
+    fn admit(&self, label: &str, now: Instant) -> bool {
+        let mut m = self.stats.lock().unwrap();
+        let Some(s) = m.get_mut(label) else { return true };
+        match s.state {
+            BreakerState::Closed => true,
+            BreakerState::Open if s.open_until.is_some_and(|t| now >= t) => {
+                s.state = BreakerState::HalfOpen;
+                s.probing = true;
+                true
+            }
+            BreakerState::Open => false,
+            BreakerState::HalfOpen if !s.probing => {
+                s.probing = true;
+                true
+            }
+            BreakerState::HalfOpen => false,
+        }
+    }
+
+    fn score(&self, label: &str) -> f64 {
+        self.stats.lock().unwrap().get(label).map_or(UNKNOWN_MS, Stats::score)
+    }
+
+    pub fn state(&self, label: &str) -> BreakerState {
+        self.stats.lock().unwrap().get(label).map_or(BreakerState::Closed, |s| s.state)
+    }
+
+    pub fn divergence_total(&self) -> u64 {
+        self.divergence_total.load(Ordering::Relaxed)
+    }
+
+    fn record_consistency(&self, label: &str, diverged: bool) {
+        let mut m = self.stats.lock().unwrap();
+        let s = m.entry(label.to_string()).or_default();
+        s.divergence_rate = ewma(s.divergence_rate, diverged as u8 as f64);
+        if diverged {
+            s.divergences += 1;
+        }
+    }
+
+    /// Rows for `labels` (configured order), unknown upstreams included with defaults.
+    pub fn rows(&self, labels: &[String]) -> Vec<UpstreamRow> {
+        let m = self.stats.lock().unwrap();
+        let def = Stats::default();
+        labels
+            .iter()
+            .map(|l| {
+                let s = m.get(l).unwrap_or(&def);
+                UpstreamRow {
+                    upstream: l.clone(),
+                    state: s.state,
+                    score: s.score(),
+                    latency_ms: s.latency_ms,
+                    error_rate: s.error_rate,
+                    timeout_rate: s.timeout_rate,
+                    divergence_rate: s.divergence_rate,
+                    queries: s.queries,
+                    failures: s.failures,
+                    consecutive_failures: s.consecutive_failures,
+                    ejections: s.ejections,
+                    divergences: s.divergences,
+                }
+            })
+            .collect()
+    }
+
+    /// Prometheus text for every upstream seen so far.
+    pub fn render(&self, o: &mut String) {
+        let labels: Vec<String> = {
+            let m = self.stats.lock().unwrap();
+            let mut v: Vec<_> = m.keys().cloned().collect();
+            v.sort();
+            v
+        };
+        let rows = self.rows(&labels);
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(o, "# HELP warren_upstream_score Upstream routing score (EWMA latency ms weighted by error/timeout/divergence; lower is better).\n# TYPE warren_upstream_score gauge");
+        for r in &rows {
+            let _ = writeln!(o, "warren_upstream_score{{upstream=\"{}\"}} {:.3}", esc(&r.upstream), r.score);
+        }
+        let _ = writeln!(o, "# HELP warren_upstream_state Circuit breaker state (1 for the current state).\n# TYPE warren_upstream_state gauge");
+        for r in &rows {
+            for st in [BreakerState::Closed, BreakerState::Open, BreakerState::HalfOpen] {
+                let _ = writeln!(o, "warren_upstream_state{{upstream=\"{}\",state=\"{}\"}} {}", esc(&r.upstream), st.as_str(), (r.state == st) as u8);
+            }
+        }
+        let _ = writeln!(o, "# HELP warren_upstream_divergence_total Sampled queries where an upstream's answer disagreed with the majority.\n# TYPE warren_upstream_divergence_total counter");
+        let _ = writeln!(o, "warren_upstream_divergence_total {}", self.divergence_total());
+    }
+
+    #[cfg(test)]
+    pub fn reset(&self, label: &str) {
+        self.stats.lock().unwrap().remove(label);
+    }
+}
+
+/// Indices of the upstreams to query for this request, per `strategy`.
+/// Ejected upstreams are skipped; if every upstream is ejected all are used (fail open).
+pub fn select(labels: &[String], cfg: &UpstreamConfig) -> Vec<usize> {
+    let b = board();
+    let now = Instant::now();
+    let mut ok: Vec<usize> = (0..labels.len()).filter(|&i| b.admit(&labels[i], now)).collect();
+    if ok.is_empty() {
+        return (0..labels.len()).collect();
+    }
+    if cfg.strategy == UpstreamStrategy::FastestN {
+        let n = cfg.fastest_n.max(1);
+        if ok.len() > n {
+            let mut scored: Vec<(f64, usize)> = ok.iter().map(|&i| (b.score(&labels[i]), i)).collect();
+            scored.sort_by(|a, c| a.0.total_cmp(&c.0).then(a.1.cmp(&c.1)));
+            let mut pick: Vec<usize> = scored[..n].iter().map(|x| x.1).collect();
+            let rest = &scored[n..];
+            if rand_f64() < cfg.explore && !rest.is_empty() {
+                let j = ((rand_f64() * rest.len() as f64) as usize).min(rest.len() - 1);
+                pick.push(rest[j].1);
+            }
+            // Release half-open probe slots we admitted but will not use.
+            for &(_, i) in rest {
+                if !pick.contains(&i) {
+                    let mut m = b.stats.lock().unwrap();
+                    if let Some(s) = m.get_mut(&labels[i]) {
+                        s.probing = false;
+                    }
+                }
+            }
+            ok = pick;
+        }
+    }
+    ok
+}
+
+/// Coarse answer signature, tolerant of CDN variance (different IPs, order, TTLs).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Signature {
+    pub rcode: u16,
+    pub has_answer: bool,
+    pub types: Vec<u16>,
+    /// Any A/AAAA answer is 0.0.0.0 / :: (typical filtering sinkhole).
+    pub null_ip: bool,
+}
+
+impl Signature {
+    pub fn of(m: &Message) -> Self {
+        let mut types: Vec<u16> = m.answers.iter().map(|r| u16::from(r.record_type())).collect();
+        types.sort_unstable();
+        types.dedup();
+        let null_ip = m.answers.iter().any(|r| match &r.data {
+            RData::A(a) => a.0.is_unspecified(),
+            RData::AAAA(a) => a.0.is_unspecified(),
+            _ => false,
+        });
+        Self { rcode: u16::from(m.metadata.response_code), has_answer: !m.answers.is_empty(), types, null_ip }
+    }
+
+    /// Looks like filtering / hijack: NXDOMAIN or sinkhole IP.
+    fn blocked_like(&self) -> bool {
+        self.null_ip || self.rcode == u16::from(ResponseCode::NXDomain)
+    }
+}
+
+/// Compare signatures of successful answers. Returns labels that diverge from the majority.
+/// Needs a strict majority (or, with two answers, one normal answer vs one blocked-like).
+pub fn divergent(results: &[(String, Signature)]) -> Vec<String> {
+    if results.len() < 2 {
+        return vec![];
+    }
+    let mut counts: BTreeMap<&Signature, usize> = BTreeMap::new();
+    for (_, s) in results {
+        *counts.entry(s).or_default() += 1;
+    }
+    if counts.len() == 1 {
+        return vec![];
+    }
+    let (maj, n) = counts.iter().max_by_key(|(_, n)| **n).map(|(s, n)| (*s, *n)).unwrap();
+    if n * 2 > results.len() {
+        return results.iter().filter(|(_, s)| s != maj).map(|(l, _)| l.clone()).collect();
+    }
+    // No majority: flag only blocked-like answers when some upstream answered normally.
+    if results.iter().any(|(_, s)| s.has_answer && !s.blocked_like()) {
+        return results.iter().filter(|(_, s)| s.blocked_like()).map(|(l, _)| l.clone()).collect();
+    }
+    vec![]
+}
+
+/// Apply a consistency sample: update rates, counters and alert on divergence.
+pub fn apply_sample(qname: &str, results: &[(String, Signature)]) -> Vec<String> {
+    let b = board();
+    let bad = divergent(results);
+    for (l, _) in results {
+        b.record_consistency(l, bad.contains(l));
+    }
+    for l in &bad {
+        b.divergence_total.fetch_add(1, Ordering::Relaxed);
+        let sig = &results.iter().find(|(x, _)| x == l).unwrap().1;
+        let what = if sig.null_ip {
+            "a 0.0.0.0/:: sinkhole"
+        } else if sig.rcode == u16::from(ResponseCode::NXDomain) {
+            "NXDOMAIN"
+        } else {
+            "a different answer"
+        };
+        tracing::warn!(upstream = %l, name = qname, "upstream answer diverges: {what}");
+        crate::alerts::fire(
+            format!("upstream-diverged:{l}"),
+            format!("Upstream {l} diverges"),
+            format!("{l} returned {what} for {qname} while other upstreams disagree (possible filtering or hijack)"),
+            crate::alerts::Priority::High,
+        );
+    }
+    bad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::{Name, Record, rdata::A};
+
+    fn msg(rcode: ResponseCode, ips: &[&str]) -> Message {
+        let mut m = Message::response(1, hickory_proto::op::OpCode::Query);
+        m.metadata.response_code = rcode;
+        for ip in ips {
+            m.answers.push(Record::from_rdata(Name::from_ascii("x.test.").unwrap(), 60, RData::A(A(ip.parse().unwrap()))));
+        }
+        m
+    }
+
+    fn sig(rcode: ResponseCode, ips: &[&str]) -> Signature {
+        Signature::of(&msg(rcode, ips))
+    }
+
+    #[test]
+    fn signatures_tolerate_cdn_variance() {
+        assert_eq!(sig(ResponseCode::NoError, &["1.2.3.4", "5.6.7.8"]), sig(ResponseCode::NoError, &["9.9.9.9"]));
+        assert_ne!(sig(ResponseCode::NoError, &["1.2.3.4"]), sig(ResponseCode::NXDomain, &[]));
+        assert!(sig(ResponseCode::NoError, &["0.0.0.0"]).null_ip);
+    }
+
+    #[test]
+    fn divergence_majority_and_pairs() {
+        let ok = sig(ResponseCode::NoError, &["1.1.1.1"]);
+        let ok2 = sig(ResponseCode::NoError, &["2.2.2.2"]);
+        let nx = sig(ResponseCode::NXDomain, &[]);
+        let sink = sig(ResponseCode::NoError, &["0.0.0.0"]);
+        let r = |v: Vec<(&str, Signature)>| v.into_iter().map(|(l, s)| (l.to_string(), s)).collect::<Vec<_>>();
+        assert!(divergent(&r(vec![("a", ok.clone()), ("b", ok2.clone())])).is_empty());
+        assert_eq!(divergent(&r(vec![("a", ok.clone()), ("b", ok2.clone()), ("c", nx.clone())])), vec!["c"]);
+        assert_eq!(divergent(&r(vec![("a", ok.clone()), ("b", sink.clone())])), vec!["b"]);
+        assert_eq!(divergent(&r(vec![("a", nx.clone()), ("b", ok.clone())])), vec!["a"]);
+        // Both NXDOMAIN-ish and nothing normal: no verdict.
+        assert!(divergent(&r(vec![("a", nx.clone()), ("b", sink.clone())])).is_empty());
+    }
+
+    #[test]
+    fn breaker_ejects_and_half_open_probe() {
+        let b = board();
+        let cfg = UpstreamConfig { eject_after: 3, eject_secs: 1, ..Default::default() };
+        let l = "test://breaker";
+        b.reset(l);
+        let labels = vec![l.to_string(), "test://other".to_string()];
+        for _ in 0..2 {
+            b.record_err(l, true, &cfg);
+        }
+        assert_eq!(b.state(l), BreakerState::Closed);
+        b.record_err(l, false, &cfg);
+        assert_eq!(b.state(l), BreakerState::Open);
+        assert_eq!(select(&labels, &cfg), vec![1], "ejected upstream skipped");
+        // Cool-off elapsed: exactly one probe admitted.
+        b.stats.lock().unwrap().get_mut(l).unwrap().open_until = Some(Instant::now());
+        assert_eq!(select(&labels, &cfg), vec![0, 1]);
+        assert_eq!(b.state(l), BreakerState::HalfOpen);
+        assert_eq!(select(&labels, &cfg), vec![1], "second probe blocked while first in flight");
+        // Probe fails -> open again immediately.
+        b.record_err(l, true, &cfg);
+        assert_eq!(b.state(l), BreakerState::Open);
+        b.stats.lock().unwrap().get_mut(l).unwrap().open_until = Some(Instant::now());
+        assert_eq!(select(&labels, &cfg), vec![0, 1]);
+        b.record_ok(l, Duration::from_millis(5));
+        assert_eq!(b.state(l), BreakerState::Closed);
+        let row = &b.rows(&labels)[0];
+        assert_eq!((row.ejections, row.consecutive_failures), (2, 0));
+    }
+
+    #[test]
+    fn fastest_n_picks_best_scores() {
+        let b = board();
+        let labels: Vec<String> = (0..4).map(|i| format!("test://fast{i}")).collect();
+        for (i, l) in labels.iter().enumerate() {
+            b.reset(l);
+            for _ in 0..5 {
+                b.record_ok(l, Duration::from_millis(10 * (4 - i as u64)));
+            }
+        }
+        let cfg = UpstreamConfig { strategy: UpstreamStrategy::FastestN, fastest_n: 2, explore: 0.0, ..Default::default() };
+        assert_eq!(select(&labels, &cfg), vec![3, 2]);
+        // Errors push an upstream down the ranking.
+        for _ in 0..10 {
+            b.record_err(&labels[3], false, &UpstreamConfig { eject_after: 0, ..Default::default() });
+        }
+        assert_eq!(select(&labels, &cfg), vec![2, 1]);
+        let cfg = UpstreamConfig { explore: 1.0, ..cfg };
+        assert_eq!(select(&labels, &cfg).len(), 3, "exploration adds one more");
+        let all = UpstreamConfig { strategy: UpstreamStrategy::RaceAll, ..cfg };
+        assert_eq!(select(&labels, &all), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn sample_counts_and_metrics() {
+        let before = board().divergence_total();
+        let res = vec![
+            ("test://s1".to_string(), sig(ResponseCode::NoError, &["1.1.1.1"])),
+            ("test://s2".to_string(), sig(ResponseCode::NoError, &["0.0.0.0"])),
+        ];
+        assert_eq!(apply_sample("ads.example", &res), vec!["test://s2"]);
+        assert!(board().divergence_total() > before);
+        let mut o = String::new();
+        board().render(&mut o);
+        assert!(o.contains("warren_upstream_state{upstream=\"test://s2\",state=\"closed\"} 1"), "{o}");
+        assert!(o.contains("warren_upstream_score{upstream=\"test://s1\"}"), "{o}");
+        assert!(o.contains("warren_upstream_divergence_total "), "{o}");
+    }
+}

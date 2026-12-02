@@ -121,11 +121,17 @@
     "upstream": {
       "$ref": "#/$defs/UpstreamConfig",
       "default": {
+        "consistency_sample": 0.0,
+        "eject_after": 0,
+        "eject_secs": 30,
+        "explore": 0.05,
+        "fastest_n": 2,
         "idle_timeout_ms": 30000,
         "servers": [
           "tls://1.1.1.1:853#cloudflare-dns.com",
           "tls://9.9.9.9:853#dns.quad9.net"
         ],
+        "strategy": "race_all",
         "timeout_ms": 3000
       }
     }
@@ -1413,6 +1419,39 @@
     "UpstreamConfig": {
       "type": "object",
       "properties": {
+        "consistency_sample": {
+          "description": "Fraction of upstream queries (0..1) raced against every upstream to compare answers\n(rcode, answer present, record types, 0.0.0.0 sinkholes; IPs/TTLs ignored for CDNs).\nDivergence raises an alert. 0 (default) disables; ~0.01 is a good value.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "eject_after": {
+          "description": "Eject (circuit open) an upstream after this many consecutive failures. 0 (default) disables.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "eject_secs": {
+          "description": "Seconds an ejected upstream is skipped before a single half-open probe.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "minimum": 0
+        },
+        "explore": {
+          "description": "`fastest_n`: probability of adding one random lower-ranked upstream (keeps scores fresh).",
+          "type": "number",
+          "format": "double",
+          "default": 0.05
+        },
+        "fastest_n": {
+          "description": "Upstreams raced per query with `strategy: fastest_n`.",
+          "type": "integer",
+          "format": "uint",
+          "default": 2,
+          "minimum": 0
+        },
         "idle_timeout_ms": {
           "description": "How long an idle pooled TCP/TLS upstream connection is kept for reuse (0 disables pooling).",
           "type": "integer",
@@ -1431,6 +1470,11 @@
             "type": "string"
           }
         },
+        "strategy": {
+          "description": "`race_all`: query every upstream, first answer wins. `fastest_n`: query only the\n`fastest_n` best-scored upstreams (EWMA latency weighted by error/timeout/divergence).",
+          "$ref": "#/$defs/UpstreamStrategy",
+          "default": "race_all"
+        },
         "timeout_ms": {
           "type": "integer",
           "format": "uint64",
@@ -1439,6 +1483,14 @@
         }
       },
       "additionalProperties": false
+    },
+    "UpstreamStrategy": {
+      "description": "Upstream routing strategy.",
+      "type": "string",
+      "enum": [
+        "race_all",
+        "fastest_n"
+      ]
     },
     "Weekday": {
       "type": "string",

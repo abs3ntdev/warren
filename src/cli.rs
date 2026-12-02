@@ -47,6 +47,8 @@ pub enum Cmd {
     Reload,
     /// Show server statistics.
     Stats,
+    /// Upstream scoreboard: score, breaker state, EWMA latency/error/timeout/divergence.
+    Upstreams,
     /// Print (or write with `-o`) the config JSON Schema (draft 2020-12).
     Schema {
         #[arg(short, long)]
@@ -216,6 +218,32 @@ fn print(json_out: bool, v: &Value, human: impl FnOnce(&Value) -> String) {
     } else {
         println!("{}", human(v));
     }
+}
+
+fn human_upstreams(v: &Value) -> String {
+    let mut out = format!(
+        "strategy: {}   divergences: {}\n{:<40} {:<9} {:>8} {:>9} {:>6} {:>6} {:>6} {:>8} {:>5}\n",
+        v["strategy"].as_str().unwrap_or("-"),
+        v["divergence_total"],
+        "UPSTREAM", "STATE", "SCORE", "LAT_MS", "ERR%", "TMO%", "DIV%", "QUERIES", "EJECT"
+    );
+    for r in v["upstreams"].as_array().into_iter().flatten() {
+        let f = |k: &str| r[k].as_f64().unwrap_or(0.0);
+        let lat = r["latency_ms"].as_f64().map_or("-".to_string(), |l| format!("{l:.1}"));
+        out.push_str(&format!(
+            "{:<40} {:<9} {:>8.1} {:>9} {:>6.1} {:>6.1} {:>6.1} {:>8} {:>5}\n",
+            r["upstream"].as_str().unwrap_or("-"),
+            r["state"].as_str().unwrap_or("-"),
+            f("score"),
+            lat,
+            f("error_rate") * 100.0,
+            f("timeout_rate") * 100.0,
+            f("divergence_rate") * 100.0,
+            r["queries"],
+            r["ejections"],
+        ));
+    }
+    out.trim_end().to_string()
 }
 
 fn human_explain(v: &Value) -> String {
@@ -409,6 +437,10 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let v = control::call(&socket_path(&cli), "plugins.call", json!({"name": name, "method": method, "params": params})).await?;
             print(true, &v, |_| String::new());
+        }
+        Cmd::Upstreams => {
+            let v = control::call(&socket_path(&cli), "upstreams", Value::Null).await?;
+            print(cli.json, &v, human_upstreams);
         }
         Cmd::Stats => {
             let v = control::call(&socket_path(&cli), "stats", Value::Null).await?;

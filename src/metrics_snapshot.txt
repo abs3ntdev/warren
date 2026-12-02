@@ -25,6 +25,12 @@ TYPE warren_blocklist_last_success_timestamp_seconds gauge
 warren_blocklist_last_success_timestamp_seconds{list}
 TYPE warren_blocklist_update_failures_total counter
 warren_blocklist_update_failures_total{list}
+TYPE warren_upstream_score gauge
+warren_upstream_score{upstream}
+TYPE warren_upstream_state gauge
+warren_upstream_state{upstream,state}
+TYPE warren_upstream_divergence_total counter
+warren_upstream_divergence_total{}
 TYPE warren_upstream_errors_total counter
 warren_upstream_errors_total{upstream}
 TYPE warren_upstream_connections_opened_total counter

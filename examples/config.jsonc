@@ -22,6 +22,14 @@
     "timeout_ms": 3000,
     // Keep idle TCP/DoT upstream connections open this long for reuse (0 = new connection per query).
     "idle_timeout_ms": 30000,
+    // Routing: "race_all" (default) or "fastest_n" (race the N best by EWMA score).
+    // "strategy": "fastest_n", "fastest_n": 2, "explore": 0.05,
+    // Circuit breaker: eject after N consecutive failures, probe again after eject_secs (0 = off).
+    "eject_after": 5,
+    "eject_secs": 30,
+    // Race ~1% of queries against every upstream and alert when one diverges
+    // (NXDOMAIN / 0.0.0.0 while others answer). `warren upstreams` shows the scoreboard.
+    "consistency_sample": 0.01,
   },
   "cache": {
     "max_entries": 100000,

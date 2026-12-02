@@ -1,5 +1,7 @@
 //! Upstream DNS transports (UDP, TCP, DoT) and parallel racing.
 
+pub mod score;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,50 +203,90 @@ async fn stream_exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(s: &mut S, 
     Ok(buf)
 }
 
-/// Race all upstreams; first successful answer wins. Returns (response, upstream label).
+/// Race the upstreams chosen by [`score::select`] (all for `race_all`, the best N for
+/// `fastest_n`; ejected ones skipped). First successful answer wins; losers keep running in
+/// their own tasks so their latency/errors still feed the scoreboard. A sampled fraction of
+/// queries (`consistency_sample`) races every admitted upstream and compares answers.
+/// Returns (response, upstream label).
 pub async fn race(upstreams: &[Upstream], req: &Message, timeout: Duration) -> Result<(Message, String)> {
+    race_with(upstreams, req, timeout, score::config()).await
+}
+
+async fn race_with(upstreams: &[Upstream], req: &Message, timeout: Duration, cfg: crate::config::UpstreamConfig) -> Result<(Message, String)> {
     if upstreams.is_empty() {
         bail!("no upstreams configured");
     }
-    let futs = upstreams.iter().map(|u| {
-        Box::pin(async move {
-            let t0 = std::time::Instant::now();
-            let r = tokio::time::timeout(timeout, u.query(req)).await;
+    let labels: Vec<String> = upstreams.iter().map(|u| u.label()).collect();
+    let sample = upstreams.len() > 1 && cfg.consistency_sample > 0.0 && score::rand_f64() < cfg.consistency_sample;
+    let chosen = if sample {
+        let race_all = crate::config::UpstreamConfig { strategy: crate::config::UpstreamStrategy::RaceAll, ..cfg.clone() };
+        score::select(&labels, &race_all)
+    } else {
+        score::select(&labels, &cfg)
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Result<Message>)>();
+    for &i in &chosen {
+        let (u, req, tx, cfg) = (upstreams[i].clone(), req.clone(), tx.clone(), cfg.clone());
+        tokio::spawn(async move {
+            let label = u.label();
+            let t0 = Instant::now();
+            let r = tokio::time::timeout(timeout, u.query(&req)).await;
             let m = crate::metrics::global();
-            match r {
+            let res = match r {
                 Ok(Ok(resp)) => {
-                    m.upstream_ok(&u.label(), t0.elapsed());
-                    Ok((resp, u.label()))
+                    m.upstream_ok(&label, t0.elapsed());
+                    score::board().record_ok(&label, t0.elapsed());
+                    Ok(resp)
                 }
                 Ok(Err(e)) => {
-                    m.upstream_err(&u.label());
-                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, u.label(), e.to_string());
-                    Err(anyhow!("{}: {e}", u.label()))
+                    m.upstream_err(&label);
+                    score::board().record_err(&label, false, &cfg);
+                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, label.clone(), e.to_string());
+                    Err(anyhow!("{label}: {e}"))
                 }
                 Err(_) => {
-                    m.upstream_err(&u.label());
-                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, u.label(), "timeout");
-                    Err(anyhow!("{}: timeout", u.label()))
+                    m.upstream_err(&label);
+                    score::board().record_err(&label, true, &cfg);
+                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, label.clone(), "timeout");
+                    Err(anyhow!("{label}: timeout"))
                 }
+            };
+            let _ = tx.send((label, res));
+        });
+    }
+    drop(tx);
+    let set = labels.join(",");
+    let mut sigs: Vec<(String, score::Signature)> = vec![];
+    let mut last_err = None;
+    while let Some((label, res)) = rx.recv().await {
+        match res {
+            Ok(msg) => {
+                crate::alerts::resolved(&format!("upstreams:{set}"));
+                if sample {
+                    sigs.push((label.clone(), score::Signature::of(&msg)));
+                    let qname = req.queries.first().map(|q| q.name.to_ascii()).unwrap_or_default();
+                    tokio::spawn(async move {
+                        while let Some((l, r)) = rx.recv().await {
+                            if let Ok(m) = r {
+                                sigs.push((l, score::Signature::of(&m)));
+                            }
+                        }
+                        score::apply_sample(&qname, &sigs);
+                    });
+                }
+                return Ok((msg, label));
             }
-        })
-    });
-    let set = upstreams.iter().map(|u| u.label()).collect::<Vec<_>>().join(",");
-    match futures::future::select_ok(futs).await {
-        Ok((v, _)) => {
-            crate::alerts::resolved(&format!("upstreams:{set}"));
-            Ok(v)
-        }
-        Err(e) => {
-            crate::alerts::fire(
-                format!("upstreams:{set}"),
-                "All upstreams failing",
-                format!("every upstream in [{set}] failed; last error: {e:#}"),
-                crate::alerts::Priority::Urgent,
-            );
-            Err(e)
+            Err(e) => last_err = Some(e),
         }
     }
+    let e = last_err.unwrap_or_else(|| anyhow!("no upstream answered"));
+    crate::alerts::fire(
+        format!("upstreams:{set}"),
+        "All upstreams failing",
+        format!("every upstream in [{set}] failed; last error: {e:#}"),
+        crate::alerts::Priority::Urgent,
+    );
+    Err(e)
 }
 
 #[cfg(test)]
@@ -312,6 +354,87 @@ mod tests {
             }
         });
         (addr, accepted)
+    }
+
+    /// Fake UDP upstream: `mode` 0 = answer 1.2.3.4 (A), 1 = NXDOMAIN, 2 = never answer.
+    async fn udp_upstream(mode: u8, delay_ms: u64) -> Upstream {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                if mode == 2 {
+                    continue;
+                }
+                let mut resp = Message::response(req.metadata.id, hickory_proto::op::OpCode::Query);
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                if mode == 1 {
+                    resp.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain;
+                } else {
+                    resp.answers.push(hickory_proto::rr::Record::from_rdata(
+                        hickory_proto::rr::Name::from_ascii("x.test.").unwrap(),
+                        60,
+                        hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A([1, 2, 3, 4].into())),
+                    ));
+                }
+                let (sock, bytes) = (sock.clone(), resp.to_vec().unwrap());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let _ = sock.send_to(&bytes, peer).await;
+                });
+            }
+        });
+        Upstream::Udp(addr)
+    }
+
+    fn qreq(id: u16) -> Message {
+        let mut m = req(id);
+        m.add_query(hickory_proto::op::Query::query(hickory_proto::rr::Name::from_ascii("x.test.").unwrap(), hickory_proto::rr::RecordType::A));
+        m
+    }
+
+    #[tokio::test]
+    async fn sampling_flags_nxdomain_upstream() {
+        let good1 = udp_upstream(0, 0).await;
+        let good2 = udp_upstream(0, 5).await;
+        let bad = udp_upstream(1, 20).await;
+        let ups = vec![good1, good2, bad.clone()];
+        let cfg = crate::config::UpstreamConfig { consistency_sample: 1.0, ..Default::default() };
+        let before = score::board().rows(&[bad.label()])[0].divergences;
+        let (m, _) = race_with(&ups, &qreq(7), Duration::from_secs(2), cfg).await.unwrap();
+        assert_eq!(m.answers.len(), 1);
+        for _ in 0..100 {
+            if score::board().rows(&[bad.label()])[0].divergences > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("divergence not recorded");
+    }
+
+    #[tokio::test]
+    async fn breaker_ejects_dead_upstream_and_fastest_n_skips_it() {
+        let good = udp_upstream(0, 0).await;
+        let dead = udp_upstream(2, 0).await;
+        let ups = vec![dead.clone(), good.clone()];
+        let cfg = crate::config::UpstreamConfig { eject_after: 2, eject_secs: 60, ..Default::default() };
+        for id in 0..2 {
+            race_with(&ups, &qreq(id), Duration::from_millis(100), cfg.clone()).await.unwrap();
+            // Wait for the losing (timed out) task to record its failure.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(score::board().state(&dead.label()), score::BreakerState::Open);
+        // Ejected: only the good upstream is queried now (no new failures on dead).
+        let failures = score::board().rows(&[dead.label()])[0].failures;
+        let fast = crate::config::UpstreamConfig { strategy: crate::config::UpstreamStrategy::FastestN, fastest_n: 1, explore: 0.0, ..cfg };
+        let (_, label) = race_with(&ups, &qreq(9), Duration::from_millis(100), fast).await.unwrap();
+        assert_eq!(label, good.label());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(score::board().rows(&[dead.label()])[0].failures, failures);
     }
 
     fn req(id: u16) -> Message {

@@ -400,6 +400,7 @@ impl Metrics {
             let _ = writeln!(o, "warren_blocklist_update_failures_total{{list=\"{}\"}} {}", esc(n), m.failures);
         }
 
+        crate::upstream::score::board().render(&mut o);
         head(&mut o, "warren_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
         for (u, n) in &s.upstream_errors {
             let _ = writeln!(o, "warren_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
@@ -564,6 +565,7 @@ mod tests {
         m.plugin_log_dropped("pl");
         m.plugin_skip("pl", "h");
         m.plugin_breaker_trip("pl");
+        crate::upstream::score::board().record_ok("u", Duration::from_millis(1));
         let prov = [ProviderMetric { name: "d".into(), up: true, last_success_unix: Some(1), cached_at_unix: Some(1) }];
         let out = m.render(None, &prov, "h", 0);
         let mut lines: Vec<String> = Vec::new();

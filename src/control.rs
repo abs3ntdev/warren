@@ -113,6 +113,14 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             r.cache().clear();
             json!({"flushed": true})
         }
+        "upstreams" => {
+            let labels: Vec<String> = r.config().upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
+            json!({
+                "strategy": r.config().upstream.strategy,
+                "divergence_total": crate::upstream::score::board().divergence_total(),
+                "upstreams": crate::upstream::score::board().rows(&labels),
+            })
+        }
         "cache.save" => json!({"saved": server.save_cache()?}),
         "blocklist.stats" => serde_json::to_value(&*r.blocker().stats())?,
         "lists.refresh" => {
