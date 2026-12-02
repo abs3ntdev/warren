@@ -387,3 +387,20 @@ export interface SyncPushResult {
 	hash: string | null;
 	error: string | null;
 }
+
+export type UpstreamFailureKind = 'error' | 'timeout' | 'servfail' | 'refused';
+export interface UpstreamFailure {
+	ts: number; // unix ms
+	qname: string;
+	qtype: string;
+	client: string | null;
+	kind: UpstreamFailureKind;
+	message: string;
+	rcode: number | null;
+	elapsed_ms: number;
+}
+export interface UpstreamFailures {
+	upstream: string;
+	/** Newest first, at most 50. */
+	failures: UpstreamFailure[];
+}

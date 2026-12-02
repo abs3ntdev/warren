@@ -700,6 +700,83 @@
       ],
       "type": "object"
     },
+    "Failure": {
+      "description": "One failed upstream exchange.",
+      "properties": {
+        "client": {
+          "description": "Client that triggered the query, when known (`null` for prefetch / refresh).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "kind": {
+          "$ref": "#/$defs/FailureKind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "qname": {
+          "type": "string"
+        },
+        "qtype": {
+          "type": "string"
+        },
+        "rcode": {
+          "description": "Response code for `servfail` / `refused`.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ts": {
+          "description": "Unix milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ts",
+        "qname",
+        "qtype",
+        "kind",
+        "message",
+        "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "FailureKind": {
+      "oneOf": [
+        {
+          "const": "error",
+          "description": "Transport / protocol error (connect, decode, TLS, ...).",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "No answer within `upstream.timeout_ms`.",
+          "type": "string"
+        },
+        {
+          "const": "servfail",
+          "description": "The upstream answered SERVFAIL.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The upstream answered REFUSED.",
+          "type": "string"
+        }
+      ]
+    },
     "ForwarderInfo": {
       "properties": {
         "servers": {
@@ -2297,6 +2374,26 @@
       ],
       "type": "object"
     },
+    "UpstreamFailures": {
+      "description": "`GET /upstreams/{label}/failures`.",
+      "properties": {
+        "failures": {
+          "description": "Newest first, at most 50 (transport errors, timeouts, SERVFAIL / REFUSED answers).",
+          "items": {
+            "$ref": "#/$defs/Failure"
+          },
+          "type": "array"
+        },
+        "upstream": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upstream",
+        "failures"
+      ],
+      "type": "object"
+    },
     "ViewInfo": {
       "properties": {
         "clients": {
@@ -2460,6 +2557,9 @@
     },
     "TestQuery": {
       "$ref": "#/$defs/TestQuery"
+    },
+    "UpstreamFailures": {
+      "$ref": "#/$defs/UpstreamFailures"
     },
     "topology::Topology": {
       "$ref": "#/$defs/Topology"

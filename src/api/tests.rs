@@ -273,6 +273,23 @@ async fn temp_rules_stats_upstreams_plugins() {
     assert!(v["blocklist"]["stored"].as_u64().is_some(), "{v}");
     let (_, v) = call(&s, "GET", "/upstreams", Some(READER), None).await;
     assert_eq!(v["upstreams"][0]["upstream"], "udp://127.0.0.1:9", "{v}");
+    {
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RecordType};
+        let l = crate::upstream::failures::log();
+        l.clear("udp://127.0.0.1:9");
+        let mut m = Message::query();
+        m.add_query(Query::query(Name::from_ascii("f.test.").unwrap(), RecordType::A));
+        l.record("udp://127.0.0.1:9", &m, crate::upstream::failures::FailureKind::Servfail, "upstream answered SERVFAIL".into(), Some(2), Duration::from_millis(3));
+        let (st, v) = call(&s, "GET", "/upstreams/udp%3A%2F%2F127.0.0.1%3A9/failures", Some(READER), None).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["upstream"], "udp://127.0.0.1:9");
+        assert_eq!(v["failures"][0]["qname"], "f.test.");
+        assert_eq!(v["failures"][0]["kind"], "servfail");
+        assert_eq!(v["failures"][0]["rcode"], 2);
+        assert_eq!(call(&s, "GET", "/upstreams/udp%3A%2F%2F1.2.3.4%3A53/failures", Some(READER), None).await.0, 404);
+        assert_eq!(call(&s, "GET", "/upstreams/udp%3A%2F%2F127.0.0.1%3A9/failures", None, None).await.0, 401);
+    }
     assert_eq!(call(&s, "GET", "/plugins", Some(READER), None).await.1, json!([]));
     assert_eq!(call(&s, "GET", "/services", Some(READER), None).await.0, 200);
     // Plugin-backed routes without the plugin: 404, and write methods need admin.

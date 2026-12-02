@@ -242,6 +242,14 @@ pub struct Stats {
     pub top_names: Vec<crate::snapshot::TopEntry>,
 }
 
+/// `GET /upstreams/{label}/failures`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UpstreamFailures {
+    pub upstream: String,
+    /// Newest first, at most 50 (transport errors, timeouts, SERVFAIL / REFUSED answers).
+    pub failures: Vec<crate::upstream::failures::Failure>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExplainQuery {
     pub name: String,
@@ -485,6 +493,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["explain"]) => explain(state, from_query(q)?).await,
         ("GET", ["upstreams"]) => ok(upstreams(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),
+        ("GET", ["upstreams", label, "failures"]) => upstream_failures(state, label),
         ("POST", ["cache", "flush"]) => {
             state.server.resolver.cache().clear();
             ok(json!({"flushed": true}))
@@ -665,6 +674,15 @@ pub fn upstreams(state: &AppState) -> Value {
     let labels: Vec<String> = cfg.upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
     let b = crate::upstream::score::board();
     json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "upstreams": b.rows(&labels)})
+}
+
+/// Most recent failures (newest first, at most 50) of a configured upstream, by its label.
+pub fn upstream_failures(state: &AppState, label: &str) -> ApiResult<ApiResponse> {
+    let cfg = state.cfg();
+    if !cfg.upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).any(|u| u.label() == label) {
+        return Err(ApiError::not_found(format!("no upstream {label}")));
+    }
+    ok(UpstreamFailures { upstream: label.to_string(), failures: crate::upstream::failures::log().recent(label) })
 }
 
 fn active_schedules(g: &GroupConfig) -> Vec<String> {
@@ -1166,7 +1184,7 @@ pub fn schema_json() -> String {
             types.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
         )*};
     }
-    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, SyncPushReq, SyncPullReq, SyncModeReq, topology::Topology);
+    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, UpstreamFailures, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, SyncPushReq, SyncPullReq, SyncModeReq, topology::Topology);
     use catalog::{CatalogApplied, CatalogApply, CatalogResp, OverlapResp, TestQuery};
     add!(CatalogResp, CatalogApply, CatalogApplied, OverlapResp, TestQuery);
     use crate::config_sync::{Payload as SyncPayload, PushResult as SyncPushResult, SyncStatus};
