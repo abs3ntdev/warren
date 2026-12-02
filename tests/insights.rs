@@ -138,10 +138,19 @@ async fn overhead() {
                      "hooks": { "log": { "batch_size": 1000, "flush_ms": 200, "queue": 100000 } } }));
         }
         if mode >= 2 {
-            // pg-querylog against a closed port: same query-path cost, batches fail in the background.
-            plugins.push(json!({ "name": "pg", "path": build_plugin("pg-querylog"), "capabilities": { "allow_net": ["127.0.0.1:9"] },
+            // pg-querylog: real PostgreSQL when WARREN_BENCH_PG=<port> (password in WARREN_BENCH_PG_PASSWORD,
+            // user `warren`, db `dns`), else a closed port (same query-path cost, failing batches).
+            let (port, ok) = match std::env::var("WARREN_BENCH_PG").ok().and_then(|p| p.parse::<u16>().ok()) {
+                Some(p) => (p, true),
+                None => (9, false),
+            };
+            std::fs::write(d.join("pgpass"), std::env::var("WARREN_BENCH_PG_PASSWORD").unwrap_or_default()).unwrap();
+            let user = if ok { "warren" } else { "x" };
+            plugins.push(json!({ "name": "pg", "path": build_plugin("pg-querylog"), "capabilities": { "allow_net": [format!("127.0.0.1:{port}")] },
+                     "secrets": { "password": { "file": d.join("pgpass") } },
                      "hooks": { "log": { "batch_size": 1000, "flush_ms": 200, "queue": 100000 } },
-                     "config": { "host": "127.0.0.1", "port": 9, "db": "x", "user": "x", "connect_timeout_ms": 100 } }));
+                     "limits": { "bg_timeout_ms": 10000 },
+                     "config": { "host": "127.0.0.1", "port": port, "db": "dns", "user": user, "connect_timeout_ms": 1000 } }));
         }
         let cfg = json!({
             "server": { "listen": ["127.0.0.1:0"], "http_listen": null, "control_socket": d.join("control.sock"), "state_dir": d },
@@ -179,6 +188,11 @@ async fn overhead() {
         }
         while js.join_next().await.is_some() {}
         let qps = PER as f64 / t.elapsed().as_secs_f64();
+        if mode >= 2 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let v = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "pg", "method": "stats", "params": null})).await;
+            println!("  pg stats: {}", v.map(|v| v.to_string()).unwrap_or_else(|e| e.to_string()));
+        }
         server.shutdown().await;
         std::fs::remove_dir_all(&d).ok();
         qps
