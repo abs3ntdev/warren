@@ -4,6 +4,7 @@
 	import { app } from '#lib/stores.svelte.ts';
 	import { mockEnabled } from '#lib/api.ts';
 	import Login from '#lib/components/Login.svelte';
+	import PauseControl from '#lib/clients/PauseControl.svelte';
 
 	let { children } = $props();
 	let menu = $state(false);
@@ -13,6 +14,7 @@
 		{ href: '/', label: 'Dashboard', icon: 'M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z' },
 		{ href: '/querylog', label: 'Query log', icon: 'M4 6h16M4 12h16M4 18h10' },
 		{ href: '/devices', label: 'Devices', icon: 'M4 5h16v10H4zM8 19h8M12 15v4' },
+		{ href: '/broken', label: 'Fix a site', icon: 'M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z' },
 		{ href: '/groups', label: 'Groups', icon: 'M16 11a4 4 0 1 0-8 0M3 20a9 9 0 0 1 18 0' },
 		{ href: '/blocklists', label: 'Blocklists', icon: 'M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z' },
 		{ href: '/rewrites', label: 'Rewrites', icon: 'M4 7h12l-3-3M20 17H8l3 3' },
@@ -70,6 +72,7 @@
 		</aside>
 
 		<main class="min-w-0 flex-1 p-4 md:p-8">
+			<PauseControl />
 			<div class="mx-auto max-w-7xl">{@render children()}</div>
 		</main>
 	</div>

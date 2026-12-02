@@ -7,6 +7,8 @@
 	import type { Explain, QueryResult, QueryRow, SearchParams } from '#lib/types.ts';
 	import ResultChip from '#lib/components/ResultChip.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import RuleActions from '#lib/clients/RuleActions.svelte';
+	import QuickRule from '#lib/clients/QuickRule.svelte';
 
 	const sp = page.url.searchParams;
 	let domain = $state(sp.get('domain') ?? '');
@@ -136,28 +138,6 @@
 		}
 	}
 
-	async function allow(r: QueryRow, forever: boolean) {
-		try {
-			if (forever) {
-				await api.allowForever(r.name, r.group);
-				app.notify(`Allowed ${r.name} permanently${r.group ? ` for ${r.group}` : ''}`);
-			} else {
-				await api.addTempRule({ domain: r.name, action: 'allow', ttl_secs: 3600, group: r.group, reason: 'ui: query log' });
-				app.notify(`Allowed ${r.name} for 1 hour${r.group ? ` (${r.group})` : ''}`);
-			}
-		} catch (e) {
-			app.notify(errText(e), 'err');
-		}
-	}
-	async function blockTemp(r: QueryRow) {
-		try {
-			await api.addTempRule({ domain: r.name, action: 'block', ttl_secs: 3600, group: r.group, reason: 'ui: query log' });
-			app.notify(`Blocked ${r.name} for 1 hour`);
-		} catch (e) {
-			app.notify(errText(e), 'err');
-		}
-	}
-
 	const stageTone: Record<string, string> = { pass: 'text-muted', miss: 'text-muted', allow: 'text-accent', nxdomain: 'text-block', drop: 'text-block', refused: 'text-block', hit: 'text-cache', answer: 'text-purple-400', servfail: 'text-warn' };
 	let groups = $state<string[]>([]);
 	api.groups().then((g) => (groups = g.map((x) => x.name)), () => {});
@@ -197,9 +177,10 @@
 		<span>Time</span><span>Domain</span><span>Client</span><span>Type</span><span>Result</span><span class="text-right">Took</span>
 	</div>
 	{#each rows as r (r._k)}
-		<div class="border-b border-line/60">
+		<div class="relative border-b border-line/60">
+			<QuickRule row={r} />
 			<button
-				class="grid w-full grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-4 py-2 text-left text-sm hover:bg-panel2 md:grid-cols-[6.5rem_minmax(0,1fr)_10rem_4rem_6rem_5.5rem] md:items-center {expanded === r._k ? 'bg-panel2' : ''}"
+				class="grid w-full pr-20 md:pr-24 grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-4 py-2 text-left text-sm hover:bg-panel2 md:grid-cols-[6.5rem_minmax(0,1fr)_10rem_4rem_6rem_5.5rem] md:items-center {expanded === r._k ? 'bg-panel2' : ''}"
 				onclick={() => toggle(r)}
 			>
 				<span class="order-3 text-xs text-muted tabular-nums md:order-none">{fmtTime(r.ts)}</span>
@@ -243,13 +224,8 @@
 							<p class="mt-2 text-xs text-muted">→ {ex.rcode}{ex.answers.length ? ` · ${ex.answers.join(', ')}` : ''}</p>
 						{/if}
 						<div class="mt-3 flex flex-wrap gap-2">
-							{#if r.result === 'blocked'}
-								<button class="btn" onclick={() => allow(r, false)}>Allow 1h</button>
-								<button class="btn-primary" onclick={() => allow(r, true)}>Allow forever{r.group ? ` (${r.group})` : ''}</button>
-							{:else}
-								<button class="btn-danger" onclick={() => blockTemp(r)}>Block 1h</button>
-							{/if}
-							<a class="btn" href={`/devices/${encodeURIComponent(r.client)}`}>Client</a>
+							<RuleActions domain={r.name} client={r.client} group={r.group} />
+							<a class="btn" href={`/clients/${encodeURIComponent(r.client)}`}>Client</a>
 							<button class="btn" onclick={() => (domain = r.name)}>Only this domain</button>
 						</div>
 					</div>
