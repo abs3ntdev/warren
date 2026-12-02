@@ -35,7 +35,7 @@ use crate::rewrite::{RewriteRule, RewriteTarget, in_zone, normalize};
 
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
-        world: "full",
+        world: "host-full",
         path: "wit/v0.2",
         imports: { "warren:plugin/dns.resolve": async | trappable, "warren:plugin/host.call-plugin": async | trappable, default: trappable },
         exports: { default: async },
@@ -65,6 +65,8 @@ pub const BUSY: &str = "busy";
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Exports {
     pub rules: bool,
+    /// `view-rules` (additive): view-scoped rules; preferred over `rules` when both exist.
+    pub view_rules: bool,
     pub filter: bool,
     pub resolve: bool,
     pub block: bool,
@@ -81,7 +83,7 @@ impl Exports {
     }
     pub fn names(&self) -> Vec<&'static str> {
         [
-            (self.rules, RULES),
+            (self.rules || self.view_rules, RULES),
             (self.filter, FILTER),
             (self.resolve, RESOLVE),
             (self.block, BLOCK),
@@ -293,7 +295,7 @@ fn linker() -> Result<Linker<State2>> {
     let mut l = Linker::new(engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut l)?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut l)?;
-    bindings::Full::add_to_linker::<_, HasSelf<State2>>(&mut l, |s| s)?;
+    bindings::HostFull::add_to_linker::<_, HasSelf<State2>>(&mut l, |s| s)?;
     Ok(l)
 }
 
@@ -333,6 +335,7 @@ impl Filters {
 struct Indices {
     lifecycle: ex::lifecycle::GuestIndices,
     rules: Option<ex::rules::GuestIndices>,
+    view_rules: Option<ex::view_rules::GuestIndices>,
     filter: Option<ex::request_filter::GuestIndices>,
     resolve: Option<ex::request_resolve::GuestIndices>,
     block: Option<ex::request_block::GuestIndices>,
@@ -347,6 +350,7 @@ struct Indices {
 pub(crate) struct Guests {
     lifecycle: ex::lifecycle::Guest,
     rules: Option<ex::rules::Guest>,
+    view_rules: Option<ex::view_rules::Guest>,
     filter: Option<ex::request_filter::Guest>,
     resolve: Option<ex::request_resolve::Guest>,
     block: Option<ex::request_block::Guest>,
@@ -474,6 +478,7 @@ impl HotPlugin {
         Ok(Guests {
             lifecycle: i.lifecycle.load(&mut *store, &inst)?,
             rules: i.rules.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            view_rules: i.view_rules.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             filter: i.filter.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             resolve: i.resolve.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             block: i.block.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
@@ -762,11 +767,16 @@ impl HotPlugin {
     /// Background `rules.refresh` in a fresh instance (bounded by `bg_timeout_ms`).
     pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
         let (Live { mut store, g }, _) = self.spawn_live().await?;
-        let rules = g.rules.as_ref().context("plugin does not export rules")?;
         store.data_mut().bg = true;
         store.set_epoch_deadline(self.bg_ticks());
-        let fut = rules.call_refresh(&mut store);
-        let r = tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await;
+        let timeout = Duration::from_millis(self.cfg.limits.bg_timeout_ms);
+        let r = if let Some(vr) = g.view_rules.as_ref() {
+            tokio::time::timeout(timeout, vr.call_refresh(&mut store)).await
+        } else {
+            let rules = g.rules.as_ref().context("plugin does not export rules")?;
+            let wrap = |v: Vec<types::Rule>| v.into_iter().map(|rule| ex::view_rules::ViewRule { rule, views: vec![], answers: vec![] }).collect();
+            tokio::time::timeout(timeout, rules.call_refresh(&mut store)).await.map(|r| r.map(|r| r.map(wrap)))
+        };
         let denied = std::mem::take(&mut *store.data().hooks.denied.lock().unwrap());
         let raw: Result<Vec<_>> = match r {
             Ok(r) => r.map_err(|e| explain_trap(e, &self.cfg)).and_then(|r| r.map_err(|e| anyhow!("{e}"))),
@@ -777,8 +787,29 @@ impl HotPlugin {
             Err(e) if !denied.is_empty() => return Err(e.context(format!("http request denied (not in allow_http): {}", denied.join(", ")))),
             r => r?,
         };
-        convert_rules(raw)
+        convert_view_rules(raw)
     }
+}
+
+/// Convert `view-rules` output: each base rule plus its view scoping.
+pub(crate) fn convert_view_rules(raw: Vec<ex::view_rules::ViewRule>) -> Result<Vec<RewriteRule>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for vr in raw {
+        let mut rule = convert_rules(vec![vr.rule])?.pop().expect("one rule");
+        rule.view.views = vr.views;
+        for (view, ips) in vr.answers {
+            let ips = ips.iter().map(|s| s.parse::<IpAddr>().with_context(|| format!("rule {}: view {view}: bad ip {s:?}", rule.pattern))).collect::<Result<Vec<_>>>()?;
+            match &mut rule.target {
+                RewriteTarget::Answer { ips: base, .. } if view == crate::config::DEFAULT_VIEW => *base = ips,
+                RewriteTarget::Answer { .. } => {
+                    rule.view.answers.insert(view, ips);
+                }
+                RewriteTarget::Upstream => bail!("rule {}: per-view answers need an answer target", rule.pattern),
+            }
+        }
+        out.push(rule);
+    }
+    Ok(out)
 }
 
 fn trap_kind(e: &wasmtime::Error) -> &'static str {
@@ -842,7 +873,7 @@ pub(crate) fn convert_rules(raw: Vec<types::Rule>) -> Result<Vec<RewriteRule>> {
                 RewriteTarget::Answer { ips, ttl: a.ttl }
             }
         };
-        out.push(RewriteRule { pattern, target });
+        out.push(RewriteRule { pattern, target, view: Default::default() });
     }
     Ok(out)
 }
@@ -890,6 +921,7 @@ pub async fn load(
     let has = |iface: &str| exported(iface) && declared.as_ref().is_none_or(|d| d.iter().any(|h| h == iface));
     let exports = Exports {
         rules: has("rules"),
+        view_rules: has("view-rules"),
         filter: has("request-filter"),
         resolve: has("request-resolve"),
         block: has("request-block"),
@@ -899,12 +931,13 @@ pub async fn load(
         events: has("events"),
         control: has("control"),
     };
-    if !exports.rules && !exports.hot() && !exports.log && !exports.events && !exports.control && !exports.blocklist {
+    if !exports.rules && !exports.view_rules && !exports.hot() && !exports.log && !exports.events && !exports.control && !exports.blocklist {
         bail!("component exports no hooks");
     }
     let idx = Indices {
         lifecycle: ex::lifecycle::GuestIndices::new(&pre)?,
         rules: if exports.rules { Some(ex::rules::GuestIndices::new(&pre)?) } else { None },
+        view_rules: if exports.view_rules { Some(ex::view_rules::GuestIndices::new(&pre)?) } else { None },
         filter: if exports.filter { Some(ex::request_filter::GuestIndices::new(&pre)?) } else { None },
         resolve: if exports.resolve { Some(ex::request_resolve::GuestIndices::new(&pre)?) } else { None },
         block: if exports.block { Some(ex::request_block::GuestIndices::new(&pre)?) } else { None },
@@ -955,3 +988,28 @@ pub async fn load(
     Ok(p)
 }
 
+
+#[cfg(test)]
+mod view_rule_tests {
+    use super::*;
+
+    #[test]
+    fn view_rules_convert() {
+        let rule = |t| types::Rule { pattern: "Jf.Example.".into(), target: t };
+        let ans = |ips: &[&str]| types::Target::Answer(types::Answer { ips: ips.iter().map(|s| s.to_string()).collect(), ttl: 60 });
+        let out = convert_view_rules(vec![ex::view_rules::ViewRule {
+            rule: rule(ans(&["203.0.113.1"])),
+            views: vec!["lan".into(), "tailnet".into()],
+            answers: vec![("lan".into(), vec!["192.168.0.2".into()]), ("default".into(), vec!["203.0.113.9".into()])],
+        }])
+        .unwrap();
+        assert_eq!(out[0].pattern, "jf.example");
+        assert_eq!(out[0].view.views, ["lan", "tailnet"]);
+        assert_eq!(out[0].target, RewriteTarget::Answer { ips: vec!["203.0.113.9".parse().unwrap()], ttl: 60 });
+        assert_eq!(out[0].view.answers["lan"], vec!["192.168.0.2".parse::<IpAddr>().unwrap()]);
+        let bad = |answers: Vec<(String, Vec<String>)>, t| convert_view_rules(vec![ex::view_rules::ViewRule { rule: rule(t), views: vec![], answers }]);
+        assert!(bad(vec![("lan".into(), vec!["nope".into()])], ans(&["1.1.1.1"])).is_err());
+        assert!(bad(vec![("lan".into(), vec!["1.1.1.1".into()])], types::Target::Upstream).is_err());
+        assert!(bad(vec![], types::Target::Upstream).unwrap()[0].view.is_empty());
+    }
+}

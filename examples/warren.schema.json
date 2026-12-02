@@ -155,6 +155,13 @@
         "strategy": "race_all",
         "timeout_ms": 3000
       }
+    },
+    "views": {
+      "description": "Split-horizon client views, first match by client IP wins. A view without `clients`\nmatches everyone (put it last). Clients matching no view use `default` answers.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ViewConfig"
+      }
     }
   },
   "additionalProperties": false,
@@ -1383,6 +1390,16 @@
           ],
           "default": null
         },
+        "answers": {
+          "description": "Per-view answers: `{\"lan\": \"192.168.0.229\", \"tailnet\": [\"100.64.0.5\"], \"default\": \"...\"}`.\n`default` answers clients whose view has no entry (and clients in no view). Without\n`default` (or `answer`), views lacking an entry fall through to less specific rules.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/OneOrMany"
+          }
+        },
         "name": {
           "description": "`host.example.com` or `*.example.com`.",
           "type": "string"
@@ -1395,6 +1412,13 @@
           "format": "uint32",
           "default": null,
           "minimum": 0
+        },
+        "views": {
+          "description": "Only apply this rewrite to clients in these views (empty = everyone).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,
@@ -1705,6 +1729,34 @@
       "enum": [
         "race_all",
         "fastest_n"
+      ]
+    },
+    "ViewConfig": {
+      "description": "A split-horizon client view.",
+      "type": "object",
+      "properties": {
+        "clients": {
+          "description": "Client networks in this view. Empty = every client (catch-all).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "providers": {
+          "description": "Rewrite providers whose rules apply in this view (`static`, `pangolin`, `docker`,\n`tailscale`, `plugin:<name>`). Empty = all.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
       ]
     },
     "Weekday": {

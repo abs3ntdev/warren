@@ -6,7 +6,7 @@
 // that
 // exports more interfaces than they use (e.g. the SDK's `full` world with default
 // no-op
-// hooks) export this so the host only calls the listed hooks. Names: `rules`,
+// hooks) export this so the host only calls the listed hooks. Names: `rules`, `view-rules`,
 // `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
 // `events`, `control`, `blocklist-source`.
 package manifest

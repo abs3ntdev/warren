@@ -374,8 +374,11 @@ impl Blocker {
                 heap.as_bytes()
             }
         };
-        let active = if g.schedules.is_empty() { 0 } else { self.active_mask(&c, gi) };
-        c.decide_all(g, key, active)
+        if g.schedules.is_empty() {
+            // Hot path identical to the pre-schedule lookup.
+            return c.decide(g, key);
+        }
+        c.decide_all(g, key, self.active_mask(&c, gi))
     }
 
     fn active_mask(&self, c: &Compiled, gi: usize) -> u64 {
@@ -718,7 +721,7 @@ fn build_table(
 impl Compiled {
     /// Base decision, then active schedules (bit `i` of `active`) if the base rules pass.
     /// The group's allow rules (and list allows) beat schedules, including `block_all`.
-    #[inline]
+    #[inline(never)]
     fn decide_all(&self, g: &Group, key: &[u8], active: u64) -> BlockDecision {
         let d = self.decide(g, key);
         if active == 0 || !matches!(d, BlockDecision::Pass { .. }) {

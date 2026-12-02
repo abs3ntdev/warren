@@ -349,6 +349,8 @@ fn import_zones(dir: &Path, out: &mut Import) -> Result<()> {
                 answer: Some(if ips.len() == 1 { OneOrMany::One(ips[0]) } else { OneOrMany::Many(ips) }),
                 action: None,
                 ttl: Some(ttl),
+                answers: None,
+                views: vec![],
             });
         }
     }

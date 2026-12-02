@@ -425,7 +425,7 @@ impl Loaded {
     pub fn has_rules(&self) -> bool {
         match self {
             Loaded::V1(_) => true,
-            Loaded::V2(h) => h.exports.rules,
+            Loaded::V2(h) => h.exports.rules || h.exports.view_rules,
         }
     }
     pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
@@ -603,7 +603,7 @@ fn convert(raw: Vec<types::Rule>) -> Result<Vec<RewriteRule>> {
                 RewriteTarget::Answer { ips, ttl: a.ttl }
             }
         };
-        out.push(RewriteRule { pattern, target });
+        out.push(RewriteRule { pattern, target, view: Default::default() });
     }
     Ok(out)
 }

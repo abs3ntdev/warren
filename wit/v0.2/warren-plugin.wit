@@ -129,6 +129,20 @@ interface rules {
   refresh: func() -> result<list<rule>, string>;
 }
 
+/// Optional, additive (`rules` is unchanged): view-scoped rules for split-horizon DNS.
+/// Same timer as `rules`; when a component exports both, the host calls this one instead.
+interface view-rules {
+  use types.{rule};
+  /// A rule scoped to client views (`views` config). `views` empty = every client;
+  /// `answers` = per-view answer IPs overriding the rule's own answer (key `default` = fallback).
+  record view-rule {
+    rule: rule,
+    views: list<string>,
+    answers: list<tuple<string, list<string>>>,
+  }
+  refresh: func() -> result<list<view-rule>, string>;
+}
+
 /// Hot: right after the ACL.
 interface request-filter {
   use types.{query};
@@ -270,7 +284,7 @@ interface control {
 
 /// Optional: hooks this component actually implements. Components built from a world that
 /// exports more interfaces than they use (e.g. the SDK's `full` world with default no-op
-/// hooks) export this so the host only calls the listed hooks. Names: `rules`,
+/// hooks) export this so the host only calls the listed hooks. Names: `rules`, `view-rules`,
 /// `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
 /// `events`, `control`, `blocklist-source`.
 interface manifest {
@@ -337,6 +351,20 @@ world event-handler {
   include imports;
   export lifecycle;
   export events;
+}
+
+/// A rule provider that can scope rules to client views.
+world view-rule-provider {
+  include imports;
+  export lifecycle;
+  export view-rules;
+}
+
+/// Everything the host binds: `full` plus additive optional interfaces. Plugins build from
+/// `full` (or a smaller world) and add `export view-rules` as needed.
+world host-full {
+  include full;
+  export view-rules;
 }
 
 /// Every hook (the host and the Rust SDK use this world; plugins built from it should
