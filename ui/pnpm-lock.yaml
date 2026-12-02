@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      fuzzysort:
+        specifier: ^4.0.2
+        version: 4.0.2
       uplot:
         specifier: ^1.6.32
         version: 1.6.32
@@ -386,6 +389,9 @@ packages:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
+
+  fuzzysort@4.0.2:
+    resolution: {integrity: sha512-3c7yD6rK1EXIsqpcu1ZVzXJugODWNMzvUij6yTiziaAHrpNS8kzFOI9mJLE8pmG4K9JOaVgzQRgklfOEk8f4Tg==}
 
   graceful-fs@4.2.12:
     resolution: {integrity: sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==}
@@ -868,6 +874,8 @@ snapshots:
 
   fsevents@2.3.3:
     optional: true
+
+  fuzzysort@4.0.2: {}
 
   graceful-fs@4.2.12: {}
 

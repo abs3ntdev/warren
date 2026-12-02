@@ -25,6 +25,7 @@
     "vite": "^8.4.1"
   },
   "dependencies": {
+    "fuzzysort": "^4.0.2",
     "uplot": "^1.6.32"
   },
   "imports": {

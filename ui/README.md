@@ -73,8 +73,42 @@ Log in with an `api.tokens` entry: username = token name, password = token value
 src/lib/api.ts            typed REST client
 src/lib/types.ts          wire types
 src/lib/mock/             mock backend
+src/lib/palette/          command palette + registry (see Command palette)
 src/lib/components/       Chart (uPlot), TopList, WeekTimeline, Modal, TagInput, ...
 src/routes/               +page.svelte per page; devices/[ip] is the per-client view
 ```
 
 Imports use Node subpath imports (`#lib/...`, declared in `package.json`). SvelteKit 3 removed `$lib`.
+
+## Command palette
+
+`Ctrl+K` / `Cmd+K` (or `/` outside text fields) opens a search palette from any page. The mobile
+header and the sidebar have a Search button. It searches pages, actions (flush cache, refresh lists,
+pause blocking, theme, sign out), settings sections, and lists fetched from the API: devices (name,
+ip, mac), top domains (`/stats`), rewrites, blocklists, groups and upstreams. Each list is cached for
+30 s. Ranking uses [fuzzysort](https://github.com/farzher/fuzzysort). A query that looks like a
+domain adds domain actions: open in query log, explain, test against blocklists, allow / block for
+1h (temp rules). Recent picks are kept in `localStorage['warren.palette.recent']`. ARIA: combobox
+input, listbox options and `aria-activedescendant`. Arrows, Enter and Esc work (Esc first leaves a
+detail view). "Pause blocking 5m" only explains that the server has no pause endpoint yet.
+
+Files live in `src/lib/palette/`: `registry.ts` (API), `defaults.ts` (built-in entries),
+`CommandPalette.svelte`, `SearchButton.svelte`. To add a page or action, register it in a module
+the palette loads. Import your module from `defaults.ts`, or add the calls there:
+
+```ts
+import { registerPage, registerCommand, registerSource, registerDomainAction } from '#lib/palette/registry.ts';
+
+registerPage({ href: '/clients', label: 'Clients', keywords: ['per-client', 'rules'] });
+registerCommand({ id: 'cmd:refresh-catalog', title: 'Refresh catalog', admin: true,
+	run: async (ctx) => { await api.x(); ctx.notify('done'); ctx.close(); } });
+registerSource({ id: 'catalog', group: 'Catalog', ttlMs: 60_000,
+	load: async () => (await api.catalog()).map((c) => ({ id: `catalog:${c.id}`, title: c.name, href: `/catalog#${c.id}` })) });
+registerDomainAction({ id: 'allow', order: 40, admin: true, title: (d) => `Allow ${d}`,
+	href: (d) => `/clients?allow=${encodeURIComponent(d)}` }); // same id replaces the built-in one
+```
+
+Items have `href` (navigate), `run(ctx)` (action) or both. `ctx` provides `close()`, `goto()`,
+`notify()` and `show({title, lines, link})`, which renders a read-only detail panel. `admin: true`
+hides an entry for `read` tokens. Call `invalidateSources(id)` after writes. Every `register*`
+returns an unregister function.

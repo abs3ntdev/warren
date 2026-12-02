@@ -4,6 +4,8 @@
 	import { app } from '#lib/stores.svelte.ts';
 	import { mockEnabled } from '#lib/api.ts';
 	import Login from '#lib/components/Login.svelte';
+	import CommandPalette from '#lib/palette/CommandPalette.svelte';
+	import SearchButton from '#lib/palette/SearchButton.svelte';
 
 	let { children } = $props();
 	let menu = $state(false);
@@ -44,11 +46,12 @@
 		<!-- mobile top bar -->
 		<header class="sticky top-0 z-30 flex items-center justify-between border-b border-line bg-panel/90 px-4 py-3 backdrop-blur md:hidden">
 			<a href="/" class="flex items-center gap-2 font-semibold"><img src="/favicon.svg" alt="" class="h-6 w-6" />warren</a>
-			<button class="btn" aria-label="Menu" onclick={() => (menu = !menu)}>☰</button>
+			<div class="flex gap-2"><SearchButton compact /><button class="btn" aria-label="Menu" onclick={() => (menu = !menu)}>☰</button></div>
 		</header>
 
 		<aside class="{menu ? 'block' : 'hidden'} fixed inset-x-0 top-[57px] bottom-0 z-20 border-r border-line bg-panel p-3 md:sticky md:top-0 md:block md:h-screen md:w-56 md:shrink-0">
 			<a href="/" class="mb-6 hidden items-center gap-2 px-2 pt-2 text-lg font-semibold md:flex"><img src="/favicon.svg" alt="" class="h-7 w-7" />warren</a>
+			<div class="mb-3 hidden md:block"><SearchButton /></div>
 			<nav class="space-y-0.5">
 				{#each nav as n (n.href)}
 					<a
@@ -69,6 +72,7 @@
 			</div>
 		</aside>
 
+		<CommandPalette />
 		<main class="min-w-0 flex-1 p-4 md:p-8">
 			<div class="mx-auto max-w-7xl">{@render children()}</div>
 		</main>
