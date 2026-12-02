@@ -365,3 +365,44 @@ async fn split_horizon_views() {
     assert_eq!(steps.last().unwrap()["detail"], "100.64.0.5 (view tailnet)");
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewrite_dedupe_suppresses_covered_provider_rules() {
+    use warren::rewrite::{RewriteRule, RewriteTarget, ViewSpec};
+    let h = Harness::start("").await;
+    let rule = |p: &str, ip: &str| RewriteRule { pattern: p.into(), target: RewriteTarget::Answer { ips: vec![ip.parse().unwrap()], ttl: 300 }, view: ViewSpec::default() };
+    let store = h.server.resolver.rewrites().clone();
+    store.sink("docker").publish(vec![rule("app.asdf.cafe", "192.168.0.229"), rule("db.asdf.cafe", "192.168.0.50")]);
+    store.sink("pangolin").publish(vec![rule("svc.asdf.cafe", "192.168.0.229")]);
+    let a229 = vec!["192.168.0.229".parse::<IpAddr>().unwrap()];
+    let a50 = vec!["192.168.0.50".parse::<IpAddr>().unwrap()];
+
+    // Answers are exactly what they would be without dedupe.
+    assert_eq!(ips(&h.query("app.asdf.cafe.").await), a229);
+    assert_eq!(ips(&h.query("svc.asdf.cafe.").await), a229);
+    assert_eq!(ips(&h.query("db.asdf.cafe.").await), a50);
+    assert_eq!(h.query("app.asdf.cafe.").await.answers[0].ttl, 300);
+
+    let st = warren::control::call(&h.socket, "stats", json!(null)).await.unwrap();
+    assert_eq!(st["rewrites_suppressed_redundant"], 2);
+    assert_eq!(st["rewrites_suppressed_by_provider"], json!({"docker": 1, "pangolin": 1}));
+
+    let ex = warren::control::call(&h.socket, "explain", json!({"name": "app.asdf.cafe"})).await.unwrap();
+    let steps = ex["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s| s["decision"] == "answer" && s["rule"] == "static:*.asdf.cafe"), "{ex}");
+    assert!(steps.iter().any(|s| s["decision"] == "suppressed" && s["rule"] == "docker:app.asdf.cafe" && s["detail"].as_str().unwrap().contains("*.asdf.cafe")), "{ex}");
+
+    // Remove the wildcard: the suppressed rules answer again.
+    let path = h.dir.join("config.jsonc");
+    let cfg = std::fs::read_to_string(&path).unwrap().replace(r#"{ "name": "*.asdf.cafe", "answer": "192.168.0.229" },"#, "");
+    std::fs::write(&path, cfg).unwrap();
+    warren::control::call(&h.socket, "reload", json!(null)).await.unwrap();
+    let st = warren::control::call(&h.socket, "stats", json!(null)).await.unwrap();
+    assert_eq!(st["rewrites_suppressed_redundant"], 0);
+    assert_eq!(ips(&h.query("app.asdf.cafe.").await), a229);
+    assert_eq!(ips(&h.query("svc.asdf.cafe.").await), a229);
+    let ex = warren::control::call(&h.socket, "explain", json!({"name": "app.asdf.cafe"})).await.unwrap();
+    assert!(ex["steps"].as_array().unwrap().iter().any(|s| s["rule"] == "docker:app.asdf.cafe" && s["decision"] == "answer"), "{ex}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}

@@ -399,6 +399,10 @@ impl Metrics {
             let _ = writeln!(o, "warren_cache_requests_total{{result=\"miss\"}} {}", c.misses);
             head(&mut o, "warren_rewrites", "gauge", "Active rewrite rules.");
             let _ = writeln!(o, "warren_rewrites {}", r.rewrites().len());
+            head(&mut o, "warren_rewrites_suppressed_redundant", "gauge", "Exact rewrite rules suppressed as redundant, by provider.");
+            for (p, n) in r.rewrites().suppressed_by_provider() {
+                let _ = writeln!(o, "warren_rewrites_suppressed_redundant{{provider=\"{}\"}} {n}", esc(&p));
+            }
             head(&mut o, "warren_blocklist_entries", "gauge", "Domains loaded per blocklist.");
             let bs = r.blocker().stats();
             for l in &bs.lists {

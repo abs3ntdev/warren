@@ -205,6 +205,10 @@ pub struct Status {
     #[schemars(with = "Value")]
     pub cache: crate::cache::CacheStats,
     pub rewrites: usize,
+    /// Exact rewrite rules suppressed as redundant (covered by a less specific rule).
+    pub rewrites_suppressed_redundant: usize,
+    /// Suppressed rule counts per provider.
+    pub rewrites_suppressed_by_provider: std::collections::BTreeMap<String, usize>,
     #[schemars(with = "Vec<Value>")]
     pub lists: Vec<crate::blocking::ListStatus>,
     pub temp_rules: usize,
@@ -324,6 +328,10 @@ pub struct Rewrite {
     /// `config` (editable) or the provider name (read-only). Ignored on write.
     #[serde(default = "config_source")]
     pub source: String,
+    /// Set when this rule is suppressed as redundant: `provider:pattern` of the rule that
+    /// answers instead (e.g. `static:*.asdf.cafe`). Ignored on write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_by: Option<String>,
 }
 fn answer_action() -> String {
     "answer".into()
@@ -604,6 +612,8 @@ pub async fn status(state: &AppState) -> Status {
         config_hash: crate::cluster::config_hash(&cfg),
         cache: r.cache().stats(),
         rewrites: r.rewrites().len(),
+        rewrites_suppressed_redundant: r.rewrites().suppressed_count(),
+        rewrites_suppressed_by_provider: r.rewrites().suppressed_by_provider(),
         lists: r.blocker().list_status(),
         temp_rules: r.temp_rules().list().len(),
         providers: s.providers.snapshot(),
@@ -881,6 +891,11 @@ pub async fn refresh(state: &AppState) -> Vec<RefreshResult> {
 
 pub fn rewrites(state: &AppState) -> Vec<Rewrite> {
     let cfg = state.cfg();
+    let store = state.server.resolver.rewrites();
+    let covered = |source: &str, name: &str| {
+        let n = crate::rewrite::normalize(name);
+        store.suppressed_for(&n).into_iter().find(|s| s.provider == source).map(|s| s.covered_by)
+    };
     let mut out: Vec<Rewrite> = cfg
         .rewrites
         .iter()
@@ -890,9 +905,10 @@ pub fn rewrites(state: &AppState) -> Vec<Rewrite> {
             action: if r.action == Some(crate::config::RewriteAction::Upstream) { "upstream".into() } else { "answer".into() },
             ttl: r.ttl,
             source: "config".into(),
+            covered_by: covered("static", &r.name),
         })
         .collect();
-    for (provider, rule) in state.server.resolver.rewrites().all() {
+    for (provider, rule) in store.all() {
         if provider == "static" {
             continue;
         }
@@ -900,7 +916,8 @@ pub fn rewrites(state: &AppState) -> Vec<Rewrite> {
             crate::rewrite::RewriteTarget::Answer { ips, ttl } => (ips, "answer", Some(ttl)),
             crate::rewrite::RewriteTarget::Upstream => (vec![], "upstream", None),
         };
-        out.push(Rewrite { name: rule.pattern, answer, action: action.into(), ttl, source: provider });
+        let covered_by = covered(&provider, &rule.pattern);
+        out.push(Rewrite { name: rule.pattern, answer, action: action.into(), ttl, source: provider, covered_by });
     }
     out
 }

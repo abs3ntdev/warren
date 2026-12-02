@@ -71,3 +71,7 @@ strip = true
 [[bench]]
 name = "cache"
 harness = false
+
+[[bench]]
+name = "rewrite"
+harness = false

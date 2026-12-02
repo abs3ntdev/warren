@@ -300,6 +300,8 @@ impl Resolver {
     fn publish_static(&self, cfg: &Config) {
         // Static rules are published synchronously so they are live before the first query.
         let rules: Vec<RewriteRule> = cfg.rewrites.iter().map(RewriteRule::from_config).collect();
+        let views: Vec<(String, Vec<String>)> = cfg.views.iter().map(|v| (v.name.clone(), v.providers.clone())).collect();
+        self.inner.rewrites.configure(cfg.rewrite.dedupe, &views);
         self.inner.rewrites.sink(STATIC_PROVIDER).publish(rules);
     }
 
@@ -856,7 +858,13 @@ impl Resolver {
         let mut req = Message::query();
         req.metadata.recursion_desired = true;
         req.add_query(Query::query(Name::from_ascii(format!("{}.", normalize(name)))?, qtype));
-        let (out, trace) = self.handle(client, &req).await;
+        let (out, mut trace) = self.handle(client, &req).await;
+        if trace.decided_by == Some(Stage::Rewrite) || trace.steps.iter().any(|s| s.stage == Stage::Rewrite && s.decision == "upstream") {
+            for s in self.inner.rewrites.suppressed_for(&normalize(name)) {
+                let rule = Some(format!("{}:{}", s.provider, s.rule.pattern));
+                trace.steps.push(TraceStep { stage: Stage::Rewrite, decision: "suppressed".into(), rule, detail: Some(format!("redundant, covered by {}", s.covered_by)) });
+            }
+        }
         let (rcode, answers) = match out.into_message() {
             None => ("DROPPED".to_string(), vec![]),
             Some(m) => (m.metadata.response_code.to_string(), m.answers.iter().map(|r| r.to_string()).collect()),

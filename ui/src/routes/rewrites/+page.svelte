@@ -66,7 +66,7 @@
 		<tbody>
 			{#each shown as r (r.source + r.name)}
 				<tr>
-					<td class="font-mono text-xs">{r.name}</td>
+					<td class="font-mono text-xs">{r.name}{#if r.covered_by}<span class="ml-2 text-muted" title="Redundant: suppressed, answered identically by {r.covered_by}">covered by {r.covered_by.replace(/^[^:]*:/, '')}</span>{/if}</td>
 					<td class="font-mono text-xs">{#if r.action === 'upstream'}<span class="text-muted">→ upstream (exception)</span>{:else}{r.answer.join(', ')}{/if}</td>
 					<td class="text-right text-xs tabular-nums">{r.ttl ?? 'default'}</td>
 					<td><span class="chip {r.source === 'config' ? 'bg-panel2' : 'bg-purple-500/15 text-purple-400'}">{r.source}</span></td>

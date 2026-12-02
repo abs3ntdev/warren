@@ -96,6 +96,8 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             "http_listen": server.http_addr,
             "cache": r.cache().stats(),
             "rewrites": r.rewrites().len(),
+            "rewrites_suppressed_redundant": r.rewrites().suppressed_count(),
+            "rewrites_suppressed_by_provider": r.rewrites().suppressed_by_provider(),
             "lists": r.blocker().list_status(),
             "temp_rules": r.temp_rules().list().len(),
         }),

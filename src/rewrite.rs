@@ -170,21 +170,94 @@ impl RewriteProvider for StaticProvider {
     }
 }
 
-#[derive(Default)]
+/// One lookup context used for redundancy checks: `(view name, providers allowed)`.
+/// `(None, None)` is the client in no view.
+pub type ViewContext = (Option<String>, Option<Vec<String>>);
+
+/// A specific rule dropped from the index because the rule that answers its name without it
+/// gives an identical response in every view. Kept for explain/status only.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Suppressed {
+    pub provider: String,
+    pub rule: RewriteRule,
+    /// `provider:pattern` of the rule that answers instead.
+    pub covered_by: String,
+}
+
+type Entry = Vec<(usize, RewriteRule)>;
+
 struct Index {
     /// Provider order (registration order = priority on ties).
     order: Vec<String>,
     rules: HashMap<String, Vec<RewriteRule>>,
     /// pattern -> (provider index, rule) in priority order. Several entries only when rules
     /// are view-scoped (a later one may apply where an earlier one does not).
-    exact: HashMap<String, Vec<(usize, RewriteRule)>>,
-    wildcard: HashMap<String, Vec<(usize, RewriteRule)>>,
+    exact: HashMap<String, Entry>,
+    wildcard: HashMap<String, Entry>,
+    /// Drop exact rules that are fully covered by a less specific rule.
+    dedupe: bool,
+    /// Every client context a lookup can run in (configured views plus no view).
+    contexts: Vec<ViewContext>,
+    /// Exact name -> suppressed rules (cold data, never read on lookups).
+    suppressed: HashMap<String, Vec<Suppressed>>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            order: vec![],
+            rules: HashMap::new(),
+            exact: HashMap::new(),
+            wildcard: HashMap::new(),
+            dedupe: true,
+            contexts: vec![(None, None)],
+            suppressed: HashMap::new(),
+        }
+    }
+}
+
+/// First rule in a pattern entry that applies in `view`.
+#[inline]
+fn pick(order: &[String], c: &[(usize, RewriteRule)], view: Option<ViewCtx>) -> Option<RewriteMatch> {
+    c.iter().find_map(|(pi, r)| {
+        let provider = &order[*pi];
+        if let Some(ps) = view.and_then(|v| v.providers)
+            && !ps.iter().any(|p| p == provider)
+        {
+            return None;
+        }
+        let target = r.target_for(view.map(|v| v.name))?;
+        let v = (!r.view.is_empty()).then(|| view.map(|v| v.name.to_string())).flatten();
+        Some(RewriteMatch { provider: provider.clone(), rule: r.clone(), target, view: v })
+    })
+}
+
+/// Same response on the wire? Answer IPs compare as sets; TTL matters.
+fn same_response(a: &Option<RewriteMatch>, b: &Option<RewriteMatch>) -> bool {
+    let key = |m: &Option<RewriteMatch>| {
+        m.as_ref().map(|m| match &m.target {
+            RewriteTarget::Answer { ips, ttl } => {
+                let mut v = ips.clone();
+                v.sort();
+                v.dedup();
+                Some((v, *ttl))
+            }
+            RewriteTarget::Upstream => None,
+        })
+    };
+    key(a) == key(b)
 }
 
 impl Index {
+    fn lookup(&self, exact: Option<&[(usize, RewriteRule)]>, name: &str, view: Option<ViewCtx>) -> Option<RewriteMatch> {
+        // `*.example.com` matches `a.example.com` and deeper names, not the apex.
+        exact.and_then(|e| pick(&self.order, e, view)).or_else(|| suffixes(name).skip(1).find_map(|s| self.wildcard.get(s).and_then(|e| pick(&self.order, e, view))))
+    }
+
     fn rebuild(&mut self) {
         self.exact.clear();
         self.wildcard.clear();
+        self.suppressed.clear();
         for (pi, p) in self.order.iter().enumerate() {
             for r in self.rules.get(p).into_iter().flatten() {
                 let (map, key) = match r.pattern.strip_prefix("*.") {
@@ -197,6 +270,58 @@ impl Index {
                     e.push((pi, r.clone()));
                 }
             }
+        }
+        if self.dedupe {
+            self.dedupe_exact();
+        }
+    }
+
+    /// Drop exact rules whose removal changes no answer in any view. Only exact rules are
+    /// candidates: removing one only affects its own name, so the result is order independent
+    /// across names. Within one name, rules are tried lowest priority first.
+    fn dedupe_exact(&mut self) {
+        // Configured views plus every view any rule mentions (a store used without
+        // `configure` still never drops a view-specific answer), plus a view no rule names.
+        let mut contexts = self.contexts.clone();
+        let mentioned: std::collections::BTreeSet<&String> = self.rules.values().flatten().flat_map(|r| r.view.views.iter().chain(r.view.answers.keys())).collect();
+        for v in mentioned {
+            if !contexts.iter().any(|(n, _)| n.as_ref() == Some(v)) {
+                contexts.push((Some(v.clone()), None));
+            }
+        }
+        contexts.push((Some("\0unlisted".into()), None));
+        let mut names: Vec<String> = self.exact.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let mut entry = self.exact.remove(&name).unwrap_or_default();
+            let mut i = entry.len();
+            while i > 0 {
+                i -= 1;
+                let mut without = entry.clone();
+                without.remove(i);
+                let mut covered_by = None;
+                let redundant = contexts.iter().all(|(v, ps)| {
+                    let ctx = v.as_deref().map(|n| ViewCtx { name: n, providers: ps.as_deref() });
+                    let a = self.lookup(Some(&entry), &name, ctx);
+                    let b = self.lookup(Some(&without), &name, ctx);
+                    if covered_by.is_none() {
+                        covered_by = b.as_ref().map(|m| format!("{}:{}", m.provider, m.rule.pattern));
+                    }
+                    same_response(&a, &b)
+                });
+                // Never suppress a rule into "no rule at all": a lone rule that only applies
+                // in views nobody is in still documents intent.
+                if redundant && let Some(covered_by) = covered_by {
+                    let (pi, rule) = entry.remove(i);
+                    self.suppressed.entry(name.clone()).or_default().push(Suppressed { provider: self.order[pi].clone(), rule, covered_by });
+                }
+            }
+            if !entry.is_empty() {
+                self.exact.insert(name, entry);
+            }
+        }
+        for v in self.suppressed.values_mut() {
+            v.reverse();
         }
     }
 }
@@ -224,6 +349,20 @@ impl RewriteStore {
         idx.rebuild();
     }
 
+    /// Set redundancy suppression and the view contexts it must hold in, then rebuild.
+    /// `views` are configured views as `(name, providers)`; empty providers = all.
+    pub fn configure(&self, dedupe: bool, views: &[(String, Vec<String>)]) {
+        let mut idx = self.inner.write().unwrap();
+        let mut contexts: Vec<ViewContext> = vec![(None, None)];
+        contexts.extend(views.iter().map(|(n, ps)| (Some(n.clone()), (!ps.is_empty()).then(|| ps.clone()))));
+        if idx.dedupe == dedupe && idx.contexts == contexts {
+            return;
+        }
+        idx.dedupe = dedupe;
+        idx.contexts = contexts;
+        idx.rebuild();
+    }
+
     /// Start a provider as a background task.
     pub fn spawn(&self, provider: Arc<dyn RewriteProvider>) -> tokio::task::JoinHandle<()> {
         let sink = self.sink(provider.name());
@@ -244,28 +383,41 @@ impl RewriteStore {
     /// wildcard; within a pattern the earlier provider wins among rules that apply.
     pub fn lookup_view(&self, name: &str, view: Option<ViewCtx>) -> Option<RewriteMatch> {
         let idx = self.inner.read().unwrap();
-        let pick = |c: &Vec<(usize, RewriteRule)>| {
-            c.iter().find_map(|(pi, r)| {
-                let provider = &idx.order[*pi];
-                if let Some(ps) = view.and_then(|v| v.providers)
-                    && !ps.iter().any(|p| p == provider)
-                {
-                    return None;
-                }
-                let target = r.target_for(view.map(|v| v.name))?;
-                let v = (!r.view.is_empty()).then(|| view.map(|v| v.name.to_string())).flatten();
-                Some(RewriteMatch { provider: provider.clone(), rule: r.clone(), target, view: v })
-            })
-        };
-        // `*.example.com` matches `a.example.com` and deeper names, not the apex.
-        idx.exact.get(name).and_then(pick).or_else(|| suffixes(name).skip(1).find_map(|s| idx.wildcard.get(s).and_then(pick)))
+        idx.lookup(idx.exact.get(name).map(|e| e.as_slice()), name, view)
+    }
+
+    /// Rules suppressed as redundant for exactly `name` (for explain; not a hot path).
+    pub fn suppressed_for(&self, name: &str) -> Vec<Suppressed> {
+        self.inner.read().unwrap().suppressed.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Every suppressed rule, names sorted.
+    pub fn suppressed(&self) -> Vec<Suppressed> {
+        let idx = self.inner.read().unwrap();
+        let mut v: Vec<_> = idx.suppressed.values().flatten().cloned().collect();
+        v.sort_by(|a, b| a.rule.pattern.cmp(&b.rule.pattern).then_with(|| a.provider.cmp(&b.provider)));
+        v
+    }
+
+    /// Suppressed rule counts per provider.
+    pub fn suppressed_by_provider(&self) -> BTreeMap<String, usize> {
+        let idx = self.inner.read().unwrap();
+        let mut m = BTreeMap::new();
+        for s in idx.suppressed.values().flatten() {
+            *m.entry(s.provider.clone()).or_default() += 1;
+        }
+        m
+    }
+
+    pub fn suppressed_count(&self) -> usize {
+        self.inner.read().unwrap().suppressed.values().map(Vec::len).sum()
     }
 
     /// Independent copy of all providers' current rules (static included; it is
     /// republished by whoever uses the copy).
     pub fn detached_copy(&self) -> RewriteStore {
         let idx = self.inner.read().unwrap();
-        let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), ..Default::default() };
+        let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), dedupe: idx.dedupe, contexts: idx.contexts.clone(), ..Default::default() };
         n.rebuild();
         RewriteStore { inner: Arc::new(RwLock::new(n)) }
     }
@@ -276,6 +428,7 @@ impl RewriteStore {
         idx.order.iter().flat_map(|p| idx.rules.get(p).into_iter().flatten().map(move |r| (p.clone(), r.clone()))).collect()
     }
 
+    /// Active (indexed) patterns; suppressed rules are not counted.
     pub fn len(&self) -> usize {
         let idx = self.inner.read().unwrap();
         idx.exact.len() + idx.wildcard.len()
@@ -376,5 +529,149 @@ mod tests {
         assert_eq!(serde_json::from_str::<RewriteRule>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
         let old: RewriteRule = serde_json::from_str(r#"{"pattern":"a.b","target":{"kind":"upstream"}}"#).unwrap();
         assert!(old.view.is_empty());
+    }
+
+    fn rule_ttl(p: &str, ips: &[&str], ttl: u32) -> RewriteRule {
+        RewriteRule { pattern: p.into(), target: RewriteTarget::Answer { ips: ips.iter().map(|i| i.parse().unwrap()).collect(), ttl }, view: ViewSpec::default() }
+    }
+
+    fn base() -> RewriteStore {
+        let s = RewriteStore::default();
+        s.sink("static").publish(vec![rule("*.asdf.cafe", Some("192.168.0.229"))]);
+        s
+    }
+
+    #[test]
+    fn dedupe_suppresses_identical_and_restores_on_wildcard_change() {
+        let s = base();
+        let d = s.sink("docker");
+        d.publish(vec![rule("app.asdf.cafe", Some("192.168.0.229")), rule("db.asdf.cafe", Some("10.0.0.9"))]);
+        assert_eq!(s.suppressed_count(), 1);
+        assert_eq!(s.suppressed_by_provider().get("docker"), Some(&1));
+        let sup = s.suppressed_for("app.asdf.cafe");
+        assert_eq!(sup[0].covered_by, "static:*.asdf.cafe");
+        let m = s.lookup("app.asdf.cafe").unwrap();
+        assert_eq!((m.provider.as_str(), m.rule.pattern.as_str()), ("static", "*.asdf.cafe"));
+        assert_eq!(ips(&m), ["192.168.0.229"]);
+        assert_eq!(ips(&s.lookup("db.asdf.cafe").unwrap()), ["10.0.0.9"]);
+        assert_eq!(s.len(), 2);
+        // Wildcard changes: the specific rule is back.
+        s.sink("static").publish(vec![rule("*.asdf.cafe", Some("192.168.0.1"))]);
+        assert_eq!(s.suppressed_count(), 0);
+        assert_eq!(ips(&s.lookup("app.asdf.cafe").unwrap()), ["192.168.0.229"]);
+        // Wildcard removed: still there.
+        s.sink("static").publish(vec![]);
+        assert_eq!(s.lookup("app.asdf.cafe").unwrap().provider, "docker");
+        // All published rules are retained.
+        assert_eq!(s.all().len(), 2);
+    }
+
+    #[test]
+    fn dedupe_compares_ip_sets_and_ttl() {
+        let s = RewriteStore::default();
+        s.sink("static").publish(vec![rule_ttl("*.asdf.cafe", &["10.0.0.1", "fd00::1"], 60)]);
+        s.sink("docker").publish(vec![
+            rule_ttl("a.asdf.cafe", &["fd00::1", "10.0.0.1", "10.0.0.1"], 60), // same set, reordered
+            rule_ttl("b.asdf.cafe", &["10.0.0.1"], 60),                         // missing AAAA
+            rule_ttl("c.asdf.cafe", &["10.0.0.1", "fd00::1"], 300),             // ttl differs
+            rule_ttl("d.asdf.cafe", &["10.0.0.1", "fd00::1", "10.0.0.2"], 60),  // superset
+        ]);
+        let names: Vec<_> = s.suppressed().into_iter().map(|x| x.rule.pattern).collect();
+        assert_eq!(names, ["a.asdf.cafe"]);
+    }
+
+    #[test]
+    fn dedupe_respects_intermediate_wildcards_and_apex() {
+        let s = RewriteStore::default();
+        s.sink("static").publish(vec![rule("*.asdf.cafe", Some("192.168.0.229")), rule("*.foo.asdf.cafe", Some("10.0.0.5"))]);
+        s.sink("docker").publish(vec![
+            rule("x.foo.asdf.cafe", Some("192.168.0.229")), // the closer wildcard answers 10.0.0.5
+            rule("y.foo.asdf.cafe", Some("10.0.0.5")),      // covered by *.foo
+            rule("asdf.cafe", Some("192.168.0.229")),       // apex: wildcard does not match
+            rule("a.b.asdf.cafe", Some("192.168.0.229")),   // deeper names are matched
+        ]);
+        let mut names: Vec<_> = s.suppressed().into_iter().map(|x| (x.rule.pattern, x.covered_by)).collect();
+        names.sort();
+        assert_eq!(names, [("a.b.asdf.cafe".to_string(), "static:*.asdf.cafe".to_string()), ("y.foo.asdf.cafe".into(), "static:*.foo.asdf.cafe".into())]);
+        assert_eq!(ips(&s.lookup("x.foo.asdf.cafe").unwrap()), ["192.168.0.229"]);
+        assert_eq!(s.lookup("asdf.cafe").unwrap().provider, "docker");
+    }
+
+    #[test]
+    fn dedupe_upstream_holes_and_upstream_rules() {
+        let s = base();
+        // An upstream hole under an answer wildcard is never redundant.
+        s.sink("docker").publish(vec![rule("pangolin.asdf.cafe", None)]);
+        assert_eq!(s.suppressed_count(), 0);
+        // An upstream rule under no wildcard changes nothing either (no rule vs upstream are
+        // the same response) but is kept: nothing else answers, so it documents intent.
+        s.sink("docker").publish(vec![rule("x.other.cafe", None)]);
+        assert_eq!(s.suppressed_count(), 0);
+    }
+
+    #[test]
+    fn dedupe_views_must_match_everywhere() {
+        let s = RewriteStore::default();
+        s.configure(true, &[("lan".into(), vec![]), ("tailnet".into(), vec![]), ("guest".into(), vec!["static".into()])]);
+        let cfg = |v: serde_json::Value| RewriteRule::from_config(&serde_json::from_value(v).unwrap());
+        s.sink("static").publish(vec![
+            rule("*.asdf.cafe", Some("192.168.0.229")),
+            cfg(serde_json::json!({"name": "*.v.cafe", "answers": {"lan": "192.168.0.229", "default": "203.0.113.1"}})),
+        ]);
+        s.sink("docker").publish(vec![
+            // Per-view answers differ from the wildcard in tailnet: kept.
+            cfg(serde_json::json!({"name": "a.asdf.cafe", "answers": {"tailnet": "100.64.0.5", "default": "192.168.0.229"}, "ttl": 60})),
+            // Same in every view: suppressed.
+            cfg(serde_json::json!({"name": "b.asdf.cafe", "answers": {"lan": "192.168.0.229", "default": "192.168.0.229"}, "ttl": 60})),
+            // View-scoped rule identical where it applies: suppressed.
+            cfg(serde_json::json!({"name": "c.asdf.cafe", "answer": "192.168.0.229", "views": ["lan"], "ttl": 60})),
+            // Plain rule vs view-dependent wildcard: differs outside lan, kept.
+            cfg(serde_json::json!({"name": "d.v.cafe", "answer": "192.168.0.229"})),
+            // Matches the view-dependent wildcard in every view: suppressed.
+            cfg(serde_json::json!({"name": "e.v.cafe", "answers": {"lan": "192.168.0.229", "default": "203.0.113.1"}})),
+        ]);
+        let mut names: Vec<_> = s.suppressed().into_iter().map(|x| x.rule.pattern).collect();
+        names.sort();
+        assert_eq!(names, ["b.asdf.cafe", "c.asdf.cafe", "e.v.cafe"]);
+        let v = |n| Some(ViewCtx { name: n, providers: None });
+        assert_eq!(ips(&s.lookup_view("a.asdf.cafe", v("tailnet")).unwrap()), ["100.64.0.5"]);
+        assert_eq!(ips(&s.lookup_view("d.v.cafe", v("tailnet")).unwrap()), ["192.168.0.229"]);
+    }
+
+    #[test]
+    fn dedupe_view_provider_filter_keeps_rule() {
+        // In a view that only allows docker, the static wildcard is invisible, so docker's
+        // exact rule is the only answer there and must stay.
+        let s = RewriteStore::default();
+        s.configure(true, &[("iot".into(), vec!["docker".into()])]);
+        s.sink("static").publish(vec![rule("*.asdf.cafe", Some("192.168.0.229"))]);
+        s.sink("docker").publish(vec![rule("app.asdf.cafe", Some("192.168.0.229"))]);
+        assert_eq!(s.suppressed_count(), 0);
+        let only = ["docker".to_string()];
+        assert_eq!(s.lookup_view("app.asdf.cafe", Some(ViewCtx { name: "iot", providers: Some(&only) })).unwrap().provider, "docker");
+    }
+
+    #[test]
+    fn dedupe_same_name_lower_priority_duplicate_and_precedence() {
+        let s = RewriteStore::default();
+        s.sink("static").publish(vec![rule("app.asdf.cafe", Some("10.0.0.1"))]);
+        s.sink("pangolin").publish(vec![rule("app.asdf.cafe", Some("10.0.0.1"))]);
+        s.sink("docker").publish(vec![rule("app.asdf.cafe", Some("10.0.0.2"))]);
+        // Unscoped static rule already shadows the others in the index; nothing to dedupe and
+        // the winner is unchanged.
+        assert_eq!(s.lookup("app.asdf.cafe").unwrap().provider, "static");
+        assert_eq!(ips(&s.lookup("app.asdf.cafe").unwrap()), ["10.0.0.1"]);
+    }
+
+    #[test]
+    fn dedupe_can_be_disabled() {
+        let s = base();
+        s.sink("docker").publish(vec![rule("app.asdf.cafe", Some("192.168.0.229"))]);
+        assert_eq!(s.suppressed_count(), 1);
+        s.configure(false, &[]);
+        assert_eq!(s.suppressed_count(), 0);
+        assert_eq!(s.lookup("app.asdf.cafe").unwrap().provider, "docker");
+        s.configure(true, &[]);
+        assert_eq!(s.suppressed_count(), 1);
     }
 }
