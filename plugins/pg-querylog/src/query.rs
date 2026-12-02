@@ -405,7 +405,7 @@ pub fn client_summary(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> R
 }
 
 /// Control params: empty / `null` means defaults.
-fn parse_params<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
+pub(crate) fn parse_params<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
     let t = params.trim();
     if t.is_empty() || t == "null" {
         return Ok(T::default());

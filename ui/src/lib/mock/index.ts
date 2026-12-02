@@ -533,6 +533,8 @@ function upstreamRows(): UpstreamRow[] {
 // `localStorage['warren.mock.querylog'] = '0'` simulates a server without pg-querylog.
 const querylogOn = () => typeof localStorage === 'undefined' || localStorage.getItem('warren.mock.querylog') !== '0';
 
+const analyticsPath = (p: string) => ['/querylog/trends', '/querylog/upstreams', '/querylog/new-domains'].includes(p);
+
 // ---------------------------------------------------------------- router
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -613,6 +615,14 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path.startsWith('/querylog/') && !querylogOn():
 				return err(404, 'not_found', 'no query-log plugin configured');
+			case path.startsWith('/querylog/') && analyticsPath(path): {
+				const { handleAnalytics } = await import('./analytics');
+				return json(handleAnalytics(path, p, rows));
+			}
+			case path === '/insights/anomalies': {
+				const { anomalies } = await import('./analytics');
+				return json(anomalies(p));
+			}
 			case path === '/upstreams':
 				return json({ strategy: 'fastest_n', divergence_total: 10, upstreams: upstreamRows() });
 			case path === '/cache/flush':

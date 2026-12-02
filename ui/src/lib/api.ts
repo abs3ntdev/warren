@@ -79,7 +79,7 @@ function qs(q?: Query): string {
 	return s ? `?${s}` : '';
 }
 
-async function request<T>(method: string, path: string, opts: { query?: Query; body?: unknown } = {}): Promise<T> {
+export async function request<T>(method: string, path: string, opts: { query?: Query; body?: unknown } = {}): Promise<T> {
 	const url = `${BASE}${path}${qs(opts.query)}`;
 	const headers: Record<string, string> = { Accept: 'application/json' };
 	if (token) headers.Authorization = `Bearer ${token}`;

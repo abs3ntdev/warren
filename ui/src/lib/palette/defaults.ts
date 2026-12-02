@@ -17,6 +17,8 @@ for (const [href, label, keywords] of [
 	['/blocklists', 'Blocklists', ['lists', 'adblock', 'filters']],
 	['/blocklists?tab=catalog', 'Blocklist catalog', ['hagezi', 'oisd', '1hosts', 'catalog', 'providers', 'overlap']],
 	['/topology', 'Topology', ['map', 'pipeline', 'flow', 'cluster', 'trace']],
+	['/trends', 'Trends', ['analytics', 'rollups', 'graphs', 'history']],
+	['/insights/new-domains', 'New domains', ['first seen', 'newly observed', 'insights']],
 	['/rewrites', 'Rewrites & views', ['dns', 'records', 'local']],
 	['/history', 'Config history', ['history', 'revisions', 'rollback']],
 	['/upstreams', 'Upstreams', ['resolvers', 'forwarders', 'latency']],

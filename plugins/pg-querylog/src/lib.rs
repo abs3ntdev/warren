@@ -12,9 +12,16 @@
 //! - `status`: inserted / failed / pruned counters and the last error (no database access).
 //! - `prune`: run retention now.
 //! - `count`: rows in the table.
+//! - `trends`, `upstreams`, `new_domains`: analytics over the schema v3 rollup tables
+//!   (see `rollup.rs`); `rollup`: run the incremental rollup now.
+//!
+//! Rollups are maintained by the `rules.refresh` tick (and before an analytics read when the
+//! last run is older than a minute), never per query. `events.on` stores `upstream-failed`
+//! events (already rate limited by the host) for error/timeout history.
 
 mod pg;
 mod query;
+mod rollup;
 
 use std::cell::RefCell;
 use std::net::IpAddr;
@@ -36,6 +43,7 @@ const SCHEMA: &str = r#"{
     "user": { "type": "string" },
     "table": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$", "default": "warren_querylog" },
     "retention_days": { "type": "integer", "minimum": 0, "default": 30, "description": "Rows older than this are deleted on each rules.refresh tick. 0 = keep forever." },
+    "rollup_retention_days": { "type": "integer", "minimum": 0, "default": 400, "description": "Hourly/daily rollups, first-seen pairs and upstream events older than this are deleted. Keep it longer than retention_days. 0 = keep forever." },
     "create_table": { "type": "boolean", "default": true },
     "connect_timeout_ms": { "type": "integer", "minimum": 100, "default": 3000 }
   }
@@ -49,6 +57,9 @@ fn d_table() -> String {
 }
 fn d_ret() -> u32 {
     30
+}
+fn d_rret() -> u32 {
+    400
 }
 fn yes() -> bool {
     true
@@ -69,6 +80,8 @@ struct Cfg {
     table: String,
     #[serde(default = "d_ret")]
     retention_days: u32,
+    #[serde(default = "d_rret")]
+    rollup_retention_days: u32,
     #[serde(default = "yes")]
     create_table: bool,
     #[serde(default = "d_to")]
@@ -83,6 +96,7 @@ struct St {
     inserted: u64,
     failed: u64,
     pruned: u64,
+    rollup_at_ms: i64,
     last_error: Option<String>,
 }
 
@@ -120,9 +134,12 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
             }
             let mut c = conn.ok_or(last)?;
             if cfg.create_table && !st.table_ready {
-                for stmt in query::ddl(&cfg.table) {
-                    c.query(&stmt)?;
-                }
+                // Several instances (log, events, control) may connect at once: serialize the
+                // idempotent migration, since concurrent CREATE ... IF NOT EXISTS can still collide.
+                c.query("SELECT pg_advisory_lock(7346217801)")?;
+                let r = query::ddl(&cfg.table).iter().chain(rollup::ddl(&cfg.table).iter()).try_for_each(|stmt| c.query(stmt).map(|_| ()));
+                c.query("SELECT pg_advisory_unlock(7346217801)")?;
+                r?;
                 // Trigram index speeds up substring search; optional (needs pg_trgm + privileges).
                 for stmt in query::trigram_ddl(&cfg.table) {
                     if let Err(e) = c.query(&stmt) {
@@ -156,10 +173,28 @@ fn prune(st: &mut St) -> Result<u64, String> {
     Ok(n)
 }
 
+/// Incremental rollup, then rollup retention (refresh tick and `rollup`).
+fn do_rollup(st: &mut St) -> Result<serde_json::Value, String> {
+    let days = st.cfg.as_ref().map(|c| c.rollup_retention_days).unwrap_or(0);
+    let mut v = with_conn(st, |c, cfg| rollup::run(c, &cfg.table))?;
+    v["pruned"] = with_conn(st, |c, cfg| rollup::prune(c, &cfg.table, days))?.into();
+    st.rollup_at_ms = host_now_ms();
+    Ok(v)
+}
+
+/// Before an analytics read: refresh rollups when older than a minute (cheap: only the
+/// current hour and rows since the last first-seen watermark are scanned).
+fn fresh(st: &mut St) -> Result<(), String> {
+    if host_now_ms() - st.rollup_at_ms > 60_000 {
+        do_rollup(st)?;
+    }
+    Ok(())
+}
+
 struct P;
 
 impl Plugin for P {
-    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::Rules, Hook::Control];
+    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::Rules, Hook::Events, Hook::Control];
 
     fn config_schema() -> String {
         SCHEMA.into()
@@ -208,11 +243,11 @@ impl Plugin for P {
         })
     }
 
-    /// Retention tick. Publishes no rules.
+    /// Retention + rollup tick. Publishes no rules.
     fn refresh() -> Result<Vec<Rule>, String> {
         ST.with(|s| {
             let mut s = s.borrow_mut();
-            match prune(&mut s) {
+            match prune(&mut s).and_then(|n| do_rollup(&mut s).map(|_| n)) {
                 Ok(n) => {
                     if n > 0 {
                         log::info(format!("retention: deleted {n} rows"));
@@ -226,6 +261,19 @@ impl Plugin for P {
                 }
             }
         })
+    }
+
+    fn on_event(e: Event) {
+        if e.kind != EventKind::UpstreamFailed {
+            return;
+        }
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Err(err) = with_conn(&mut s, |c, cfg| rollup::insert_event(c, &cfg.table, e.timestamp_ms, "upstream-failed", &e.subject, &e.detail)) {
+                s.last_error = Some(err);
+                s.conn = None;
+            }
+        });
     }
 
     fn control(method: String, params: String) -> Result<String, String> {
@@ -256,12 +304,25 @@ impl Plugin for P {
                 "search" => with_conn(&mut s, |c, cfg| query::search(c, &cfg.table, &params))?,
                 "client_summary" => with_conn(&mut s, |c, cfg| query::client_summary(c, &cfg.table, &params, now))?,
                 "prune" => serde_json::json!({ "deleted": prune(&mut s)? }),
+                "rollup" => do_rollup(&mut s)?,
+                "trends" => {
+                    fresh(&mut s)?;
+                    with_conn(&mut s, |c, cfg| rollup::trends(c, &cfg.table, &params, now))?
+                }
+                "upstreams" => {
+                    fresh(&mut s)?;
+                    with_conn(&mut s, |c, cfg| rollup::upstreams(c, &cfg.table, &params, now))?
+                }
+                "new_domains" => {
+                    fresh(&mut s)?;
+                    with_conn(&mut s, |c, cfg| rollup::new_domains(c, &cfg.table, &params, now))?
+                }
                 "count" => {
                     let r = with_conn(&mut s, |c, cfg| c.query(&format!("SELECT count(*) FROM {}", cfg.table)))?;
                     let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
                     serde_json::json!({ "rows": n })
                 }
-                m => return Err(format!("unknown method {m} (search, stats, client_summary, status, prune, count)")),
+                m => return Err(format!("unknown method {m} (search, stats, client_summary, trends, upstreams, new_domains, status, prune, rollup, count)")),
             };
             Ok(v.to_string())
         })

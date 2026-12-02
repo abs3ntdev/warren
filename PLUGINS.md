@@ -378,7 +378,7 @@ stage text, action text, result text, upstream text`. On connect the plugin runs
 columns are added with `ADD COLUMN IF NOT EXISTS` and v0.2 rows are backfilled from `decision`/`rule`, so existing
 tables keep working and old rows are searchable. Indexes: `ts`, `(qname, ts)`, `(ts DESC, id DESC)`, `(client, ts DESC)`,
 `(result, ts DESC)`, `qname text_pattern_ops`, and a `pg_trgm` GIN index on `qname` when the extension can be created
-(skipped otherwise). Retention (`retention_days`, on each `rules` tick or `prune`) applies to all rows.
+(skipped otherwise). Retention (`retention_days`, on each `rules` tick or `prune`) applies to all raw rows; rollups use `rollup_retention_days`.
 Writes and the read API use bind parameters (extended protocol); user input is never spliced into SQL.
 Plain TCP only (no TLS): keep Postgres on a trusted network.
 
@@ -399,6 +399,32 @@ results are RFC 3339 UTC strings (`ts`, `first_seen`, `last_seen`) or epoch ms (
 | `client_summary` | `client` (required IP), `since` (default now-24h), `top` | `{client, total, blocked, cached, error, rewrite, distinct_domains, first_seen, last_seen, avg_duration_us, groups, qtypes, top_domains, top_blocked: [{key, count}]}` |
 | `status` | none | `{inserted, failed, pruned, connected, last_error}` (no database access) |
 | `count` / `prune` | none | `{rows}` / `{deleted}` |
+
+#### Analytics (schema v3 rollups)
+
+On connect the plugin also creates (idempotently, under a `pg_advisory_lock`) `<table>_meta` (`schema_version` = 3,
+watermarks), `<table>_hourly (hour, client)` counts by result + distinct names, `<table>_domains_daily (day, qname)`,
+`<table>_upstream_hourly (hour, upstream)` (wins, latency sum, errors) + `<table>_upstream_hist (hour, upstream, bucket)`
+(fixed log-scale latency histogram, 250 us .. 2 s), `<table>_seen (client, qname)` (exact first/last seen and the first
+query's result) and `<table>_events` (`upstream-failed` events from `events.on`). The `rules` tick (and an analytics
+read whose rollups are older than a minute) recomputes hours since the watermark with `ON CONFLICT DO UPDATE` and adds
+first-seen pairs for rows with `id` above the last watermark, so reruns are harmless and the DNS path is untouched.
+Rollups, seen pairs and events are kept `rollup_retention_days` (default 400), raw rows `retention_days`.
+No config change is needed for `events`: the component exports it and the host subscribes it.
+
+| method | params | result |
+|---|---|---|
+| `trends` | `range` (`7d` default, `30d`, `90d`, any `Nh/Nd/Nw`), `until` (ms), `bucket` (`day` default, `week`), `clients` (up to 5 IPs, array or comma list; default the 5 busiest), `top` (10, max 50) | `{range, bucket, since, until, totals: {total, blocked, cached, error, rewrite, blocked_pct, cache_pct, clients, domains}, series: [{t, total, blocked, cached, error, rewrite, blocked_pct, cache_pct, clients, domains}], clients: [{client, series: [{t, total, blocked, cached}]}], top_clients, top_domains: [{key, count, blocked}], rising, falling: [{name, count, prev, delta, change_pct \| null}]}`. `rising`/`falling` compare with the previous window of the same length; `change_pct` is null for names new this period |
+| `upstreams` | `range` (`24h` default), `until`, `bucket` (`hour` up to 7d, else `day`) | `{range, bucket, since, until, total_wins, upstreams: [{upstream, wins, win_share, failures, timeouts, avg_ms, p50_ms, p95_ms, p99_ms, series: [{t, wins, errors, failures, timeouts, avg_ms, p50_ms, p95_ms, p99_ms}]}]}`. `wins` = queries answered by that upstream (the race winner under `race_all`). Percentiles are interpolated from the histogram (bucket resolution) |
+| `new_domains` | `client`, `since` (default now-24h), `until`, `result` (of the first query), `domain` (substring), `limit` (100, max 1000), `burst` (50) | `{rows: [{first_seen, first_seen_ms, client, name, result, minute_count, burst}], total, burst_threshold, history_start}` newest first. `burst` = at least `burst` new names from that client in that minute (same threshold as insights `new_domains_per_minute`) |
+| `rollup` | none | `{hourly, domains_daily, upstream_hourly, upstream_hist, seen, pruned}` rows written |
+
+Why first-seen lives in Postgres, not insights: insights' never-seen check is a two-generation bloom of the last
+~1000-2000 names per client, held in memory (lost on restart, approximate, and unable to answer "first seen when").
+The `_seen` table is exact, survives restarts, covers all history, and costs one incremental
+`INSERT .. SELECT .. GROUP BY` over new rows per tick (primary key `(client, qname)`). insights keeps doing what it is
+good at, live alerting, and now remembers its last 200 alerts (`anomalies {client?, since_ms?, limit?}`, kv
+`anomalies`) so the UI can flag bursts it alerted on.
 
 Pagination is keyset on `(ts, id)`: pass `next_cursor` back as `cursor` with the same filters until it is `null`.
 Cursors are opaque strings. `upstream` is set for upstream-answered rows (the upstream label from the decision `rule`);

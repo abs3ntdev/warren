@@ -537,6 +537,10 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["querylog", "search"]) => querylog(state, "search", q, None).await,
         ("GET", ["querylog", "stats"]) => querylog(state, "stats", q, None).await,
         ("GET", ["querylog", "clients", ip]) => querylog(state, "client_summary", q, Some(ip)).await,
+        ("GET", ["querylog", "trends"]) => querylog(state, "trends", q, None).await,
+        ("GET", ["querylog", "upstreams"]) => querylog(state, "upstreams", q, None).await,
+        ("GET", ["querylog", "new-domains"]) => querylog(state, "new_domains", q, None).await,
+        ("GET", ["insights", "anomalies"]) => plugin_proxy(state, "insights", "anomalies", Value::Object(query_map(q).into_iter().map(|(k, v)| (k, Value::String(v))).collect())).await,
         ("GET", ["devices"]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "list", Value::Null).await,
         ("PUT", ["devices", ip, "label"]) => {
             let v: Value = from_body(b)?;
@@ -550,7 +554,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "topology")
+        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "topology" | "insights")
     )
 }
 
@@ -567,6 +571,10 @@ const READ_METHODS: &[(&str, &str)] = &[
     ("*", "diff"),
     ("*", "name"),
     ("*", "events"),
+    ("*", "trends"),
+    ("*", "upstreams"),
+    ("*", "new_domains"),
+    ("*", "anomalies"),
 ];
 
 pub fn read_allowed(api: &ApiConfig, plugin: &str, method: &str) -> bool {
@@ -1024,7 +1032,7 @@ pub async fn plugin_proxy(state: &AppState, name: &str, method: &str, params: Va
     ok(v)
 }
 
-const NUMERIC: &[&str] = &["limit", "qtype", "top", "since", "until"];
+const NUMERIC: &[&str] = &["limit", "qtype", "top", "since", "until", "burst"];
 
 pub async fn querylog(state: &AppState, method: &str, q: &str, client: Option<&str>) -> ApiResult<ApiResponse> {
     let name = querylog_plugin(&state.cfg()).ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;

@@ -175,7 +175,7 @@ Rolling back a history revision: `GET /history/{rev}`, then `POST /config/apply 
 |---|---|---|---|
 | GET | `/plugins` | none | `[PluginInfo]` (as `warren plugin list --json`) |
 | GET | `/plugins/{name}` | none | `PluginInfo` |
-| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, show, diff, name, events`, plus `api.read_methods`) |
+| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, show, diff, name, events, trends, upstreams, new_domains, anomalies`, plus `api.read_methods`) |
 
 ### Plugin-backed routes
 
@@ -186,6 +186,10 @@ Thin proxies. `404 not_found` if the plugin is not configured.
 | GET | `/querylog/search?since&until&client&domain&domain_match&qtype&result&group&limit&cursor` | `search` (numeric `limit, qtype, top, since, until` are converted) |
 | GET | `/querylog/stats?since&until&bucket&top&client&group` | `stats` |
 | GET | `/querylog/clients/{ip}?since&top` | `client_summary` (`client` from the path) |
+| GET | `/querylog/trends?range=7d\|30d\|90d&bucket=day\|week&clients=ip,ip&top` | `trends` (rollups) |
+| GET | `/querylog/upstreams?range=24h\|7d\|30d\|90d&bucket=hour\|day` | `upstreams` (race wins, latency percentiles, failures) |
+| GET | `/querylog/new-domains?client&since&until&result&domain&limit&burst` | `new_domains` (exact first-seen per client) |
+| GET | `/insights/anomalies?client&since_ms&limit` | insights `anomalies` (recent spike / new-domain burst alerts) |
 | GET | `/devices` | devices `list` |
 | PUT | `/devices/{ip}/label` | devices `label {ip, name}` (admin) |
 | DELETE | `/devices/{ip}` | devices `forget {ip}` (admin) |
