@@ -7,6 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -62,11 +65,51 @@ pub struct ListMeta {
     pub last_ok: bool,
 }
 
+/// Number of query shards. Threads are assigned round-robin, so with up to this many worker
+/// threads every shard lock is effectively uncontended.
+const SHARDS: usize = 64;
+
+/// Per-shard query counters. The key is `stage\0action\0group\0qtype` so lookups can borrow a
+/// reusable thread-local buffer (no allocation once a label set has been seen).
+#[derive(Default)]
+struct QueryShard {
+    queries: HashMap<Box<str>, u64>,
+    /// Non-cumulative bucket counts (index `BUCKETS.len()` = above the last bound).
+    buckets: [u64; BUCKETS.len() + 1],
+    sum: f64,
+}
+
+/// Cache-line padded so neighbouring shards don't false-share.
+#[repr(align(128))]
+#[derive(Default)]
+struct Padded(Mutex<QueryShard>);
+
+/// (stage, action, group, qtype) -> count, merged across shards at scrape time.
+type QueryCounts = BTreeMap<(String, String, String, String), u64>;
+
+fn shard_index() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static IDX: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS);
+    IDX.with(|i| *i)
+}
+
+fn stage_name(s: crate::pipeline::Stage) -> &'static str {
+    use crate::pipeline::Stage::*;
+    match s {
+        Acl => "acl",
+        TempRules => "temp_rules",
+        Rewrite => "rewrite",
+        Forwarder => "forwarder",
+        Blocking => "blocking",
+        Cache => "cache",
+        Upstream => "upstream",
+        Rebinding => "rebinding",
+        Plugin => "plugin",
+    }
+}
+
 #[derive(Default)]
 struct State {
-    /// (stage, action, group, qtype) -> count
-    queries: BTreeMap<(String, String, String, String), u64>,
-    query_latency: Histogram,
     upstream_errors: BTreeMap<String, u64>,
     upstream_latency: BTreeMap<String, Histogram>,
     upstream_conns_opened: BTreeMap<String, u64>,
@@ -87,11 +130,22 @@ struct State {
     plugin_breaker_trips: BTreeMap<String, u64>,
 }
 
-#[derive(Default)]
 pub struct Metrics {
     state: Mutex<State>,
+    /// Per-query hot path: sharded by thread so `query()` never takes a global lock.
+    query_shards: Box<[Padded]>,
     /// Lock-free: bumped on the cache-miss path for every waiter that joined an in-flight fetch.
     upstream_coalesced: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            query_shards: (0..SHARDS).map(|_| Padded::default()).collect(),
+            upstream_coalesced: Default::default(),
+        }
+    }
 }
 
 pub fn global() -> &'static Metrics {
@@ -111,17 +165,64 @@ fn esc(s: &str) -> String {
 impl Metrics {
     /// Record one served query from its pipeline trace.
     pub fn query(&self, trace: &Trace, elapsed: Duration) {
-        let stage = trace.decided_by.map(|s| serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()).unwrap_or_else(|| "none".into());
+        thread_local!(static KEY: RefCell<String> = const { RefCell::new(String::new()) });
+        let stage = trace.decided_by.map(stage_name).unwrap_or("none");
         let action = trace
             .decided_by
             .and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d))
-            .map(|s| s.decision.clone())
-            .unwrap_or_else(|| "none".into());
-        let group = trace.group.clone().unwrap_or_else(|| "none".into());
-        let qtype = if trace.qtype.is_empty() { "none".into() } else { trace.qtype.clone() };
-        let mut s = self.state.lock().unwrap();
-        *s.queries.entry((stage, action, group, qtype)).or_default() += 1;
-        s.query_latency.observe(elapsed.as_secs_f64());
+            .map(|s| s.decision.as_str())
+            .unwrap_or("none");
+        let group = trace.group.as_deref().unwrap_or("none");
+        let qtype = if trace.qtype.is_empty() { "none" } else { trace.qtype.as_str() };
+        let secs = elapsed.as_secs_f64();
+        let bucket = BUCKETS.partition_point(|b| *b < secs);
+        KEY.with_borrow_mut(|key| {
+            key.clear();
+            for (i, part) in [stage, action, group, qtype].into_iter().enumerate() {
+                if i > 0 {
+                    key.push('\0');
+                }
+                key.push_str(part);
+            }
+            let mut sh = self.query_shards[shard_index()].0.lock().unwrap();
+            match sh.queries.get_mut(key.as_str()) {
+                Some(n) => *n += 1,
+                None => {
+                    sh.queries.insert(key.as_str().into(), 1);
+                }
+            }
+            sh.buckets[bucket] += 1;
+            sh.sum += secs;
+        });
+    }
+
+    /// Merge the query shards into sorted label counts and one cumulative histogram.
+    fn query_snapshot(&self) -> (QueryCounts, Histogram) {
+        let mut queries = BTreeMap::new();
+        let mut raw = [0u64; BUCKETS.len() + 1];
+        let mut sum = 0.0;
+        for sh in self.query_shards.iter() {
+            let sh = sh.0.lock().unwrap();
+            for (k, n) in &sh.queries {
+                let mut it = k.split('\0').map(String::from);
+                let key = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
+                *queries.entry(key).or_default() += n;
+            }
+            for (a, b) in raw.iter_mut().zip(sh.buckets.iter()) {
+                *a += b;
+            }
+            sum += sh.sum;
+        }
+        let mut h = Histogram { sum, ..Default::default() };
+        let mut acc = 0;
+        for (i, n) in raw.iter().enumerate() {
+            acc += n;
+            if i < BUCKETS.len() {
+                h.counts[i] = acc;
+            }
+        }
+        h.count = acc;
+        (queries, h)
     }
 
     pub fn upstream_ok(&self, upstream: &str, elapsed: Duration) {
@@ -228,6 +329,7 @@ impl Metrics {
     /// `providers` is one entry per rewrite provider.
     pub fn render(&self, resolver: Option<&Resolver>, providers: &[ProviderMetric], config_hash: &str, uptime_secs: u64) -> String {
         let mut o = String::with_capacity(8192);
+        let (queries, query_latency) = self.query_snapshot();
         let s = self.state.lock().unwrap();
         let head = |o: &mut String, name: &str, kind: &str, help: &str| {
             let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
@@ -239,11 +341,11 @@ impl Metrics {
         let _ = writeln!(o, "warren_uptime_seconds {uptime_secs}");
 
         head(&mut o, "warren_queries_total", "counter", "Queries by deciding stage, action, client group and qtype.");
-        for ((stage, action, group, qtype), n) in &s.queries {
+        for ((stage, action, group, qtype), n) in &queries {
             let _ = writeln!(o, "warren_queries_total{{stage=\"{}\",action=\"{}\",group=\"{}\",qtype=\"{}\"}} {n}", esc(stage), esc(action), esc(group), esc(qtype));
         }
         head(&mut o, "warren_query_duration_seconds", "histogram", "End-to-end query latency.");
-        s.query_latency.render(&mut o, "warren_query_duration_seconds", "");
+        query_latency.render(&mut o, "warren_query_duration_seconds", "");
 
         if let Some(r) = resolver {
             let c = r.cache().stats();
@@ -401,5 +503,91 @@ mod tests {
     #[test]
     fn escapes_labels() {
         assert_eq!(esc("a\"b\\"), "a\\\"b\\\\");
+    }
+
+    fn trace(stage: crate::pipeline::Stage, decision: &str, group: Option<&str>, qtype: &str) -> Trace {
+        Trace {
+            name: "x.test".into(),
+            qtype: qtype.into(),
+            client: std::net::IpAddr::from([127, 0, 0, 1]),
+            group: group.map(String::from),
+            steps: vec![crate::pipeline::TraceStep { stage, decision: decision.into(), rule: None, detail: None }],
+            decided_by: Some(stage),
+        }
+    }
+
+    #[test]
+    fn stage_names_match_serde() {
+        use crate::pipeline::Stage::*;
+        for s in [Acl, TempRules, Rewrite, Forwarder, Blocking, Cache, Upstream, Rebinding, Plugin] {
+            assert_eq!(serde_json::to_value(s).unwrap().as_str().unwrap(), stage_name(s));
+        }
+    }
+
+    #[test]
+    fn sharded_queries_merge_across_threads() {
+        let m = Metrics::default();
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    for _ in 0..100 {
+                        m.query(&trace(crate::pipeline::Stage::Cache, "hit", Some("lan"), "A"), Duration::from_millis(3));
+                    }
+                });
+            }
+        });
+        let out = m.render(None, &[], "h", 0);
+        assert!(out.contains("warren_queries_total{stage=\"cache\",action=\"hit\",group=\"lan\",qtype=\"A\"} 800\n"));
+        assert!(out.contains("warren_query_duration_seconds_bucket{le=\"0.0025\"} 0\n"));
+        assert!(out.contains("warren_query_duration_seconds_bucket{le=\"0.005\"} 800\n"));
+        assert!(out.contains("warren_query_duration_seconds_bucket{le=\"+Inf\"} 800\n"));
+        assert!(out.contains("warren_query_duration_seconds_count 800\n"));
+    }
+
+    /// Snapshot of every metric name, type and label set rendered on `/metrics`
+    /// (deploy/grafana/warren.json depends on these).
+    #[test]
+    fn rendered_metric_names_snapshot() {
+        let m = Metrics::default();
+        m.query(&trace(crate::pipeline::Stage::Blocking, "block", None, ""), Duration::from_millis(1));
+        m.upstream_ok("u", Duration::from_millis(1));
+        m.upstream_err("u");
+        m.upstream_conn_opened("u");
+        m.upstream_conn_reused("u");
+        m.upstream_coalesced();
+        m.list_updated("l");
+        m.list_failed("l");
+        m.peer_status("p", true, true);
+        m.vrrp_state("master");
+        m.alert(true);
+        m.plugin_call("pl", "h", "ok", Duration::from_millis(1));
+        m.plugin_log_dropped("pl");
+        m.plugin_skip("pl", "h");
+        m.plugin_breaker_trip("pl");
+        let prov = [ProviderMetric { name: "d".into(), up: true, last_success_unix: Some(1), cached_at_unix: Some(1) }];
+        let out = m.render(None, &prov, "h", 0);
+        let mut lines: Vec<String> = Vec::new();
+        for l in out.lines() {
+            let line = if let Some(t) = l.strip_prefix("# TYPE ") {
+                format!("TYPE {t}")
+            } else if l.starts_with('#') {
+                continue;
+            } else {
+                // series name + label keys (values dropped, le kept since buckets are fixed)
+                let (series, _) = l.rsplit_once(' ').unwrap();
+                let (name, labels) = series.split_once('{').unwrap_or((series, ""));
+                if name.starts_with("warren_plugin_") && !name.starts_with("warren_plugin_c") && !name.starts_with("warren_plugin_log") && !name.starts_with("warren_plugin_f") && !name.starts_with("warren_plugin_b") {
+                    continue;
+                }
+                let keys: Vec<&str> = labels.trim_end_matches('}').split(',').filter(|kv| !kv.is_empty()).map(|kv| if kv.starts_with("le=") { kv } else { kv.split('=').next().unwrap() }).collect();
+                format!("{name}{{{}}}", keys.join(","))
+            };
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        let got = lines.join("\n");
+        let expected = include_str!("metrics_snapshot.txt").trim_end();
+        assert_eq!(got, expected, "rendered /metrics shape changed:\n{got}");
     }
 }

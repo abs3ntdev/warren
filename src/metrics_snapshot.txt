@@ -1,0 +1,93 @@
+TYPE warren_build_info gauge
+warren_build_info{version,config_hash}
+TYPE warren_uptime_seconds gauge
+warren_uptime_seconds{}
+TYPE warren_queries_total counter
+warren_queries_total{stage,action,group,qtype}
+TYPE warren_query_duration_seconds histogram
+warren_query_duration_seconds_bucket{le="0.0005"}
+warren_query_duration_seconds_bucket{le="0.001"}
+warren_query_duration_seconds_bucket{le="0.0025"}
+warren_query_duration_seconds_bucket{le="0.005"}
+warren_query_duration_seconds_bucket{le="0.01"}
+warren_query_duration_seconds_bucket{le="0.025"}
+warren_query_duration_seconds_bucket{le="0.05"}
+warren_query_duration_seconds_bucket{le="0.1"}
+warren_query_duration_seconds_bucket{le="0.25"}
+warren_query_duration_seconds_bucket{le="0.5"}
+warren_query_duration_seconds_bucket{le="1"}
+warren_query_duration_seconds_bucket{le="2.5"}
+warren_query_duration_seconds_bucket{le="5"}
+warren_query_duration_seconds_bucket{le="+Inf"}
+warren_query_duration_seconds_sum{}
+warren_query_duration_seconds_count{}
+TYPE warren_blocklist_last_success_timestamp_seconds gauge
+warren_blocklist_last_success_timestamp_seconds{list}
+TYPE warren_blocklist_update_failures_total counter
+warren_blocklist_update_failures_total{list}
+TYPE warren_upstream_errors_total counter
+warren_upstream_errors_total{upstream}
+TYPE warren_upstream_connections_opened_total counter
+warren_upstream_connections_opened_total{upstream}
+TYPE warren_upstream_connections_reused_total counter
+warren_upstream_connections_reused_total{upstream}
+TYPE warren_upstream_coalesced_total counter
+warren_upstream_coalesced_total{}
+TYPE warren_upstream_duration_seconds histogram
+warren_upstream_duration_seconds_bucket{upstream,le="0.0005"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.001"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.0025"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.005"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.01"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.025"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.05"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.1"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.25"}
+warren_upstream_duration_seconds_bucket{upstream,le="0.5"}
+warren_upstream_duration_seconds_bucket{upstream,le="1"}
+warren_upstream_duration_seconds_bucket{upstream,le="2.5"}
+warren_upstream_duration_seconds_bucket{upstream,le="5"}
+warren_upstream_duration_seconds_bucket{upstream,le="+Inf"}
+warren_upstream_duration_seconds_sum{upstream}
+warren_upstream_duration_seconds_count{upstream}
+TYPE warren_provider_up gauge
+warren_provider_up{provider}
+TYPE warren_provider_last_publish_timestamp_seconds gauge
+warren_provider_last_publish_timestamp_seconds{provider}
+TYPE warren_provider_cache_loaded gauge
+warren_provider_cache_loaded{provider}
+TYPE warren_provider_cache_age_seconds gauge
+warren_provider_cache_age_seconds{provider}
+TYPE warren_peer_up gauge
+warren_peer_up{peer}
+TYPE warren_peer_config_in_sync gauge
+warren_peer_config_in_sync{peer}
+TYPE warren_vrrp_state gauge
+warren_vrrp_state{state}
+TYPE warren_alerts_total counter
+warren_alerts_total{result}
+TYPE warren_plugin_calls_total counter
+warren_plugin_calls_total{plugin,hook,result}
+TYPE warren_plugin_log_dropped_total counter
+warren_plugin_log_dropped_total{plugin,reason}
+TYPE warren_plugin_call_duration_seconds histogram
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.0005"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.001"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.0025"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.005"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.01"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.025"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.05"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.1"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.25"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.5"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="1"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="2.5"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="5"}
+warren_plugin_call_duration_seconds_bucket{plugin,hook,le="+Inf"}
+warren_plugin_call_duration_seconds_sum{plugin,hook}
+warren_plugin_call_duration_seconds_count{plugin,hook}
+TYPE warren_plugin_filtered_total counter
+warren_plugin_filtered_total{plugin,hook}
+TYPE warren_plugin_breaker_trips_total counter
+warren_plugin_breaker_trips_total{plugin}
