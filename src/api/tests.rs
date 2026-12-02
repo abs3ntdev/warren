@@ -116,6 +116,10 @@ fn ct_eq_and_read_allowlist() {
     assert!(!auth::ct_eq(&a, &b));
     let mut api = ApiConfig::default();
     assert!(read_allowed(&api, "querylog", "search"));
+    for m in ["trends", "upstreams", "new_domains", "anomalies"] {
+        assert!(read_allowed(&api, "querylog", m), "{m}");
+    }
+    assert!(!read_allowed(&api, "querylog", "rollup"));
     assert!(!read_allowed(&api, "querylog", "prune"));
     api.read_methods = vec!["querylog:prune".into(), "devices:*".into()];
     assert!(read_allowed(&api, "querylog", "prune"));
@@ -274,6 +278,10 @@ async fn temp_rules_stats_upstreams_plugins() {
     // Plugin-backed routes without the plugin: 404, and write methods need admin.
     assert_eq!(code(&call(&s, "GET", "/querylog/search?limit=5", Some(READER), None).await.1), "not_found");
     assert_eq!(code(&call(&s, "GET", "/devices", Some(READER), None).await.1), "not_found");
+    for p in ["/querylog/trends?range=30d", "/querylog/upstreams", "/querylog/new-domains?client=10.0.0.1", "/insights/anomalies"] {
+        assert_eq!(code(&call(&s, "GET", p, Some(READER), None).await.1), "not_found", "{p}");
+    }
+    assert_eq!(call(&s, "POST", "/insights/anomalies", Some(ADMIN), None).await.0, 405);
     assert_eq!(call(&s, "POST", "/plugins/devices/call/label", Some(READER), Some(json!({}))).await.0, 403);
     assert_eq!(call(&s, "POST", "/plugins/devices/call/list", Some(READER), None).await.0, 404);
     s.server.shutdown().await;

@@ -12,6 +12,8 @@
 	const nav = [
 		{ href: '/', label: 'Dashboard', icon: 'M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z' },
 		{ href: '/querylog', label: 'Query log', icon: 'M4 6h16M4 12h16M4 18h10' },
+		{ href: '/trends', label: 'Trends', icon: 'M3 17l6-6 4 4 8-8M15 7h6v6' },
+		{ href: '/insights/new-domains', label: 'New domains', icon: 'M12 5v14M5 12h14' },
 		{ href: '/devices', label: 'Devices', icon: 'M4 5h16v10H4zM8 19h8M12 15v4' },
 		{ href: '/groups', label: 'Groups', icon: 'M16 11a4 4 0 1 0-8 0M3 20a9 9 0 0 1 18 0' },
 		{ href: '/blocklists', label: 'Blocklists', icon: 'M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z' },

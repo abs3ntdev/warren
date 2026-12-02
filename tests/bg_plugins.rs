@@ -186,7 +186,7 @@ async fn verify_reports_hooks_and_rejects_bad_files() {
     let mut ex: Vec<&str> = v["exports"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
     ex.sort();
     // SDK manifest: only declared hooks, not every interface of the `full` world.
-    assert_eq!(ex, ["control.call", "log.batch", "rules.refresh"]);
+    assert_eq!(ex, ["control.call", "events.on", "log.batch", "rules.refresh"]);
     let e = warren::plugins::verify(&pg, Some(r#"{"host":"db.example","db":"x","user":"u"}"#), None).await.unwrap_err();
     assert!(format!("{e:#}").contains("IP literal"), "{e:#}");
     let e = warren::plugins::verify(&pg, None, Some(&"0".repeat(64))).await.unwrap_err();

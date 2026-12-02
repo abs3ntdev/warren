@@ -7,6 +7,8 @@
 //! - `top {client?, blocked?, since?: "1h", limit?: 10}`: busiest clients (or one) with top lists.
 //! - `summary {since?, limit?}`: network totals + merged top lists + per-client rows (Grafana).
 //! - `client {client, since?}`: one client's report.
+//! - `anomalies {client?, since_ms?, limit?: 50}`: recent alerts (rate spikes, new-domain bursts), newest
+//!   first, from a 200-entry ring kept in kv `anomalies`.
 //! - `stats`: plugin counters.
 //!
 //! Client names come from the `devices` plugin: each `rules.refresh` calls `devices.list` once via
@@ -72,6 +74,37 @@ struct Device {
 struct St {
     stats: Stats,
     alerts_sent: u64,
+    /// Last `ANOMALY_RING` anomalies (newest last), mirrored to kv `anomalies` so they survive restarts.
+    recent: Vec<Recorded>,
+}
+
+const ANOMALY_RING: usize = 200;
+
+/// An anomaly with the minute it was detected (`anomalies` control method).
+#[derive(serde::Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Recorded {
+    pub ts_ms: u64,
+    #[serde(flatten)]
+    pub anomaly: serde_json::Value,
+}
+
+/// Push into the bounded ring (oldest dropped).
+pub fn ring_push(ring: &mut Vec<Recorded>, r: Recorded) {
+    ring.push(r);
+    if ring.len() > ANOMALY_RING {
+        let n = ring.len() - ANOMALY_RING;
+        ring.drain(..n);
+    }
+}
+
+/// Newest first, optionally one client and only at/after `since_ms`.
+pub fn ring_query(ring: &[Recorded], client: Option<&str>, since_ms: u64, limit: usize) -> Vec<Recorded> {
+    ring.iter()
+        .rev()
+        .filter(|r| r.ts_ms >= since_ms && client.is_none_or(|c| r.anomaly.get("client").and_then(|v| v.as_str()) == Some(c)))
+        .take(limit)
+        .cloned()
+        .collect()
 }
 
 thread_local! {
@@ -145,14 +178,17 @@ impl Plugin for P {
     fn init(config: String) -> Result<Filters, String> {
         let cfg: Cfg = parse_config(&config)?;
         let stats = Stats::new(cfg.max_clients, cfg.alerts);
-        ST.with(|s| *s.borrow_mut() = Some(St { stats, alerts_sent: 0 }));
+        let recent = kv::get("anomalies").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        ST.with(|s| *s.borrow_mut() = Some(St { stats, alerts_sent: 0, recent }));
         Ok(Filters::default())
     }
 
     fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
         let (found, clients) = with(|st| {
             let mut found = vec![];
+            let mut ts = 0;
             for e in &events {
+                ts = ts.max(e.timestamp_ms);
                 // Dropped queries (ACL, malformed) have no rcode: not client activity.
                 if e.rcode.is_none() || e.name.is_empty() {
                     continue;
@@ -161,6 +197,12 @@ impl Plugin for P {
                 found.extend(st.stats.record(ip, &e.name, is_blocked(&e.decision), e.timestamp_ms));
             }
             st.alerts_sent += found.len() as u64;
+            for a in &found {
+                ring_push(&mut st.recent, Recorded { ts_ms: ts, anomaly: serde_json::to_value(a).unwrap_or_default() });
+            }
+            if !found.is_empty() {
+                let _ = kv::set("anomalies", &serde_json::to_string(&st.recent).unwrap_or_default());
+            }
             (found, st.stats.len())
         })?;
         host::gauge("clients", &[], clients as f64);
@@ -220,8 +262,26 @@ impl Plugin for P {
                     serde_json::to_value(st.stats.report(Some(c), since, limit.max(20)).first()).unwrap_or_default()
                 })?
             }
+            "anomalies" => {
+                let c = client(&p)?.map(|c| c.to_string());
+                let since_ms = num(&p, "since_ms").unwrap_or(0);
+                with(|st| {
+                    let rows = ring_query(&st.recent, c.as_deref(), since_ms, if limit == 10 && param(&p, "limit").is_none() { 50 } else { limit });
+                    let rows: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .map(|r| {
+                            let mut v = serde_json::to_value(&r).unwrap_or_default();
+                            if let Some(n) = r.anomaly.get("client").and_then(|c| c.as_str()).and_then(|c| c.parse::<IpAddr>().ok()).and_then(|ip| names.get(&ip)) {
+                                v["name"] = n.clone().into();
+                            }
+                            v
+                        })
+                        .collect();
+                    serde_json::json!({ "anomalies": rows, "new_domains_per_minute": st.stats.alerts.new_domains_per_minute })
+                })?
+            }
             "stats" => with(|st| serde_json::json!({ "clients": st.stats.len(), "events": st.stats.events, "alerts": st.alerts_sent, "names": names.len(), "names_error": kv::get("names_error") }))?,
-            m => return Err(format!("unknown method {m} (top, summary, client, stats)")),
+            m => return Err(format!("unknown method {m} (top, summary, client, anomalies, stats)")),
         };
         Ok(v.to_string())
     }
@@ -230,3 +290,29 @@ impl Plugin for P {
 // Host-target builds (`cargo test` of the pure stats module) skip the component exports.
 #[cfg(target_family = "wasm")]
 warren_plugin_sdk::export!(P);
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    fn rec(ts: u64, c: &str) -> Recorded {
+        Recorded { ts_ms: ts, anomaly: serde_json::json!({ "kind": "new_domains", "client": c, "count": 60, "examples": [] }) }
+    }
+
+    #[test]
+    fn ring_is_bounded_and_filters() {
+        let mut r = vec![];
+        for i in 0..(ANOMALY_RING as u64 + 50) {
+            ring_push(&mut r, rec(i, if i % 2 == 0 { "10.0.0.1" } else { "10.0.0.2" }));
+        }
+        assert_eq!(r.len(), ANOMALY_RING);
+        assert_eq!(r[0].ts_ms, 50);
+        let q = ring_query(&r, Some("10.0.0.2"), 240, 100);
+        assert_eq!(q.iter().map(|x| x.ts_ms).collect::<Vec<_>>(), [249, 247, 245, 243, 241]);
+        assert_eq!(ring_query(&r, None, 0, 3).len(), 3);
+        let v = serde_json::to_value(&r[0]).unwrap();
+        assert_eq!((v["kind"].as_str(), v["ts_ms"].as_u64()), (Some("new_domains"), Some(50)));
+        let back: Recorded = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r[0]);
+    }
+}

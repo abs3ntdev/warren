@@ -10,7 +10,9 @@ const pages: [string, string, RegExp][] = [
 	['/rewrites', 'Rewrites & views', /grafana\.lan/],
 	['/upstreams', 'Upstreams', /dns\.quad9\.net/],
 	['/settings', 'Settings', /History/i],
-	['/history', 'History', /api: group kids updated/]
+	['/history', 'History', /api: group kids updated/],
+	['/trends', 'Trends', /Unique domains/],
+	['/insights/new-domains', 'New domains', /tuya-telemetry/]
 ];
 
 for (const [path, heading, content] of pages) {

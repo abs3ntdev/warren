@@ -4,6 +4,7 @@
 	import { fmtInt } from '#lib/format.ts';
 	import type { Upstreams } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import UpstreamHistory from '#lib/components/UpstreamHistory.svelte';
 
 	let u = $state<Upstreams | null>(null);
 	async function load() {
@@ -49,3 +50,5 @@
 		</div>
 	{/each}
 </div>
+
+<UpstreamHistory live={u} />
