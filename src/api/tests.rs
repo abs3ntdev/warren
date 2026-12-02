@@ -290,6 +290,10 @@ async fn temp_rules_stats_upstreams_plugins() {
         assert_eq!(call(&s, "GET", "/upstreams/udp%3A%2F%2F1.2.3.4%3A53/failures", Some(READER), None).await.0, 404);
         assert_eq!(call(&s, "GET", "/upstreams/udp%3A%2F%2F127.0.0.1%3A9/failures", None, None).await.0, 401);
     }
+    assert!(v["upstreams"][0]["dnssec"].get("validates").is_some(), "dnssec field: {v}");
+    let (st, v) = call(&s, "GET", "/ratelimit", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["clients"].is_array() && v.get("limited_total").is_some(), "{v}");
     assert_eq!(call(&s, "GET", "/plugins", Some(READER), None).await.1, json!([]));
     assert_eq!(call(&s, "GET", "/services", Some(READER), None).await.0, 200);
     // Plugin-backed routes without the plugin: 404, and write methods need admin.

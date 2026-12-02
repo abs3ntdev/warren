@@ -59,6 +59,9 @@ pub struct Config {
     /// Management REST API (`/api/v1`) on `server.http_listen`. Off unless tokens are set.
     #[serde(default)]
     pub api: ApiConfig,
+    /// Per-client token-bucket rate limit on every DNS listener (UDP, TCP, DoT, DoH, DoQ).
+    #[serde(default)]
+    pub ratelimit: crate::ratelimit::RateLimitConfig,
 }
 
 /// Management API settings.
@@ -195,6 +198,8 @@ pub struct UpstreamConfig {
     /// (rcode, answer present, record types, 0.0.0.0 sinkholes; IPs/TTLs ignored for CDNs).
     /// Divergence raises an alert. 0 (default) disables; ~0.01 is a good value.
     pub consistency_sample: f64,
+    /// Background DNSSEC validation check of every upstream (never on the query path).
+    pub dnssec_check: crate::upstream::dnssec::DnssecCheckConfig,
 }
 
 /// Upstream routing strategy.
@@ -220,6 +225,7 @@ impl Default for UpstreamConfig {
             eject_after: 0,
             eject_secs: 30,
             consistency_sample: 0.0,
+            dnssec_check: Default::default(),
         }
     }
 }
@@ -889,6 +895,14 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let rl = &self.ratelimit;
+        if !(rl.qps.is_finite() && rl.qps >= 0.0 && rl.burst.is_finite() && rl.burst >= 1.0) {
+            bail!("ratelimit: `qps` must be >= 0 and `burst` >= 1");
+        }
+        let dc = &self.upstream.dnssec_check;
+        if dc.enabled && (dc.interval_secs == 0 || dc.names.is_empty()) {
+            bail!("upstream.dnssec_check: `interval_secs` must be > 0 and `names` non-empty");
+        }
         let mut names = std::collections::HashSet::new();
         for t in &self.api.tokens {
             if t.secret.file.is_some() == t.secret.env.is_some() {

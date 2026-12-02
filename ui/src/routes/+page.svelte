@@ -2,7 +2,7 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
-	import type { Bucket, CoreStats, Status, StatsResponse, Upstreams } from '#lib/types.ts';
+	import type { Bucket, CoreStats, RateLimitStatus, Status, StatsResponse, Upstreams } from '#lib/types.ts';
 	import Chart from '#lib/components/Chart.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import TopList from '#lib/components/TopList.svelte';
@@ -21,6 +21,7 @@
 	let overview = $state<Status | null>(null);
 	let ups = $state<Upstreams | null>(null);
 	let core = $state<CoreStats | null>(null);
+	let rl = $state<RateLimitStatus | null>(null);
 	let error = $state('');
 	let loaded = $state(false);
 
@@ -41,6 +42,7 @@
 				error ||= errText(e);
 			}
 		} else stats = null;
+		rl = await api.ratelimit().catch(() => null);
 		loaded = true;
 	}
 
@@ -145,7 +147,7 @@
 </div>
 {/if}
 
-<div class="card mt-4 overflow-x-auto p-0">
+<div class="card mt-4 overflow-x-auto p-0" data-testid="upstreams-card">
 	<div class="flex items-center justify-between px-4 pt-4 pb-2">
 		<h3 class="label">Upstreams {ups ? `· ${ups.strategy}` : ''}</h3>
 		<a href="/upstreams" class="text-xs text-accent hover:underline">details →</a>
@@ -165,6 +167,24 @@
 		</tbody>
 	</table>
 </div>
+
+{#if rl?.clients.length}
+	<div class="card mt-4 overflow-x-auto p-0" data-testid="ratelimit-card">
+		<div class="px-4 pt-4 pb-2"><h3 class="label">Rate-limited clients · {rl.qps} qps, burst {rl.burst}, {rl.action}</h3></div>
+		<table class="tbl">
+			<thead><tr><th>Client</th><th>State</th><th class="text-right">Limited queries</th></tr></thead>
+			<tbody>
+				{#each rl.clients.slice(0, 10) as c (c.client)}
+					<tr>
+						<td><a class="hover:underline" href={`/devices/${encodeURIComponent(c.client)}`}>{clientLabel(c.client)}</a></td>
+						<td><span class="chip {c.limiting ? 'bg-block/15 text-block' : 'bg-panel2 text-muted'}">{c.limiting ? 'limiting' : 'recovered'}</span></td>
+						<td class="text-right tabular-nums">{fmtInt(c.limited)}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{/if}
 
 {#if overview}
 	<p class="mt-4 text-xs text-muted">

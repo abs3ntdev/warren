@@ -83,3 +83,7 @@ harness = false
 [[bench]]
 name = "rewrite"
 harness = false
+
+[[bench]]
+name = "lookup"
+harness = false

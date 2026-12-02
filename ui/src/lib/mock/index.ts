@@ -551,7 +551,13 @@ function upstreamRows(): UpstreamRow[] {
 			failures: [12, 18, 41, 390][i],
 			consecutive_failures: open ? 14 : 0,
 			ejections: [0, 1, 2, 9][i],
-			divergences: [0, 3, 7, 0][i]
+			divergences: [0, 3, 7, 0][i],
+			dnssec: {
+				validates: [true, true, false, null][i],
+				checked_at: Math.floor(now() / 1000) - 120,
+				detail: ['AD on 2 signed name(s), SERVFAIL on 1 bogus name(s)', 'AD on 2 signed name(s), SERVFAIL on 1 bogus name(s)', 'isc.org.: no AD bit', 'isc.org.: timeout'][i],
+				regressed: i === 2
+			}
 		};
 	});
 }
@@ -623,6 +629,8 @@ export async function handle(req: Request): Promise<Response> {
 					pause: pauseFor(clientsCtx, null, null)
 				});
 			}
+			case path === '/ratelimit':
+				return json({ enabled: true, qps: 200, burst: 400, action: 'drop', limited_total: 5321, tracked_clients: 14, clients: [{ client: '192.168.0.66', limited: 5300, tokens: 0, limiting: true }, { client: '192.168.0.57', limited: 21, tokens: 380, limiting: false }] });
 			case path === '/stats': {
 				const n = Math.min(Math.max(Number(p.get('top') ?? 20), 1), 100);
 				const st = rows.filter((r) => r.tsMs > now() - 86400_000);

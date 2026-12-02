@@ -161,6 +161,31 @@ export interface UpstreamRow {
 	consecutive_failures: number;
 	ejections: number;
 	divergences: number;
+	dnssec?: DnssecStatus;
+}
+
+export interface DnssecStatus {
+	validates: boolean | null;
+	checked_at: number | null;
+	detail: string;
+	regressed: boolean;
+}
+
+export interface LimitedClient {
+	client: string;
+	limited: number;
+	tokens: number;
+	limiting: boolean;
+}
+
+export interface RateLimitStatus {
+	enabled: boolean;
+	qps: number;
+	burst: number;
+	action: 'drop' | 'refused' | 'truncate';
+	limited_total: number;
+	tracked_clients: number;
+	clients: LimitedClient[];
 }
 
 export interface Upstreams {

@@ -308,7 +308,7 @@ pub fn select(labels: &[String], cfg: &UpstreamConfig) -> Vec<usize> {
     if cfg.strategy == UpstreamStrategy::FastestN {
         let n = cfg.fastest_n.max(1);
         if ok.len() > n {
-            let mut scored: Vec<(f64, usize)> = ok.iter().map(|&i| (b.score(&labels[i]), i)).collect();
+            let mut scored: Vec<(f64, usize)> = ok.iter().map(|&i| (b.score(&labels[i]) * super::dnssec::penalty(&labels[i]), i)).collect();
             scored.sort_by(|a, c| a.0.total_cmp(&c.0).then(a.1.cmp(&c.1)));
             let mut pick: Vec<usize> = scored[..n].iter().map(|x| x.1).collect();
             let rest = &scored[n..];

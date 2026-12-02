@@ -673,6 +673,10 @@ impl Metrics {
         }
 
         crate::upstream::score::board().render(&mut o);
+        crate::upstream::dnssec::render(&mut o);
+        if let Some(r) = resolver {
+            r.ratelimit().render(&mut o);
+        }
         head(&mut o, "warren_cache_predictive_prefetch_total", "counter", "Upstream refreshes issued by predictive prefetch.");
         let _ = writeln!(o, "warren_cache_predictive_prefetch_total {}", crate::cache::predict::prefetched_total());
         head(&mut o, "warren_cache_predictive_hits_total", "counter", "Cache hits served from entries inserted by predictive prefetch.");
@@ -913,6 +917,7 @@ mod tests {
         m.plugin_skip("pl", "h");
         m.plugin_breaker_trip("pl");
         crate::upstream::score::board().record_ok("u", Duration::from_millis(1));
+        crate::upstream::dnssec::record("u", Some(true), String::new(), &Default::default());
         let prov = [ProviderMetric { name: "d".into(), up: true, last_success_unix: Some(1), cached_at_unix: Some(1) }];
         let out = m.render(None, &prov, "h", 0);
         let mut lines: Vec<String> = Vec::new();

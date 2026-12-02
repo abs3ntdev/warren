@@ -502,6 +502,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["upstreams"]) => ok(upstreams(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),
         ("GET", ["upstreams", label, "failures"]) => upstream_failures(state, label),
+        ("GET", ["ratelimit"]) => ok(state.server.resolver.ratelimit().status(&state.cfg().ratelimit, 50)),
         ("POST", ["cache", "flush"]) => {
             state.server.resolver.cache().clear();
             ok(json!({"flushed": true}))
@@ -579,7 +580,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "topology" | "cluster" | "insights")
+        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights")
     )
 }
 
@@ -683,7 +684,12 @@ pub fn upstreams(state: &AppState) -> Value {
     let cfg = state.cfg();
     let labels: Vec<String> = cfg.upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
     let b = crate::upstream::score::board();
-    json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "upstreams": b.rows(&labels)})
+    let mut rows = serde_json::to_value(b.rows(&labels)).unwrap_or_default();
+    for r in rows.as_array_mut().into_iter().flatten() {
+        let dnssec = crate::upstream::dnssec::status(r["upstream"].as_str().unwrap_or_default());
+        r["dnssec"] = serde_json::to_value(dnssec).unwrap_or_default();
+    }
+    json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "dnssec_check": cfg.upstream.dnssec_check.enabled, "upstreams": rows})
 }
 
 /// Most recent failures (newest first, at most 50) of a configured upstream, by its label.

@@ -209,6 +209,8 @@ struct Inner {
     sandbox: bool,
     /// Hot-hook plugins (empty for sandboxes: `diff` never runs plugins).
     hot: crate::plugins::HotSet,
+    /// Per-client rate limit (disabled for sandboxes).
+    ratelimit: crate::ratelimit::RateLimiter,
 }
 
 /// Cheaply clonable handle to the whole resolver.
@@ -294,8 +296,10 @@ impl Resolver {
                 predictor_started: Default::default(),
                 sandbox: false,
                 hot: Default::default(),
+                ratelimit: Default::default(),
             }),
         };
+        me.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);
         me.publish_static(cfg);
         Ok(me)
     }
@@ -314,6 +318,9 @@ impl Resolver {
         self.publish_static(cfg);
         self.inner.blocker.set_groups(&cfg.blocking.groups);
         self.inner.predictor.set_max_names(cfg.cache.predictive.max_names);
+        if !self.inner.sandbox {
+            self.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);
+        }
         *self.inner.rt.write().unwrap() = Arc::new(rt);
         Ok(())
     }
@@ -380,14 +387,29 @@ impl Resolver {
                 predictor_started: Default::default(),
                 sandbox: true,
                 hot: Default::default(),
+                ratelimit: Default::default(),
             }),
         };
         me.publish_static(cfg);
         Ok(me)
     }
 
-    /// Handle a raw wire request.
+    /// Per-client rate limiter (status for the API and metrics).
+    pub fn ratelimit(&self) -> &crate::ratelimit::RateLimiter {
+        &self.inner.ratelimit
+    }
+
+    /// Handle a raw wire request from a datagram (UDP) listener.
     pub async fn handle_bytes(&self, client: IpAddr, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.handle_bytes_from(client, bytes, false).await
+    }
+
+    /// Handle a raw wire request. `stream` = TCP/DoT/DoH/DoQ (rate-limit `truncate` answers
+    /// REFUSED there, TC=1 is meaningless on a stream).
+    pub async fn handle_bytes_from(&self, client: IpAddr, bytes: &[u8], stream: bool) -> Option<Vec<u8>> {
+        if let Some(action) = self.inner.ratelimit.check(client) {
+            return crate::ratelimit::respond(action, bytes, stream);
+        }
         let req = Message::from_vec(bytes).ok()?;
         let t0 = std::time::Instant::now();
         let (out, trace) = self.handle(client, &req).await;

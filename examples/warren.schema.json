@@ -116,6 +116,21 @@
         "pangolin": null
       }
     },
+    "ratelimit": {
+      "description": "Per-client token-bucket rate limit on every DNS listener (UDP, TCP, DoT, DoH, DoQ).",
+      "$ref": "#/$defs/RateLimitConfig",
+      "default": {
+        "action": "drop",
+        "burst": 400.0,
+        "enabled": true,
+        "exempt": [
+          "127.0.0.0/8",
+          "::1/128"
+        ],
+        "max_clients": 16384,
+        "qps": 200.0
+      }
+    },
     "rebinding": {
       "$ref": "#/$defs/RebindingConfig",
       "default": {
@@ -156,6 +171,21 @@
       "$ref": "#/$defs/UpstreamConfig",
       "default": {
         "consistency_sample": 0.0,
+        "dnssec_check": {
+          "bad_names": [
+            "dnssec-failed.org."
+          ],
+          "enabled": true,
+          "initial_delay_secs": 30,
+          "interval_secs": 600,
+          "names": [
+            "isc.org.",
+            "ietf.org."
+          ],
+          "penalize": false,
+          "penalty": 3.0,
+          "timeout_ms": 3000
+        },
         "eject_after": 0,
         "eject_secs": 30,
         "explore": 0.05,
@@ -648,6 +678,68 @@
             "mode": "auto",
             "watch_files": true
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DnssecCheckConfig": {
+      "type": "object",
+      "properties": {
+        "bad_names": {
+          "description": "Names with broken signatures a validating upstream must answer SERVFAIL.",
+          "type": "array",
+          "default": [
+            "dnssec-failed.org."
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "initial_delay_secs": {
+          "description": "Seconds after start before the first check (default 30).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "minimum": 0
+        },
+        "interval_secs": {
+          "description": "Seconds between checks (default 600).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 600,
+          "minimum": 0
+        },
+        "names": {
+          "description": "Signed names a validating upstream must answer with AD=1.",
+          "type": "array",
+          "default": [
+            "isc.org.",
+            "ietf.org."
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "penalize": {
+          "description": "Multiply the routing score of non-validating upstreams by `penalty` (default off).",
+          "type": "boolean",
+          "default": false
+        },
+        "penalty": {
+          "type": "number",
+          "format": "double",
+          "default": 3.0
+        },
+        "timeout_ms": {
+          "description": "Per-query timeout in ms.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 3000,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -1381,6 +1473,72 @@
       },
       "additionalProperties": false
     },
+    "RateLimitAction": {
+      "description": "What to answer a client that is over its rate.",
+      "oneOf": [
+        {
+          "description": "Send nothing (cheapest, the client times out and retries).",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Answer REFUSED.",
+          "type": "string",
+          "const": "refused"
+        },
+        {
+          "description": "Answer an empty response with TC=1 so real resolvers retry over TCP (spoofed sources\ncannot). UDP only: stream transports (TCP/DoT/DoH/DoQ) get REFUSED.",
+          "type": "string",
+          "const": "truncate"
+        }
+      ]
+    },
+    "RateLimitConfig": {
+      "description": "Per-client token bucket. Defaults: enabled, 200 qps, burst 400, loopback exempt.\n\n200 qps sustained is ~10x what a busy household client produces (a browser cold start or\na smart TV boot is a burst of 50 to 150 names, absorbed by `burst`), so legitimate LAN\nclients never hit it, while a looping/misconfigured device or reflection flood is capped.\nLoopback and literal-IP `cluster.peers` are always exempt (local forwarders and sibling\nnodes legitimately aggregate many clients).",
+      "type": "object",
+      "properties": {
+        "action": {
+          "description": "`drop` (default), `refused` or `truncate` (TC=1, UDP only).",
+          "$ref": "#/$defs/RateLimitAction",
+          "default": "drop"
+        },
+        "burst": {
+          "description": "Bucket size: queries a client may send at once after being idle.",
+          "type": "number",
+          "format": "double",
+          "default": 400.0
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "exempt": {
+          "description": "Client CIDRs never limited (loopback and literal-IP `cluster.peers` are added automatically).",
+          "type": "array",
+          "default": [
+            "127.0.0.0/8",
+            "::1/128"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_clients": {
+          "description": "Upper bound on tracked clients (memory cap, ~100 bytes each). Idle clients are evicted first.",
+          "type": "integer",
+          "format": "uint",
+          "default": 16384,
+          "minimum": 0
+        },
+        "qps": {
+          "description": "Sustained queries per second per client IP.",
+          "type": "number",
+          "format": "double",
+          "default": 200.0
+        }
+      },
+      "additionalProperties": false
+    },
     "RebindingConfig": {
       "type": "object",
       "properties": {
@@ -1768,6 +1926,25 @@
           "type": "number",
           "format": "double",
           "default": 0.0
+        },
+        "dnssec_check": {
+          "description": "Background DNSSEC validation check of every upstream (never on the query path).",
+          "$ref": "#/$defs/DnssecCheckConfig",
+          "default": {
+            "bad_names": [
+              "dnssec-failed.org."
+            ],
+            "enabled": true,
+            "initial_delay_secs": 30,
+            "interval_secs": 600,
+            "names": [
+              "isc.org.",
+              "ietf.org."
+            ],
+            "penalize": false,
+            "penalty": 3.0,
+            "timeout_ms": 3000
+          }
         },
         "eject_after": {
           "description": "Eject (circuit open) an upstream after this many consecutive failures. 0 (default) disables.",
