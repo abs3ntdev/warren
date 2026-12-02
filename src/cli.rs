@@ -43,6 +43,32 @@ pub enum Cmd {
         #[arg(long = "type", short = 't', default_value = "A")]
         qtype: String,
     },
+    /// Why is a name blocked / answered this way for a client? Explain plus a fix suggestion.
+    Why {
+        name: String,
+        /// Client IP to evaluate as.
+        #[arg(long, default_value = "127.0.0.1")]
+        client: String,
+        #[arg(long = "type", short = 't', default_value = "A")]
+        qtype: String,
+    },
+    /// Busiest clients and their top domains (needs the `insights` plugin).
+    Top {
+        /// Only this client.
+        #[arg(long)]
+        client: Option<String>,
+        /// Rank by blocked queries and show top blocked domains.
+        #[arg(long)]
+        blocked: bool,
+        /// Window: `15m`, `1h` (default), up to `24h`.
+        #[arg(long, default_value = "1h")]
+        since: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Insights plugin name in the config.
+        #[arg(long, default_value = "insights")]
+        plugin: String,
+    },
     /// Ask the running server to reload its config.
     Reload,
     /// Show server statistics.
@@ -266,6 +292,63 @@ fn human_explain(v: &Value) -> String {
     out.trim_end().to_string()
 }
 
+/// Add `verdict` and, for blocks, a `suggestion` command to an explain result.
+fn with_suggestion(mut v: Value) -> Value {
+    let decided = v.get("decided_by").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let step = v.get("steps").and_then(|s| s.as_array()).and_then(|s| s.iter().rev().find(|st| st.get("stage").and_then(|x| x.as_str()) == Some(&decided))).cloned();
+    let decision = step.as_ref().and_then(|s| s.get("decision")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let rule = step.as_ref().and_then(|s| s.get("rule")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let group = v.get("group").and_then(|x| x.as_str()).map(String::from);
+    let blocked = decided == "blocking" || (decided == "temp_rules" && decision == "nxdomain");
+    let verdict = match (decided.as_str(), decision.as_str()) {
+        ("blocking", "cname") => format!("BLOCKED via CNAME chain by {rule}"),
+        ("blocking", "ip") => format!("BLOCKED: answer IP in {rule}"),
+        ("blocking", _) => format!("BLOCKED by {rule}"),
+        ("temp_rules", "nxdomain") => format!("BLOCKED by temporary rule {rule}"),
+        ("acl", _) => "DROPPED by the ACL (client not allowed or query refused)".to_string(),
+        ("", _) => "no decision".to_string(),
+        (st, d) => format!("{d} via {st}{}", if rule.is_empty() { String::new() } else { format!(" ({rule})") }),
+    };
+    if let Some(o) = v.as_object_mut() {
+        o.insert("verdict".into(), json!(verdict));
+        if blocked {
+            let g = group.map(|g| format!(" --group {g}")).unwrap_or_default();
+            o.insert("suggestion".into(), json!(format!("warren allow {name} --for 1h{g}")));
+        }
+    }
+    v
+}
+
+fn human_why(v: &Value) -> String {
+    let mut out = format!("{}\n", v.get("verdict").and_then(|x| x.as_str()).unwrap_or(""));
+    out += &human_explain(v);
+    if let Some(s) = v.get("suggestion").and_then(|x| x.as_str()) {
+        out += &format!("\n\nto unblock for an hour:\n  {s}");
+    }
+    out
+}
+
+fn human_top(v: &Value, blocked: bool) -> String {
+    let since = v.get("since_minutes").and_then(|x| x.as_u64()).unwrap_or(60);
+    let mut out = format!("last {since} min{}\n", if blocked { ", by blocked queries" } else { "" });
+    let rows = v.get("clients").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return out + "  (no queries recorded yet)";
+    }
+    for r in rows {
+        let s = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let n = |k: &str| r.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let who = if s("name").is_empty() { s("client").to_string() } else { format!("{} ({})", s("name"), s("client")) };
+        out += &format!("{who}: {} queries, {} blocked, {} new | {}/min, {} new/min\n", n("queries"), n("blocked"), n("new_domains"), n("qpm"), n("new_per_min"));
+        let list = if blocked { "top_blocked" } else { "top_domains" };
+        for d in r.get(list).and_then(|x| x.as_array()).into_iter().flatten() {
+            out += &format!("  {:>7}  {}\n", d.get(1).and_then(|x| x.as_u64()).unwrap_or(0), d.get(0).and_then(|x| x.as_str()).unwrap_or(""));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 async fn serve(cli: &Cli) -> Result<()> {
     let cfg = Config::load(&cli.config)?;
     let server = Server::start(cfg, Some(cli.config.clone())).await?;
@@ -306,6 +389,17 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Explain { name, client, qtype } => {
             let v = control::call(&socket_path(&cli), "explain", json!({"name": name, "client": client, "qtype": qtype})).await?;
             print(cli.json, &v, human_explain);
+        }
+        Cmd::Why { name, client, qtype } => {
+            let v = control::call(&socket_path(&cli), "explain", json!({"name": name, "client": client, "qtype": qtype})).await?;
+            print(cli.json, &with_suggestion(v), human_why);
+        }
+        Cmd::Top { client, blocked, since, limit, plugin } => {
+            let params = json!({"client": client, "blocked": blocked, "since": since, "limit": limit});
+            let v = control::call(&socket_path(&cli), "plugins.call", json!({"name": plugin, "method": "top", "params": params}))
+                .await
+                .with_context(|| format!("`warren top` needs the `{plugin}` plugin (plugins/insights) configured"))?;
+            print(cli.json, &v, |v| human_top(v, *blocked));
         }
         Cmd::Reload => {
             let v = control::call(&socket_path(&cli), "reload", Value::Null).await?;

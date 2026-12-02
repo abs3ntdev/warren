@@ -337,7 +337,12 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
 }
 
 async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<bool>) {
-    let handler: HttpHandler = Arc::new(move |path: &str| match path {
+    let handler: HttpHandler = Arc::new(move |path: &str, query: Option<&str>| {
+        if let Some(rest) = path.strip_prefix("/plugins/") {
+            let (server, rest, query) = (server.clone(), rest.to_string(), query.map(String::from));
+            return Box::pin(async move { plugin_route(&server, &rest, query.as_deref()).await });
+        }
+        let r = match path {
         "/health" => (
             http::StatusCode::OK,
             "application/json",
@@ -360,12 +365,59 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
             "application/json",
             "{\"error\":\"not found\"}".to_string(),
         ),
+        };
+        Box::pin(std::future::ready(r))
     });
     serve_http_with(l, handler, stop).await
 }
 
-/// Maps a request path to `(status, content-type, body)`.
-type HttpHandler = Arc<dyn Fn(&str) -> (http::StatusCode, &'static str, String) + Send + Sync>;
+/// `GET /plugins/<name>/<method>?k=v&...` -> plugin `control.call(method, {"k": "v", ...})`.
+/// Query values arrive as JSON strings. For dashboards (e.g. Grafana JSON / Infinity datasource).
+async fn plugin_route(server: &Server, rest: &str, query: Option<&str>) -> HttpResponse {
+    let json = "application/json";
+    let err = |status, m: String| (status, json, serde_json::json!({ "error": m }).to_string());
+    let Some((name, method)) = rest.split_once('/').filter(|(n, m)| !n.is_empty() && !m.is_empty() && !m.contains('/')) else {
+        return err(http::StatusCode::NOT_FOUND, "use /plugins/<name>/<method>".into());
+    };
+    let mut params = serde_json::Map::new();
+    for kv in query.unwrap_or("").split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        params.insert(pct_decode(k), serde_json::Value::String(pct_decode(v)));
+    }
+    let params = if params.is_empty() { "null".to_string() } else { serde_json::Value::Object(params).to_string() };
+    match server.plugins.call(name, method, &params).await {
+        Ok(body) => (http::StatusCode::OK, json, body),
+        Err(e) if e.to_string().contains("not running") => err(http::StatusCode::NOT_FOUND, format!("{e:#}")),
+        Err(e) => err(http::StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                Some(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                None => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `(status, content-type, body)`.
+type HttpResponse = (http::StatusCode, &'static str, String);
+
+/// Maps a request path and query to a response.
+type HttpHandler = Arc<dyn Fn(&str, Option<&str>) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + Send>> + Send + Sync>;
 
 /// HTTP/1.1 server (hyper) for the health/metrics endpoints.
 async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::Receiver<bool>) {
@@ -380,13 +432,16 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let (status, ctype, body) = handler(req.uri().path());
-                        let resp = hyper::Response::builder()
-                            .status(status)
-                            .header(http::header::CONTENT_TYPE, ctype)
-                            .body(Full::new(Bytes::from(body)))
-                            .expect("valid response");
-                        async move { Ok::<_, std::convert::Infallible>(resp) }
+                        let fut = handler(req.uri().path(), req.uri().query());
+                        async move {
+                            let (status, ctype, body) = fut.await;
+                            let resp = hyper::Response::builder()
+                                .status(status)
+                                .header(http::header::CONTENT_TYPE, ctype)
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("valid response");
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
                     });
                     let conn = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -507,7 +562,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        let handler: HttpHandler = Arc::new(|p: &str| match p {
+        let handler: HttpHandler = Arc::new(|p: &str, _q: Option<&str>| Box::pin(std::future::ready(match p {
             "/health" => (
                 http::StatusCode::OK,
                 "application/json",
@@ -518,7 +573,7 @@ mod tests {
                 "application/json",
                 "{\"error\":\"not found\"}".into(),
             ),
-        });
+        })));
         tokio::spawn(serve_http_with(l, handler, rx));
         (addr, tx)
     }
@@ -556,6 +611,13 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("{\"status\":\"ok\"}"), "{out}");
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(pct_decode("192.168.1.5"), "192.168.1.5");
+        assert_eq!(pct_decode("a%2Fb+c%"), "a/b c%");
+        assert_eq!(pct_decode("%zz%41"), "%zzA");
     }
 
     #[tokio::test]

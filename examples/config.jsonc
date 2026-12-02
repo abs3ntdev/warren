@@ -197,4 +197,19 @@
   //   "interval_secs": 60,
   //   "drift_grace_checks": 3,
   // },
+
+  // --- Query insights (plugin; `just plugins` builds plugins/dist/insights.wasm). ---
+  // `warren top [--client IP] [--blocked] [--since 1h]`, `warren why <name>`, and
+  // GET http_listen/plugins/insights/summary?since=1h for Grafana. Anomalies go to alerts.ntfy.
+  // "plugins": [{
+  //   "name": "insights",
+  //   "path": "/var/lib/warren/plugins/insights.wasm",
+  //   "capabilities": { "kv": true },
+  //   "hooks": { "log": { "batch_size": 500, "flush_ms": 1000 }, "rules": { "interval_secs": 300 } },
+  //   "config": {
+  //     "max_clients": 1024,
+  //     "alerts": { "rate_factor": 10, "rate_min_queries": 300, "new_domains_per_minute": 50,
+  //                 "cooldown_secs": 3600, "allow_clients": ["192.168.0.229"] },
+  //   },
+  // }],
 }

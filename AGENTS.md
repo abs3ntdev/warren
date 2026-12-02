@@ -28,6 +28,8 @@ and passes when docker is unavailable).
 | `warren -c <cfg> validate [path] [--json]` | Parse + validate config (file, or directory of `*.jsonc` / `*.json`). Errors are `file:line:col: message`. |
 | `warren schema [-o path]` | Print / write the config JSON Schema (draft 2020-12, descriptions from doc comments). |
 | `warren explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
+| `warren why <name> [--client IP] [-t TYPE] [--json]` | `explain` plus a one-line verdict and, for blocks, a suggestion like `warren allow <name> --for 1h --group G`. |
+| `warren top [--client IP] [--blocked] [--since 1h] [--limit 10] [--plugin insights]` | Busiest clients with top / top-blocked domains, qpm and new-domain rate. Sugar for `plugin call insights top` (needs the `insights` plugin). |
 | `warren reload` | Ask the running server to reload config. |
 | `warren stats` | Cache/list/rewrite stats (JSON). |
 | `warren blocklist stats [--json]` | Compiled blocklist table: raw / unique / pruned / stored, per-list unique contribution and skipped lines by reason, table / arena / mask bytes, build ms. |
@@ -53,7 +55,7 @@ Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `relo
 echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/warren/control.sock
 ```
 
-HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`) and `GET /metrics` (Prometheus).
+HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`), `GET /metrics` (Prometheus) and `GET /plugins/<name>/<method>?k=v` (generic: plugin `control.call(method, {"k": "v"})`, JSON; 404 unknown plugin, 400 plugin error), e.g. `/plugins/insights/summary?since=1h` for a Grafana JSON/Infinity datasource.
 Control method `vrrp.state {state}` backs `notify-state`.
 
 ## Pipeline (src/pipeline.rs)
@@ -131,8 +133,12 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   The built-in pangolin provider stays until side-by-side validation is done.
 - Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
   `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
-  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source).
-  `just plugins` builds all five into `plugins/dist/`.
+  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source),
+  `plugins/insights` (query-log -> bounded per-client stats: space-saving top-k, minute/hour buckets, two-generation
+  bloom for never-seen names; anomaly alerts via `host::alert` for qpm spikes and new-domain bursts with warm-up,
+  cooldown and `allow_clients`; client names TODO via `host.call-plugin("devices", "list")` once merged;
+  control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests
+  run natively with `cargo test`, e2e in `tests/insights.rs`). `just plugins` builds all six into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
