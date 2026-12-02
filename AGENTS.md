@@ -30,6 +30,7 @@ and passes when docker is unavailable).
 | `warren explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
 | `warren reload` | Ask the running server to reload config. |
 | `warren stats` | Cache/list/rewrite stats (JSON). |
+| `warren blocklist stats [--json]` | Compiled blocklist table: raw / unique / pruned / stored, per-list unique contribution and skipped lines by reason, table / arena / mask bytes, build ms. |
 | `warren import-technitium <dir> [-o out.jsonc]` | Convert a Technitium appdata dir to JSONC (see Ops below). |
 | `warren allow\|block <domain> [--for 1h] [--group G] [--reason ..]` | Expiring temp rule (suffix match, all groups by default). Persisted in `state_dir/temp_rules.json`. |
 | `warren temp list` / `temp remove <id>` | List / delete live temp rules. |
@@ -46,7 +47,7 @@ and passes when docker is unavailable).
 
 ## Control socket
 
-Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`, `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config: <jsonc text>, limit?}`.
+Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`, `cache.flush`, `cache.save`, `lists.refresh`, `blocklist.stats`, `rewrites.lookup {name}`, `temp.add {domain, action: allow|block, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`, `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config: <jsonc text>, limit?}`.
 
 ```sh
 echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/warren/control.sock
@@ -72,7 +73,7 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 - `src/config.rs`: config structs (serde `deny_unknown_fields` + schemars; top-level `$schema` key allowed), JSONC parsing via `jsonc-parser` (comments + trailing commas only), directory merging (objects merge, arrays concatenate), validation, `to_jsonc` writer (`$schema` first, `//` header).
 - `src/plugins/`: WASM plugin host (see WASM plugins below). `wit/`: plugin interface. `plugins/`: reference plugins (separate crates).
 - `src/rewrite.rs`: `RewriteProvider` trait, `RewriteStore`, `RewriteSink`. Phase 2 Pangolin/Docker providers implement `RewriteProvider` and call `sink.publish(rules)` with full snapshots; start them with `RewriteStore::spawn`.
-- `src/blocking.rs`: list parsing (plain, `*.d`, `||d^`, hosts), groups, URL fetch with on-disk fallback in `state_dir/lists/`.
+- `src/blocking.rs`: groups, URL fetch (raw body cached in `state_dir/lists/`), and the compiled table: every list plus group `allow`/`block` merged into one `blocking::set::CompiledSet` (u64 fingerprint slots + byte arena + deduped per-source masks), swapped atomically via ArcSwap and rebuilt in `spawn_blocking`. `blocking/parse.rs`: list formats (`format`, default auto). `blocking/fetch.rs`: gzip/zstd/xz decode, `max_bytes` cap. Bench: `WARREN_BENCH_LISTS=dir cargo bench --bench blocking`.
 - `src/cache.rs`: cache, persistence to `state_dir/cache.bin` (periodic + on shutdown, loaded at startup).
 - `src/upstream.rs`: UDP (TCP fallback on TC), TCP, DoT, racing.
 - `src/server.rs`: listeners, `/health`, background list refresh and cache persistence.

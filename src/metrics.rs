@@ -244,9 +244,35 @@ impl Metrics {
             head(&mut o, "warren_rewrites", "gauge", "Active rewrite rules.");
             let _ = writeln!(o, "warren_rewrites {}", r.rewrites().len());
             head(&mut o, "warren_blocklist_entries", "gauge", "Domains loaded per blocklist.");
-            for l in r.blocker().list_status() {
+            let bs = r.blocker().stats();
+            for l in &bs.lists {
                 let _ = writeln!(o, "warren_blocklist_entries{{list=\"{}\"}} {}", esc(&l.name), l.entries);
             }
+            head(&mut o, "warren_blocklist_raw_entries", "gauge", "Entries + regexes parsed per list before dedup.");
+            for l in &bs.lists {
+                let _ = writeln!(o, "warren_blocklist_raw_entries{{list=\"{}\"}} {}", esc(&l.name), l.raw);
+            }
+            head(&mut o, "warren_blocklist_unique_entries", "gauge", "Domains only this list provides.");
+            for l in &bs.lists {
+                let _ = writeln!(o, "warren_blocklist_unique_entries{{list=\"{}\"}} {}", esc(&l.name), l.unique);
+            }
+            head(&mut o, "warren_blocklist_skipped_lines", "gauge", "List lines skipped by the parser, by reason.");
+            for l in &bs.lists {
+                for (k, n) in &l.skipped {
+                    let _ = writeln!(o, "warren_blocklist_skipped_lines{{list=\"{}\",reason=\"{}\"}} {n}", esc(&l.name), esc(k));
+                }
+            }
+            head(&mut o, "warren_blocklist_table_domains", "gauge", "Compiled blocklist table: domains by stage.");
+            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"raw\"}} {}", bs.raw_total);
+            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"unique\"}} {}", bs.unique);
+            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"pruned\"}} {}", bs.pruned);
+            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"stored\"}} {}", bs.stored);
+            head(&mut o, "warren_blocklist_table_bytes", "gauge", "Compiled blocklist table memory by part.");
+            let _ = writeln!(o, "warren_blocklist_table_bytes{{part=\"table\"}} {}", bs.table_bytes);
+            let _ = writeln!(o, "warren_blocklist_table_bytes{{part=\"arena\"}} {}", bs.arena_bytes);
+            let _ = writeln!(o, "warren_blocklist_table_bytes{{part=\"masks\"}} {}", bs.mask_bytes);
+            head(&mut o, "warren_blocklist_build_seconds", "gauge", "Duration of the last blocklist table build.");
+            let _ = writeln!(o, "warren_blocklist_build_seconds {}", bs.build_ms / 1e3);
         }
 
         head(&mut o, "warren_blocklist_last_success_timestamp_seconds", "gauge", "Unix time of the last successful list download.");

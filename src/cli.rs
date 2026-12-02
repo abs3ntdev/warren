@@ -68,6 +68,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: TempCmd,
     },
+    /// Blocklist engine: compiled table stats.
+    Blocklist {
+        #[command(subcommand)]
+        cmd: BlocklistCmd,
+    },
     /// List stored config snapshots (newest first).
     Snapshots,
     /// Restore a snapshot into the config path and reload. Default: newest snapshot that differs from the running config.
@@ -139,6 +144,13 @@ pub enum PluginCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum BlocklistCmd {
+    /// Raw / unique / pruned counts, per-list unique contribution, skipped lines by reason,
+    /// table / arena / mask bytes and build time of the current table.
+    Stats,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum TempCmd {
     /// List live temporary rules.
     List,
@@ -178,6 +190,24 @@ fn socket_path(cli: &Cli) -> PathBuf {
         return s.clone();
     }
     Config::load(&cli.config).map(|c| c.server.control_socket).unwrap_or_else(|_| config::ServerConfig::default().control_socket)
+}
+
+fn blocklist_stats_text(v: &Value) -> String {
+    let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
+    let mib = |k: &str| n(k) / 1048576.0;
+    let mut o = format!(
+        "raw {} unique {} pruned {} stored {}\ntable {:.1} MiB  arena {:.1} MiB  masks {} B ({} masks)  build {:.0} ms\n",
+        v["raw_total"], v["unique"], v["pruned"], v["stored"], mib("table_bytes"), mib("arena_bytes"), v["mask_bytes"], v["masks"], n("build_ms")
+    );
+    o += &format!("{:<28} {:>10} {:>10} {:>10} {:>8}  {:<10} skipped\n", "list", "raw", "entries", "unique", "regexes", "format");
+    for l in v["lists"].as_array().into_iter().flatten() {
+        let skipped = l["skipped"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        o += &format!(
+            "{:<28} {:>10} {:>10} {:>10} {:>8}  {:<10} {}\n",
+            l["name"].as_str().unwrap_or(""), l["raw"], l["entries"], l["unique"], l["regexes"], l["format"].as_str().unwrap_or(""), skipped
+        );
+    }
+    o.trim_end().to_string()
 }
 
 fn print(json_out: bool, v: &Value, human: impl FnOnce(&Value) -> String) {
@@ -299,6 +329,10 @@ async fn run(cli: Cli) -> Result<()> {
             let v = control::call(&socket_path(&cli), "temp.remove", json!({"id": id})).await?;
             anyhow::ensure!(v.get("removed").and_then(|x| x.as_bool()) == Some(true), "no temporary rule #{id}");
             print(cli.json, &v, |_| format!("removed #{id}"));
+        }
+        Cmd::Blocklist { cmd: BlocklistCmd::Stats } => {
+            let v = control::call(&socket_path(&cli), "blocklist.stats", Value::Null).await?;
+            print(cli.json, &v, blocklist_stats_text);
         }
         Cmd::Snapshots => {
             let v = control::call(&socket_path(&cli), "snapshots.list", Value::Null).await?;

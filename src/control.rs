@@ -1,7 +1,7 @@
 //! Unix-socket control API: newline-delimited JSON-RPC 2.0.
 //!
 //! Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`,
-//! `cache.flush`, `cache.save`, `lists.refresh`, `rewrites.lookup {name}`,
+//! `cache.flush`, `cache.save`, `lists.refresh`, `blocklist.stats`, `rewrites.lookup {name}`,
 //! `temp.add {domain, action, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`,
 //! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`,
 //! `plugins.list`, `plugins.info {name}`.
@@ -114,6 +114,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             json!({"flushed": true})
         }
         "cache.save" => json!({"saved": server.save_cache()?}),
+        "blocklist.stats" => serde_json::to_value(&*r.blocker().stats())?,
         "lists.refresh" => {
             let cfg = r.config();
             let res = blocking::refresh_all(r.blocker(), &cfg.blocking, &cfg.server.state_dir).await;
