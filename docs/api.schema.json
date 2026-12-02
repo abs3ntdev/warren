@@ -769,6 +769,97 @@
       },
       "type": "object"
     },
+    "LatencyPoint": {
+      "description": "One sparkline point: queries answered during the `LATENCY_SAMPLE_SECS` window ending at `ts`.",
+      "properties": {
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p95_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ts": {
+          "description": "Unix seconds (window end).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ts",
+        "count"
+      ],
+      "type": "object"
+    },
+    "LatencySummary": {
+      "description": "Percentiles (ms, bucket-interpolated) over a set of queries.",
+      "properties": {
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p50_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p95_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p99_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "count"
+      ],
+      "type": "object"
+    },
     "ListFormat": {
       "description": "Blocklist format.",
       "oneOf": [
@@ -1122,6 +1213,35 @@
       ],
       "type": "object"
     },
+    "QueryLatency": {
+      "description": "End-to-end latency of every answered query (cache, local, blocked, upstream).",
+      "properties": {
+        "by_source": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LatencySummary"
+          },
+          "description": "Since server start, keyed by answer source: `cache`, `local`, `blocked`, `upstream`, `other`.",
+          "type": "object"
+        },
+        "series": {
+          "description": "Oldest first, one point per `LATENCY_SAMPLE_SECS` (60 s), up to `LATENCY_POINTS` (60).",
+          "items": {
+            "$ref": "#/$defs/LatencyPoint"
+          },
+          "type": "array"
+        },
+        "total": {
+          "$ref": "#/$defs/LatencySummary",
+          "description": "Since server start."
+        }
+      },
+      "required": [
+        "total",
+        "by_source",
+        "series"
+      ],
+      "type": "object"
+    },
     "RefreshResult": {
       "properties": {
         "entries": {
@@ -1285,6 +1405,10 @@
           "description": "Compiled blocklist table."
         },
         "cache": true,
+        "query_latency": {
+          "$ref": "#/$defs/QueryLatency",
+          "description": "End-to-end latency of every answered query (cache hits, local rewrites, blocked, upstream)."
+        },
         "top_names": {
           "items": true,
           "type": "array"
@@ -1299,6 +1423,7 @@
         "cache",
         "blocklist",
         "upstream_coalesced",
+        "query_latency",
         "top_names"
       ],
       "type": "object"
