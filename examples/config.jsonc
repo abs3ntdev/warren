@@ -20,6 +20,8 @@
       "tls://9.9.9.9:853#dns.quad9.net",
     ],
     "timeout_ms": 3000,
+    // Keep idle TCP/DoT upstream connections open this long for reuse (0 = new connection per query).
+    "idle_timeout_ms": 30000,
   },
   "cache": {
     "max_entries": 100000,

@@ -40,6 +40,7 @@ arc-swap = "1.9.5"
 criterion = "0.8"
 fst = "0.4"
 proptest = "1"
+rcgen = "0.14.10"
 
 [[bench]]
 name = "blocking"

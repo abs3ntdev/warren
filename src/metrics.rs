@@ -69,6 +69,8 @@ struct State {
     query_latency: Histogram,
     upstream_errors: BTreeMap<String, u64>,
     upstream_latency: BTreeMap<String, Histogram>,
+    upstream_conns_opened: BTreeMap<String, u64>,
+    upstream_conns_reused: BTreeMap<String, u64>,
     lists: BTreeMap<String, ListMeta>,
     peers: BTreeMap<String, (bool, bool)>,
     vrrp_state: Option<String>,
@@ -133,6 +135,16 @@ impl Metrics {
 
     pub fn upstream_coalesced_total(&self) -> u64 {
         self.upstream_coalesced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A new TCP/TLS connection to an upstream was established.
+    pub fn upstream_conn_opened(&self, upstream: &str) {
+        *self.state.lock().unwrap().upstream_conns_opened.entry(upstream.to_string()).or_default() += 1;
+    }
+
+    /// A query was sent over a pooled (already open) upstream connection.
+    pub fn upstream_conn_reused(&self, upstream: &str) {
+        *self.state.lock().unwrap().upstream_conns_reused.entry(upstream.to_string()).or_default() += 1;
     }
 
     pub fn upstream_err(&self, upstream: &str) {
@@ -289,6 +301,14 @@ impl Metrics {
         head(&mut o, "warren_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
         for (u, n) in &s.upstream_errors {
             let _ = writeln!(o, "warren_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
+        }
+        head(&mut o, "warren_upstream_connections_opened_total", "counter", "New TCP/TLS connections opened to upstreams.");
+        for (u, n) in &s.upstream_conns_opened {
+            let _ = writeln!(o, "warren_upstream_connections_opened_total{{upstream=\"{}\"}} {n}", esc(u));
+        }
+        head(&mut o, "warren_upstream_connections_reused_total", "counter", "Upstream queries answered over a pooled, already-open TCP/TLS connection.");
+        for (u, n) in &s.upstream_conns_reused {
+            let _ = writeln!(o, "warren_upstream_connections_reused_total{{upstream=\"{}\"}} {n}", esc(u));
         }
         head(&mut o, "warren_upstream_coalesced_total", "counter", "Cache misses/refreshes that joined an in-flight upstream query instead of sending a new one.");
         let _ = writeln!(o, "warren_upstream_coalesced_total {}", self.upstream_coalesced_total());

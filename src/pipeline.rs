@@ -104,6 +104,7 @@ struct Runtime {
 
 impl Runtime {
     fn new(cfg: &Config) -> Result<Self> {
+        upstream::set_idle_timeout(Duration::from_millis(cfg.upstream.idle_timeout_ms));
         let parse = |v: &[String]| v.iter().map(|s| Upstream::parse(s)).collect::<Result<Vec<_>>>();
         let mut forwarders = cfg
             .forwarders

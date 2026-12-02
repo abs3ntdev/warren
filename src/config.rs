@@ -103,6 +103,8 @@ pub struct UpstreamConfig {
     /// Upstream URLs raced in parallel: `udp://1.1.1.1:53`, `tcp://...`, `tls://1.1.1.1:853#cloudflare-dns.com`.
     pub servers: Vec<String>,
     pub timeout_ms: u64,
+    /// How long an idle pooled TCP/TLS upstream connection is kept for reuse (0 disables pooling).
+    pub idle_timeout_ms: u64,
 }
 
 impl Default for UpstreamConfig {
@@ -113,6 +115,7 @@ impl Default for UpstreamConfig {
                 "tls://9.9.9.9:853#dns.quad9.net".into(),
             ],
             timeout_ms: 3000,
+            idle_timeout_ms: 30_000,
         }
     }
 }

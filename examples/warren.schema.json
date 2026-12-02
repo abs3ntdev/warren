@@ -120,6 +120,7 @@
     "upstream": {
       "$ref": "#/$defs/UpstreamConfig",
       "default": {
+        "idle_timeout_ms": 30000,
         "servers": [
           "tls://1.1.1.1:853#cloudflare-dns.com",
           "tls://9.9.9.9:853#dns.quad9.net"
@@ -1145,6 +1146,13 @@
     "UpstreamConfig": {
       "type": "object",
       "properties": {
+        "idle_timeout_ms": {
+          "description": "How long an idle pooled TCP/TLS upstream connection is kept for reuse (0 disables pooling).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30000,
+          "minimum": 0
+        },
         "servers": {
           "description": "Upstream URLs raced in parallel: `udp://1.1.1.1:53`, `tcp://...`, `tls://1.1.1.1:853#cloudflare-dns.com`.",
           "type": "array",
