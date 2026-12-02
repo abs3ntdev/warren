@@ -77,3 +77,26 @@ cache.bin stays `SDNSC1` with wire bytes, so it is byte-compatible both ways: en
 Next step, if 16-thread hits matter: store wire bytes plus precomputed TTL offsets and return bytes with the TTLs
 and ID patched in place, so no allocation per record. That needs `Outcome` to carry raw bytes, which touches
 server.rs, so it was left for after the rebase.
+
+## Follow-up 2: wire-bytes hit path (rebased on main 00f36d2)
+
+Entries keep both the decoded `Arc<Message>` and the wire bytes plus the byte offsets of every RR TTL (OPT skipped,
+since its TTL field holds EDNS flags). A hit returns a `CacheHit` handle and no longer builds a `Message`. The pipeline
+returns `Outcome::Cached`, and `handle_bytes` (UDP/TCP server path) calls `to_wire(id, rd)`: one memcpy, then the ID,
+RD bit and TTLs (`min(ttl, remaining)`, the same clamp as before) are patched in place. Paths that need a `Message`
+(hot plugins `post`, explain, snapshot diff, `resolve_for_plugin`) call `Outcome::into_message()`. Query logging reads
+rcode/rdata from the shared stored message without copying. The metrics API is untouched.
+`wire_matches_message` checks that the patched bytes decode to exactly the Message path's output (fresh, prefetch,
+stale, negative/SOA, authority + additional, compressed names, OPT with DO). cache.bin is unchanged (`SDNSC1` wire).
+
+Server path (lookup + response bytes). "before" is the previous `message().to_vec()` flow:
+
+| Benchmark | before (clone + encode) | after (patched wire) | change |
+|---|---|---|---|
+| hit 1t | 502 ns | 125 ns | -75% (4.0x) |
+| hit 16t | 304 ns | 55 ns | -82% (5.5x) |
+| Message-only hit (plugins/explain), 1t / 16t | 229 / 83 ns | unchanged | |
+| miss + insert | 283 ns (prev. commit) | 727 ns | +encode once at insert |
+| heap / entry (100k A) | 594 B | 712 B | +118 B (wire + offsets) |
+
+The insert and memory costs are paid once per upstream answer. Hits dominate a resolver's traffic.

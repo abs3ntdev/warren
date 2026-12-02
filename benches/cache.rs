@@ -144,15 +144,30 @@ fn hit_single(cr: &mut Criterion) {
     let c = filled();
     let keys: Vec<_> = (0..N).map(key).collect();
     let mut i = 0;
-    cr.bench_function("hit_1t/get", |b| {
+    // Server path: lookup + wire answer with ID/RD/TTL patched (what handle_bytes returns).
+    cr.bench_function("hit_1t/wire", |b| {
         b.iter(|| {
             i = (i + 7919) % N;
-            black_box(c.get(&keys[i]))
+            black_box(c.get(&keys[i]).map(|h| h.to_wire(7, true)))
+        })
+    });
+    // Previous server path (baseline): owned Message, then encode.
+    cr.bench_function("hit_1t/message_encode", |b| {
+        b.iter(|| {
+            i = (i + 7919) % N;
+            black_box(c.get(&keys[i]).map(|h| h.message().to_vec().unwrap()))
+        })
+    });
+    // Message path (plugins, explain, snapshot): lookup + owned Message with clamped TTLs.
+    cr.bench_function("hit_1t/message", |b| {
+        b.iter(|| {
+            i = (i + 7919) % N;
+            black_box(c.get(&keys[i]).map(|h| h.message()))
         })
     });
 }
 
-fn contended(c: &Arc<Cache>, threads: usize, iters: u64) -> Duration {
+fn contended(c: &Arc<Cache>, threads: usize, iters: u64, mode: u8) -> Duration {
     let per = iters / threads as u64 + 1;
     let bar = Arc::new(Barrier::new(threads + 1));
     let hs: Vec<_> = (0..threads)
@@ -164,7 +179,12 @@ fn contended(c: &Arc<Cache>, threads: usize, iters: u64) -> Duration {
                 let idx: Vec<_> = (0..4096).map(|_| z.next()).collect();
                 bar.wait();
                 for j in 0..per as usize {
-                    black_box(c.get(&keys[idx[j & 4095]]));
+                    let h = c.get(&keys[idx[j & 4095]]);
+                    match mode {
+                        0 => drop(black_box(h.map(|h| h.to_wire(7, true)))),
+                        1 => drop(black_box(h.map(|h| h.message().to_vec().unwrap()))),
+                        _ => drop(black_box(h.map(|h| h.message()))),
+                    }
                 }
             })
         })
@@ -179,7 +199,11 @@ fn hit_16t(cr: &mut Criterion) {
     let c = filled();
     let mut g = cr.benchmark_group("hit_16t");
     g.sample_size(20);
-    g.bench_function("get", |b| b.iter_custom(|it| contended(&c, 16, it)));
+    g.bench_function("wire", |b| b.iter_custom(|it| contended(&c, 16, it, 0)));
+    g.bench_function("message_encode", |b| {
+        b.iter_custom(|it| contended(&c, 16, it, 1))
+    });
+    g.bench_function("message", |b| b.iter_custom(|it| contended(&c, 16, it, 2)));
     g.finish();
 }
 

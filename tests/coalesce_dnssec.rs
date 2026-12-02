@@ -10,7 +10,7 @@ use hickory_proto::rr::rdata::{A, NULL};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tokio::net::UdpSocket;
 use warren::config::Config;
-use warren::pipeline::{Outcome, Resolver};
+use warren::pipeline::Resolver;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -95,10 +95,7 @@ fn rand_id() -> u16 {
 }
 
 async fn ask(r: &Resolver, m: &Message) -> Message {
-    match r.handle(IpAddr::from([127, 0, 0, 1]), m).await.0 {
-        Outcome::Respond(resp) => resp,
-        Outcome::Drop => panic!("dropped"),
-    }
+    r.handle(IpAddr::from([127, 0, 0, 1]), m).await.0.into_message().expect("dropped")
 }
 
 async fn fan_out(r: &Resolver, name: &'static str, n: usize) -> Vec<Message> {

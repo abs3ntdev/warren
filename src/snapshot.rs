@@ -18,7 +18,7 @@ use hickory_proto::rr::{Name, RecordType};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::pipeline::{Outcome, Resolver};
+use crate::pipeline::Resolver;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
@@ -287,9 +287,9 @@ async fn answer(r: &Resolver, name: &str, qtype: RecordType, client: IpAddr) -> 
     req.add_query(Query::query(n, qtype));
     let (out, trace) = r.handle(client, &req).await;
     let decided_by = trace.decided_by.and_then(|s| serde_json::to_value(s).ok()).and_then(|v| v.as_str().map(String::from));
-    match out {
-        Outcome::Drop => Answer { rcode: "DROPPED".into(), answers: vec![], decided_by },
-        Outcome::Respond(m) => {
+    match out.into_message() {
+        None => Answer { rcode: "DROPPED".into(), answers: vec![], decided_by },
+        Some(m) => {
             let mut answers: Vec<String> = m.answers.iter().map(|r| format!("{} {}", r.record_type(), r.data)).collect();
             answers.sort();
             Answer { rcode: m.metadata.response_code.to_string(), answers, decided_by }

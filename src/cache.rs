@@ -20,10 +20,63 @@ fn now() -> u64 {
 
 #[derive(Clone)]
 struct Entry {
-    /// Pre-decoded response (hits clone this instead of re-parsing wire bytes).
+    /// Decoded response, shared (not cloned) with hits for logging/plugins/explain.
     message: Arc<Message>,
+    /// Wire form plus byte offsets of every RR TTL field (OPT excluded), so the
+    /// server path can answer by copying and patching instead of encoding.
+    wire: Arc<Wire>,
     stored_at: u64,
     ttl: u32,
+}
+
+struct Wire {
+    bytes: Box<[u8]>,
+    ttl_offsets: Box<[u32]>,
+}
+
+impl Wire {
+    fn new(bytes: Vec<u8>) -> Option<Self> {
+        let ttl_offsets = ttl_offsets(&bytes)?.into_boxed_slice();
+        Some(Self {
+            bytes: bytes.into_boxed_slice(),
+            ttl_offsets,
+        })
+    }
+}
+
+/// Skip an encoded (possibly compressed) name starting at `i`; returns the index after it.
+fn skip_name(b: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let l = *b.get(i)? as usize;
+        match l & 0xC0 {
+            0x00 if l == 0 => return Some(i + 1),
+            0x00 => i += 1 + l,
+            0xC0 => return Some(i + 2),
+            _ => return None,
+        }
+    }
+}
+
+/// Offsets of the TTL field of every answer/authority/additional RR, skipping OPT
+/// (whose "TTL" carries EDNS flags). `None` if the message is malformed.
+fn ttl_offsets(b: &[u8]) -> Option<Vec<u32>> {
+    let c = |o: usize| Some(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?) as usize);
+    let (qd, rr) = (c(4)?, c(6)? + c(8)? + c(10)?);
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_name(b, i)? + 4;
+    }
+    let mut out = Vec::with_capacity(rr);
+    for _ in 0..rr {
+        i = skip_name(b, i)?;
+        let rtype = c(i)?;
+        let rdlen = c(i + 8)?;
+        if rtype != 41 {
+            out.push(i as u32 + 4);
+        }
+        i += 10 + rdlen;
+    }
+    (i <= b.len()).then_some(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -36,8 +89,45 @@ pub enum Freshness {
 }
 
 pub struct CacheHit {
-    pub message: Message,
     pub freshness: Freshness,
+    /// Every RR TTL is clamped to this on the way out.
+    pub remaining: u32,
+    stored: Arc<Message>,
+    wire: Arc<Wire>,
+}
+
+impl CacheHit {
+    /// Stored response with original TTLs. Fine for rcode/rdata inspection.
+    pub fn stored(&self) -> &Message {
+        &self.stored
+    }
+
+    /// Owned response with TTLs clamped to `remaining`.
+    pub fn message(&self) -> Message {
+        let mut m = Message::clone(&self.stored);
+        for r in m
+            .answers
+            .iter_mut()
+            .chain(m.authorities.iter_mut())
+            .chain(m.additionals.iter_mut())
+        {
+            r.ttl = r.ttl.min(self.remaining);
+        }
+        m
+    }
+
+    /// Wire response for a request with `id`/`rd`: one copy, TTLs and header patched in place.
+    pub fn to_wire(&self, id: u16, rd: bool) -> Vec<u8> {
+        let mut b = self.wire.bytes.to_vec();
+        b[0..2].copy_from_slice(&id.to_be_bytes());
+        b[2] = (b[2] & !1) | rd as u8;
+        for &o in self.wire.ttl_offsets.iter() {
+            let o = o as usize;
+            let t = u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
+            b[o..o + 4].copy_from_slice(&t.min(self.remaining).to_be_bytes());
+        }
+        b
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -97,10 +187,14 @@ impl Cache {
         {
             return;
         }
+        let Some(wire) = m.to_vec().ok().and_then(Wire::new) else {
+            return;
+        };
         self.inner.insert(
             key,
             Entry {
                 message: Arc::new(m.clone()),
+                wire: Arc::new(wire),
                 stored_at: now(),
                 ttl: self.ttl_of(m),
             },
@@ -139,23 +233,16 @@ impl Cache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let mut m = Message::clone(&e.message);
-        for r in m
-            .answers
-            .iter_mut()
-            .chain(m.authorities.iter_mut())
-            .chain(m.additionals.iter_mut())
-        {
-            r.ttl = r.ttl.min(remaining);
-        }
         if freshness == Freshness::Stale {
             self.stale_hits.fetch_add(1, Ordering::Relaxed);
         } else {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
         Some(CacheHit {
-            message: m,
             freshness,
+            remaining,
+            stored: e.message,
+            wire: e.wire,
         })
     }
 
@@ -178,15 +265,13 @@ impl Cache {
         let mut buf = b"SDNSC1".to_vec();
         let mut n = 0;
         for (k, e) in self.inner.iter() {
-            let Ok(bytes) = e.message.to_vec() else {
-                continue;
-            };
+            let bytes = &e.wire.bytes;
             buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
             buf.extend_from_slice(k.as_bytes());
             buf.extend_from_slice(&e.stored_at.to_be_bytes());
             buf.extend_from_slice(&e.ttl.to_be_bytes());
             buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-            buf.extend_from_slice(&bytes);
+            buf.extend_from_slice(bytes);
             n += 1;
         }
         if let Some(dir) = path.parent() {
@@ -221,13 +306,16 @@ impl Cache {
             let bytes = take(&mut rest, bl)?;
             if t.saturating_sub(stored_at) < ttl as u64 + self.cfg.serve_stale_secs {
                 // A corrupt record is skipped rather than failing the whole load.
-                let Ok(message) = Message::from_vec(bytes) else {
+                let (Ok(message), Some(wire)) =
+                    (Message::from_vec(bytes), Wire::new(bytes.to_vec()))
+                else {
                     continue;
                 };
                 self.inner.insert(
                     k,
                     Entry {
                         message: Arc::new(message),
+                        wire: Arc::new(wire),
                         stored_at,
                         ttl,
                     },
@@ -263,8 +351,8 @@ mod tests {
         c.insert("a|A".into(), &msg(300));
         assert!(c.get("a|A|do").is_none());
         c.insert("a|A|do".into(), &msg(100));
-        assert!(c.get("a|A").unwrap().message.answers[0].ttl > 100);
-        assert!(c.get("a|A|do").unwrap().message.answers[0].ttl <= 100);
+        assert!(c.get("a|A").unwrap().message().answers[0].ttl > 100);
+        assert!(c.get("a|A|do").unwrap().message().answers[0].ttl <= 100);
     }
 
     #[test]
@@ -277,12 +365,17 @@ mod tests {
         let c = Cache::new(&cfg);
         c.insert("k".into(), &msg(60));
         let t = now();
-        let mut h = c.get_at("k", t + 100).unwrap();
-        assert_eq!(h.message.answers[0].ttl, 30);
-        h.message.metadata.id = 999;
+        let h = c.get_at("k", t + 100).unwrap();
+        assert_eq!(h.message().answers[0].ttl, 30);
+        let w = Message::from_vec(&h.to_wire(999, false)).unwrap();
+        assert_eq!((w.answers[0].ttl, w.metadata.id), (30, 999));
         let f = c.get_at("k", t).unwrap();
-        assert_eq!(f.message.answers[0].ttl, 60);
-        assert_eq!(f.message.metadata.id, 1);
+        assert_eq!(f.message().answers[0].ttl, 60);
+        assert_eq!(
+            Message::from_vec(&f.to_wire(1, true)).unwrap().answers[0].ttl,
+            60
+        );
+        assert_eq!(f.stored().metadata.id, 1);
     }
 
     #[test]
@@ -299,11 +392,79 @@ mod tests {
         assert_eq!(c.get_at("k", t).unwrap().freshness, Freshness::Fresh);
         let p = c.get_at("k", t + 55).unwrap();
         assert_eq!(p.freshness, Freshness::Prefetch);
-        assert!(p.message.answers[0].ttl <= 5);
+        assert!(p.message().answers[0].ttl <= 5);
         let s = c.get_at("k", t + 100).unwrap();
         assert_eq!(s.freshness, Freshness::Stale);
-        assert_eq!(s.message.answers[0].ttl, 30);
+        assert_eq!(s.message().answers[0].ttl, 30);
         assert!(c.get_at("k", t + 200).is_none());
+    }
+
+    /// The patched wire answer decodes to exactly `message()` with the new ID/RD, including
+    /// authority/additional records, compressed names and an OPT record whose TTL is not touched.
+    #[test]
+    fn wire_matches_message() {
+        use hickory_proto::op::Edns;
+        use hickory_proto::rr::rdata::{NS, SOA};
+        let cfg = CacheConfig {
+            min_ttl: 0,
+            serve_stale_secs: 100,
+            prefetch_secs: 10,
+            ..Default::default()
+        };
+        let c = Cache::new(&cfg);
+        let mut m = msg(60);
+        let z = Name::from_ascii("example.com.").unwrap();
+        let ns = Name::from_ascii("ns1.example.com.").unwrap();
+        m.add_answer(Record::from_rdata(
+            z.clone(),
+            40,
+            RData::A(A("5.6.7.8".parse().unwrap())),
+        ));
+        m.add_authority(Record::from_rdata(
+            z.clone(),
+            500,
+            RData::NS(NS(ns.clone())),
+        ));
+        m.add_additional(Record::from_rdata(
+            ns,
+            900,
+            RData::A(A("9.9.9.9".parse().unwrap())),
+        ));
+        let mut e = Edns::new();
+        e.set_dnssec_ok(true);
+        m.set_edns(e);
+        c.insert("k|do".into(), &m);
+        let mut neg = msg(0);
+        neg.answers.clear();
+        neg.add_authority(Record::from_rdata(
+            z.clone(),
+            3600,
+            RData::SOA(SOA::new(z.clone(), z, 1, 2, 3, 4, 120)),
+        ));
+        c.insert("neg".into(), &neg);
+        let t = now();
+        for (key, dt) in [
+            ("k|do", 0),
+            ("k|do", 35),
+            ("k|do", 100),
+            ("neg", 0),
+            ("neg", 115),
+            ("neg", 150),
+        ] {
+            let h = c.get_at(key, t + dt).unwrap();
+            let mut want = h.message();
+            want.metadata.id = 4242;
+            want.metadata.recursion_desired = false;
+            let got = Message::from_vec(&h.to_wire(4242, false)).unwrap();
+            assert_eq!(got.to_vec().unwrap(), want.to_vec().unwrap(), "{key} +{dt}");
+            assert!(got.edns.is_none() || got.edns.as_ref().unwrap().flags().dnssec_ok);
+        }
+    }
+
+    #[test]
+    fn ttl_offsets_rejects_garbage() {
+        assert!(ttl_offsets(&[0xff; 5]).is_none());
+        assert!(ttl_offsets(&[0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'a']).is_none());
     }
 
     fn tmp(name: &str) -> std::path::PathBuf {

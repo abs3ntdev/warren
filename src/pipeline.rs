@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -86,6 +86,53 @@ pub enum Outcome {
     /// Silently drop (ACL, ANY, malformed).
     Drop,
     Respond(Message),
+    /// Cache hit for a request with this ID/RD. Kept as a handle so the server path can
+    /// emit patched wire bytes without decoding or re-encoding.
+    Cached(Box<CachedAnswer>),
+}
+
+pub struct CachedAnswer {
+    pub hit: crate::cache::CacheHit,
+    pub id: u16,
+    pub rd: bool,
+}
+
+impl CachedAnswer {
+    pub fn message(&self) -> Message {
+        let mut m = self.hit.message();
+        m.metadata.id = self.id;
+        m.metadata.recursion_desired = self.rd;
+        m
+    }
+}
+
+impl Outcome {
+    /// Owned response message (materializes cache hits). `None` for `Drop`.
+    pub fn into_message(self) -> Option<Message> {
+        match self {
+            Outcome::Drop => None,
+            Outcome::Respond(m) => Some(m),
+            Outcome::Cached(c) => Some(c.message()),
+        }
+    }
+
+    /// Response code and answer records without copying for cache hits (TTLs not clamped).
+    fn view(&self) -> Option<&Message> {
+        match self {
+            Outcome::Drop => None,
+            Outcome::Respond(m) => Some(m),
+            Outcome::Cached(c) => Some(c.hit.stored()),
+        }
+    }
+
+    /// Wire response. Cache hits are copied and patched in place.
+    pub fn to_wire(&self) -> Option<Vec<u8>> {
+        match self {
+            Outcome::Drop => None,
+            Outcome::Respond(m) => m.to_vec().ok(),
+            Outcome::Cached(c) => Some(c.hit.to_wire(c.id, c.rd)),
+        }
+    }
 }
 
 struct Forwarder {
@@ -274,10 +321,7 @@ impl Resolver {
         let mut req = Message::query();
         req.metadata.recursion_desired = true;
         req.add_query(Query::query(Name::from_ascii(format!("{}.", normalize(name)))?, qtype));
-        match self.handle_with(IpAddr::from([127, 0, 0, 1]), &req, false).await.0 {
-            Outcome::Drop => anyhow::bail!("dropped"),
-            Outcome::Respond(m) => Ok(m),
-        }
+        self.handle_with(IpAddr::from([127, 0, 0, 1]), &req, false).await.0.into_message().context("dropped")
     }
 
     /// Detached resolver for `cfg` that shares nothing mutable with `self`:
@@ -314,10 +358,7 @@ impl Resolver {
         let elapsed = t0.elapsed();
         crate::metrics::global().query(&trace, elapsed);
         self.inner.hot.logs.send(|| query_event(&req, &out, &trace, elapsed));
-        match out {
-            Outcome::Drop => None,
-            Outcome::Respond(m) => m.to_vec().ok(),
-        }
+        out.to_wire()
     }
 
     /// Run the full pipeline for one request.
@@ -330,7 +371,8 @@ impl Resolver {
         let hot = if plugins { self.inner.hot.get() } else { Arc::new(vec![]) };
         let (out, mut trace, pq) = self.handle_core(client, req, &hot).await;
         match (out, pq) {
-            (Outcome::Respond(m), Some(pq)) if !hot.is_empty() => {
+            (out @ (Outcome::Respond(_) | Outcome::Cached(_)), Some(pq)) if !hot.is_empty() => {
+                let m = out.into_message().expect("not drop");
                 let m = plugin_post(&hot, &pq, m, req, &mut trace).await;
                 (Outcome::Respond(m), trace)
             }
@@ -552,10 +594,8 @@ impl Resolver {
                 self.spawn_refresh(key.clone(), route, q.clone(), dnssec, servers.clone(), local, rt.clone());
             }
             trace.decide(Stage::Cache, label, None, None);
-            let mut resp = hit.message;
-            resp.metadata.id = req.metadata.id;
-            resp.metadata.recursion_desired = req.metadata.recursion_desired;
-            return (Outcome::Respond(resp), trace, pq);
+            let ans = CachedAnswer { hit, id: req.metadata.id, rd: req.metadata.recursion_desired };
+            return (Outcome::Cached(Box::new(ans)), trace, pq);
         }
         trace.step(Stage::Cache, "miss", None, None);
 
@@ -685,9 +725,9 @@ impl Resolver {
         req.metadata.recursion_desired = true;
         req.add_query(Query::query(Name::from_ascii(format!("{}.", normalize(name)))?, qtype));
         let (out, trace) = self.handle(client, &req).await;
-        let (rcode, answers) = match out {
-            Outcome::Drop => ("DROPPED".to_string(), vec![]),
-            Outcome::Respond(m) => (m.metadata.response_code.to_string(), m.answers.iter().map(|r| r.to_string()).collect()),
+        let (rcode, answers) = match out.into_message() {
+            None => ("DROPPED".to_string(), vec![]),
+            Some(m) => (m.metadata.response_code.to_string(), m.answers.iter().map(|r| r.to_string()).collect()),
         };
         Ok(Explain { trace, rcode, answers })
     }
@@ -838,9 +878,9 @@ pub struct Explain {
 fn query_event(req: &Message, out: &Outcome, trace: &Trace, elapsed: std::time::Duration) -> crate::plugins::hot::ex::query_log::QueryEvent {
     let decided = trace.decided_by.and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d));
     let stage = trace.decided_by.and_then(|s| serde_json::to_value(s).ok()).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "none".into());
-    let (rcode, answers) = match out {
-        Outcome::Drop => (None, vec![]),
-        Outcome::Respond(m) => (Some(u16::from(m.metadata.response_code)), m.answers.iter().map(|r| r.data.to_string()).collect()),
+    let (rcode, answers) = match out.view() {
+        None => (None, vec![]),
+        Some(m) => (Some(u16::from(m.metadata.response_code)), m.answers.iter().map(|r| r.data.to_string()).collect()),
     };
     crate::plugins::hot::ex::query_log::QueryEvent {
         timestamp_ms: crate::plugins::bg::now_ms(),
