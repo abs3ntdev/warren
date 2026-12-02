@@ -32,19 +32,20 @@ test.describe('topology', () => {
 	test('clicking a node opens the side panel with deep links', async ({ page, apiCalls: _ }) => {
 		await page.goto('/topology');
 		await page.getByRole('button', { name: 'Fit to screen' }).click();
-		await page.locator(node('src:pangolin')).click();
+		// Nodes can sit outside the viewport at readable zoom (pan to reach them): click via the DOM.
+		await page.locator(node('src:pangolin')).dispatchEvent('click');
 		const panel = page.getByTestId('topo-panel');
 		await expect(panel).toBeVisible();
 		await expect(panel).toContainText('suppressed as redundant');
 		await expect(panel.getByRole('link', { name: /Rewrites from this source/ })).toHaveAttribute('href', '/rewrites?source=pangolin');
-		await page.locator(node('blocking')).click();
+		await page.locator(node('blocking')).dispatchEvent('click');
 		await expect(panel.getByRole('link', { name: /Blocklists/ })).toHaveAttribute('href', '/blocklists');
 		await expect(panel.getByRole('link', { name: /Query log/ })).toHaveAttribute('href', '/querylog?result=blocked');
 		await page.locator('[data-node^="up:"]').first().dispatchEvent('click');
 		await expect(panel).toContainText('ejections');
 		await expect(panel.getByRole('link', { name: 'Upstreams →' })).toHaveAttribute('href', '/upstreams');
 		// The rewrites link lands on a filtered list.
-		await page.locator(node('src:pangolin')).click();
+		await page.locator(node('src:pangolin')).dispatchEvent('click');
 		await panel.getByRole('link', { name: /Rewrites from this source/ }).click();
 		await expect(page).toHaveURL(/\/rewrites\?source=pangolin/);
 		await expect(page.locator('main')).toContainText('ha.lan');
@@ -88,16 +89,89 @@ test.describe('topology', () => {
 		await page.getByRole('button', { name: 'Fit to screen' }).click();
 		const fitted = await g.getAttribute('transform');
 		expect(fitted).not.toBe(zoomed);
-		// Fit puts the whole map inside the viewport.
+		// Fit starts at the left edge (clients) and keeps the map vertically inside the viewport.
 		const svg = (await page.getByTestId('topo-svg').boundingBox())!;
 		const bb = (await g.boundingBox())!;
 		expect(bb.x).toBeGreaterThanOrEqual(svg.x - 1);
-		expect(bb.x + bb.width).toBeLessThanOrEqual(svg.x + svg.width + 1);
+		expect(bb.x).toBeLessThanOrEqual(svg.x + svg.width / 2);
+	});
+});
+
+/** Rendered (on-screen) font size of node titles: CSS size times the map's current scale. */
+async function labelPx(page: import('@playwright/test').Page, id: string) {
+	const t = page.locator(`${node(id)} text[data-label="title"]`);
+	await expect(t).toBeVisible();
+	return t.evaluate((el) => {
+		const css = parseFloat(getComputedStyle(el).fontSize);
+		const m = (el as SVGGraphicsElement).getScreenCTM()!;
+		return css * Math.hypot(m.a, m.b);
+	});
+}
+
+test.describe('topology readability', () => {
+	test.use({ viewport: { width: 1280, height: 800 } });
+	test('default zoom keeps labels >= 11px and fits the height; overflow pans', async ({ page, apiCalls: _ }) => {
+		await page.goto('/topology');
+		for (const id of ['acl', 'cache', 'answer']) expect(await labelPx(page, id)).toBeGreaterThanOrEqual(11);
+		const svg = (await page.getByTestId('topo-svg').boundingBox())!;
+		const g = page.locator('[data-testid="topo-svg"] > g');
+		const bb = (await g.boundingBox())!;
+		// Desktop prefers fitting the height, but never below the 0.8 minimum scale (then it pans).
+		const k = Number((await g.getAttribute('transform'))!.match(/scale\(([\d.]+)\)/)![1]);
+		expect(k).toBeGreaterThanOrEqual(0.8);
+		if (k > 0.8) {
+			expect(bb.y).toBeGreaterThanOrEqual(svg.y - 1);
+			expect(bb.y + bb.height).toBeLessThanOrEqual(svg.y + svg.height + 1);
+		}
+		// The pipeline spine is on screen either way.
+		const acl = (await page.locator(node('acl')).boundingBox())!;
+		expect(acl.y).toBeGreaterThanOrEqual(svg.y);
+		expect(acl.y + acl.height).toBeLessThanOrEqual(svg.y + svg.height);
+		// Fit again (button) stays readable too.
+		await page.getByRole('button', { name: 'Fit to screen' }).click();
+		expect(await labelPx(page, 'upstream')).toBeGreaterThanOrEqual(11);
+		// Wider than the viewport? Dragging pans it.
+		if (bb.width > svg.width) {
+			const before = await g.getAttribute('transform');
+			await page.mouse.move(svg.x + svg.width / 2, svg.y + 20);
+			await page.mouse.down();
+			await page.mouse.move(svg.x + svg.width / 2 - 200, svg.y + 20, { steps: 5 });
+			await page.mouse.up();
+			expect(await g.getAttribute('transform')).not.toBe(before);
+		}
+	});
+
+	test('more than 6 sources collapse into an expandable group', async ({ page, apiCalls: _ }) => {
+		await page.addInitScript(() => localStorage.setItem('warren.mock.topo.many', '1'));
+		await page.goto('/topology');
+		const grp = page.locator(node('grp:src'));
+		await expect(grp).toBeAttached();
+		await expect(grp).toContainText(/\d+ rewrite sources/);
+		await expect(page.locator('[data-node^="src:"]')).toHaveCount(0);
+		await expect(page.locator('[data-edge="grp:src>rewrite"]')).toBeAttached();
+		await grp.dispatchEvent('click');
+		await expect(page.locator(node('src:netbox'))).toBeAttached();
+		await expect(page.locator(node('grp:src'))).toHaveCount(0);
+		// Collapse again from a member's panel.
+		await page.locator(node('src:netbox')).dispatchEvent('click');
+		await page.getByRole('button', { name: /Collapse \d+ into a group/ }).click();
+		await expect(page.locator(node('grp:src'))).toBeAttached();
+		// A trace through a collapsed source highlights the group.
+		await page.getByLabel('Query name').fill('grafana.lan');
+		await page.getByRole('button', { name: 'Trace' }).click();
+		await expect(page.locator(node('grp:src'))).toHaveAttribute('data-hl', 'on');
 	});
 });
 
 test.describe('topology on mobile', () => {
 	test.use({ viewport: { width: 393, height: 851 }, hasTouch: true, isMobile: true });
+	test('labels stay >= 11px at default zoom on a phone', async ({ page, apiCalls: _ }) => {
+		await page.goto('/topology');
+		await page.locator(node('acl')).scrollIntoViewIfNeeded();
+		for (const id of ['acl', 'group']) expect(await labelPx(page, id)).toBeGreaterThanOrEqual(11);
+		expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+	});
+
 	test('map fits, panel stacks below and links work', async ({ page, apiCalls: _ }) => {
 		await page.goto('/topology');
 		await expect(page.getByRole('heading', { level: 1, name: 'Topology' })).toBeVisible();
