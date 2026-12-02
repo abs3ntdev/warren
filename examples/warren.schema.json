@@ -509,7 +509,7 @@
           }
         },
         "allow_net": {
-          "description": "`wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name, resolved at load).\nEmpty = no sockets. Name lookup from inside the plugin is never available.",
+          "description": "`wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name). Names are\nresolved by warren with the system resolver (in docker: 127.0.0.11) at load and again\nwhen the plugin calls `net.resolve(host, port)` (background hooks only, 30 s cache,\nlast good addresses kept on failure). Empty = no sockets. wasi name lookup stays off:\nonly exact `host:port` entries listed here can be resolved.",
           "type": "array",
           "default": [],
           "items": {

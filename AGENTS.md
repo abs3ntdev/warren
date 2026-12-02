@@ -105,7 +105,8 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   epoch deadline `limits.hot_timeout_us` (engine epoch tick is 1 ms), `failure` policy, per-hook consecutive-failure
   breaker (`limits.breaker_failures`/`breaker_secs`, alert + `warren_plugin_breaker_trips_total`). `Filters` from `init`
   are checked before entering WASM (`warren_plugin_filtered_total`). wasi:sockets go through `socket_addr_check` against
-  `capabilities.allow_net` (resolved at load). `dns.resolve` -> `HostServices` (server.rs `PluginServices`) ->
+  `capabilities.allow_net` (`net.rs` `NetAllow`: IP literals + live addresses of names; names resolve at load and on
+  the additive `net.resolve` import, bg hooks only, 30 s TTL, system resolver, never the pipeline). `dns.resolve` -> `HostServices` (server.rs `PluginServices`) ->
   `Resolver::resolve_for_plugin`, which runs the pipeline with plugins disabled (recursion guard).
 - Pipeline (`pipeline.rs`): `handle` -> `handle_with(plugins)` -> `handle_core` + `plugin_post`. Order: ACL ->
   request.filter -> temp rules -> rewrites -> request.resolve -> forwarders -> request.block -> built-in blocking ->

@@ -47,8 +47,8 @@ pub use bindings::exports::warren::plugin::request_block::BlockAction;
 pub use bindings::exports::warren::plugin::request_filter::FilterAction;
 pub use bindings::exports::warren::plugin::request_resolve::ResolveAction;
 pub use bindings::warren::plugin::types::{Answer, DnsRecord, Filters, Query, Response, Rule, Target};
-/// Host imports: `host::log`, `host::secret`, `host::alert`, `host::node`, `host::counter`, ...
-pub use bindings::warren::plugin::{dns, host, kv};
+/// Host imports: `host::log`, `host::secret`, `host::alert`, `host::node`, `host::counter`, `net::resolve`, ...
+pub use bindings::warren::plugin::{dns, host, kv, net};
 
 #[allow(clippy::derivable_impls)]
 impl Default for ListData {
@@ -282,4 +282,21 @@ pub mod prelude {
         Answer, BlockAction, EntryKind, ListData, ListEntry, MatchKind, RawList, DnsRecord, Event, EventKind, FilterAction, Filters, Hook, Plugin, Query, QueryEvent, ResolveAction, Response, Rule,
         Target, call_json, dns, host, in_zone, kv, norm, parse_config,
     };
+}
+
+/// Socket addresses for `host:port`. IP literals are returned as-is without a host call;
+/// names go through the `net.resolve` import, which only resolves exact `host:port` entries
+/// of `capabilities.allow_net` (host-side cache, 30 s TTL, last good kept on failure) and
+/// only from background hooks. Call it before each (re)connect.
+pub fn resolve_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let out = net::resolve(host, port)?;
+    let addrs: Vec<std::net::SocketAddr> = out.iter().filter_map(|a| a.parse().ok()).collect();
+    if addrs.is_empty() {
+        return Err(format!("{host}:{port}: no addresses"));
+    }
+    Ok(addrs)
 }

@@ -113,6 +113,18 @@ interface dns {
   resolve: func(name: string, qtype: u16) -> result<list<dns-record>, string>;
 }
 
+/// Resolve a name listed in `capabilities.allow_net` to socket addresses (additive in
+/// 0.2.0: components that do not import it keep working). Only exact `host:port` entries
+/// of `allow_net` resolve; the returned addresses are then reachable through wasi:sockets.
+/// The host uses the system resolver (in docker: the embedded DNS at 127.0.0.11), caches
+/// for 30 s and keeps the last good addresses on failure. Background hooks only (rules,
+/// query-log, events, control, blocklist-source); hot hooks and `init` get an error.
+/// IP literals return themselves. Call it before each (re)connect.
+interface net {
+  /// Socket addresses as `ip:port` / `[ip6]:port` strings.
+  resolve: func(host: string, port: u16) -> result<list<string>, string>;
+}
+
 /// Always exported.
 interface lifecycle {
   use types.{filters};
@@ -298,6 +310,7 @@ world imports {
   import host;
   import kv;
   import dns;
+  import net;
 }
 
 /// Guest worlds: pick the one matching the hooks you implement.
