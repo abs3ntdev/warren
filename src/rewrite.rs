@@ -189,6 +189,12 @@ impl RewriteStore {
         RewriteStore { inner: Arc::new(RwLock::new(n)) }
     }
 
+    /// Every published rule as `(provider, rule)`, providers in priority order.
+    pub fn all(&self) -> Vec<(String, RewriteRule)> {
+        let idx = self.inner.read().unwrap();
+        idx.order.iter().flat_map(|p| idx.rules.get(p).into_iter().flatten().map(move |r| (p.clone(), r.clone()))).collect()
+    }
+
     pub fn len(&self) -> usize {
         let idx = self.inner.read().unwrap();
         idx.exact.len() + idx.wildcard.len()

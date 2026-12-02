@@ -49,6 +49,65 @@ pub struct Config {
     /// rewrites and built-in providers: `static` > `pangolin` > `docker` > `plugin:<name>`.
     #[serde(default)]
     pub plugins: Vec<crate::plugins::PluginConfig>,
+    /// Management REST API (`/api/v1`) on `server.http_listen`. Off unless tokens are set.
+    #[serde(default)]
+    pub api: ApiConfig,
+}
+
+/// Management API settings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApiConfig {
+    /// Bearer tokens. The API is disabled while this is empty.
+    pub tokens: Vec<ApiToken>,
+    /// Lifetime of session tokens from `POST /api/v1/auth/login`.
+    pub session_ttl_secs: u64,
+    /// Origins allowed by CORS (`Access-Control-Allow-Origin`). Empty = CORS off (same-origin only).
+    pub cors_origins: Vec<String>,
+    /// Plugin serving `/querylog/*` (pg-querylog). Default: the first plugin named `querylog`
+    /// or whose path/source mentions `pg-querylog`.
+    pub querylog_plugin: Option<String>,
+    /// Plugin serving `/devices` (default `devices`).
+    pub devices_plugin: String,
+    /// Plugin serving `/history` (default `config-history`).
+    pub history_plugin: String,
+    /// Extra `plugin:method` pairs (or `plugin:*`) a `read` token may call through
+    /// `POST /plugins/{name}/call/{method}`. Built-in read methods are always allowed.
+    pub read_methods: Vec<String>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            tokens: vec![],
+            session_ttl_secs: 12 * 3600,
+            cors_origins: vec![],
+            querylog_plugin: None,
+            devices_plugin: "devices".into(),
+            history_plugin: "config-history".into(),
+            read_methods: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApiToken {
+    /// Shown as the user (`/auth/me`) and used as `username` for `/auth/login`.
+    pub name: String,
+    #[serde(default)]
+    pub role: ApiRole,
+    /// Token value: `{ "env": "VAR" }` or `{ "file": "path" }` (relative to the config dir).
+    pub secret: crate::plugins::config::SecretSource,
+}
+
+/// `read` = GET endpoints and read-only plugin methods; `admin` = everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiRole {
+    #[default]
+    Read,
+    Admin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -778,6 +837,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        for t in &self.api.tokens {
+            if t.secret.file.is_some() == t.secret.env.is_some() {
+                bail!("api token {}: set exactly one of `secret.file` or `secret.env`", t.name);
+            }
+            if t.name.is_empty() || !names.insert(&t.name) {
+                bail!("api token names must be non-empty and unique ({:?})", t.name);
+            }
+        }
         for r in &self.rewrites {
             let action = r.action.unwrap_or(RewriteAction::Answer);
             if action == RewriteAction::Answer && r.answer.is_none() {
