@@ -116,6 +116,8 @@ async function request<T>(method: string, path: string, opts: { query?: Query; b
 const enc = encodeURIComponent;
 
 export const api = {
+	/** Untyped escape hatch for feature modules (e.g. `catalog.ts`) that keep their own types. */
+	raw: <T>(method: string, path: string, opts: { query?: Query; body?: unknown } = {}) => request<T>(method, path, opts),
 	// auth: username = token name, password = token value. Static tokens can also be pasted as a bearer.
 	login: (username: string, password: string) => request<Session>('POST', '/auth/login', { body: { username, password } }),
 	logout: () => request<void>('POST', '/auth/logout'),

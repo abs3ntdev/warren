@@ -23,7 +23,9 @@ use serde::Serialize;
 use crate::config::{BlockingConfig, GroupConfig, ListConfig};
 use crate::rewrite::normalize;
 
+pub mod catalog;
 pub mod fetch;
+pub mod overlap;
 pub mod parse;
 pub mod schedule;
 pub mod services;

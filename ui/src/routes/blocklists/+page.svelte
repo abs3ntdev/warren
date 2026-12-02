@@ -5,6 +5,12 @@
 	import type { BlockList, ListFormat, TempRule } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import BlocklistCatalog from '#lib/components/BlocklistCatalog.svelte';
+	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+
+	const tab = $derived(page.url.searchParams.get('tab') === 'catalog' ? 'catalog' : 'lists');
+	const setTab = (t: string) => goto(t === 'catalog' ? '?tab=catalog' : '?', { replaceState: true });
 
 	let lists = $state<BlockList[]>([]);
 	let temp = $state<TempRule[]>([]);
@@ -85,6 +91,16 @@
 	{/snippet}
 </PageHeader>
 
+<div class="mb-4 flex gap-1 border-b border-line" role="tablist">
+	{#each [['lists', 'Lists'], ['catalog', 'Catalog']] as [t, label] (t)}
+		<button role="tab" aria-selected={tab === t} class="-mb-px border-b-2 px-3 py-1.5 text-sm {tab === t ? 'border-accent font-medium' : 'border-transparent text-muted hover:text-fg'}" onclick={() => setTab(t)}>{label}</button>
+	{/each}
+</div>
+
+{#if tab === 'catalog'}
+	<BlocklistCatalog onchange={load} />
+{:else}
+
 <div class="card overflow-x-auto p-0">
 	<table class="tbl">
 		<thead><tr><th>Name</th><th class="hidden md:table-cell">Source</th><th>Format</th><th class="text-right">Rules</th><th>Updated</th><th class="hidden sm:table-cell">Used by</th><th></th></tr></thead>
@@ -126,6 +142,8 @@
 		<p class="px-4 py-3 text-sm text-muted">No temporary rules.</p>
 	{/each}
 </div>
+
+{/if}
 
 <Modal bind:open title={orig ? `Edit ${orig}` : 'Add blocklist'}>
 	<form class="space-y-3" onsubmit={(e) => (e.preventDefault(), save())}>

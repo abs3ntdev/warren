@@ -343,6 +343,13 @@
     "BlockingConfig": {
       "type": "object",
       "properties": {
+        "catalog_file": {
+          "description": "Optional JSONC file (same shape as the built-in blocklist catalog) whose providers and\nlists replace or add to the curated catalog by `id`. UI/API only; never used for lookups.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enabled": {
           "type": "boolean",
           "default": true

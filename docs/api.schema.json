@@ -1,23 +1,5 @@
 {
   "$defs": {
-    "AclInfo": {
-      "properties": {
-        "allow": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "drop_any": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "allow",
-        "drop_any"
-      ],
-      "type": "object"
-    },
     "AllowReq": {
       "additionalProperties": false,
       "properties": {
@@ -109,64 +91,264 @@
       ],
       "type": "object"
     },
-    "CacheInfo": {
+    "CatalogApplied": {
       "properties": {
-        "enabled": {
-          "type": "boolean"
+        "catalog": {
+          "$ref": "#/$defs/CatalogResp"
         },
-        "entries": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "hits": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_entries": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "misses": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "stale_hits": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "enabled",
-        "max_entries",
-        "entries",
-        "hits",
-        "stale_hits",
-        "misses"
-      ],
-      "type": "object"
-    },
-    "ClusterInfo": {
-      "properties": {
-        "interval_secs": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "peers": {
+        "disabled": {
+          "description": "(catalog id, config list name) removed.",
           "items": {
-            "$ref": "#/$defs/PeerInfo"
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "description": "(catalog id, config list name) added.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
           },
           "type": "array"
         }
       },
       "required": [
-        "interval_secs",
-        "peers"
+        "enabled",
+        "disabled",
+        "catalog"
+      ],
+      "type": "object"
+    },
+    "CatalogApply": {
+      "additionalProperties": false,
+      "properties": {
+        "disable": {
+          "default": [],
+          "description": "Catalog ids to remove (list + every group/schedule reference).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enable": {
+          "default": [],
+          "description": "Catalog ids to add (already-enabled ids are skipped).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "groups": {
+          "default": null,
+          "description": "Groups that get enabled lists (default: every group).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "hash": {
+          "default": null,
+          "description": "`hash` from `GET /blocklists/catalog`; 409 if the config changed since.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refresh": {
+          "default": null,
+          "description": "Fetch newly enabled lists right away (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CatalogList": {
+      "properties": {
+        "caveat": {
+          "description": "Support caveat shown in the UI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "entries": {
+          "description": "Approximate entry count published by the provider (for estimates only).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exclusive": {
+          "description": "Lists sharing a value are alternatives (pick one).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ListFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit list format for the config (`auto` when absent)."
+        },
+        "group": {
+          "description": "Section inside the provider (e.g. `Multi tiers`, `Security`).",
+          "type": "string"
+        },
+        "homepage": {
+          "description": "Defaults to the provider's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "includes": {
+          "default": [],
+          "description": "Ids fully contained in this list: selecting both is redundant.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "license": {
+          "description": "Defaults to the provider's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveList"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Live state when enabled (`null` otherwise)."
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "recommended": {
+          "default": false,
+          "type": "boolean"
+        },
+        "url": {
+          "description": "URL of the variant warren parses best (added to the config on enable).",
+          "type": "string"
+        },
+        "urls": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Other published formats (`wildcard`, `adblock`, ...), also recognized as enabled.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "provider",
+        "group",
+        "description",
+        "entries",
+        "url",
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "CatalogResp": {
+      "properties": {
+        "bytes_per_entry": {
+          "description": "Table bytes (slots + arena + masks) per stored domain in the current build (0 if empty).",
+          "format": "double",
+          "type": "number"
+        },
+        "hash": {
+          "description": "Raw config hash (pass back as `hash` on apply; 409 when stale). `null` without a config path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lists": {
+          "items": {
+            "$ref": "#/$defs/CatalogList"
+          },
+          "type": "array"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/Provider"
+          },
+          "type": "array"
+        },
+        "unmatched": {
+          "description": "Configured lists that match no catalog entry.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "updated",
+        "providers",
+        "lists",
+        "unmatched",
+        "bytes_per_entry"
       ],
       "type": "object"
     },
@@ -285,27 +467,6 @@
       ],
       "type": "object"
     },
-    "Decision": {
-      "properties": {
-        "action": {
-          "type": "string"
-        },
-        "count": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "stage": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "stage",
-        "action",
-        "count"
-      ],
-      "type": "object"
-    },
     "ExplainQuery": {
       "properties": {
         "client": {
@@ -328,24 +489,6 @@
       },
       "required": [
         "name"
-      ],
-      "type": "object"
-    },
-    "ForwarderInfo": {
-      "properties": {
-        "servers": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "zone": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "zone",
-        "servers"
       ],
       "type": "object"
     },
@@ -421,77 +564,6 @@
       "required": [
         "name",
         "clients"
-      ],
-      "type": "object"
-    },
-    "GroupInfo": {
-      "properties": {
-        "active_schedules": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "allow": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "block": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "block_ips": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "clients": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "cname_inspection": {
-          "type": "boolean"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "lists": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "name": {
-          "type": "string"
-        },
-        "schedules": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "services": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "name",
-        "enabled",
-        "clients",
-        "lists",
-        "allow",
-        "block",
-        "services",
-        "cname_inspection",
-        "block_ips",
-        "schedules",
-        "active_schedules"
       ],
       "type": "object"
     },
@@ -611,26 +683,54 @@
       ],
       "type": "object"
     },
-    "Listener": {
+    "LiveList": {
       "properties": {
-        "addr": {
-          "type": "string"
-        },
-        "proto": {
-          "description": "`udp`, `tcp`, `dot`, `doh` or `doq`.",
-          "type": "string"
-        },
-        "queries": {
-          "description": "Requests received over this transport (all addresses of the transport).",
-          "format": "uint64",
+        "entries": {
+          "description": "Distinct domains in the current table.",
+          "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Config list name (may differ from the catalog id).",
+          "type": "string"
+        },
+        "unique": {
+          "description": "Domains only this list provides.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "used_by": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "proto",
-        "addr",
-        "queries"
+        "name",
+        "url",
+        "entries",
+        "unique",
+        "used_by"
       ],
       "type": "object"
     },
@@ -678,65 +778,19 @@
       ],
       "type": "object"
     },
-    "PeerInfo": {
+    "OverlapResp": {
+      "additionalProperties": true,
       "properties": {
-        "in_sync": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "reachable": {
-          "description": "`None` until the first drift check ran.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "url": {
-          "type": "string"
+        "catalog_ids": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "List name -> catalog id (for catalog lists).",
+          "type": "object"
         }
       },
       "required": [
-        "url"
-      ],
-      "type": "object"
-    },
-    "PluginNode": {
-      "properties": {
-        "breaker": {
-          "description": "Circuit breaker of hot hooks, if any."
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "exports": {
-          "description": "Hooks the running module exports (`rules.refresh`, `query-log.batch`, ...).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "load_error": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "provider": {
-          "description": "Rewrite provider key (`plugin:<name>`).",
-          "type": "string"
-        },
-        "status": true
-      },
-      "required": [
-        "name",
-        "enabled",
-        "provider",
-        "exports"
+        "catalog_ids"
       ],
       "type": "object"
     },
@@ -763,6 +817,34 @@
       "required": [
         "user",
         "role"
+      ],
+      "type": "object"
+    },
+    "Provider": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "homepage": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "homepage",
+        "license"
       ],
       "type": "object"
     },
@@ -964,10 +1046,6 @@
     "Status": {
       "properties": {
         "cache": true,
-        "cluster": {
-          "$ref": "#/$defs/ClusterInfo",
-          "description": "`cluster.peers` with the last drift-check result per peer."
-        },
         "config_hash": {
           "description": "Cluster-comparable hash of the running config.",
           "type": "string"
@@ -1049,8 +1127,7 @@
         "plugins",
         "querylog",
         "devices",
-        "history",
-        "cluster"
+        "history"
       ],
       "type": "object"
     },
@@ -1090,163 +1167,28 @@
       ],
       "type": "object"
     },
-    "Topology": {
+    "TestQuery": {
       "properties": {
-        "acl": {
-          "$ref": "#/$defs/AclInfo"
-        },
-        "blocklists": {
-          "items": {
-            "$ref": "#/$defs/BlockList"
-          },
-          "type": "array"
-        },
-        "cache": {
-          "$ref": "#/$defs/CacheInfo"
-        },
-        "cluster": {
-          "$ref": "#/$defs/ClusterInfo"
-        },
-        "config_hash": {
-          "type": "string"
-        },
-        "decisions": {
-          "description": "Cumulative served queries by deciding stage and action. Rates = delta between polls.",
-          "items": {
-            "$ref": "#/$defs/Decision"
-          },
-          "type": "array"
-        },
-        "devices_plugin": {
-          "description": "Plugin backing `/devices`, if configured.",
+        "client": {
+          "default": null,
           "type": [
             "string",
             "null"
           ]
-        },
-        "forwarders": {
-          "items": {
-            "$ref": "#/$defs/ForwarderInfo"
-          },
-          "type": "array"
-        },
-        "groups": {
-          "items": {
-            "$ref": "#/$defs/GroupInfo"
-          },
-          "type": "array"
-        },
-        "listeners": {
-          "description": "Client-facing listeners with cumulative request counts per transport.",
-          "items": {
-            "$ref": "#/$defs/Listener"
-          },
-          "type": "array"
-        },
-        "node": {
-          "type": "string"
-        },
-        "plugins": {
-          "items": {
-            "$ref": "#/$defs/PluginNode"
-          },
-          "type": "array"
-        },
-        "providers": {
-          "additionalProperties": true,
-          "description": "Provider health (same as `/status.providers`).",
-          "type": "object"
-        },
-        "querylog_plugin": {
-          "description": "Plugin backing `/querylog/*`, if configured.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rewrites": {
-          "additionalProperties": {
-            "format": "uint",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "description": "Rewrite rules per source (`config`, `docker`, `plugin:<name>`, ...).",
-          "type": "object"
-        },
-        "temp_rules": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "upstream": {
-          "description": "Same body as `GET /upstreams`."
-        },
-        "uptime_secs": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "version": {
-          "type": "string"
-        },
-        "views": {
-          "items": {
-            "$ref": "#/$defs/ViewInfo"
-          },
-          "type": "array"
-        },
-        "vrrp_state": {
-          "description": "keepalived state reported via `warren notify-state` (`MASTER`, `BACKUP`, ...), if any.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "node",
-        "version",
-        "uptime_secs",
-        "config_hash",
-        "listeners",
-        "acl",
-        "views",
-        "groups",
-        "temp_rules",
-        "forwarders",
-        "rewrites",
-        "providers",
-        "blocklists",
-        "cache",
-        "upstream",
-        "plugins",
-        "decisions",
-        "cluster"
-      ],
-      "type": "object"
-    },
-    "ViewInfo": {
-      "properties": {
-        "clients": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         },
         "name": {
           "type": "string"
         },
-        "providers": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+        "qtype": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "name",
-        "clients",
-        "providers"
+        "name"
       ],
       "type": "object"
     },
@@ -1271,6 +1213,15 @@
     },
     "BlockList": {
       "$ref": "#/$defs/BlockList"
+    },
+    "CatalogApplied": {
+      "$ref": "#/$defs/CatalogApplied"
+    },
+    "CatalogApply": {
+      "$ref": "#/$defs/CatalogApply"
+    },
+    "CatalogResp": {
+      "$ref": "#/$defs/CatalogResp"
     },
     "ConfigApply": {
       "$ref": "#/$defs/ConfigApply"
@@ -1302,6 +1253,9 @@
     "LoginResp": {
       "$ref": "#/$defs/LoginResp"
     },
+    "OverlapResp": {
+      "$ref": "#/$defs/OverlapResp"
+    },
     "Principal": {
       "$ref": "#/$defs/Principal"
     },
@@ -1329,8 +1283,8 @@
     "TempRuleReq": {
       "$ref": "#/$defs/TempRuleReq"
     },
-    "topology::Topology": {
-      "$ref": "#/$defs/Topology"
+    "TestQuery": {
+      "$ref": "#/$defs/TestQuery"
     }
   }
 }

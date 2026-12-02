@@ -9,6 +9,7 @@
 //! Contract: `docs/API.md`; machine-readable shapes: [`schema_json`] (`docs/api.schema.json`).
 
 pub mod auth;
+pub mod catalog;
 pub mod edit;
 pub mod http;
 pub mod topology;
@@ -494,6 +495,10 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["temp-rules"]) => ok(state.server.resolver.temp_rules().list()),
         ("POST", ["temp-rules"]) => temp_add(state, from_body(b)?),
         ("DELETE", ["temp-rules", id]) => temp_remove(state, id),
+        ("GET", ["blocklists", "catalog"]) => ok(catalog::get(state)),
+        ("POST", ["blocklists", "catalog", "apply"]) => catalog::apply(state, from_body(b)?).await,
+        ("GET", ["blocklists", "overlap"]) => catalog::overlap(state).await,
+        ("GET", ["blocklists", "test"]) => catalog::test(state, from_query(q)?).await,
         ("GET", ["blocklists"]) | ("GET", ["lists"]) => ok(blocklists(state)),
         ("POST", ["blocklists"]) | ("POST", ["lists"]) => list_upsert(state, None, from_body(b)?).await,
         ("POST", ["blocklists", "refresh"]) | ("POST", ["lists", "refresh"]) => ok(refresh(state).await),
@@ -1047,6 +1052,8 @@ pub fn schema_json() -> String {
         )*};
     }
     add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, topology::Topology);
+    use catalog::{CatalogApplied, CatalogApply, CatalogResp, OverlapResp, TestQuery};
+    add!(CatalogResp, CatalogApply, CatalogApplied, OverlapResp, TestQuery);
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
