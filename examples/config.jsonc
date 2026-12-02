@@ -49,6 +49,8 @@
     "enabled": true,
     "nxdomain_ttl": 30,
     "refresh_secs": 86400,
+    // Optional: JSONC `{"service": ["domain", ...]}` replacing/adding built-in service bundles.
+    // "services_file": "/etc/warren/services.jsonc",
     "lists": {
       "hagezi-pro-plus": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt" },
       "hagezi-tif": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif-onlydomains.txt" },
@@ -68,6 +70,32 @@
         // Answer-IP blocking: A/AAAA answers inside these CIDRs are blocked. Lists with
         // `"format": "ips"` (one IP/CIDR per line) referenced in `lists` add to this.
         "block_ips": [],
+      },
+      {
+        "name": "kids",
+        "clients": ["192.168.0.50/32", "192.168.0.51/32"],
+        "lists": ["hagezi-pro-plus", "hagezi-tif"],
+        // Built-in service bundles (src/blocking/services.jsonc): youtube, tiktok, instagram,
+        // facebook, reddit, twitch, discord, roblox, fortnite, netflix, snapchat, x.
+        "services": ["tiktok", "snapchat"],
+        // Allow rules beat schedules, including block_all.
+        "allow": ["khanacademy.org"],
+        // Windows that add blocking while active (re-evaluated every minute). Overnight windows
+        // (end <= start) started on a listed day run into the next morning. `tz` defaults to
+        // the system zone; wall-clock times follow DST.
+        "schedules": [
+          {
+            "name": "homework",
+            "days": ["mon", "tue", "wed", "thu", "fri"],
+            "start": "15:00",
+            "end": "18:00",
+            "tz": "America/Los_Angeles",
+            "services": ["youtube", "roblox", "fortnite", "twitch"],
+            "block": ["minecraft.net"],
+            "lists": [],
+          },
+          { "name": "bedtime", "days": ["sun", "mon", "tue", "wed", "thu"], "start": "21:30", "end": "07:00", "block_all": true },
+        ],
       },
       {
         "name": "guests",

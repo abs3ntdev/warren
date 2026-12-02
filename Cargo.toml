@@ -38,6 +38,7 @@ hyper = { version = "1.13", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 humantime = "2"
 quick_cache = "0.7"
+jiff = "1"
 
 [dev-dependencies]
 criterion = "0.8"

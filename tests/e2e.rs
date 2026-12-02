@@ -87,6 +87,7 @@ impl Harness {
     "groups": [
       {{ "name": "default-lan", "clients": ["127.0.0.0/8"], "lists": ["test"], "allow": ["ok.ads.example"], "block_ips": ["6.6.6.0/24"] }},
       {{ "name": "nocname", "clients": ["127.0.0.50/32"], "lists": ["test"], "cname_inspection": false }},
+      {{ "name": "kids", "clients": ["127.0.0.60/32"], "services": ["tiktok"], "schedules": [{{ "name": "always", "start": "00:00", "end": "00:00", "services": ["youtube"] }}] }},
       {{ "name": "iot", "clients": ["127.0.0.40/32"], "block": ["blocked-for-iot.example"] }},
     ],
   }},
@@ -272,7 +273,7 @@ fn example_config_validates() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/config.jsonc");
     let cfg = Config::load(&p).unwrap();
     assert!(cfg.rewrites.iter().any(|r| r.name == "*.asdf.cafe"));
-    assert_eq!(cfg.blocking.groups.len(), 4);
+    assert_eq!(cfg.blocking.groups.len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -305,5 +306,20 @@ async fn cname_uncloaking_and_answer_ips_per_group() {
     let v = warren::control::call(&h.socket, "explain", json!({"name": "badip.example", "client": "127.0.0.1"})).await.unwrap();
     assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["decision"], "ip");
     assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["rule"], "6.6.6.0/24");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn services_and_active_schedule_in_explain() {
+    let h = Harness::start(r#""acl": { "allow": ["127.0.0.0/8"] },"#).await;
+    let r = h.query_from("127.0.0.60", "www.tiktok.com.", RecordType::A).await.unwrap();
+    assert_eq!(r.metadata.response_code, ResponseCode::NXDomain);
+    let r = h.query_from("127.0.0.60", "m.youtube.com.", RecordType::A).await.unwrap();
+    assert_eq!(r.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(h.query("m.youtube.com.").await.metadata.response_code, ResponseCode::NoError);
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "m.youtube.com", "client": "127.0.0.60"})).await.unwrap();
+    let steps = v["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s| s["decision"] == "schedule" && s["rule"] == "always"), "{v}");
+    assert_eq!(steps.last().unwrap()["detail"], "schedule:always block (group kids)");
     h.stop().await;
 }

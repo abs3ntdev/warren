@@ -209,6 +209,13 @@
           "format": "uint64",
           "default": 86400,
           "minimum": 0
+        },
+        "services_file": {
+          "description": "Optional JSONC file `{\"service\": [\"domain\", ...]}` whose bundles replace or add to the\nbuilt-in ones (`youtube`, `tiktok`, ...) by name.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -546,6 +553,22 @@
         },
         "name": {
           "type": "string"
+        },
+        "schedules": {
+          "description": "Time windows that add blocking while active.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ScheduleConfig"
+          }
+        },
+        "services": {
+          "description": "Built-in service bundles always blocked for this group (`youtube`, `tiktok`, ...;\nsee `src/blocking/services.jsonc`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,
@@ -1150,6 +1173,74 @@
       },
       "additionalProperties": false
     },
+    "ScheduleConfig": {
+      "description": "A recurring time window that adds blocking to its group while active.",
+      "type": "object",
+      "properties": {
+        "block": {
+          "description": "Extra domains (suffix match) blocked while active.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "block_all": {
+          "description": "Block every name (except the group's `allow`) while active.",
+          "type": "boolean",
+          "default": false
+        },
+        "days": {
+          "description": "Days the window starts on (`mon`..`sun`). Empty = every day. An overnight window\n(`end` <= `start`) started on a listed day continues into the next morning.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Weekday"
+          }
+        },
+        "end": {
+          "description": "Local end time `HH:MM` (exclusive). Equal to `start` = all day.",
+          "type": "string"
+        },
+        "lists": {
+          "description": "Extra lists (names from `blocking.lists`) applied while active.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "services": {
+          "description": "Built-in service bundles blocked while active.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "start": {
+          "description": "Local start time `HH:MM`.",
+          "type": "string"
+        },
+        "tz": {
+          "description": "IANA time zone, e.g. `America/Los_Angeles`. Default: system local zone.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "start",
+        "end"
+      ]
+    },
     "SecretSource": {
       "description": "Where a secret comes from: exactly one of `file` or `env`.",
       "type": "object",
@@ -1348,6 +1439,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "Weekday": {
+      "type": "string",
+      "enum": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri",
+        "sat",
+        "sun"
+      ]
     }
   }
 }

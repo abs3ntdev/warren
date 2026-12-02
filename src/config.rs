@@ -232,6 +232,10 @@ pub struct BlockingConfig {
     pub lists: BTreeMap<String, ListConfig>,
     /// Client groups; the longest matching CIDR selects the group.
     pub groups: Vec<GroupConfig>,
+    /// Optional JSONC file `{"service": ["domain", ...]}` whose bundles replace or add to the
+    /// built-in ones (`youtube`, `tiktok`, ...) by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services_file: Option<PathBuf>,
 }
 
 impl Default for BlockingConfig {
@@ -242,6 +246,7 @@ impl Default for BlockingConfig {
             refresh_secs: 86_400,
             lists: BTreeMap::new(),
             groups: Vec::new(),
+            services_file: None,
         }
     }
 }
@@ -354,6 +359,10 @@ pub struct GroupConfig {
     /// Domains (suffix match) always blocked for this group.
     #[serde(default)]
     pub block: Vec<String>,
+    /// Built-in service bundles always blocked for this group (`youtube`, `tiktok`, ...;
+    /// see `src/blocking/services.jsonc`).
+    #[serde(default)]
+    pub services: Vec<String>,
     /// Check every CNAME target in upstream answers against this group's rules (CNAME
     /// uncloaking). A blocked hop blocks the whole answer.
     #[serde(default = "yes")]
@@ -362,12 +371,57 @@ pub struct GroupConfig {
     #[serde(default)]
     #[schemars(with = "Vec<String>")]
     pub block_ips: Vec<IpNet>,
+    /// Time windows that add blocking while active.
+    #[serde(default)]
+    pub schedules: Vec<ScheduleConfig>,
+}
+
+/// A recurring time window that adds blocking to its group while active.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleConfig {
+    pub name: String,
+    /// Days the window starts on (`mon`..`sun`). Empty = every day. An overnight window
+    /// (`end` <= `start`) started on a listed day continues into the next morning.
+    #[serde(default)]
+    pub days: Vec<Weekday>,
+    /// Local start time `HH:MM`.
+    pub start: String,
+    /// Local end time `HH:MM` (exclusive). Equal to `start` = all day.
+    pub end: String,
+    /// IANA time zone, e.g. `America/Los_Angeles`. Default: system local zone.
+    #[serde(default)]
+    pub tz: Option<String>,
+    /// Extra domains (suffix match) blocked while active.
+    #[serde(default)]
+    pub block: Vec<String>,
+    /// Built-in service bundles blocked while active.
+    #[serde(default)]
+    pub services: Vec<String>,
+    /// Extra lists (names from `blocking.lists`) applied while active.
+    #[serde(default)]
+    pub lists: Vec<String>,
+    /// Block every name (except the group's `allow`) while active.
+    #[serde(default)]
+    pub block_all: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
 }
 
 impl GroupConfig {
     /// Group with defaults (enabled, CNAME inspection on, no clients or rules).
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new() }
+        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new(), services: Vec::new(), schedules: Vec::new() }
     }
 }
 
@@ -682,11 +736,26 @@ impl Config {
         }
         // Lists may also come from `blocklist-source` plugins (`hooks.blocklist`).
         let plugin_lists: Vec<String> = self.plugins.iter().filter(|p| p.enabled && p.hooks.blocklist.is_some()).map(|p| p.blocklist_name()).collect();
+        // Installed process-wide so validation and the blocker see the same bundles.
+        crate::blocking::services::set_override(self.blocking.services_file.as_deref()).context("blocking.services_file")?;
         for g in &self.blocking.groups {
-            for l in &g.lists {
+            let sched_lists = g.schedules.iter().flat_map(|s| s.lists.iter());
+            for l in g.lists.iter().chain(sched_lists) {
                 if !self.blocking.lists.contains_key(l) && !plugin_lists.contains(l) {
                     bail!("group {}: unknown list {l}", g.name);
                 }
+            }
+            for s in g.services.iter().chain(g.schedules.iter().flat_map(|s| s.services.iter())) {
+                if crate::blocking::services::domains(s).is_none() {
+                    bail!("group {}: unknown service {s} (known: {})", g.name, crate::blocking::services::names().join(", "));
+                }
+            }
+            let mut names = std::collections::HashSet::new();
+            for s in &g.schedules {
+                if !names.insert(s.name.as_str()) {
+                    bail!("group {}: duplicate schedule {}", g.name, s.name);
+                }
+                crate::blocking::schedule::Window::new(s).with_context(|| format!("group {} schedule {}", g.name, s.name))?;
             }
         }
         for (n, l) in &self.blocking.lists {

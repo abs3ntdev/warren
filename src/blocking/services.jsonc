@@ -1,0 +1,16 @@
+// Built-in service bundles for `blocking.groups[].services` and schedule `services`.
+// Each domain is suffix-matched (the domain and all subdomains).
+{
+  "youtube": ["youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "youtube-nocookie.com", "youtubei.googleapis.com", "youtube.googleapis.com", "yt.be", "youtubekids.com", "ggpht.com"],
+  "tiktok": ["tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.us", "tiktokw.us", "byteoversea.com", "ibytedtos.com", "ibyteimg.com", "muscdn.com", "musical.ly", "ttwstatic.com", "tiktok-row.net"],
+  "instagram": ["instagram.com", "cdninstagram.com", "ig.me", "instagr.am"],
+  "facebook": ["facebook.com", "facebook.net", "fbcdn.net", "fbsbx.com", "fb.com", "fb.me", "messenger.com", "m.me", "facebook.com.edgekey.net"],
+  "reddit": ["reddit.com", "redd.it", "redditmedia.com", "redditstatic.com", "reddituploads.com", "redditspace.com"],
+  "twitch": ["twitch.tv", "twitchcdn.net", "twitchsvc.net", "jtvnw.net", "ttvnw.net", "twitch.a2z.com", "ext-twitch.tv"],
+  "discord": ["discord.com", "discord.gg", "discord.media", "discordapp.com", "discordapp.net", "discord.co", "discord.dev", "discord.new", "discord.gift", "discordcdn.com", "dis.gd"],
+  "roblox": ["roblox.com", "rbxcdn.com", "rbx.com", "robloxlabs.com", "roblox.cn", "rbxinfra.com", "roblox.qq.com"],
+  "fortnite": ["fortnite.com", "epicgames.com", "epicgames.dev", "unrealengine.com", "epicgames.net", "fortnite.net", "ol.epicgames.com"],
+  "netflix": ["netflix.com", "netflix.net", "nflxext.com", "nflximg.com", "nflximg.net", "nflxso.net", "nflxvideo.net", "fast.com"],
+  "snapchat": ["snapchat.com", "snap.com", "snapads.com", "snapkit.com", "sc-cdn.net", "sc-static.net", "snap-dev.net", "feelinsonice-hrd.appspot.com", "bitmoji.com"],
+  "x": ["x.com", "twitter.com", "twimg.com", "t.co", "twttr.com", "twitter.co", "tweetdeck.com", "pscp.tv", "periscope.tv"],
+}

@@ -25,6 +25,8 @@ use crate::rewrite::normalize;
 
 pub mod fetch;
 pub mod parse;
+pub mod schedule;
+pub mod services;
 pub mod set;
 
 use parse::{Entry, Kind, Match, Parsed};
@@ -123,6 +125,28 @@ struct Group {
     cname: bool,
     /// Blocked answer networks (`block_ips` + the group's `ips` lists).
     ips: IpRanges,
+    /// Schedules (index = bit in the active mask). Each is a group view over the schedule's
+    /// own rules and lists, consulted only while active and only if the base rules pass.
+    schedules: Vec<Sched>,
+}
+
+struct Sched {
+    name: String,
+    window: schedule::Window,
+    block_all: bool,
+    /// `name` = group name, `own` = the schedule's rule source, lists = schedule lists.
+    view: Group,
+}
+
+/// Active schedules per group, recomputed at minute boundaries (and on every rebuild).
+#[derive(Default)]
+struct ActiveSet {
+    /// [`Compiled::generation`] the masks refer to.
+    generation: u64,
+    /// Fresh [`GENERATION`] value per change: keys cached answer verdicts.
+    epoch: u64,
+    /// Per group: bit `i` = schedule `i` active.
+    by_group: Box<[u64]>,
 }
 
 /// Per-list metadata kept across rebuilds (parse stats, regex patterns).
@@ -184,7 +208,7 @@ struct Regexes {
     patterns: Vec<String>,
 }
 
-/// (group name, normalized allow, normalized block).
+/// (source name, normalized allow, normalized block): groups, then schedules (`group/schedule`).
 type GroupRules = (String, Vec<String>, Vec<String>);
 
 #[derive(Default)]
@@ -211,13 +235,14 @@ struct Inputs {
 #[derive(Clone)]
 pub struct Blocker {
     cur: Arc<ArcSwap<Compiled>>,
+    active: Arc<ArcSwap<ActiveSet>>,
     /// Serializes rebuilds; holds the inputs that are not stored in the table.
     inputs: Arc<Mutex<Inputs>>,
 }
 
 impl Default for Blocker {
     fn default() -> Self {
-        Self { cur: Default::default(), inputs: Arc::new(Mutex::new(Inputs { prune: true, ..Default::default() })) }
+        Self { cur: Default::default(), active: Default::default(), inputs: Arc::new(Mutex::new(Inputs { prune: true, ..Default::default() })) }
     }
 }
 
@@ -334,7 +359,7 @@ impl Blocker {
 
     pub fn check(&self, group: Option<&str>, name: &str) -> BlockDecision {
         let c = self.cur.load();
-        let Some(g) = group.and_then(|n| c.groups.iter().find(|g| g.name == n)) else {
+        let Some((gi, g)) = group.and_then(|n| c.groups.iter().enumerate().find(|(_, g)| g.name == n)) else {
             return BlockDecision::NotApplicable;
         };
         if !g.enabled {
@@ -349,24 +374,78 @@ impl Blocker {
                 heap.as_bytes()
             }
         };
-        c.decide(g, key)
+        let active = if g.schedules.is_empty() { 0 } else { self.active_mask(&c, gi) };
+        c.decide_all(g, key, active)
+    }
+
+    fn active_mask(&self, c: &Compiled, gi: usize) -> u64 {
+        let a = self.active.load();
+        if a.generation == c.generation { a.by_group.get(gi).copied().unwrap_or(0) } else { 0 }
+    }
+
+    /// Names of `group`'s schedules active now (as of the last minute tick).
+    pub fn active_schedules(&self, group: &str) -> Vec<String> {
+        let c = self.cur.load();
+        let Some((gi, g)) = c.groups.iter().enumerate().find(|(_, g)| g.name == group) else { return vec![] };
+        let m = if g.schedules.is_empty() { 0 } else { self.active_mask(&c, gi) };
+        g.schedules.iter().enumerate().filter(|(i, _)| m >> i & 1 != 0).map(|(_, s)| s.name.clone()).collect()
+    }
+
+    /// Recompute which schedules are active at `t`. Cheap; a no-op swap is skipped.
+    pub fn refresh_schedules_at(&self, t: jiff::Timestamp) {
+        let c = self.cur.load_full();
+        let by_group: Box<[u64]> = c
+            .groups
+            .iter()
+            .map(|g| g.schedules.iter().take(64).enumerate().filter(|(_, s)| s.window.active_at(t)).fold(0u64, |m, (i, _)| m | 1 << i))
+            .collect();
+        let cur = self.active.load();
+        if cur.generation == c.generation && cur.by_group == by_group {
+            return;
+        }
+        let epoch = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.active.store(Arc::new(ActiveSet { generation: c.generation, epoch, by_group }));
+    }
+
+    pub fn refresh_schedules(&self) {
+        self.refresh_schedules_at(jiff::Timestamp::now());
+    }
+
+    /// Re-evaluate schedules just after every minute boundary until `self` is dropped elsewhere
+    /// (the task holds a weak handle). Requires a Tokio runtime.
+    pub fn spawn_schedule_ticker(&self) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let cur = Arc::downgrade(&self.cur);
+        let active = Arc::downgrade(&self.active);
+        let inputs = Arc::downgrade(&self.inputs);
+        rt.spawn(async move {
+            loop {
+                let ms = jiff::Timestamp::now().as_millisecond().rem_euclid(60_000) as u64;
+                tokio::time::sleep(std::time::Duration::from_millis(60_000 - ms + 5)).await;
+                let (Some(cur), Some(active), Some(inputs)) = (cur.upgrade(), active.upgrade(), inputs.upgrade()) else { return };
+                Blocker { cur, active, inputs }.refresh_schedules();
+            }
+        });
     }
 
     /// Per-group verdict for a cached answer: (generation, bit `i` set = group `i` blocks it or
     /// has index >= 64). Computed once at cache insert so hits only test one bit.
     pub fn answer_verdict(&self, info: &crate::cache::AnswerInfo) -> (u64, u64) {
         let c = self.cur.load();
+        let a = self.active.load();
+        let epoch = if a.generation == c.generation { a.epoch } else { c.generation };
         let mut mask = 0u64;
         for (i, g) in c.groups.iter().enumerate() {
             if i >= 64 {
                 mask |= !0u64 << 63;
                 break;
             }
-            if c.check_answer(g, info).is_some() {
+            let act = if a.generation == c.generation { a.by_group.get(i).copied().unwrap_or(0) } else { 0 };
+            if c.check_answer(g, info, act).is_some() {
                 mask |= 1 << i;
             }
         }
-        (c.generation, mask)
+        (epoch, mask)
     }
 
     /// CNAME-chain / answer-IP decision for `group`. `verdict` is the insert-time
@@ -377,14 +456,18 @@ impl Blocker {
         }
         let c = self.cur.load();
         let (i, g) = group.and_then(|n| c.groups.iter().enumerate().find(|(_, g)| g.name == n))?;
-        if let Some((gen_, mask)) = verdict
-            && gen_ == c.generation
+        let a = self.active.load();
+        let fresh = a.generation == c.generation;
+        let epoch = if fresh { a.epoch } else { c.generation };
+        if let Some((e, mask)) = verdict
+            && e == epoch
             && i < 64
             && mask & (1 << i) == 0
         {
             return None;
         }
-        c.check_answer(g, info)
+        let act = if fresh { a.by_group.get(i).copied().unwrap_or(0) } else { 0 };
+        c.check_answer(g, info, act)
     }
 
     /// Rebuild the compiled table. `base` = table to take list contents from (default: current).
@@ -396,13 +479,21 @@ impl Blocker {
             m.regexes = u.regexes.clone();
             inp.meta.insert(u.name.clone(), m);
         }
-        let group_rules: Vec<GroupRules> =
-            inp.groups.iter().map(|g| (g.name.clone(), norm_rules(&g.allow), norm_rules(&g.block))).collect();
+        let block_rules = |block: &[String], svc: &[String]| {
+            let mut v = block.to_vec();
+            v.extend(services::expand(svc));
+            norm_rules(&v)
+        };
+        let mut group_rules: Vec<GroupRules> =
+            inp.groups.iter().map(|g| (g.name.clone(), norm_rules(&g.allow), block_rules(&g.block, &g.services))).collect();
+        group_rules.extend(inp.groups.iter().flat_map(|g| {
+            g.schedules.iter().map(|s| (format!("{}/{}", g.name, s.name), Vec::new(), block_rules(&s.block, &s.services)))
+        }));
 
-        // Source layout: lists (sorted) then groups.
+        // Source layout: lists (sorted), groups, then schedules (group order).
         let mut sources: Vec<Source> = inp.meta.keys().map(|n| Source { kind: SourceKind::List, name: n.clone() }).collect();
         let nlists = sources.len();
-        sources.extend(inp.groups.iter().map(|g| Source { kind: SourceKind::Group, name: g.name.clone() }));
+        sources.extend(group_rules.iter().map(|(n, ..)| Source { kind: SourceKind::Group, name: n.clone() }));
         let sources = Arc::new(sources);
 
         let table_same = updates.is_empty() && *base.sources == *sources && *base.group_rules == group_rules;
@@ -457,37 +548,61 @@ impl Blocker {
 
         let words = set.words().max((sources.len() * SRC_BITS).div_ceil(64).max(1));
         let list_idx: HashMap<&str, usize> = inp.meta.keys().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let view = |name: &str, lists: &[String], own: usize, allow: bool, clients: Vec<IpNet>, enabled: bool| {
+            let mut list_mask = vec![0u64; words];
+            let mut has_regex = false;
+            let mut any_allow = allow;
+            for l in lists {
+                if let Some(&i) = list_idx.get(l.as_str()) {
+                    any_allow |= inp.meta.get(l).is_some_and(|m| m.has_allow);
+                    list_mask[i * SRC_BITS / 64] |= 0xFFu64 << (i * SRC_BITS % 64);
+                    has_regex |= regex.as_ref().is_some_and(|r| r.source.contains(&i));
+                }
+            }
+            Group {
+                name: name.into(),
+                clients,
+                enabled,
+                lists: lists.iter().filter_map(|l| list_idx.get(l.as_str()).map(|&i| (i, format!("list:{l}")))).collect(),
+                list_mask: list_mask.into(),
+                own,
+                regex: has_regex,
+                any_allow,
+                cname: false,
+                ips: IpRanges::default(),
+                schedules: Vec::new(),
+            }
+        };
+        let mut sched_src = nlists + inp.groups.len();
         let groups = inp
             .groups
             .iter()
             .enumerate()
             .map(|(gi, g)| {
-                let mut list_mask = vec![0u64; words];
-                let mut has_regex = false;
-                let mut any_allow = !g.allow.is_empty();
-                for l in &g.lists {
-                    if let Some(&i) = list_idx.get(l.as_str()) {
-                        any_allow |= inp.meta.get(l).is_some_and(|m| m.has_allow);
-                        list_mask[i * SRC_BITS / 64] |= 0xFFu64 << (i * SRC_BITS % 64);
-                        has_regex |= regex.as_ref().is_some_and(|r| r.source.contains(&i));
-                    }
+                let mut out = view(&g.name, &g.lists, nlists + gi, !g.allow.is_empty(), g.clients.clone(), g.enabled);
+                out.cname = g.cname_inspection;
+                out.ips = IpRanges::new(g.block_ips.iter().copied().chain(g.lists.iter().filter_map(|l| inp.meta.get(l)).flat_map(|m| m.ips.iter().copied())));
+                for s in &g.schedules {
+                    let own = sched_src;
+                    sched_src += 1;
+                    let window = match schedule::Window::new(s) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            tracing::error!(group = %g.name, schedule = %s.name, "schedule ignored: {e:#}");
+                            continue;
+                        }
+                    };
+                    out.schedules.push(Sched { name: s.name.clone(), window, block_all: s.block_all, view: view(&g.name, &s.lists, own, false, Vec::new(), true) });
                 }
-                Group {
-                    name: g.name.clone(),
-                    clients: g.clients.clone(),
-                    enabled: g.enabled,
-                    lists: g.lists.iter().filter_map(|l| list_idx.get(l.as_str()).map(|&i| (i, format!("list:{l}")))).collect(),
-                    list_mask: list_mask.into(),
-                    own: nlists + gi,
-                    regex: has_regex,
-                    any_allow,
-                    cname: g.cname_inspection,
-                    ips: IpRanges::new(g.block_ips.iter().copied().chain(g.lists.iter().filter_map(|l| inp.meta.get(l)).flat_map(|m| m.ips.iter().copied()))),
-                }
+                out
             })
             .collect();
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let has_sched = inp.groups.iter().any(|g| !g.schedules.is_empty());
         self.cur.store(Arc::new(Compiled { groups, set, sources, regex, stats, group_rules: Arc::new(group_rules), generation }));
+        if has_sched {
+            self.refresh_schedules();
+        }
     }
 }
 
@@ -601,13 +716,42 @@ fn build_table(
 }
 
 impl Compiled {
-    fn check_answer(&self, g: &Group, info: &crate::cache::AnswerInfo) -> Option<AnswerBlock> {
+    /// Base decision, then active schedules (bit `i` of `active`) if the base rules pass.
+    /// The group's allow rules (and list allows) beat schedules, including `block_all`.
+    #[inline]
+    fn decide_all(&self, g: &Group, key: &[u8], active: u64) -> BlockDecision {
+        let d = self.decide(g, key);
+        if active == 0 || !matches!(d, BlockDecision::Pass { .. }) {
+            return d;
+        }
+        for (i, s) in g.schedules.iter().enumerate() {
+            if active >> i & 1 == 0 {
+                continue;
+            }
+            match self.decide(&s.view, key) {
+                BlockDecision::Blocked { group, rule, source } => {
+                    return BlockDecision::Blocked { group, rule, source: format!("schedule:{} {}", s.name, if source == "blocked" { "block" } else { &source }) };
+                }
+                BlockDecision::Allowed { .. } => continue,
+                _ if s.block_all => {
+                    return BlockDecision::Blocked { group: g.name.clone(), rule: "*".into(), source: format!("schedule:{} block_all", s.name) };
+                }
+                _ => {}
+            }
+        }
+        d
+    }
+
+    fn check_answer(&self, g: &Group, info: &crate::cache::AnswerInfo, active: u64) -> Option<AnswerBlock> {
         if !g.enabled {
             return None;
         }
         if g.cname {
             for (hop, t) in info.targets.iter().enumerate() {
-                if let BlockDecision::Blocked { rule, source, .. } = self.decide(g, t.as_bytes()) {
+                // `block_all` covers query names only: an allowed name's CDN targets stay reachable.
+                if let BlockDecision::Blocked { rule, source, .. } = self.decide_all(g, t.as_bytes(), active)
+                    && !source.ends_with(" block_all")
+                {
                     return Some(AnswerBlock::Cname { group: g.name.clone(), hop: hop + 1, target: t.to_string(), rule, source });
                 }
             }
@@ -964,5 +1108,61 @@ mod tests {
         assert!(r.find("11.0.0.0".parse().unwrap()).is_none());
         assert!(r.find("192.168.1.0".parse().unwrap()).is_some());
         assert!(r.find("192.168.2.0".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn services_and_schedules() {
+        let cfg: BlockingConfig = crate::config::parse_jsonc(
+            r#"{
+              "groups": [{
+                "name": "kids", "clients": ["10.0.0.0/8"], "lists": ["base"], "services": ["tiktok"],
+                "allow": ["edu.youtube.com"],
+                "schedules": [
+                  {"name": "homework", "start": "15:00", "end": "18:00", "tz": "UTC", "services": ["youtube"], "lists": ["games"], "block": ["chess.example"]},
+                  {"name": "bedtime", "start": "22:00", "end": "07:00", "tz": "UTC", "block_all": true},
+                ],
+              }, {"name": "adults", "clients": ["10.0.0.1/32"]}],
+              "lists": {"base": {"path": "/dev/null"}, "games": {"path": "/dev/null"}},
+            }"#,
+            "test",
+        )
+        .unwrap();
+        let b = Blocker::new(&cfg);
+        lists(&b, "base", "ads.example", parse::Format::Domains);
+        lists(&b, "games", "roblox.com", parse::Format::Domains);
+        let at = |s: &str| jiff::tz::TimeZone::UTC.to_timestamp(s.parse::<jiff::civil::DateTime>().unwrap()).unwrap();
+        let blocked = |n: &str| matches!(b.check(Some("kids"), n), BlockDecision::Blocked { .. });
+        // Always: service bundle + list.
+        b.refresh_schedules_at(at("2026-12-02T12:00"));
+        assert!(b.active_schedules("kids").is_empty());
+        assert!(blocked("www.tiktok.com") && blocked("ads.example"));
+        assert!(!blocked("www.youtube.com") && !blocked("roblox.com") && !blocked("chess.example"));
+        assert!(matches!(b.check(Some("adults"), "tiktok.com"), BlockDecision::Pass { .. }));
+        // Homework window: schedule services, lists and domains.
+        b.refresh_schedules_at(at("2026-12-02T16:00"));
+        assert_eq!(b.active_schedules("kids"), vec!["homework"]);
+        assert!(matches!(b.check(Some("kids"), "m.youtube.com"), BlockDecision::Blocked { ref source, .. } if source == "schedule:homework block"));
+        assert!(matches!(b.check(Some("kids"), "www.roblox.com"), BlockDecision::Blocked { ref source, .. } if source == "schedule:homework list:games"));
+        assert!(blocked("chess.example"));
+        assert!(matches!(b.check(Some("kids"), "edu.youtube.com"), BlockDecision::Allowed { .. }));
+        assert!(!blocked("wikipedia.org"));
+        // Bedtime: everything except group allows.
+        b.refresh_schedules_at(at("2026-12-03T02:00"));
+        assert_eq!(b.active_schedules("kids"), vec!["bedtime"]);
+        assert!(matches!(b.check(Some("kids"), "wikipedia.org"), BlockDecision::Blocked { ref rule, .. } if rule == "*"));
+        assert!(matches!(b.check(Some("kids"), "edu.youtube.com"), BlockDecision::Allowed { .. }));
+        // block_all does not apply to CNAME hops (the query name itself was already judged).
+        assert_eq!(b.check_answer(Some("kids"), &info(&["cdn.example"], &[]), None), None);
+        // A cached verdict from before the window opened is not trusted.
+        b.refresh_schedules_at(at("2026-12-02T12:00"));
+        let i = info(&["r.roblox.com"], &[]);
+        let v = b.answer_verdict(&i);
+        assert_eq!(v.1, 0);
+        b.refresh_schedules_at(at("2026-12-02T16:00"));
+        assert!(matches!(b.check_answer(Some("kids"), &i, Some(v)), Some(AnswerBlock::Cname { .. })));
+        // A rebuild re-evaluates schedules against the new table (at the real clock).
+        lists(&b, "base", "ads.example\nmore.example", parse::Format::Domains);
+        let a = b.active.load();
+        assert_eq!(a.generation, b.cur.load().generation);
     }
 }

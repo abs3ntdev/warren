@@ -257,7 +257,11 @@ impl Resolver {
         let me = Self {
             inner: Arc::new(Inner {
                 rt: RwLock::new(Arc::new(Runtime::new(cfg)?)),
-                blocker: Blocker::new(&cfg.blocking),
+                blocker: {
+                    let b = Blocker::new(&cfg.blocking);
+                    b.spawn_schedule_ticker();
+                    b
+                },
                 cache: Arc::new(Cache::new(&cfg.cache)),
                 temp: TempRules::default(),
                 flights: Default::default(),
@@ -573,6 +577,12 @@ impl Resolver {
         // 5b. Built-in blocking (local zones are never blocked).
         let filter = rt.cfg.blocking.enabled && !temp_allow && !local && !plugin_allow;
         if filter {
+            if let Some(g) = group.as_deref() {
+                let active = self.inner.blocker.active_schedules(g);
+                if !active.is_empty() {
+                    trace.step(Stage::Blocking, "schedule", Some(active.join(",")), Some(format!("active schedules (group {g})")));
+                }
+            }
             match self.inner.blocker.check(group.as_deref(), &name) {
                 BlockDecision::Blocked { rule, source, group } => {
                     trace.decide(Stage::Blocking, "nxdomain", Some(rule), Some(format!("{source} (group {group})")));
