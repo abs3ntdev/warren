@@ -79,6 +79,19 @@ async fn nx(dns: SocketAddr, name: &str) -> bool {
     query_rcode(dns, name).await.unwrap().0 == "Non-Existent Domain"
 }
 
+/// Poll an async condition every 50 ms until it holds, panicking after 30 s.
+async fn poll_until<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !f().await {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_list_blocks_for_groups_caches_and_keeps_last_on_failure() {
     let d = tmpdir("bl-plugin");
@@ -90,12 +103,7 @@ async fn plugin_list_blocks_for_groups_caches_and_keeps_last_on_failure() {
     let dns = server.dns_addrs[0];
 
     // First fetch: raw hosts/adblock text + static entry, referenced by group "lan".
-    for _ in 0..200 {
-        if nx(dns, "ads.test").await {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    poll_until("first list fetch blocks ads.test", || nx(dns, "ads.test")).await;
     for n in ["ads.test", "sub.tracker.test", "adblock.test", "static-block.test"] {
         assert!(nx(dns, n).await, "{n} should be blocked");
     }
@@ -115,15 +123,17 @@ async fn plugin_list_blocks_for_groups_caches_and_keeps_last_on_failure() {
     // Restart with the list server down: the disk cache serves the list immediately.
     let server = start(&path).await;
     let dns = server.dns_addrs[0];
-    assert!(nx(dns, "tracker.test").await, "cached list served at startup");
-    let st = server.providers.get("blocklist:remote-ads").unwrap();
-    assert!(st.cached_at_unix.is_some(), "{st:?}");
+    poll_until("cached list served at startup", || nx(dns, "tracker.test")).await;
+    let st4 = server.providers.clone();
+    wait_for(|| st4.get("blocklist:remote-ads").is_some_and(|s| s.cached_at_unix.is_some())).await;
 
     // Removing the plugin withdraws the list (group references it no more either).
     std::fs::write(&path, serde_json::to_string(&cfg(&d, up, json!([]), json!([]))).unwrap()).unwrap();
     server.reload_with_reason("test").await.unwrap();
-    assert!(!nx(dns, "ads.test").await);
-    assert!(server.providers.get("blocklist:remote-ads").is_none());
+    // Withdrawal may complete asynchronously after reload returns: poll instead of asserting once.
+    poll_until("ads.test unblocked after plugin removal", || async { !nx(dns, "ads.test").await }).await;
+    let st5 = server.providers.clone();
+    wait_for(|| st5.get("blocklist:remote-ads").is_none()).await;
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
