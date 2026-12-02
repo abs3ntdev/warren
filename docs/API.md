@@ -65,6 +65,7 @@ accepted inline. Changing `api` takes effect on reload.
 | GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}` |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
 | GET | `/upstreams` | `{strategy, divergence_total, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences}]}` |
+| GET | `/upstreams/{label}/failures` | `{upstream, failures: [{ts, qname, qtype, client, kind, message, rcode, elapsed_ms}]}`: last 50 failures of a configured upstream, newest first. `label` is the URL-encoded `upstream` from `/upstreams` (e.g. `udp%3A%2F%2F9.9.9.9%3A53`); unknown -> 404. `kind`: `error` (transport), `timeout`, `servfail`, `refused` (`rcode` set for the last two). `ts` is unix ms. In memory only, recorded on the failure path only. `client` is `null` (not tracked at the upstream layer yet). |
 | POST | `/cache/flush` | `{flushed: true}` |
 
 `query_latency` is the end-to-end latency (request received to response built) of every answered query, not just

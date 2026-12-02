@@ -349,3 +349,20 @@ export interface QueryLatency {
 	/** One point per 60 s window (ts = window end, unix seconds), oldest first. */
 	series: (LatencySummary & { ts: number })[];
 }
+
+export type UpstreamFailureKind = 'error' | 'timeout' | 'servfail' | 'refused';
+export interface UpstreamFailure {
+	ts: number; // unix ms
+	qname: string;
+	qtype: string;
+	client: string | null;
+	kind: UpstreamFailureKind;
+	message: string;
+	rcode: number | null;
+	elapsed_ms: number;
+}
+export interface UpstreamFailures {
+	upstream: string;
+	/** Newest first, at most 50. */
+	failures: UpstreamFailure[];
+}

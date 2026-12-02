@@ -610,6 +610,30 @@ export async function handle(req: Request): Promise<Response> {
 				return err(404, 'not_found', 'no query-log plugin configured');
 			case path === '/upstreams':
 				return json({ strategy: 'fastest_n', divergence_total: 10, upstreams: upstreamRows() });
+			case !!(mt = path.match(/^\/upstreams\/([^/]+)\/failures$/)): {
+				const label = decodeURIComponent(mt![1]);
+				const i = upstreamLabels.indexOf(label);
+				if (i < 0) return err(404, 'not_found', `no upstream ${label}`);
+				const kinds = ['timeout', 'error', 'servfail', 'refused'] as const;
+				const n = Math.min(50, [3, 5, 12, 50][i]);
+				const t = now();
+				return json({
+					upstream: label,
+					failures: Array.from({ length: n }, (_, k) => {
+						const kind = kinds[(k + i) % kinds.length];
+						return {
+							ts: t - k * 47_000,
+							qname: `${['api', 'cdn', 'www', 'mail'][k % 4]}.example${k}.com.`,
+							qtype: k % 3 ? 'A' : 'AAAA',
+							client: null,
+							kind,
+							message: kind === 'timeout' ? 'no answer within 2000 ms' : kind === 'error' ? 'connection reset by peer' : `upstream answered ${kind === 'servfail' ? 'SERVFAIL' : 'REFUSED'}`,
+							rcode: kind === 'servfail' ? 2 : kind === 'refused' ? 5 : null,
+							elapsed_ms: kind === 'timeout' ? 2000 : 12.5 + k
+						};
+					})
+				});
+			}
 			case path === '/cache/flush':
 				return json({ flushed: true });
 			case path === '/querylog/search': {

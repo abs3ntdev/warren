@@ -1,5 +1,6 @@
 //! Upstream DNS transports (UDP, TCP, DoT) and parallel racing.
 
+pub mod failures;
 pub mod score;
 
 use std::collections::HashMap;
@@ -236,15 +237,21 @@ async fn race_with(upstreams: &[Upstream], req: &Message, timeout: Duration, cfg
                 Ok(Ok(resp)) => {
                     m.upstream_ok(&label, t0.elapsed());
                     score::board().record_ok(&label, t0.elapsed());
+                    if let Some(kind) = failures::answer_failure(&resp) {
+                        let rc = u16::from(resp.metadata.response_code);
+                        failures::log().record(&label, &req, kind, format!("upstream answered {}", resp.metadata.response_code), Some(rc), t0.elapsed());
+                    }
                     Ok(resp)
                 }
                 Ok(Err(e)) => {
+                    failures::log().record(&label, &req, failures::FailureKind::Error, format!("{e:#}"), None, t0.elapsed());
                     m.upstream_err(&label);
                     score::board().record_err(&label, false, &cfg);
                     crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, label.clone(), e.to_string());
                     Err(anyhow!("{label}: {e}"))
                 }
                 Err(_) => {
+                    failures::log().record(&label, &req, failures::FailureKind::Timeout, format!("no answer within {} ms", timeout.as_millis()), None, t0.elapsed());
                     m.upstream_err(&label);
                     score::board().record_err(&label, true, &cfg);
                     crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, label.clone(), "timeout");

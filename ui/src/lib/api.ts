@@ -30,6 +30,7 @@ import type {
 	CoreStats,
 	TempRule,
 	Upstreams,
+	UpstreamFailures,
 	View
 } from './types';
 
@@ -124,6 +125,7 @@ export const api = {
 	// status
 	status: () => request<Status>('GET', '/status'),
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
+	upstreamFailures: (label: string) => request<UpstreamFailures>('GET', `/upstreams/${enc(label)}/failures`),
 	coreStats: (top = 20) => request<CoreStats>('GET', '/stats', { query: { top } }),
 	flushCache: () => request<{ flushed: boolean }>('POST', '/cache/flush'),
 

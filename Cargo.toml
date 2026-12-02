@@ -59,6 +59,10 @@ name = "blocking"
 harness = false
 
 [[bench]]
+name = "upstream"
+harness = false
+
+[[bench]]
 name = "metrics"
 harness = false
 
