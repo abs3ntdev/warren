@@ -36,7 +36,10 @@ pub struct TempRule {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -57,8 +60,10 @@ impl TempRules {
     pub fn attach(&self, path: &Path) -> Result<usize> {
         let mut g = self.inner.write().unwrap();
         if path.exists() {
-            let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            let loaded: State = serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+            let s = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let loaded: State =
+                serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
             let t = now();
             g.next_id = g.next_id.max(loaded.next_id);
             for r in loaded.rules.into_iter().filter(|r| r.expires_at > t) {
@@ -90,11 +95,24 @@ impl TempRules {
         }
     }
 
-    pub fn add(&self, domain: &str, action: TempAction, group: Option<String>, ttl: Duration) -> TempRule {
+    pub fn add(
+        &self,
+        domain: &str,
+        action: TempAction,
+        group: Option<String>,
+        ttl: Duration,
+    ) -> TempRule {
         self.add_with_reason(domain, action, group, ttl, None)
     }
 
-    pub fn add_with_reason(&self, domain: &str, action: TempAction, group: Option<String>, ttl: Duration, reason: Option<String>) -> TempRule {
+    pub fn add_with_reason(
+        &self,
+        domain: &str,
+        action: TempAction,
+        group: Option<String>,
+        ttl: Duration,
+        reason: Option<String>,
+    ) -> TempRule {
         let mut g = self.inner.write().unwrap();
         g.next_id += 1;
         let r = TempRule {
@@ -121,7 +139,14 @@ impl TempRules {
 
     pub fn list(&self) -> Vec<TempRule> {
         let t = now();
-        self.inner.read().unwrap().rules.iter().filter(|r| r.expires_at > t).cloned().collect()
+        self.inner
+            .read()
+            .unwrap()
+            .rules
+            .iter()
+            .filter(|r| r.expires_at > t)
+            .cloned()
+            .collect()
     }
 
     /// Most specific live rule matching name + group.
@@ -141,36 +166,26 @@ impl TempRules {
     /// Copy of all live rules into a detached store (used by `diff` sandboxes).
     pub fn detached_copy(&self) -> TempRules {
         let g = self.inner.read().unwrap();
-        TempRules { inner: Arc::new(RwLock::new(State { next_id: g.next_id, rules: g.rules.clone(), file: None })) }
+        TempRules {
+            inner: Arc::new(RwLock::new(State {
+                next_id: g.next_id,
+                rules: g.rules.clone(),
+                file: None,
+            })),
+        }
     }
 }
 
-/// Parse `90`, `30s`, `15m`, `1h`, `2d`, `1h30m` into a duration.
+/// Parse `90`, `30s`, `15m`, `1h`, `2d`, `1h30m` into a duration (humantime syntax,
+/// plus bare seconds). Rejects zero and overflowing values.
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
-    if let Ok(n) = s.parse::<u64>() {
-        return Ok(Duration::from_secs(n));
-    }
-    let mut total = 0u64;
-    let mut num = String::new();
-    for c in s.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-            continue;
-        }
-        let n: u64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
-        num.clear();
-        total += n * match c {
-            's' => 1,
-            'm' => 60,
-            'h' => 3600,
-            'd' => 86_400,
-            'w' => 604_800,
-            _ => anyhow::bail!("bad duration unit {c:?} in {s:?}"),
-        };
-    }
-    anyhow::ensure!(num.is_empty() && total > 0, "bad duration {s:?}");
-    Ok(Duration::from_secs(total))
+    let d = match s.parse::<u64>() {
+        Ok(n) => Duration::from_secs(n),
+        Err(_) => humantime::parse_duration(s).with_context(|| format!("bad duration {s:?}"))?,
+    };
+    anyhow::ensure!(!d.is_zero(), "bad duration {s:?}");
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -180,7 +195,12 @@ mod tests {
     #[test]
     fn group_scoped_and_expiring() {
         let t = TempRules::default();
-        t.add("youtube.com", TempAction::Allow, Some("iot".into()), Duration::from_secs(3600));
+        t.add(
+            "youtube.com",
+            TempAction::Allow,
+            Some("iot".into()),
+            Duration::from_secs(3600),
+        );
         t.add("expired.com", TempAction::Block, None, Duration::ZERO);
         assert!(t.lookup("www.youtube.com", Some("iot")).is_some());
         assert!(t.lookup("www.youtube.com", Some("guests")).is_none());
@@ -189,11 +209,18 @@ mod tests {
 
     #[test]
     fn persists_across_restart_and_drops_expired() {
-        let p = std::env::temp_dir().join(format!("warren-temp-{}-{}.json", std::process::id(), now()));
+        let p =
+            std::env::temp_dir().join(format!("warren-temp-{}-{}.json", std::process::id(), now()));
         let _ = std::fs::remove_file(&p);
         let a = TempRules::default();
         a.attach(&p).unwrap();
-        let live = a.add_with_reason("youtube.com", TempAction::Allow, Some("iot".into()), Duration::from_secs(3600), Some("homework".into()));
+        let live = a.add_with_reason(
+            "youtube.com",
+            TempAction::Allow,
+            Some("iot".into()),
+            Duration::from_secs(3600),
+            Some("homework".into()),
+        );
         a.add("gone.com", TempAction::Block, None, Duration::ZERO);
         // "Restart": a fresh store loads only the live rule and keeps ids monotonic.
         let b = TempRules::default();
@@ -201,7 +228,11 @@ mod tests {
         let l = b.list();
         assert_eq!(l[0].id, live.id);
         assert_eq!(l[0].reason.as_deref(), Some("homework"));
-        assert!(b.add("x.com", TempAction::Block, None, Duration::from_secs(5)).id > live.id);
+        assert!(
+            b.add("x.com", TempAction::Block, None, Duration::from_secs(5))
+                .id
+                > live.id
+        );
         assert!(b.remove(live.id));
         let c = TempRules::default();
         assert_eq!(c.attach(&p).unwrap(), 1);
@@ -215,5 +246,14 @@ mod tests {
         assert_eq!(parse_duration("45").unwrap().as_secs(), 45);
         assert!(parse_duration("1x").is_err());
         assert!(parse_duration("h").is_err());
+        assert_eq!(parse_duration("30m").unwrap().as_secs(), 1800);
+        assert_eq!(parse_duration("2d").unwrap().as_secs(), 172_800);
+        assert_eq!(parse_duration("1w").unwrap().as_secs(), 604_800);
+        assert_eq!(parse_duration(" 1h 30m ").unwrap().as_secs(), 5400);
+        assert!(parse_duration("0").is_err());
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("99999999999999999999d").is_err());
+        assert!(parse_duration("18446744073709551615w").is_err());
     }
 }

@@ -37,6 +37,7 @@ regex = "1"
 arc-swap = "1.9.5"
 hyper = { version = "1.13", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+humantime = "2"
 
 [dev-dependencies]
 criterion = "0.8"
