@@ -79,7 +79,8 @@ pub fn hash_domain(d: &[u8]) -> u64 {
 }
 
 /// Copy `name` ASCII-lowercased into `buf`, dropping trailing dots (same as
-/// `rewrite::normalize`). Returns the length, or `None` when too long for the buffer.
+/// `rewrite::normalize`). Returns the length, or `None` when too long or not ASCII (callers
+/// then take the IDNA slow path).
 #[inline(always)]
 pub fn lower_into(name: &str, buf: &mut [u8; MAX_NAME]) -> Option<usize> {
     let b = name.as_bytes();
@@ -92,6 +93,9 @@ pub fn lower_into(name: &str, buf: &mut [u8; MAX_NAME]) -> Option<usize> {
         return None;
     }
     for (o, &c) in buf.iter_mut().zip(b) {
+        if c >= 0x80 {
+            return None;
+        }
         *o = c.to_ascii_lowercase();
     }
     Some(b.len())

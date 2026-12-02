@@ -56,14 +56,17 @@ struct Group {
     name: String,
     clients: Vec<IpNet>,
     enabled: bool,
-    /// List names in config order (for `source` naming).
-    lists: Vec<String>,
+    /// (source index, `list:<name>`) of the group's lists in config order (for `source`).
+    lists: Vec<(usize, String)>,
     /// All bits of the group's list sources.
     list_mask: Box<[u64]>,
     /// Source index of the group's own allow/block rules.
     own: usize,
     /// Group references a list that has regexes.
     regex: bool,
+    /// Any allow rule can apply (group `allow` or a list allow entry). Without one, the deepest
+    /// block decides and the lookup stops at the first hit.
+    any_allow: bool,
 }
 
 /// Per-list metadata kept across rebuilds (parse stats, regex patterns).
@@ -76,6 +79,8 @@ pub struct ListMeta {
     pub skipped: BTreeMap<String, u64>,
     #[serde(skip)]
     regexes: Vec<String>,
+    #[serde(skip)]
+    has_allow: bool,
 }
 
 /// Stats for one list in the current build.
@@ -176,6 +181,7 @@ impl ListUpdate {
             format: serde_json::to_value(p.stats.detected).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
             skipped: p.stats.skipped.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             regexes: Vec::new(),
+            has_allow: p.entries.iter().any(|e| e.kind == Kind::Allow),
         };
         Self { name: name.into(), entries: p.entries, regexes: p.regexes, meta }
     }
@@ -276,7 +282,7 @@ impl Blocker {
         let key: &[u8] = match set::lower_into(name, &mut buf) {
             Some(n) => &buf[..n],
             None => {
-                heap = normalize(name);
+                heap = parse::normalize_name(name).map(String::from).unwrap_or_else(|| normalize(name));
                 heap.as_bytes()
             }
         };
@@ -359,8 +365,10 @@ impl Blocker {
             .map(|(gi, g)| {
                 let mut list_mask = vec![0u64; words];
                 let mut has_regex = false;
+                let mut any_allow = !g.allow.is_empty();
                 for l in &g.lists {
                     if let Some(&i) = list_idx.get(l.as_str()) {
+                        any_allow |= inp.meta.get(l).is_some_and(|m| m.has_allow);
                         list_mask[i * SRC_BITS / 64] |= 0xFFu64 << (i * SRC_BITS % 64);
                         has_regex |= regex.as_ref().is_some_and(|r| r.source.contains(&i));
                     }
@@ -369,10 +377,11 @@ impl Blocker {
                     name: g.name.clone(),
                     clients: g.clients.clone(),
                     enabled: g.enabled,
-                    lists: g.lists.clone(),
+                    lists: g.lists.iter().filter_map(|l| list_idx.get(l.as_str()).map(|&i| (i, format!("list:{l}")))).collect(),
                     list_mask: list_mask.into(),
                     own: nlists + gi,
                     regex: has_regex,
+                    any_allow,
                 }
             })
             .collect();
@@ -498,30 +507,83 @@ impl Compiled {
         let gblock_bit = 1u64 << own_sh;
         // Deepest (last probed) suffix start per class; usize::MAX = none.
         let (mut gallow, mut lallow, mut block) = (usize::MAX, usize::MAX, usize::MAX);
+        let mut block_mask: &[u64] = &[];
         if !self.set.is_empty() {
+            // Suffix hashes come shallowest first; probe deepest first. Names deeper than
+            // INLINE labels (rare) keep only their shallowest INLINE suffixes inline and probe the
+            // rest without early exit.
+            const INLINE: usize = 16;
+            let mut hs = [0u64; INLINE];
+            let mut st = [0u8; INLINE];
+            let mut n = 0;
+            let mut overflow = false;
             set::for_each_suffix(key, |start, h| {
-                if let Some(mask) = self.set.get_hashed(h, &key[start..]) {
+                if n < INLINE {
+                    hs[n] = h;
+                    st[n] = start as u8;
+                    n += 1;
+                } else {
+                    overflow = true;
+                }
+            });
+            if overflow {
+                // Deep names: one full pass, deepest match per class wins (same result).
+                let mut v: Vec<(usize, u64)> = Vec::with_capacity(64);
+                set::for_each_suffix(key, |start, h| v.push((start, h)));
+                n = 0;
+                for &(start, h) in v.iter().rev() {
+                    let Some(mask) = self.set.get_hashed(h, &key[start..]) else { continue };
                     let apply = if start == 0 { APPLY_FULL } else { APPLY_PROPER };
+                    let mut hit_block = false;
                     for (wi, (&m, &lm)) in mask.iter().zip(g.list_mask.iter()).enumerate() {
                         let m = m & apply;
                         let l = m & lm;
-                        if l & ALLOW_BITS != 0 {
+                        if l & ALLOW_BITS != 0 && lallow == usize::MAX {
                             lallow = start;
                         }
-                        if l & BLOCK_BITS != 0 {
-                            block = start;
-                        }
+                        let mut b = l & BLOCK_BITS != 0;
                         if wi == own_w {
-                            if m & gallow_bit != 0 {
+                            if m & gallow_bit != 0 && gallow == usize::MAX {
                                 gallow = start;
                             }
-                            if m & gblock_bit != 0 {
-                                block = start;
-                            }
+                            b |= m & gblock_bit != 0;
                         }
+                        hit_block |= b;
+                    }
+                    if hit_block && block == usize::MAX {
+                        block = start;
+                        block_mask = mask;
                     }
                 }
-            });
+            }
+            for (&start, &h) in st[..n].iter().zip(&hs[..n]).rev() {
+                let start = start as usize;
+                let Some(mask) = self.set.get_hashed(h, &key[start..]) else { continue };
+                let apply = if start == 0 { APPLY_FULL } else { APPLY_PROPER };
+                let mut hit_block = false;
+                for (wi, (&m, &lm)) in mask.iter().zip(g.list_mask.iter()).enumerate() {
+                    let m = m & apply;
+                    let l = m & lm;
+                    if l & ALLOW_BITS != 0 && lallow == usize::MAX {
+                        lallow = start;
+                    }
+                    let mut b = l & BLOCK_BITS != 0;
+                    if wi == own_w {
+                        if m & gallow_bit != 0 && gallow == usize::MAX {
+                            gallow = start;
+                        }
+                        b |= m & gblock_bit != 0;
+                    }
+                    hit_block |= b;
+                }
+                if hit_block && block == usize::MAX {
+                    block = start;
+                    block_mask = mask;
+                    if !g.any_allow {
+                        break;
+                    }
+                }
+            }
         }
         let rule = |s: usize| String::from_utf8_lossy(&key[s..]).into_owned();
         if gallow != usize::MAX {
@@ -531,7 +593,7 @@ impl Compiled {
             return BlockDecision::Allowed { group: g.name.clone(), rule: rule(lallow) };
         }
         if block != usize::MAX {
-            return BlockDecision::Blocked { group: g.name.clone(), rule: rule(block), source: self.source_of(g, &key[block..], block == 0) };
+            return BlockDecision::Blocked { group: g.name.clone(), rule: rule(block), source: Self::source_of(g, block_mask, block == 0) };
         }
         if g.regex
             && let Some(r) = &self.regex
@@ -552,20 +614,22 @@ impl Compiled {
     }
 
     /// `blocked` for the group's own rule, else every group list blocking at this suffix.
-    fn source_of(&self, g: &Group, suffix: &[u8], full: bool) -> String {
-        let Some(mask) = self.set.get_hashed(set::hash_domain(suffix), suffix) else { return String::new() };
+    fn source_of(g: &Group, mask: &[u64], full: bool) -> String {
         let apply = if full { APPLY_FULL } else { APPLY_PROPER };
         let byte = |s: usize| (mask[s * SRC_BITS / 64] & apply) >> (s * SRC_BITS % 64) & 0x0F;
         if byte(g.own) != 0 {
             return "blocked".into();
         }
-        let idx: HashMap<&str, usize> = self.sources.iter().enumerate().filter(|(_, s)| s.kind == SourceKind::List).map(|(i, s)| (s.name.as_str(), i)).collect();
-        g.lists
-            .iter()
-            .filter(|l| idx.get(l.as_str()).is_some_and(|&i| byte(i) != 0))
-            .map(|l| format!("list:{l}"))
-            .collect::<Vec<_>>()
-            .join(",")
+        let mut out = String::new();
+        for (i, l) in &g.lists {
+            if byte(*i) != 0 {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(l);
+            }
+        }
+        out
     }
 }
 

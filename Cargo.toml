@@ -40,3 +40,7 @@ arc-swap = "1.9.5"
 criterion = "0.8"
 fst = "0.4"
 proptest = "1"
+
+[[bench]]
+name = "blocking"
+harness = false
