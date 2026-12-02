@@ -25,6 +25,7 @@
     "vite": "^8.4.1"
   },
   "dependencies": {
+    "@dagrejs/dagre": "^3.1.4",
     "uplot": "^1.6.32"
   },
   "imports": {

@@ -310,6 +310,20 @@ impl Metrics {
         self.state.lock().unwrap().peers.insert(peer.to_string(), (reachable, in_sync));
     }
 
+    /// Last drift-check result per peer: `(reachable, in_sync)`.
+    pub fn peer_snapshot(&self) -> BTreeMap<String, (bool, bool)> {
+        self.state.lock().unwrap().peers.clone()
+    }
+
+    /// Served queries by `(decided_by stage, action)` since start (merges the shards, like a scrape).
+    pub fn decision_counts(&self) -> BTreeMap<(String, String), u64> {
+        let mut out = BTreeMap::new();
+        for ((stage, action, _, _), n) in self.query_snapshot().0 {
+            *out.entry((stage, action)).or_default() += n;
+        }
+        out
+    }
+
     /// Last reported VRRP state (for plugin `node()`).
     pub fn current_vrrp_state(&self) -> Option<String> {
         self.state.lock().unwrap().vrrp_state.clone()
@@ -317,6 +331,27 @@ impl Metrics {
 
     pub fn vrrp_state(&self, state: &str) {
         self.state.lock().unwrap().vrrp_state = Some(state.to_uppercase());
+    }
+
+    /// Record `state` and persist it to `file` (best effort) so a restart keeps the last known role.
+    pub fn vrrp_state_persist(&self, state: &str, file: &std::path::Path) {
+        self.vrrp_state(state);
+        let body = serde_json::json!({"state": state.to_uppercase(), "at_unix": now()}).to_string();
+        let tmp = file.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, file)) {
+            tracing::warn!("vrrp state not persisted to {}: {e}", file.display());
+        }
+    }
+
+    /// Restore the last persisted VRRP state (startup). Returns the restored state.
+    pub fn vrrp_state_restore(&self, file: &std::path::Path) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+        let st = v.get("state")?.as_str()?.to_uppercase();
+        if !matches!(st.as_str(), "MASTER" | "BACKUP" | "FAULT" | "STOP") {
+            return None;
+        }
+        self.vrrp_state(&st);
+        Some(st)
     }
 
     /// One plugin hook call. `result`: ok, error, timeout, fuel.
@@ -613,6 +648,15 @@ mod tests {
         m.list_updated("l");
         m.list_failed("l");
         m.peer_status("p", true, true);
+        m.vrrp_state("master");
+        let vf = std::env::temp_dir().join(format!("warren-vrrp-{}.json", std::process::id()));
+        m.vrrp_state_persist("backup", &vf);
+        let m2 = Metrics::default();
+        assert_eq!(m2.vrrp_state_restore(&vf).as_deref(), Some("BACKUP"));
+        assert_eq!(m2.current_vrrp_state().as_deref(), Some("BACKUP"));
+        std::fs::write(&vf, r#"{"state":"bogus"}"#).unwrap();
+        assert_eq!(Metrics::default().vrrp_state_restore(&vf), None);
+        std::fs::remove_file(&vf).ok();
         m.vrrp_state("master");
         m.alert(true);
         m.plugin_call("pl", "h", "ok", Duration::from_millis(1));

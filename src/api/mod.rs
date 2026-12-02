@@ -11,6 +11,7 @@
 pub mod auth;
 pub mod edit;
 pub mod http;
+pub mod topology;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -215,6 +216,8 @@ pub struct Status {
     pub querylog: bool,
     pub devices: bool,
     pub history: bool,
+    /// `cluster.peers` with the last drift-check result per peer.
+    pub cluster: topology::ClusterInfo,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
@@ -477,6 +480,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["stats"]) => ok(stats(state, from_query(q)?)),
         ("GET", ["explain"]) => explain(state, from_query(q)?).await,
         ("GET", ["upstreams"]) => ok(upstreams(state)),
+        ("GET", ["topology"]) => ok(topology::topology(state).await),
         ("POST", ["cache", "flush"]) => {
             state.server.resolver.cache().clear();
             ok(json!({"flushed": true}))
@@ -539,7 +543,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices")
+        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "topology")
     )
 }
 
@@ -611,6 +615,7 @@ pub async fn status(state: &AppState) -> Status {
         querylog: querylog_plugin(&cfg).is_some(),
         devices: has_plugin(&cfg, &cfg.api.devices_plugin),
         history: has_plugin(&cfg, &cfg.api.history_plugin),
+        cluster: topology::cluster_info(&cfg),
     }
 }
 
@@ -1041,7 +1046,7 @@ pub fn schema_json() -> String {
             types.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
         )*};
     }
-    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery);
+    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, topology::Topology);
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
