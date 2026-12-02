@@ -141,7 +141,16 @@ pub fn parse(text: &str, format: Format) -> Parsed {
     let mut ctx = Ctx { rpz_origin: None, rpz_paren: false };
     for raw in text.lines() {
         out.stats.lines += 1;
-        let line = parse_line(raw, detected, &mut ctx);
+        let mut line = parse_line(raw, detected, &mut ctx);
+        if format == Format::Auto && line_rejected(&line) {
+            let g = guess_line(raw);
+            if g != detected {
+                let retry = parse_line(raw, g, &mut ctx);
+                if !line_rejected(&retry) {
+                    line = retry;
+                }
+            }
+        }
         let items = match line {
             Line::Ignore => continue,
             Line::Skip(r) => {
@@ -171,6 +180,37 @@ pub fn parse(text: &str, format: Format) -> Parsed {
         }
     }
     out
+}
+
+/// Did the format reject this line (skip, or a name that fails normalization)?
+fn line_rejected(l: &Line) -> bool {
+    match l {
+        Line::Skip(_) => true,
+        Line::One(d, ..) => normalize_name(d).is_none(),
+        Line::Entries(v) => v.iter().any(|(d, ..)| normalize_name(d).is_none()),
+        Line::Ignore | Line::Regex(_) => false,
+    }
+}
+
+/// Per-line format guess used in `Auto` mode for lines the detected format rejects.
+fn guess_line(raw: &str) -> Format {
+    let t = raw.trim();
+    let first = t.split_whitespace().next().unwrap_or("");
+    if first.parse::<IpAddr>().is_ok() {
+        Format::Hosts
+    } else if t.starts_with("||") || t.starts_with("@@||") {
+        Format::Adblock
+    } else if t.starts_with("*.") {
+        Format::Wildcard
+    } else if ["local=/", "server=/", "address=/"].iter().any(|p| t.starts_with(p)) {
+        Format::Dnsmasq
+    } else if t.starts_with("local-zone:") {
+        Format::Unbound
+    } else if t.to_ascii_uppercase().starts_with("DOMAIN") {
+        Format::Clash
+    } else {
+        Format::Domains
+    }
 }
 
 fn parse_line(raw: &str, f: Format, ctx: &mut Ctx) -> Line {
@@ -550,4 +590,20 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn auto_falls_back_per_line_on_mixed_lists() {
+        let p = parse("*.ads.example\n||tracker.example^\n", Format::Auto);
+        let d: Vec<_> = p.entries.iter().map(|e| (&*e.domain, e.matching)).collect();
+        assert_eq!(d, [("ads.example", Match::SubdomainsOnly), ("tracker.example", Match::Suffix)]);
+        assert!(p.stats.skipped.is_empty(), "{:?}", p.stats);
+        let p = parse("# t\n0.0.0.0 ads.test\n0.0.0.0 tracker.test\n||adblock.test^\n", Format::Auto);
+        assert_eq!(p.entries.len(), 3, "{:?}", p.entries);
+        assert!(p.stats.skipped.is_empty());
+        // Explicit formats stay strict.
+        let p = parse("0.0.0.0 ads.test\n||adblock.test^\n", Format::Hosts);
+        assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.stats.skipped.get("hosts_bad_ip"), Some(&1));
+    }
+
 }
