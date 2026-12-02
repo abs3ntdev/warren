@@ -148,7 +148,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   `plugins/insights` (query-log -> bounded per-client stats: space-saving top-k, minute/hour buckets, two-generation
   bloom for never-seen names; anomaly alerts via `host::alert` for qpm spikes and new-domain bursts with warm-up,
   cooldown and `allow_clients`; client names from `devices.list` via `host.call-plugin` once per `rules.refresh`
-  (cached in memory + kv); control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests run natively with
+  (refresh runs in a fresh instance, so it hands names over in kv `names`); control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests run natively with
   `cargo test`, e2e in `tests/insights.rs`).
   `just plugins` builds all nine (incl. `plugins/config-history`, `plugins/insights`) into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
