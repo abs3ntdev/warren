@@ -6,6 +6,8 @@
 
 	let doc = $state<ConfigDoc | null>(null);
 	let text = $state('');
+	/** Directory configs: one editable buffer per fragment. */
+	let files = $state<Record<string, string>>({});
 	let diff = $state<ConfigDiff | null>(null);
 	let busy = $state(false);
 	/** Set when PUT /config answered 409 (someone else changed the config since we loaded it). */
@@ -15,6 +17,7 @@
 		try {
 			doc = await api.config();
 			text = doc.text ?? '';
+			files = { ...doc.files };
 			diff = null;
 			stale = false;
 		} catch (e) {
@@ -24,12 +27,17 @@
 	$effect(() => {
 		load();
 	});
-	const dirty = $derived(doc !== null && !doc.dir && text !== doc.text);
+	const dirty = $derived(
+		doc !== null && (doc.dir ? Object.entries(files).some(([n, b]) => b !== doc!.files[n]) : text !== doc.text)
+	);
+	/** Text for the impact preview: the single file, or the only fragment of a 1-fragment dir. */
+	const previewText = $derived(doc?.dir ? (Object.keys(files).length === 1 ? Object.values(files)[0] : null) : text);
 
 	async function preview() {
+		if (previewText == null) return;
 		busy = true;
 		try {
-			diff = await api.diffConfig(text);
+			diff = await api.diffConfig(previewText);
 		} catch (e) {
 			app.notify(errText(e), 'err');
 		} finally {
@@ -40,7 +48,8 @@
 		if (!doc) return;
 		busy = true;
 		try {
-			await api.saveConfig(text, doc.hash);
+			if (doc.dir) await api.applyConfig({ files, hash: doc.hash, source: 'web ui edit' });
+			else await api.saveConfig(text, doc.hash);
 			app.notify('Config saved, validated and reloaded');
 			await load();
 		} catch (e) {
@@ -62,13 +71,13 @@
 
 <PageHeader title="Settings" sub={doc ? `config ${doc.hash}` : ''} />
 
-<div class="grid gap-4 xl:grid-cols-[1fr_22rem]">
-	<div class="card flex flex-col">
+<div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
+	<div class="card flex min-w-0 flex-col">
 		<div class="mb-2 flex flex-wrap items-center justify-between gap-2">
 			<h3 class="label">Configuration (JSONC)</h3>
-			<div class="flex gap-2">
-				<button class="btn" disabled={!dirty || busy} onclick={() => doc && (text = doc.text ?? '')}>Revert</button>
-				<button class="btn" disabled={!dirty || busy} onclick={preview}>Preview impact</button>
+			<div class="flex flex-wrap gap-2">
+				<button class="btn" disabled={!dirty || busy} onclick={() => doc && ((text = doc.text ?? ''), (files = { ...doc.files }))}>Revert</button>
+				<button class="btn" disabled={!dirty || busy || previewText == null} title={previewText == null ? 'preview needs a single-file config' : ''} onclick={preview}>Preview impact</button>
 				<button class="btn-primary" disabled={!dirty || busy || stale || app.readOnly} onclick={apply}>Validate & apply</button>
 			</div>
 		</div>
@@ -79,13 +88,13 @@
 			</div>
 		{/if}
 		{#if doc?.dir}
-			<p class="mb-2 text-sm text-muted">Directory config ({Object.keys(doc.files).length} fragments). Shown read-only; edit the fragments on disk.</p>
-			{#each Object.entries(doc.files) as [name, body] (name)}
+			{#if Object.keys(files).length > 1}<p class="mb-2 text-sm text-muted">Directory config ({Object.keys(files).length} fragments). All fragments are validated and applied together.</p>{/if}
+			{#each Object.keys(files) as name (name)}
 				<h4 class="mt-2 font-mono text-xs text-muted">{name}</h4>
-				<pre class="input max-h-96 overflow-auto font-mono text-xs leading-relaxed">{body}</pre>
+				<textarea class="input min-h-[28rem] w-full max-w-full resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={files[name]} aria-label={`config fragment ${name}`} readonly={app.readOnly}></textarea>
 			{/each}
 		{:else}
-			<textarea class="input min-h-[28rem] flex-1 resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={text} aria-label="config text" readonly={app.readOnly}></textarea>
+			<textarea class="input min-h-[28rem] w-full max-w-full flex-1 resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={text} aria-label="config text" readonly={app.readOnly}></textarea>
 		{/if}
 		{#if diff}
 			<div class="mt-3 rounded-lg border border-line p-3 text-sm">

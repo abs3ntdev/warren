@@ -17,7 +17,7 @@
 	let window_ = $state(sp.get('window') ?? '24h');
 	let live = $state(true);
 
-	let rows = $state<(QueryRow & { _k: string })[]>([]);
+	let rows = $state<(QueryRow & { _k: string; _c: string })[]>([]);
 	let cursor = $state<string | null>(null);
 	let loading = $state(false);
 	let error = $state('');
@@ -27,7 +27,11 @@
 	let gen = 0;
 
 	const windows: Record<string, number | null> = { '15m': 900_000, '1h': 3600_000, '24h': 86400_000, '7d': 7 * 86400_000, all: null };
-	const key = (r: QueryRow) => `${r.ts}|${r.client}|${r.name}|${r.qtype}`;
+	// Content key for dedup in live tail; not unique (identical queries in the same ms
+	// happen), so each-block keys get a per-row sequence via `tag`.
+	const key = (r: QueryRow) => `${r.ts}|${r.client}|${r.name}|${r.qtype}|${r.action}|${r.stage}`;
+	let seq = 0;
+	const tag = (x: QueryRow) => ({ ...x, _k: `${key(x)}#${++seq}`, _c: key(x) });
 
 	function params(): SearchParams {
 		const w = windows[window_];
@@ -61,7 +65,7 @@
 		try {
 			const r = await api.search(params());
 			if (g !== gen) return;
-			rows = r.rows.map((x) => ({ ...x, _k: key(x) }));
+			rows = r.rows.map(tag);
 			cursor = r.next_cursor;
 		} catch (e) {
 			error = errText(e);
@@ -77,7 +81,7 @@
 		try {
 			const r = await api.search({ ...params(), cursor });
 			if (g !== gen) return;
-			rows = [...rows, ...r.rows.map((x) => ({ ...x, _k: key(x) }))];
+			rows = [...rows, ...r.rows.map(tag)];
 			cursor = r.next_cursor;
 		} catch (e) {
 			error = errText(e);
@@ -94,8 +98,8 @@
 			const newest = rows[0].ts;
 			const r = await api.search({ ...params(), since: newest, limit: 200 });
 			if (g !== gen) return;
-			const seen = new Set(rows.slice(0, 300).map((x) => x._k));
-			const fresh = r.rows.filter((x) => !seen.has(key(x))).map((x) => ({ ...x, _k: key(x) }));
+			const seen = new Set(rows.slice(0, 300).map((x) => x._c));
+			const fresh = r.rows.filter((x) => !seen.has(key(x))).map(tag);
 			if (fresh.length) rows = [...fresh, ...rows];
 		} catch {
 			/* transient; next tick retries */
