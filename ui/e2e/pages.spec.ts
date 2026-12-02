@@ -9,7 +9,8 @@ const pages: [string, string, RegExp][] = [
 	['/blocklists', 'Blocklists', /hagezi-pro/],
 	['/rewrites', 'Rewrites & views', /grafana\.lan/],
 	['/upstreams', 'Upstreams', /dns\.quad9\.net/],
-	['/settings', 'Settings', /History/i]
+	['/settings', 'Settings', /History/i],
+	['/history', 'History', /api: group kids updated/]
 ];
 
 for (const [path, heading, content] of pages) {
@@ -64,4 +65,48 @@ test('settings: stale config hash (409) asks to reload', async ({ page, apiCalls
 	expect(apiCalls.find((c) => c.method === 'PUT' && c.path === '/config')?.body).toMatchObject({ hash: expect.any(String) });
 	await page.getByRole('button', { name: 'Reload from disk' }).click();
 	await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('login: paste API token uses it as bearer and loads /auth/me', async ({ page }) => {
+	await page.addInitScript(() => localStorage.setItem('warren.mock', '1'));
+	await page.goto('/');
+	await page.getByRole('tab', { name: 'Paste API token' }).click();
+	await page.getByLabel('API token').fill('invalid');
+	await page.getByRole('button', { name: 'Use token' }).click();
+	await expect(page.locator('form')).toContainText('invalid bearer token');
+	await page.getByLabel('API token').fill('static-secret');
+	await page.getByRole('button', { name: 'Use token' }).click();
+	await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+	expect(await page.evaluate(() => localStorage.getItem('warren.token'))).toBe('static-secret');
+});
+
+test('history: diff, rollback via GET rev + POST /config/apply with hash', async ({ page, apiCalls }) => {
+	await page.goto('/history');
+	await page.getByRole('button', { name: /#1 startup/ }).click();
+	await expect(page.getByLabel('revision diff')).toContainText('max_entries');
+	await page.getByRole('button', { name: 'Roll back' }).last().click();
+	await expect(page.getByRole('dialog')).toContainText('revision #1');
+	await page.getByRole('dialog').getByRole('button', { name: 'Roll back' }).click();
+	await expect(page.getByRole('dialog')).toHaveCount(0);
+	await expect(page.getByRole('button', { name: /#4 rollback to 1/ })).toBeVisible();
+	expect(apiCalls.some((c) => c.method === 'GET' && c.path === '/history/1')).toBe(true);
+	const apply = apiCalls.find((c) => c.method === 'POST' && c.path === '/config/apply');
+	expect(apply?.body).toMatchObject({ hash: expect.any(String), source: 'rollback to 1', files: expect.any(Object) });
+});
+
+test('history: rollback with a stale hash (409) is refused and offers reload', async ({ page, apiCalls: _ }) => {
+	await page.goto('/history');
+	await page.getByRole('button', { name: 'Roll back' }).first().click();
+	await expect(page.getByRole('dialog')).toBeVisible();
+	// Someone else changes the config while the dialog is open.
+	await page.evaluate(async () => {
+		const { handle } = (window as unknown as { __warrenMock: { handle: (r: Request) => Promise<Response> } }).__warrenMock;
+		const h = { Authorization: 'Bearer mock.e2e', 'Content-Type': 'application/json' };
+		const doc = await (await handle(new Request('http://x/api/v1/config', { headers: h }))).json();
+		await handle(new Request('http://x/api/v1/config', { method: 'PUT', headers: h, body: JSON.stringify({ text: doc.text, hash: doc.hash }) }));
+	});
+	await page.getByRole('dialog').getByRole('button', { name: 'Roll back' }).click();
+	await expect(page.getByRole('alert')).toContainText('config changed');
+	await page.getByRole('button', { name: 'Reload history' }).click();
+	await expect(page.getByRole('button', { name: /api: config edited/ })).toBeVisible();
 });

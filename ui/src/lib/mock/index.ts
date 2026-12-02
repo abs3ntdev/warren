@@ -379,6 +379,24 @@ const snaps: Snapshot[] = [
 	{ id: '20261120T081200Z-e1d0aa93', created_at: nowS() - 86400 * 12, hash: 'e1d0aa93', reason: 'rollback to 20261118T...' }
 ];
 
+// config-history plugin state: rev 1 is oldest. Each entry keeps the files it recorded.
+const historyState: { rev: number; id: string; time_ms: number; source: string; hash: string; files: Record<string, string> }[] = [];
+function recordHistory(source: string, text: string) {
+	const rev = historyState.length + 1;
+	historyState.push({ rev, id: `h${rev}-${cfgHash}`, time_ms: Date.now(), source, hash: cfgHash, files: { 'warren.jsonc': text } });
+}
+{
+	const base = configText();
+	const seedHist: [string, number, string][] = [
+		['startup', 86400_000 * 12, base.replace('"max_entries": 100000', '"max_entries": 50000')],
+		['reload (SIGHUP)', 86400_000 * 4, base.replace('// warren config (mock)', '// warren config (mock, before sync)')],
+		['api: group kids updated', 3600_000 * 2, base]
+	];
+	seedHist.forEach(([source, ago, text], i) => historyState.push({ rev: i + 1, id: `h${i + 1}`, time_ms: Date.now() - ago, source, hash: i === 2 ? cfgHash : `0${i}c9e551`, files: { 'warren.jsonc': text } }));
+}
+let liveText: string | null = null;
+const currentText = () => liveText ?? configText();
+
 // ---------------------------------------------------------------- helpers
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const err = (status: number, code: string, message: string) => json({ error: { code, message } }, status);
@@ -524,6 +542,7 @@ export async function handle(req: Request): Promise<Response> {
 	}
 	const auth = req.headers.get('Authorization');
 	if (!auth?.startsWith('Bearer ') || auth.length <= 7) return err(401, 'unauthorized', 'missing or invalid bearer token');
+	if (auth.slice(7) === 'invalid') return err(401, 'unauthorized', 'invalid bearer token');
 	const session = auth.slice(7).split('.');
 	const role = session[1] === 'read' ? 'read' : 'admin';
 	if (path === '/auth/logout' && m === 'POST') return noContent();
@@ -726,12 +745,14 @@ export async function handle(req: Request): Promise<Response> {
 			case path === '/views':
 				return json([]);
 			case path === '/config' && m === 'GET':
-				return json(configDoc(configText()));
+				return json(configDoc(currentText()));
 			case path === '/config' && m === 'PUT': {
 				const b = await body<{ text: string; hash: string }>();
 				if (b.hash !== cfgHash) return err(409, 'conflict', 'config changed since it was read (stale hash)');
 				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
 				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: 'ui: config edited' });
+				liveText = b.text;
+				recordHistory('api: config edited', b.text);
 				return json(configDoc(b.text));
 			}
 			case path === '/config/apply' && m === 'POST': {
@@ -741,16 +762,38 @@ export async function handle(req: Request): Promise<Response> {
 				if (text === undefined) return err(400, 'bad_request', 'need text or files');
 				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
 				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: b.source ?? 'api' });
+				liveText = text;
+				recordHistory(b.source ?? 'api', text);
 				return json(configDoc(text));
 			}
 			case path === '/config/diff' && m === 'POST': {
 				const b = await body<{ text: string }>();
-				const lines = b.text.split('\n').length - configText().split('\n').length;
-				const changed = b.text !== configText();
+				const lines = b.text.split("\n").length - currentText().split('\n').length;
+				const changed = b.text !== currentText();
 				const differences = lines
 					? [{ name: 'ads.example.com', qtype: 'A', client: '192.168.0.31', count: 412, current: { rcode: 'NOERROR', answers: ['A 93.184.216.34'], decided_by: 'upstream' }, candidate: { rcode: 'NXDOMAIN', answers: [], decided_by: 'blocking' } }]
 					: [];
 				return json({ changed, sections: changed ? ['blocking'] : [], answers: { checked: 200, changed: differences.length, differences } });
+			}
+			case path === '/history' && m === 'GET': {
+				const n = Math.max(Number(p.get('n') ?? 20), 1);
+				return json(historyState.slice(-n).reverse().map(({ files: _f, ...h }) => h));
+			}
+			case path === '/history/diff' && m === 'GET': {
+				const pick = (v: string | null) => (v === null || v === 'HEAD' ? historyState[historyState.length - 1] : historyState.find((h) => h.rev === Number(v)));
+				const [a, b] = [pick(p.get('from')), pick(p.get('to'))];
+				if (!a || !b) return err(404, 'not_found', 'no such revision');
+				const [la, lb] = [a.files['warren.jsonc'].split('\n'), b.files['warren.jsonc'].split('\n')];
+				const changes: { path: string; old?: string; new?: string }[] = [];
+				for (let i = 0; i < Math.max(la.length, lb.length); i++)
+					if (la[i] !== lb[i]) changes.push({ path: `warren.jsonc:${i + 1}`, ...(la[i] !== undefined ? { old: la[i].trim() } : {}), ...(lb[i] !== undefined ? { new: lb[i].trim() } : {}) });
+				const text = changes.map((c) => `${c.path}\n${c.old !== undefined ? `- ${c.old}\n` : ''}${c.new !== undefined ? `+ ${c.new}` : ''}`).join('\n');
+				return json({ from: a.rev, to: b.rev, changes, text });
+			}
+			case !!(mt = path.match(/^\/history\/(\d+)$/)) && m === 'GET': {
+				const h = historyState.find((x) => x.rev === Number(mt![1]));
+				if (!h) return err(404, 'not_found', 'no such revision');
+				return json({ ...h, dir: false });
 			}
 			case path === '/snapshots':
 				return json(snaps);

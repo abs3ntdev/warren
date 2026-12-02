@@ -301,3 +301,26 @@ export interface Principal {
 	role: Role;
 	expires_at: number | null; // null for static tokens
 }
+
+/** config-history plugin `history` entry. */
+export interface HistoryEntry {
+	rev: number;
+	id: string;
+	time_ms: number;
+	source: string;
+	hash: string;
+}
+
+/** config-history plugin `show`. */
+export interface HistoryRev extends HistoryEntry {
+	dir: boolean;
+	files: Record<string, string>;
+}
+
+/** config-history plugin `diff`. */
+export interface HistoryDiff {
+	from: number | string;
+	to: number | string;
+	changes: { path: string; old?: unknown; new?: unknown }[];
+	text: string;
+}

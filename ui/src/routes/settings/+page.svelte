@@ -1,13 +1,11 @@
 <script lang="ts">
 	import { api, ApiError, mockEnabled } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
-	import { fmtAgo, fmtDateTime } from '#lib/format.ts';
-	import type { ConfigDiff, ConfigDoc, Snapshot } from '#lib/types.ts';
+		import type { ConfigDiff, ConfigDoc } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 
 	let doc = $state<ConfigDoc | null>(null);
 	let text = $state('');
-	let snaps = $state<Snapshot[]>([]);
 	let diff = $state<ConfigDiff | null>(null);
 	let busy = $state(false);
 	/** Set when PUT /config answered 409 (someone else changed the config since we loaded it). */
@@ -15,7 +13,7 @@
 
 	async function load() {
 		try {
-			[doc, snaps] = await Promise.all([api.config(), api.snapshots()]);
+			doc = await api.config();
 			text = doc.text ?? '';
 			diff = null;
 			stale = false;
@@ -55,16 +53,6 @@
 	/** Reload the on-disk config, discarding local edits (after a 409). */
 	async function reloadFromDisk() {
 		await load();
-	}
-	async function rollback(s: Snapshot) {
-		if (!confirm(`Roll back to ${s.id} (${s.reason})?`)) return;
-		try {
-			const r = await api.rollback(s.id);
-			app.notify(`Rolled back to ${r.rolled_back_to}`);
-			await load();
-		} catch (e) {
-			app.notify(errText(e), 'err');
-		}
 	}
 	function setMock(on: boolean) {
 		localStorage.setItem('warren.mock', on ? '1' : '0');
@@ -111,17 +99,10 @@
 	</div>
 
 	<div class="space-y-4">
-		<div class="card p-0">
-			<h3 class="label px-4 pt-4 pb-2">History</h3>
-			{#each snaps as s, i (s.id)}
-				<div class="flex items-center justify-between gap-2 border-t border-line/60 px-4 py-2.5">
-					<div class="min-w-0">
-						<div class="truncate text-sm">{s.reason}</div>
-						<div class="text-xs text-muted" title={fmtDateTime(s.created_at)}>{fmtAgo(s.created_at)} · <span class="font-mono">{s.hash}</span>{i === 0 ? ' · current' : ''}</div>
-					</div>
-					{#if s.hash !== doc?.hash && !app.readOnly}<button class="btn shrink-0 py-1 text-xs" onclick={() => rollback(s)}>Restore</button>{/if}
-				</div>
-			{/each}
+		<div class="card space-y-2 text-sm">
+			<h3 class="label">History</h3>
+			<p class="text-muted">Every config change is recorded as a revision you can compare and roll back.</p>
+			<a class="btn w-full justify-center" href="/history">Open config history →</a>
 		</div>
 		<div class="card space-y-2 text-sm">
 			<h3 class="label">This browser</h3>

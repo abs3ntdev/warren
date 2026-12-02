@@ -23,6 +23,18 @@ class AppState {
 		const p = await api.me().catch(() => null);
 		if (p) [this.user, this.role] = [p.user, p.role];
 	}
+	/** Use a static API token directly as the bearer (no session), verified through `/auth/me`. */
+	async useToken(t: string) {
+		setToken(t.trim());
+		try {
+			const p = await api.me();
+			[this.user, this.role] = [p.user, p.role];
+			this.authed = true;
+		} catch (e) {
+			setToken(null);
+			throw e;
+		}
+	}
 	get readOnly() {
 		return this.role === 'read';
 	}

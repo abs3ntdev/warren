@@ -11,6 +11,9 @@ import type {
 	Device,
 	Explain,
 	Group,
+	HistoryDiff,
+	HistoryEntry,
+	HistoryRev,
 	ListReq,
 	Principal,
 	RefreshResult,
@@ -171,7 +174,18 @@ export const api = {
 		request<ConfigDoc>('POST', '/config/apply', { body: b }),
 	snapshots: () => request<Snapshot[]>('GET', '/snapshots'),
 	snapshot: (id: string) => request<SnapshotDoc>('GET', `/snapshots/${enc(id)}`),
-	rollback: (id: string) => request<Rollback>('POST', `/snapshots/${enc(id)}/rollback`)
+	rollback: (id: string) => request<Rollback>('POST', `/snapshots/${enc(id)}/rollback`),
+
+	// config history (config-history plugin; 404 not_found when not configured)
+	history: (n?: number) => request<HistoryEntry[]>('GET', '/history', { query: { n } }),
+	historyRev: (rev: number | string) => request<HistoryRev>('GET', `/history/${enc(String(rev))}`),
+	historyDiff: (from: number | string, to: number | string = 'HEAD') =>
+		request<HistoryDiff>('GET', '/history/diff', { query: { from, to } }),
+	/** Documented rollback: fetch the revision's files, then apply them guarded by the current `hash` (409 if stale). */
+	rollbackToRev: async (rev: number, hash: string) => {
+		const r = await api.historyRev(rev);
+		return api.applyConfig({ files: r.files, hash, source: `rollback to ${rev}` });
+	}
 };
 
 export type Api = typeof api;
