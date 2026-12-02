@@ -78,14 +78,8 @@
 </div>
 
 <h2 class="mt-8 mb-3 text-lg font-semibold">Views</h2>
-<p class="mb-3 text-sm text-muted">Per-client-network overrides: clients in a view get its rewrites first.</p>
-{#each views as v (v.name)}
-	<div class="card mb-3">
-		<div class="flex items-center justify-between"><h3 class="font-semibold">{v.name}</h3><span class="font-mono text-xs text-muted">{v.clients.join(', ')}</span></div>
-		<ul class="mt-2 space-y-1 text-sm">
-			{#each v.rewrites as r (r.name)}<li class="font-mono text-xs">{r.name} → {r.answer.join(', ') || 'upstream'}</li>{/each}
-		</ul>
-	</div>
+{#if views.length}
+	<p class="text-sm text-muted">{views.length} view(s) configured (details not exposed by the API yet).</p>
 {:else}
 	<p class="text-sm text-muted">No views configured.</p>
-{/each}
+{/if}

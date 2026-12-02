@@ -1,4 +1,4 @@
-// Wire types for /api/v1 (see ui/API.md). Query-history shapes mirror the pg-querylog
+// Wire types for /api/v1 (see docs/API.md). Query-history shapes mirror the pg-querylog
 // control contract in PLUGINS.md exactly; devices mirror the devices plugin `list`.
 
 export type QueryResult = 'allowed' | 'blocked' | 'cached' | 'rewrite' | 'error';
@@ -125,17 +125,23 @@ export interface TempRule {
 	reason?: string;
 }
 
-export interface Overview {
+export interface Status {
 	version: string;
-	uptime_secs: number;
 	node: string;
+	uptime_secs: number;
 	vrrp_state: string | null;
 	dns_listen: string[];
+	http_listen: string | null;
+	config_hash: string;
 	cache: { entries: number; hits: number; stale_hits: number; misses: number };
 	rewrites: number;
 	lists: { name: string; entries: number }[];
 	temp_rules: number;
-	querylog: boolean; // pg-querylog configured; history pages need it
+	providers: Record<string, unknown>;
+	plugins: number;
+	querylog: boolean; // query-log plugin configured; /querylog/* available
+	devices: boolean;
+	history: boolean;
 }
 
 export type BreakerState = 'closed' | 'open' | 'half_open';
@@ -192,13 +198,31 @@ export interface Group {
 
 export interface BlockList {
 	name: string;
-	url: string | null;
-	path: string | null;
-	format: string;
+	/** `config` (editable) or `plugin` (blocklist-source plugin, read-only). */
+	source: string;
+	url?: string | null;
+	path?: string | null;
+	format?: string | null;
 	entries: number;
-	updated_at: number | null; // unix seconds of last successful fetch
-	error: string | null;
+	updated_at?: number | null; // unix seconds of last successful fetch
+	error?: string | null;
 	used_by: string[]; // groups referencing the list
+}
+
+export type ListFormat = 'auto' | 'domains' | 'wildcard' | 'hosts' | 'hosts_exact' | 'adblock' | 'dnsmasq' | 'rpz' | 'unbound' | 'clash' | 'regex' | 'ips';
+
+export interface ListReq {
+	name: string;
+	url?: string | null;
+	path?: string | null;
+	format?: ListFormat;
+	max_bytes?: number;
+}
+
+export interface RefreshResult {
+	name: string;
+	entries?: number | null;
+	error?: string | null;
 }
 
 export interface Rewrite {
@@ -210,11 +234,8 @@ export interface Rewrite {
 	source: string;
 }
 
-export interface View {
-	name: string;
-	clients: string[];
-	rewrites: Rewrite[];
-}
+/** `GET /views` returns `[]` until views land server-side; element shape is not specified yet. */
+export type View = unknown;
 
 export interface Snapshot {
 	id: string;
@@ -224,28 +245,59 @@ export interface Snapshot {
 }
 
 export interface ConfigDoc {
+	/** Content hash of the raw files; pass back as `hash` on writes (409 if stale). */
 	hash: string;
-	text: string; // JSONC as on disk (single file) or merged fragments
+	/** Cluster-comparable hash of the parsed config. */
+	config_hash: string;
+	/** Config path is a directory of fragments (`text` is null, edit `files`). */
+	dir: boolean;
+	text: string | null;
+	files: Record<string, string>;
 }
 
-export interface DiffEntry {
+export interface SnapshotDoc extends Snapshot {
+	dir: boolean;
+	text: string | null;
+	files: Record<string, string>;
+}
+
+export interface DiffAnswer {
+	rcode: string;
+	answers: string[]; // `TYPE rdata`, sorted, TTL-free
+	decided_by: string | null;
+}
+
+export interface AnswerDifference {
 	name: string;
-	before: string;
-	after: string;
+	qtype: string;
+	client: string;
+	count: number;
+	current: DiffAnswer;
+	candidate: DiffAnswer;
 }
 
 export interface ConfigDiff {
-	changed: number;
-	sample: DiffEntry[];
+	changed: boolean;
 	sections: string[];
+	answers: { checked: number; changed: number; differences: AnswerDifference[] };
 }
+
+export interface Rollback {
+	rolled_back_to: string;
+	config_hash: string;
+}
+
+export type Role = 'read' | 'admin';
 
 export interface Session {
 	token: string;
 	user: string;
+	role: Role;
 	expires_at: number;
 }
 
-export interface Paged<T> {
-	items: T[];
+export interface Principal {
+	user: string;
+	role: Role;
+	expires_at: number | null; // null for static tokens
 }

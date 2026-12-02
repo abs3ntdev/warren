@@ -1,4 +1,4 @@
-// Typed client for the warren management API (`/api/v1`, contract in ui/API.md).
+// Typed client for the warren management API (`/api/v1`, contract in docs/API.md + docs/api.schema.json on the server).
 // Until the server implements it, requests are answered by an in-browser mock
 // (`src/lib/mock`) seeded with data in exactly the wire shapes. Mock is on unless
 // built/run with VITE_MOCK=0; `localStorage['warren.mock'] = '0' | '1'` overrides at runtime.
@@ -11,12 +11,17 @@ import type {
 	Device,
 	Explain,
 	Group,
-	Overview,
+	ListReq,
+	Principal,
+	RefreshResult,
 	Rewrite,
+	Rollback,
 	SearchParams,
 	SearchResponse,
 	Session,
 	Snapshot,
+	SnapshotDoc,
+	Status,
 	StatsParams,
 	StatsResponse,
 	TempRule,
@@ -28,6 +33,10 @@ export const BASE = '/api/v1';
 const TOKEN_KEY = 'warren.token';
 
 export class ApiError extends Error {
+	/** `conflict` (409): duplicate name, stale config `hash`, list in use, invalid config on disk. */
+	get conflict() {
+		return this.status === 409;
+	}
 	constructor(
 		public status: number,
 		public code: string,
@@ -81,6 +90,8 @@ async function request<T>(method: string, path: string, opts: { query?: Query; b
 	let res: Response;
 	if (mockEnabled()) {
 		const { handle } = await import('./mock');
+		// e2e tests simulate concurrent writers through the same in-browser backend.
+		(globalThis as { __warrenMock?: unknown }).__warrenMock = { handle };
 		res = await handle(new Request(new URL(url, location.origin), init));
 	} else {
 		res = await fetch(url, init);
@@ -101,17 +112,17 @@ async function request<T>(method: string, path: string, opts: { query?: Query; b
 const enc = encodeURIComponent;
 
 export const api = {
-	// auth
+	// auth: username = token name, password = token value. Static tokens can also be pasted as a bearer.
 	login: (username: string, password: string) => request<Session>('POST', '/auth/login', { body: { username, password } }),
 	logout: () => request<void>('POST', '/auth/logout'),
-	me: () => request<{ user: string; expires_at: number }>('GET', '/auth/me'),
+	me: () => request<Principal>('GET', '/auth/me'),
 
 	// status
-	overview: () => request<Overview>('GET', '/overview'),
+	status: () => request<Status>('GET', '/status'),
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
 	flushCache: () => request<{ flushed: boolean }>('POST', '/cache/flush'),
 
-	// query history (pg-querylog)
+	// query history (query-log plugin)
 	search: (p: SearchParams) => request<SearchResponse>('GET', '/querylog/search', { query: p as Query }),
 	stats: (p: StatsParams) => request<StatsResponse>('GET', '/querylog/stats', { query: p as Query }),
 	clientSummary: (client: string, since?: number) =>
@@ -120,8 +131,9 @@ export const api = {
 
 	// temporary allow/block
 	tempRules: () => request<TempRule[]>('GET', '/temp-rules'),
-	addTempRule: (r: { domain: string; action: 'allow' | 'block'; ttl_secs: number; group?: string | null; reason?: string }) =>
+	addTempRule: (r: { domain: string; action: 'allow' | 'block'; ttl_secs: number; group?: string | null; reason?: string | null }) =>
 		request<TempRule>('POST', '/temp-rules', { body: r }),
+	/** `404 not_found` for unknown ids. */
 	removeTempRule: (id: number) => request<{ removed: boolean }>('DELETE', `/temp-rules/${id}`),
 	/** Permanent allow: appends `domain` to the group's `allow` (or every group when null) and reloads. */
 	allowForever: (domain: string, group: string | null) => request<Group[]>('POST', '/allow', { body: { domain, group } }),
@@ -129,31 +141,37 @@ export const api = {
 	// devices (devices plugin)
 	devices: () => request<Device[]>('GET', '/devices'),
 	labelDevice: (ip: string, name: string) => request<Device>('PUT', `/devices/${enc(ip)}/label`, { body: { name } }),
-	forgetDevice: (ip: string) => request<{ ip: string; forgotten: boolean }>('DELETE', `/devices/${enc(ip)}`),
+	forgetDevice: (ip: string) => request<unknown>('DELETE', `/devices/${enc(ip)}`),
 
 	// config-backed resources
 	groups: () => request<Group[]>('GET', '/groups'),
-	saveGroup: (g: Group, originalName?: string) =>
+	saveGroup: ({ active_schedules: _a, ...g }: Group, originalName?: string) =>
 		originalName ? request<Group>('PUT', `/groups/${enc(originalName)}`, { body: g }) : request<Group>('POST', '/groups', { body: g }),
 	deleteGroup: (name: string) => request<void>('DELETE', `/groups/${enc(name)}`),
 	services: () => request<string[]>('GET', '/services'),
 
-	lists: () => request<BlockList[]>('GET', '/lists'),
-	saveList: (l: Pick<BlockList, 'name' | 'url' | 'path' | 'format'>, originalName?: string) =>
-		originalName ? request<BlockList>('PUT', `/lists/${enc(originalName)}`, { body: l }) : request<BlockList>('POST', '/lists', { body: l }),
-	deleteList: (name: string) => request<void>('DELETE', `/lists/${enc(name)}`),
-	refreshLists: () => request<{ name: string; entries?: number; error?: string }[]>('POST', '/lists/refresh'),
+	lists: () => request<BlockList[]>('GET', '/blocklists'),
+	saveList: (l: ListReq, originalName?: string) =>
+		originalName
+			? request<BlockList>('PUT', `/blocklists/${enc(originalName)}`, { body: l })
+			: request<BlockList>('POST', '/blocklists', { body: l }),
+	deleteList: (name: string) => request<void>('DELETE', `/blocklists/${enc(name)}`),
+	refreshLists: () => request<RefreshResult[]>('POST', '/blocklists/refresh'),
 
 	rewrites: () => request<Rewrite[]>('GET', '/rewrites'),
 	saveRewrites: (rw: Rewrite[]) => request<Rewrite[]>('PUT', '/rewrites', { body: rw.filter((r) => r.source === 'config') }),
 	views: () => request<View[]>('GET', '/views'),
 
 	config: () => request<ConfigDoc>('GET', '/config'),
-	diffConfig: (text: string) => request<ConfigDiff>('POST', '/config/diff', { body: { text } }),
+	diffConfig: (text: string, limit?: number) => request<ConfigDiff>('POST', '/config/diff', { body: limit ? { text, limit } : { text } }),
+	/** Single-file configs. `409 conflict` when `hash` is stale. */
 	saveConfig: (text: string, hash: string) => request<ConfigDoc>('PUT', '/config', { body: { text, hash } }),
+	/** Generic write: `text` or `files` (directory configs), optional `hash` guard and `source`. */
+	applyConfig: (b: { text?: string; files?: Record<string, string>; hash?: string; source?: string }) =>
+		request<ConfigDoc>('POST', '/config/apply', { body: b }),
 	snapshots: () => request<Snapshot[]>('GET', '/snapshots'),
-	snapshot: (id: string) => request<ConfigDoc>('GET', `/snapshots/${enc(id)}`),
-	rollback: (id: string) => request<{ rolled_back_to: Snapshot; config_hash: string }>('POST', `/snapshots/${enc(id)}/rollback`)
+	snapshot: (id: string) => request<SnapshotDoc>('GET', `/snapshots/${enc(id)}`),
+	rollback: (id: string) => request<Rollback>('POST', `/snapshots/${enc(id)}/rollback`)
 };
 
 export type Api = typeof api;

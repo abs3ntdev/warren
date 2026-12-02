@@ -9,6 +9,7 @@ import type {
 	Device,
 	Explain,
 	Group,
+	ListReq,
 	QueryResult,
 	QueryRow,
 	Rewrite,
@@ -17,8 +18,7 @@ import type {
 	TempRule,
 	TopEntry,
 	TraceStep,
-	UpstreamRow,
-	View
+	UpstreamRow
 } from '../types';
 
 // ---------------------------------------------------------------- deterministic randomness
@@ -325,11 +325,12 @@ export const groups: Group[] = [
 ];
 
 const listsState: BlockList[] = [
-	{ name: 'oisd', url: 'https://big.oisd.nl/', path: null, format: 'adblock', entries: 218_442, updated_at: 0, error: null, used_by: [] },
-	{ name: 'hagezi-pro', url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.txt', path: null, format: 'wildcard', entries: 161_027, updated_at: 0, error: null, used_by: [] },
-	{ name: 'easyprivacy', url: 'https://v.firebog.net/hosts/Easyprivacy.txt', path: null, format: 'hosts', entries: 41_870, updated_at: 0, error: null, used_by: [] },
-	{ name: 'nsfw', url: 'https://nsfw.oisd.nl/', path: null, format: 'adblock', entries: 302_118, updated_at: 0, error: null, used_by: [] },
-	{ name: 'smart-tv', url: 'https://perflyst.github.io/PiHoleBlocklist/SmartTV.txt', path: null, format: 'hosts', entries: 0, updated_at: null, error: 'HTTP 503 Service Unavailable (keeping previous list)', used_by: [] }
+	{ name: 'oisd', url: 'https://big.oisd.nl/', source: 'config', path: null, format: 'adblock', entries: 218_442, updated_at: 0, error: null, used_by: [] },
+	{ name: 'hagezi-pro', url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.txt', source: 'config', path: null, format: 'wildcard', entries: 161_027, updated_at: 0, error: null, used_by: [] },
+	{ name: 'easyprivacy', url: 'https://v.firebog.net/hosts/Easyprivacy.txt', source: 'config', path: null, format: 'hosts', entries: 41_870, updated_at: 0, error: null, used_by: [] },
+	{ name: 'nsfw', url: 'https://nsfw.oisd.nl/', source: 'config', path: null, format: 'adblock', entries: 302_118, updated_at: 0, error: null, used_by: [] },
+	{ name: 'smart-tv', url: 'https://perflyst.github.io/PiHoleBlocklist/SmartTV.txt', source: 'config', path: null, format: 'hosts', entries: 0, updated_at: null, error: 'HTTP 503 Service Unavailable (keeping previous list)', used_by: [] },
+	{ name: 'plugin:threat-intel', source: 'plugin', url: null, path: null, format: null, entries: 12_904, updated_at: 0, error: null, used_by: [] }
 ];
 for (const l of listsState) if (l.updated_at === 0) l.updated_at = nowS() - Math.floor(rnd() * 20000);
 
@@ -343,14 +344,6 @@ let rewritesState: Rewrite[] = [
 	{ name: 'tower.tail1234.ts.net', answer: ['100.101.7.1'], action: 'answer', ttl: 60, source: 'tailscale' },
 	{ name: 'paperless.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 30, source: 'docker' }
 ];
-const viewsState: View[] = [
-	{
-		name: 'tailnet',
-		clients: ['100.64.0.0/10'],
-		rewrites: [{ name: 'grafana.lan', answer: ['100.101.7.1'], action: 'answer', ttl: 300, source: 'config' }]
-	}
-];
-
 let tempState: TempRule[] = [
 	{ id: 3, domain: 'roblox.com', action: 'block', group: 'kids', expires_at: nowS() + 2 * 3600, reason: 'until chores are done' },
 	{ id: 4, domain: 'ads.example-shop.com', action: 'allow', group: null, expires_at: nowS() + 1500, reason: 'checkout broken' }
@@ -373,7 +366,7 @@ const configText = () => `{
 		2
 	).replace(/\n/g, '\n  ')},
   "blocking": {
-    "lists": ${JSON.stringify(Object.fromEntries(listsState.map((l) => [l.name, { url: l.url, format: l.format }])), null, 2).replace(/\n/g, '\n    ')},
+    "lists": ${JSON.stringify(Object.fromEntries(listsState.filter((l) => l.source === 'config').map((l) => [l.name, { url: l.url, format: l.format }])), null, 2).replace(/\n/g, '\n    ')},
     "groups": ${JSON.stringify(groups.map(({ active_schedules: _a, ...g }) => g), null, 2).replace(/\n/g, '\n    ')}
   }
 }
@@ -389,6 +382,8 @@ const snaps: Snapshot[] = [
 // ---------------------------------------------------------------- helpers
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const err = (status: number, code: string, message: string) => json({ error: { code, message } }, status);
+const configDoc = (text: string) => ({ hash: cfgHash, config_hash: `c${cfgHash}`, dir: false, text, files: { 'warren.jsonc': text } });
+const usedBy = (list: string) => groups.filter((g) => g.lists.includes(list) || g.schedules.some((s) => s.lists.includes(list))).map((g) => g.name);
 const noContent = () => new Response(null, { status: 204 });
 
 function parseTime(v: string | null): number | null {
@@ -519,19 +514,26 @@ export async function handle(req: Request): Promise<Response> {
 	const m = req.method;
 	const body = async <T>() => (await req.json()) as T;
 
+	// Auth mirrors the server: username = token name, password = token value. Any non-empty pair
+	// logs in as admin; a token name of "read" gets the read role (admin routes answer 403).
 	if (path === '/auth/login' && m === 'POST') {
 		const { username, password } = await body<{ username: string; password: string }>();
-		if (!username || !password) return err(401, 'invalid_credentials', 'invalid username or password');
-		return json({ token: `mock.${btoa(username)}.${Date.now()}`, user: username, expires_at: nowS() + 7 * 86400 });
+		if (!username || !password) return err(401, 'invalid_credentials', 'invalid token name or token');
+		const role = username === 'read' ? 'read' : 'admin';
+		return json({ token: `mock.${role}.${btoa(username)}.${Date.now()}`, user: username, role, expires_at: nowS() + 43200 });
 	}
-	if (!req.headers.get('Authorization')?.startsWith('Bearer ')) return err(401, 'unauthorized', 'missing or invalid bearer token');
-	if (path === '/auth/logout') return noContent();
-	if (path === '/auth/me') return json({ user: 'admin', expires_at: nowS() + 86400 });
+	const auth = req.headers.get('Authorization');
+	if (!auth?.startsWith('Bearer ') || auth.length <= 7) return err(401, 'unauthorized', 'missing or invalid bearer token');
+	const session = auth.slice(7).split('.');
+	const role = session[1] === 'read' ? 'read' : 'admin';
+	if (path === '/auth/logout' && m === 'POST') return noContent();
+	if (path === '/auth/me') return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: session[0] === 'mock' && session.length >= 4 ? nowS() + 43200 : null });
+	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
 
 	try {
 		let mt: RegExpMatchArray | null;
 		switch (true) {
-			case path === '/overview': {
+			case path === '/status' || path === '/overview': {
 				const day = rows.filter((r) => r.tsMs > now() - 86400_000);
 				const hits = day.filter((r) => r.result === 'cached').length * 9;
 				return json({
@@ -544,7 +546,13 @@ export async function handle(req: Request): Promise<Response> {
 					rewrites: rewritesState.length,
 					lists: listsState.map((l) => ({ name: l.name, entries: l.entries })),
 					temp_rules: tempState.length,
-					querylog: true
+					http_listen: '127.0.0.1:8053',
+					config_hash: cfgHash,
+					providers: { pangolin: { ok: true }, docker: { ok: true }, tailscale: { ok: true } },
+					plugins: 3,
+					querylog: true,
+					devices: true,
+					history: true
 				});
 			}
 			case path === '/upstreams':
@@ -631,7 +639,8 @@ export async function handle(req: Request): Promise<Response> {
 			case !!(mt = path.match(/^\/temp-rules\/(\d+)$/)) && m === 'DELETE': {
 				const before = tempState.length;
 				tempState = tempState.filter((t) => t.id !== Number(mt![1]));
-				return json({ removed: tempState.length < before });
+				if (tempState.length === before) return err(404, 'not_found', `no temporary rule ${mt![1]}`);
+				return json({ removed: true });
 			}
 			case path === '/allow' && m === 'POST': {
 				const { domain, group } = await body<{ domain: string; group: string | null }>();
@@ -679,28 +688,33 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path === '/services':
 				return json(services);
-			case path === '/lists' && m === 'GET':
-				return json(listsState.map((l) => ({ ...l, used_by: groups.filter((g) => g.lists.includes(l.name) || g.schedules.some((s) => s.lists.includes(l.name))).map((g) => g.name) })));
-			case path === '/lists' && m === 'POST': {
-				const l = await body<BlockList>();
+			case (path === '/blocklists' || path === '/lists') && m === 'GET':
+				return json(listsState.map((l) => ({ ...l, used_by: usedBy(l.name) })));
+			case (path === '/blocklists' || path === '/lists') && m === 'POST': {
+				const l = await body<ListReq>();
+				if (!l.name || (!l.url && !l.path)) return err(400, 'bad_request', 'a list needs a name and a url or path');
 				if (listsState.some((x) => x.name === l.name)) return err(409, 'conflict', `list ${l.name} exists`);
-				const n: BlockList = { name: l.name, url: l.url, path: l.path, format: l.format || 'auto', entries: 0, updated_at: null, error: null, used_by: [] };
+				const n: BlockList = { name: l.name, source: 'config', url: l.url ?? null, path: l.path ?? null, format: l.format ?? 'auto', entries: 0, updated_at: null, error: null, used_by: [] };
 				listsState.push(n);
 				return json(n, 201);
 			}
-			case path === '/lists/refresh':
-				return json(listsState.map((l) => (l.error ? { name: l.name, error: l.error } : ((l.updated_at = nowS()), { name: l.name, entries: l.entries }))));
-			case !!(mt = path.match(/^\/lists\/([^/]+)$/)): {
+			case /^\/(blocklists|lists)\/refresh$/.test(path) && m === 'POST':
+				return json(listsState.map((l) => (l.error ? { name: l.name, entries: null, error: l.error } : ((l.updated_at = nowS()), { name: l.name, entries: l.entries, error: null }))));
+			case !!(mt = path.match(/^\/(?:blocklists|lists)\/([^/]+)$/)): {
 				const name = decodeURIComponent(mt![1]);
 				const i = listsState.findIndex((l) => l.name === name);
 				if (i < 0) return err(404, 'not_found', `no list ${name}`);
+				if (listsState[i].source !== 'config') return err(400, 'bad_request', `list ${name} comes from a plugin and is read-only`);
+				const users = usedBy(name);
 				if (m === 'DELETE') {
+					if (users.length) return err(409, 'conflict', `list ${name} is used by ${users.join(', ')}`);
 					listsState.splice(i, 1);
 					return noContent();
 				}
-				const l = await body<BlockList>();
-				listsState[i] = { ...listsState[i], ...l };
-				return json(listsState[i]);
+				const l = await body<ListReq>();
+				if (l.name !== name && users.length) return err(409, 'conflict', `list ${name} is used by ${users.join(', ')}; cannot rename`);
+				listsState[i] = { ...listsState[i], name: l.name, url: l.url ?? null, path: l.path ?? null, format: l.format ?? 'auto' };
+				return json({ ...listsState[i], used_by: usedBy(l.name) });
 			}
 			case path === '/rewrites' && m === 'GET':
 				return json(rewritesState);
@@ -710,20 +724,33 @@ export async function handle(req: Request): Promise<Response> {
 				return json(rewritesState);
 			}
 			case path === '/views':
-				return json(viewsState);
+				return json([]);
 			case path === '/config' && m === 'GET':
-				return json({ hash: cfgHash, text: configText() });
+				return json(configDoc(configText()));
 			case path === '/config' && m === 'PUT': {
 				const b = await body<{ text: string; hash: string }>();
-				if (b.hash !== cfgHash) return err(409, 'conflict', 'config changed since it was loaded; reload and retry');
+				if (b.hash !== cfgHash) return err(409, 'conflict', 'config changed since it was read (stale hash)');
 				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
 				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: 'ui: config edited' });
-				return json({ hash: cfgHash, text: b.text });
+				return json(configDoc(b.text));
+			}
+			case path === '/config/apply' && m === 'POST': {
+				const b = await body<{ text?: string; files?: Record<string, string>; hash?: string; source?: string }>();
+				if (b.hash && b.hash !== cfgHash) return err(409, 'conflict', 'config changed since it was read (stale hash)');
+				const text = b.text ?? Object.values(b.files ?? {})[0];
+				if (text === undefined) return err(400, 'bad_request', 'need text or files');
+				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
+				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: b.source ?? 'api' });
+				return json(configDoc(text));
 			}
 			case path === '/config/diff' && m === 'POST': {
 				const b = await body<{ text: string }>();
 				const lines = b.text.split('\n').length - configText().split('\n').length;
-				return json({ changed: Math.abs(lines) * 37, sections: Math.abs(lines) ? ['blocking'] : [], sample: Math.abs(lines) ? [{ name: 'ads.example.com', before: 'allowed', after: 'blocked' }] : [] });
+				const changed = b.text !== configText();
+				const differences = lines
+					? [{ name: 'ads.example.com', qtype: 'A', client: '192.168.0.31', count: 412, current: { rcode: 'NOERROR', answers: ['A 93.184.216.34'], decided_by: 'upstream' }, candidate: { rcode: 'NXDOMAIN', answers: [], decided_by: 'blocking' } }]
+					: [];
+				return json({ changed, sections: changed ? ['blocking'] : [], answers: { checked: 200, changed: differences.length, differences } });
 			}
 			case path === '/snapshots':
 				return json(snaps);
@@ -731,10 +758,15 @@ export async function handle(req: Request): Promise<Response> {
 				const s = snaps.find((x) => x.id === decodeURIComponent(mt![1]));
 				if (!s) return err(404, 'not_found', 'no such snapshot');
 				cfgHash = s.hash;
-				return json({ rolled_back_to: s, config_hash: s.hash });
+				return json({ rolled_back_to: s.id, config_hash: s.hash });
 			}
 			case !!(mt = path.match(/^\/snapshots\/([^/]+)$/)):
-				return json({ hash: decodeURIComponent(mt![1]).split('-').pop(), text: configText() });
+			{
+				const s = snaps.find((x) => x.id === decodeURIComponent(mt![1]));
+				if (!s) return err(404, 'not_found', 'no such snapshot');
+				const text = configText();
+				return json({ ...s, dir: false, text, files: { 'warren.jsonc': text } });
+			}
 		}
 	} catch (e) {
 		return err(400, 'bad_request', (e as Error).message);

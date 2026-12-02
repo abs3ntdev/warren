@@ -2,7 +2,7 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
-	import type { Bucket, Overview, StatsResponse, Upstreams } from '#lib/types.ts';
+	import type { Bucket, Status, StatsResponse, Upstreams } from '#lib/types.ts';
 	import Chart from '#lib/components/Chart.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import TopList from '#lib/components/TopList.svelte';
@@ -16,13 +16,13 @@
 	];
 	let range = $state(ranges[2]);
 	let stats = $state<StatsResponse | null>(null);
-	let overview = $state<Overview | null>(null);
+	let overview = $state<Status | null>(null);
 	let ups = $state<Upstreams | null>(null);
 	let error = $state('');
 
 	async function load() {
 		try {
-			const [s, o, u] = await Promise.all([api.stats({ since: Date.now() - range.ms, bucket: range.bucket }), api.overview(), api.upstreams()]);
+			const [s, o, u] = await Promise.all([api.stats({ since: Date.now() - range.ms, bucket: range.bucket }), api.status(), api.upstreams()]);
 			stats = s;
 			overview = o;
 			ups = u;

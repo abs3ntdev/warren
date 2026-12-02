@@ -2,7 +2,7 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, fmtInt } from '#lib/format.ts';
-	import type { BlockList, TempRule } from '#lib/types.ts';
+	import type { BlockList, ListFormat, TempRule } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 
@@ -10,7 +10,7 @@
 	let temp = $state<TempRule[]>([]);
 	let refreshing = $state(false);
 	let open = $state(false);
-	let form = $state({ name: '', url: '', path: '', format: 'auto' });
+	let form = $state<{ name: string; url: string; path: string; format: ListFormat }>({ name: '', url: '', path: '', format: 'auto' });
 	let orig = $state<string | undefined>();
 	let tform = $state({ domain: '', action: 'block' as 'allow' | 'block', hours: 1, group: '' });
 	let groups = $state<string[]>([]);
@@ -39,7 +39,7 @@
 		}
 	}
 	function edit(l?: BlockList) {
-		form = { name: l?.name ?? '', url: l?.url ?? '', path: l?.path ?? '', format: l?.format ?? 'auto' };
+		form = { name: l?.name ?? '', url: l?.url ?? '', path: l?.path ?? '', format: (l?.format as ListFormat | null | undefined) ?? 'auto' };
 		orig = l?.name;
 		open = true;
 	}
@@ -75,7 +75,7 @@
 		await api.removeTempRule(id).catch((e) => app.notify(errText(e), 'err'));
 		await load();
 	}
-	const formats = ['auto', 'hosts', 'domains', 'adblock', 'wildcard', 'regex', 'ips'];
+	const formats: ListFormat[] = ['auto', 'domains', 'wildcard', 'hosts', 'hosts_exact', 'adblock', 'dnsmasq', 'rpz', 'unbound', 'clash', 'regex', 'ips'];
 </script>
 
 <PageHeader title="Blocklists" sub={`${lists.length} lists · ${fmtInt(lists.reduce((a, l) => a + l.entries, 0))} rules`}>
@@ -92,12 +92,12 @@
 			{#each lists as l (l.name)}
 				<tr>
 					<td class="font-medium">{l.name}{#if l.error}<div class="max-w-xs truncate text-xs font-normal text-warn" title={l.error}>⚠ {l.error}</div>{/if}</td>
-					<td class="hidden max-w-sm truncate font-mono text-xs text-muted md:table-cell" title={l.url ?? l.path ?? ''}>{l.url ?? l.path}</td>
-					<td class="text-xs">{l.format}</td>
+					<td class="hidden max-w-sm truncate font-mono text-xs text-muted md:table-cell" title={l.url ?? l.path ?? ''}>{l.source === 'config' ? (l.url ?? l.path) : l.source}</td>
+					<td class="text-xs">{l.format ?? 'auto'}</td>
 					<td class="text-right tabular-nums">{fmtInt(l.entries)}</td>
 					<td class="text-xs text-muted">{fmtAgo(l.updated_at)}</td>
 					<td class="hidden sm:table-cell">{#each l.used_by as g (g)}<span class="chip mr-1 bg-panel2">{g}</span>{:else}<span class="text-xs text-muted">unused</span>{/each}</td>
-					<td class="text-right whitespace-nowrap"><button class="text-xs text-muted hover:text-fg" onclick={() => edit(l)}>edit</button><button class="ml-2 text-xs text-muted hover:text-block" onclick={() => del(l)}>delete</button></td>
+					<td class="text-right whitespace-nowrap">{#if l.source === 'config'}<button class="text-xs text-muted hover:text-fg" onclick={() => edit(l)}>edit</button><button class="ml-2 text-xs text-muted hover:text-block" onclick={() => del(l)}>delete</button>{:else}<span class="text-xs text-muted" title="from a blocklist-source plugin">read-only</span>{/if}</td>
 				</tr>
 			{/each}
 		</tbody>
