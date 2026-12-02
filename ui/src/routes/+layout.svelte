@@ -2,7 +2,8 @@
 	import '../app.css';
 	import { page } from '$app/state';
 	import { app } from '#lib/stores.svelte.ts';
-	import { mockEnabled } from '#lib/api.ts';
+	import { api, mockEnabled } from '#lib/api.ts';
+	import type { SyncStatus } from '#lib/types.ts';
 	import Login from '#lib/components/Login.svelte';
 	import CommandPalette from '#lib/palette/CommandPalette.svelte';
 	import SearchButton from '#lib/palette/SearchButton.svelte';
@@ -36,6 +37,23 @@
 	$effect(() => {
 		if (app.authed) app.loadDevices();
 	});
+	// Small cluster-sync indicator (hidden when no peers or the API lacks the route).
+	let sync = $state<SyncStatus | null>(null);
+	$effect(() => {
+		void page.url.pathname;
+		if (app.authed) api.syncStatus().then((s) => (sync = s), () => (sync = null));
+	});
+	const syncLabel = $derived(
+		!sync || !sync.peers.length
+			? null
+			: sync.conflicts.length
+				? { t: 'sync conflict', c: 'bg-block' }
+				: sync.mode === 'off'
+					? { t: 'sync off', c: 'bg-muted' }
+					: sync.peers.every((p) => p.status === 'in_sync')
+						? { t: `in sync (${sync.mode})`, c: 'bg-accent' }
+						: { t: `sync ${sync.pending ? 'pending' : 'unknown'}`, c: 'bg-warn' }
+	);
 	$effect(() => {
 		void page.url.pathname;
 		menu = false;
@@ -68,6 +86,7 @@
 			</nav>
 			<div class="absolute inset-x-3 bottom-3 space-y-2 text-xs text-muted">
 				{#if mockEnabled()}<div class="rounded-md bg-warn/15 px-2 py-1 text-warn">demo data (mock API)</div>{/if}
+				{#if syncLabel}<a href="/settings" class="flex items-center gap-2 hover:text-fg" data-testid="sync-indicator"><span class="h-2 w-2 rounded-full {syncLabel.c}"></span>{syncLabel.t}</a>{/if}
 				<div class="flex items-center justify-between">
 					<button class="hover:text-fg" onclick={toggleTheme}>{dark ? '☀ light' : '☾ dark'}</button>
 					<button class="hover:text-fg" onclick={() => app.logout()}>sign out</button>

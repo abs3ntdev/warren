@@ -169,6 +169,24 @@ or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`), which is r
 
 Rolling back a history revision: `GET /history/{rev}`, then `POST /config/apply {files, source: "rollback to N"}`.
 
+## Cluster config sync
+
+Peer-to-peer config sync (`cluster.sync`, see `src/config_sync.rs` and AGENTS.md). Every config file except
+`local.jsonc` is synced; `hash` values below are the *shared hash* (files without `local.jsonc`, a single-file
+config keyed as `config.jsonc`), also exposed as `sync_hash` on `GET /health`.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/cluster/sync` | none | `SyncStatus`: `{mode, node, hash, pending, token_configured, last_push, last_receive, peers: [{url, node, hash, status: unknown\|in_sync\|conflict\|error, error, last_ok}], conflicts: [{peer, ours, theirs, direction: push\|receive, at}]}` |
+| POST | `/cluster/sync` | `{force?}` (body optional) | push now: `{results: [{peer, result: applied\|in_sync\|conflict\|error, hash, error}], status}`. `force` overwrites peers that diverged. `409` if mode is `off` or no `cluster.peer_token_file` |
+| POST | `/cluster/sync/pull` | `{peer?}` (default first peer) | fetch the peer's shared files and apply them here (overwrites local divergence): `{applied, hash, peer, status}` |
+| PUT | `/cluster/sync/mode` | `{mode: auto\|manual\|off}` | sets `cluster.sync.mode` in this node's `local.jsonc` (comments kept), reloads, returns `SyncStatus` |
+| POST | `/cluster/sync/receive` | `SyncPayload` `{node, dir, files, hash, history, force}` | peer endpoint (admin = the peer token). `{applied, hash, node}`; `409 sync_conflict` with `error.theirs` (receiver hash) when the receiver's hash is not in `history`; `400` if the files do not validate with the receiver's `local.jsonc` |
+| GET | `/cluster/sync/export` | none (admin) | `SyncPayload` of this node (used by `pull`) |
+
+Times are unix seconds. A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
+snapshots and the config-history plugin record it, and the `config-reloaded` event carries `origin: "peer"`.
+
 ## Plugins
 
 | method | path | body | response |

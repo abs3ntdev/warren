@@ -83,7 +83,12 @@
         "drift_alert_minutes": 0,
         "drift_grace_checks": 3,
         "interval_secs": 60,
-        "peers": []
+        "peers": [],
+        "sync": {
+          "debounce_ms": 2000,
+          "mode": "auto",
+          "watch_files": true
+        }
       }
     },
     "forwarders": {
@@ -597,12 +602,35 @@
           "default": 60,
           "minimum": 0
         },
+        "node_name": {
+          "description": "Node name reported to peers (default: hostname). Node-local: set in `local.jsonc`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_token_file": {
+          "description": "File holding the shared peer token (secret, never logged). Peers authenticate config\npushes with it, and it must also be listed as an `admin` token in `api.tokens` on every\nnode. Relative paths resolve against the config dir.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "peers": {
           "description": "Peer HTTP base URLs, e.g. `[\"http://dietpi:8053\"]`.",
           "type": "array",
           "default": [],
           "items": {
             "type": "string"
+          }
+        },
+        "sync": {
+          "description": "Config auto-sync between peers (see `src/config_sync.rs`). Files except `local.jsonc`\nare pushed by the node that changed them.",
+          "$ref": "#/$defs/SyncConfig",
+          "default": {
+            "debounce_ms": 2000,
+            "mode": "auto",
+            "watch_files": true
           }
         }
       },
@@ -1589,6 +1617,48 @@
         }
       },
       "additionalProperties": false
+    },
+    "SyncConfig": {
+      "type": "object",
+      "properties": {
+        "debounce_ms": {
+          "description": "Quiet period after a change before pushing (ms).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 2000,
+          "minimum": 0
+        },
+        "mode": {
+          "description": "`auto` (default), `manual` or `off`. Set it per node in `local.jsonc`.",
+          "$ref": "#/$defs/SyncMode",
+          "default": "auto"
+        },
+        "watch_files": {
+          "description": "Auto mode: poll the config files for changes made outside warren and reload + push them.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SyncMode": {
+      "oneOf": [
+        {
+          "description": "Push every local change to the peers (debounced) and accept peer pushes.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Accept peer pushes; push only on `POST /api/v1/cluster/sync`.",
+          "type": "string",
+          "const": "manual"
+        },
+        {
+          "description": "No sync in either direction.",
+          "type": "string",
+          "const": "off"
+        }
+      ]
     },
     "TlsConfig": {
       "description": "`server.tls`: encrypted listeners and their certificate source.",

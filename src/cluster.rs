@@ -4,7 +4,7 @@
 //! set, a background task periodically fetches each peer's `/health` and
 //! compares hashes. A mismatch that persists for `drift_grace_checks`
 //! consecutive checks (so a node mid-`git pull` does not page), and for at least
-//! `drift_alert_minutes`, raises a `config drift` alert. Config content syncs via git (`deploy/sync.sh`).
+//! `drift_alert_minutes`, raises a `config drift` alert. Config content syncs peer to peer (`cluster.sync`, src/config_sync.rs) or via git (`deploy/sync.sh`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -27,11 +27,22 @@ pub struct ClusterConfig {
     /// Also require the mismatch to have persisted this many minutes before
     /// alerting (0 = checks only).
     pub drift_alert_minutes: u64,
+    /// Node name reported to peers (default: hostname). Node-local: set in `local.jsonc`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    /// File holding the shared peer token (secret, never logged). Peers authenticate config
+    /// pushes with it, and it must also be listed as an `admin` token in `api.tokens` on every
+    /// node. Relative paths resolve against the config dir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_token_file: Option<std::path::PathBuf>,
+    /// Config auto-sync between peers (see `src/config_sync.rs`). Files except `local.jsonc`
+    /// are pushed by the node that changed them.
+    pub sync: crate::config_sync::SyncConfig,
 }
 
 impl Default for ClusterConfig {
     fn default() -> Self {
-        Self { peers: vec![], interval_secs: 60, drift_grace_checks: 3, drift_alert_minutes: 0 }
+        Self { peers: vec![], interval_secs: 60, drift_grace_checks: 3, drift_alert_minutes: 0, node_name: None, peer_token_file: None, sync: Default::default() }
     }
 }
 
@@ -128,18 +139,42 @@ impl DriftTracker {
 
 /// Fetch a peer's config hash from its `/health`.
 pub async fn fetch_peer_hash(client: &reqwest::Client, peer: &str) -> Result<String> {
+    Ok(fetch_peer_hashes(client, peer).await?.0)
+}
+
+/// `(config_hash, sync_hash)` from a peer's `/health`. `sync_hash` (hash of the shared files,
+/// without `local.jsonc`) is absent on older peers.
+pub async fn fetch_peer_hashes(client: &reqwest::Client, peer: &str) -> Result<(String, Option<String>)> {
     let url = format!("{}/health", peer.trim_end_matches('/'));
     let v: serde_json::Value = serde_json::from_str(&client.get(&url).send().await?.error_for_status()?.text().await?)?;
-    v.get("config_hash").and_then(|h| h.as_str()).map(String::from).context("peer /health has no config_hash")
+    let c = v.get("config_hash").and_then(|h| h.as_str()).map(String::from).context("peer /health has no config_hash")?;
+    Ok((c, v.get("sync_hash").and_then(|h| h.as_str()).filter(|s| !s.is_empty()).map(String::from)))
 }
 
 /// One round of checks against every peer. Records metrics and fires alerts.
 pub async fn check_once(client: &reqwest::Client, tracker: &mut DriftTracker, cfg: &Config) -> Vec<(String, PeerState)> {
+    check_once_with(client, tracker, cfg, None).await
+}
+
+/// Like [`check_once`]. With `sync` (this node's [`ConfigSync`](crate::config_sync::ConfigSync)),
+/// peers that report a `sync_hash` are compared on the shared files only, so `local.jsonc`
+/// overrides (e.g. a plugin's `allow_net` host) do not count as drift.
+pub async fn check_once_with(client: &reqwest::Client, tracker: &mut DriftTracker, cfg: &Config, sync: Option<&crate::config_sync::ConfigSync>) -> Vec<(String, PeerState)> {
     use crate::alerts::{Priority, fire, resolved};
-    let ours = config_hash(cfg);
+    let full = config_hash(cfg);
+    let shared = sync.map(|s| s.hash()).filter(|h| !h.is_empty());
     let mut out = vec![];
     for peer in &cfg.cluster.peers {
-        let r = fetch_peer_hash(client, peer).await.map_err(|e| format!("{e:#}"));
+        let r = fetch_peer_hashes(client, peer).await.map_err(|e| format!("{e:#}"));
+        let (ours, r) = match (&shared, r) {
+            (Some(s), Ok((_, Some(theirs)))) => {
+                if let Some(sy) = sync {
+                    sy.observe_peer(peer, &theirs);
+                }
+                (s.clone(), Ok(theirs))
+            }
+            (_, r) => (full.clone(), r.map(|x| x.0)),
+        };
         let theirs = r.as_deref().map_err(|e| e.as_str());
         let min_age = Duration::from_secs(cfg.cluster.drift_alert_minutes * 60);
         let (state, ev) = tracker.observe_at(peer, &ours, theirs, cfg.cluster.drift_grace_checks, min_age, Instant::now());
@@ -165,13 +200,13 @@ pub async fn check_once(client: &reqwest::Client, tracker: &mut DriftTracker, cf
 }
 
 /// Background loop; reads cluster settings from the live config each round.
-pub async fn run(resolver: crate::pipeline::Resolver, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn run(server: std::sync::Arc<crate::server::Server>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap_or_default();
     let mut tracker = DriftTracker::default();
     loop {
-        let cfg = resolver.config();
+        let cfg = server.resolver.config();
         if !cfg.cluster.peers.is_empty() {
-            check_once(&client, &mut tracker, &cfg).await;
+            check_once_with(&client, &mut tracker, &cfg, Some(&server.sync)).await;
         }
         tokio::select! {
             _ = stop.changed() => return,

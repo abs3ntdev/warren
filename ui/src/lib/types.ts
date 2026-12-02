@@ -351,3 +351,39 @@ export interface QueryLatency {
 	/** One point per 60 s window (ts = window end, unix seconds), oldest first. */
 	series: (LatencySummary & { ts: number })[];
 }
+
+// cluster config sync (`GET /cluster/sync`)
+export type SyncMode = 'auto' | 'manual' | 'off';
+export interface SyncPeer {
+	url: string;
+	node: string | null;
+	hash: string | null;
+	status: 'unknown' | 'in_sync' | 'conflict' | 'error';
+	error: string | null;
+	last_ok: number | null;
+}
+export interface SyncConflict {
+	peer: string;
+	ours: string;
+	theirs: string;
+	direction: 'push' | 'receive';
+	at: number;
+}
+export interface SyncStatus {
+	mode: SyncMode;
+	node: string;
+	/** Hash of the shared files (without local.jsonc). */
+	hash: string;
+	pending: boolean;
+	token_configured: boolean;
+	last_push: number | null;
+	last_receive: number | null;
+	peers: SyncPeer[];
+	conflicts: SyncConflict[];
+}
+export interface SyncPushResult {
+	peer: string;
+	result: 'applied' | 'in_sync' | 'conflict' | 'error' | 'skipped';
+	hash: string | null;
+	error: string | null;
+}

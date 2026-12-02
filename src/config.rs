@@ -742,6 +742,49 @@ pub fn merge_values(a: &mut serde_json::Value, b: serde_json::Value) {
     }
 }
 
+/// Node-local overlay file. Loaded last with [`overlay_values`] semantics and never synced
+/// to peers (`cluster.sync`). In directory mode it is `<dir>/local.jsonc`; with a single
+/// config file it is the sibling `local.jsonc` next to it.
+pub const LOCAL_FILE: &str = "local.jsonc";
+
+/// Is `origin` (a path or file name) the node-local overlay?
+pub fn is_local_origin(origin: &str) -> bool {
+    origin == LOCAL_FILE || origin.ends_with(&format!("/{LOCAL_FILE}"))
+}
+
+/// Overlay `b` onto `a` (used for `local.jsonc`): objects merge, arrays of objects that all
+/// have a string `name` merge element-wise by name (unknown names are appended), any other
+/// value (including other arrays) replaces. So a node can override
+/// `plugins[name=pg-querylog].capabilities.allow_net` without duplicating the plugin.
+pub fn overlay_values(a: &mut serde_json::Value, b: serde_json::Value) {
+    use serde_json::Value;
+    fn named(v: &[Value]) -> bool {
+        v.iter().all(|e| e.get("name").and_then(Value::as_str).is_some())
+    }
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                match a.get_mut(&k) {
+                    Some(existing) => overlay_values(existing, v),
+                    None => {
+                        a.insert(k, v);
+                    }
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if !b.is_empty() && named(a) && named(&b) => {
+            for e in b {
+                let n = e.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                match a.iter_mut().find(|x| x.get("name").and_then(Value::as_str) == Some(n.as_str())) {
+                    Some(x) => overlay_values(x, e),
+                    None => a.push(e),
+                }
+            }
+        }
+        (a, b) => *a = b,
+    }
+}
+
 /// Render a config as JSONC: `//` header comments, then `$schema` first.
 pub fn to_jsonc(cfg: &Config, header: &[String]) -> Result<String> {
     let mut out = String::new();
@@ -772,7 +815,12 @@ impl Config {
             v.sort();
             v
         } else {
-            vec![path.to_path_buf()]
+            let mut v = vec![path.to_path_buf()];
+            let local = path.with_file_name(LOCAL_FILE);
+            if path.file_name().is_some_and(|n| n != LOCAL_FILE) && local.is_file() {
+                v.push(local);
+            }
+            v
         };
         if files.is_empty() {
             bail!("no *.jsonc or *.json files in {}", path.display());
@@ -785,14 +833,20 @@ impl Config {
         Self::from_sources(&sources)
     }
 
-    /// Parse and merge `(origin, text)` fragments in order, then validate.
+    /// Parse and merge `(origin, text)` fragments in order, then validate. A `local.jsonc`
+    /// fragment ([`LOCAL_FILE`]) is applied last with [`overlay_values`].
     pub fn from_sources(sources: &[(String, String)]) -> Result<Self> {
         let mut merged = serde_json::Value::Object(Default::default());
-        for (origin, text) in sources {
+        let ordered = sources.iter().filter(|(o, _)| !is_local_origin(o)).chain(sources.iter().filter(|(o, _)| is_local_origin(o)));
+        for (origin, text) in ordered {
             // Typed pass per file: unknown fields / wrong types are reported with line:column.
             let _: Config = parse_jsonc(text, origin)?;
             let v: serde_json::Value = parse_jsonc(text, origin)?;
-            merge_values(&mut merged, v);
+            if is_local_origin(origin) {
+                overlay_values(&mut merged, v);
+            } else {
+                merge_values(&mut merged, v);
+            }
         }
         if let Some(o) = merged.as_object_mut() {
             o.remove("$schema");
@@ -916,4 +970,53 @@ pub fn schema_json() -> String {
     let mut s = serde_json::to_string_pretty(&schemars::schema_for!(Config)).unwrap();
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overlay_merges_named_arrays_and_replaces_others() {
+        let mut a = json!({
+            "server": {"listen": ["0.0.0.0:53"], "state_dir": "/var/lib/warren"},
+            "plugins": [
+                {"name": "pg-querylog", "path": "pg.wasm", "capabilities": {"allow_net": ["postgres:5432"], "kv": true}},
+                {"name": "insights", "path": "i.wasm"}
+            ],
+            "rewrites": [{"name": "a.lan", "answer": "1.1.1.1"}]
+        });
+        overlay_values(&mut a, json!({
+            "server": {"listen": ["192.168.0.2:53"]},
+            "plugins": [{"name": "pg-querylog", "capabilities": {"allow_net": ["192.168.0.10:5432"]}}],
+        }));
+        assert_eq!(a["server"]["listen"], json!(["192.168.0.2:53"]), "plain arrays replace");
+        assert_eq!(a["server"]["state_dir"], "/var/lib/warren", "untouched keys stay");
+        assert_eq!(a["plugins"].as_array().unwrap().len(), 2, "named arrays merge, no duplicate plugin");
+        assert_eq!(a["plugins"][0]["capabilities"]["allow_net"], json!(["192.168.0.10:5432"]));
+        assert_eq!(a["plugins"][0]["capabilities"]["kv"], true);
+        assert_eq!(a["plugins"][0]["path"], "pg.wasm");
+        assert_eq!(a["rewrites"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_file_is_applied_last_in_directory_and_file_mode() {
+        let d = std::env::temp_dir().join(format!("warren-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        // `local.jsonc` sorts before `zz.jsonc` but must still win.
+        std::fs::write(d.join("dir/10-base.jsonc"), r#"{"cluster": {"peers": ["http://shared:1"]}, "cache": {"max_entries": 10}}"#).unwrap();
+        std::fs::write(d.join("dir/local.jsonc"), r#"{"cluster": {"peers": ["http://other:1"]}}"#).unwrap();
+        std::fs::write(d.join("dir/zz.jsonc"), r#"{"cluster": {"interval_secs": 30}}"#).unwrap();
+        let c = Config::load(&d.join("dir")).unwrap();
+        assert_eq!(c.cluster.peers, vec!["http://other:1".to_string()]);
+        assert_eq!(c.cluster.interval_secs, 30);
+        // Single-file mode picks up the sibling overlay.
+        std::fs::write(d.join("config.jsonc"), r#"{"cluster": {"peers": ["http://shared:1"]}}"#).unwrap();
+        assert_eq!(Config::load(&d.join("config.jsonc")).unwrap().cluster.peers, vec!["http://shared:1".to_string()]);
+        std::fs::write(d.join("local.jsonc"), r#"{"cluster": {"peers": ["http://mine:1"]}}"#).unwrap();
+        assert_eq!(Config::load(&d.join("config.jsonc")).unwrap().cluster.peers, vec!["http://mine:1".to_string()]);
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

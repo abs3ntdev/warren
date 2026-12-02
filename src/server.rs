@@ -28,6 +28,8 @@ pub struct Server {
     pub providers: crate::providers::ProviderStatuses,
     /// WASM plugins (rule providers), hot reloaded with the config.
     pub plugins: crate::plugins::PluginManager,
+    /// Peer config sync (`cluster.sync`).
+    pub sync: crate::config_sync::ConfigSync,
     shutdown: watch::Sender<bool>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
@@ -113,6 +115,7 @@ impl Server {
                 crate::plugins::base_dir(config_path.as_deref()),
                 resolver.plugin_hot_set().clone(),
             ),
+            sync: crate::config_sync::ConfigSync::new(config_path.clone()),
             shutdown,
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
@@ -123,7 +126,8 @@ impl Server {
         let ctl = control::bind(&cfg.server.control_socket)?;
         tasks.spawn(control::serve(ctl, server.clone(), rx.clone()));
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
-        tasks.spawn(crate::cluster::run(server.resolver.clone(), rx.clone()));
+        tasks.spawn(crate::cluster::run(server.clone(), rx.clone()));
+        tasks.spawn(crate::config_sync::run(server.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
         tasks.spawn(latency_sampler(rx.clone()));
         if cfg.cache.enabled && cfg.cache.persist {
@@ -167,6 +171,7 @@ impl Server {
         *server.tasks.lock().await = tasks;
         server.config_changed(&cfg, "start");
         server.snapshot(&cfg, "start");
+        server.sync.note_reload(&cfg, "start");
         Ok(server)
     }
 
@@ -189,6 +194,7 @@ impl Server {
         tracing::info!("config reloaded");
         self.config_changed(&cfg, reason);
         self.snapshot(&cfg, reason);
+        self.sync.note_reload(&cfg, reason);
         Ok(())
     }
 
@@ -198,7 +204,7 @@ impl Server {
     }
 
     /// Emit `config-reloaded` (also on start). `subject` = config hash, `detail` = JSON
-    /// `{source, hash, dir, files, config}`: the raw source files (comments kept) and the
+    /// `{source, origin (local|peer), hash, dir, files, config}`: the raw source files (comments kept) and the
     /// parsed config, so plugins (e.g. `config-history`) can version every change.
     fn config_changed(&self, cfg: &Config, source: &str) {
         let hash = crate::cluster::config_hash(cfg);
@@ -208,7 +214,8 @@ impl Server {
             .and_then(|p| crate::snapshot::read_sources(p).ok())
             .unwrap_or_default();
         let detail = serde_json::json!({
-            "source": source, "hash": hash, "dir": dir, "files": files,
+            "source": source, "origin": if source.starts_with("peer") { "peer" } else { "local" },
+            "hash": hash, "dir": dir, "files": files,
             "config": serde_json::to_value(cfg).unwrap_or_default(),
         });
         crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ConfigReloaded, hash, detail.to_string());
@@ -390,6 +397,7 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
                 "uptime_secs": server.started.elapsed().as_secs(),
                 "providers": server.providers.snapshot(),
                 "config_hash": crate::cluster::config_hash(&server.resolver.config()),
+                "sync_hash": server.sync.hash(),
                 "version": env!("CARGO_PKG_VERSION"),
             })
             .to_string(),

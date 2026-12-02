@@ -3,6 +3,7 @@
 	import { app, errText } from '#lib/stores.svelte.ts';
 		import type { ConfigDiff, ConfigDoc } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import ClusterSync from '#lib/components/ClusterSync.svelte';
 
 	let doc = $state<ConfigDoc | null>(null);
 	let text = $state('');
@@ -108,6 +109,7 @@
 	</div>
 
 	<div class="space-y-4">
+		<ClusterSync />
 		<div class="card space-y-2 text-sm">
 			<h3 class="label">History</h3>
 			<p class="text-muted">Every config change is recorded as a revision you can compare and roll back.</p>

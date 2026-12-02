@@ -243,14 +243,32 @@
   //   },
   // },
 
-  // --- Peer drift detection. Node-local: put in a per-node file (e.g. 99-node.jsonc, not shared). ---
-  // `server` and `cluster` are excluded from the config hash, so peers can differ there.
+  // --- Cluster: drift detection + config auto-sync. ---
+  // Node-local settings go in `local.jsonc` next to this file (or in the config dir). It is
+  // applied last as an overlay (objects merge, arrays of named objects such as `plugins`
+  // merge by `name`, other values replace) and is NEVER synced to peers. Everything else is
+  // pushed by the node that changed it (UI/API edit or file change), fast-forward only:
+  // if the peer changed too since the last common version, nothing is overwritten and the
+  // conflict shows in the UI (Settings -> Cluster) until you push (force) or pull.
+  //
+  // Shared part (here):
   // "cluster": {
-  //   "peers": ["http://dietpi:8053"], // on DietPi: ["http://tower:8053"]
+  //   "peer_token_file": "peer.token",  // same random token on every node; also an admin token below
   //   "interval_secs": 60,
   //   "drift_grace_checks": 3,
-  //   "drift_alert_minutes": 10,   // also require the mismatch to last this long before alerting
+  //   "drift_alert_minutes": 10,
+  //   "sync": { "mode": "auto", "debounce_ms": 2000, "watch_files": true }, // auto | manual | off
   // },
+  // "api": { "tokens": [ { "name": "peer", "role": "admin", "secret": { "file": "peer.token" } } ] },
+  //
+  // local.jsonc on Tower:
+  // {
+  //   "server": { "listen": ["0.0.0.0:53"], "http_listen": "0.0.0.0:8053" },
+  //   "cluster": { "node_name": "tower", "peers": ["http://dietpi:8053"] },
+  //   "plugins": [ { "name": "pg-querylog", "capabilities": { "allow_net": ["postgres:5432"] } } ],
+  // }
+  // local.jsonc on DietPi: same keys with `"node_name": "dietpi"`, `"peers": ["http://tower:8053"]`
+  // and the Postgres IP in allow_net. Set `"sync": {"mode": "manual"}` there to stop auto pushes.
 
   // --- Query insights (plugin; `just plugins` builds plugins/dist/insights.wasm). ---
   // `warren top [--client IP] [--blocked] [--since 1h]`, `warren why <name>`, and

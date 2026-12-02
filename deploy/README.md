@@ -5,7 +5,8 @@ Config is a git repo checked out at `/etc/warren` on both nodes: a directory of 
 (JSON with comments and trailing commas, merged in lexical order), each starting with
 `"$schema": "./warren.schema.json"`. Keep `warren.schema.json` in the repo root for editor completion and
 refresh it after upgrading the binary: `warren schema -o /etc/warren/warren.schema.json` (sync.sh does this
-automatically when the repo is writable). Node-local settings (`server`, `cluster`) go in e.g. `99-node.jsonc`.
+automatically when the repo is writable). Node-local settings (`server`, `cluster.peers`, `cluster.node_name`, host-specific plugin `allow_net`, ...) go in
+`local.jsonc`, which is never synced between peers (see "Config sync" below).
 Bootstrap from Technitium with `warren import-technitium <appdata> -o 10-imported.jsonc`.
 
 | Path | Purpose |
@@ -84,3 +85,15 @@ The default ACL already allows `100.64.0.0/10`, so tailnet clients can query dir
 4. Do not use the LAN VIP here: it is not reachable from off-LAN tailnet devices unless a subnet router advertises it.
 5. Verify from a tailnet device: `dig @100.x.y.z app.asdf.cafe` and `warren explain app.asdf.cafe --client 100.x.y.z --json`
    (the client falls into whatever blocking group covers `100.64.0.0/10`, if any).
+
+## Config sync (peer to peer)
+
+With `cluster.peers` and `cluster.peer_token_file` set, `cluster.sync.mode` `auto` (default) pushes every change of
+the shared config files (UI/API edit, or a file edit picked up by the watcher) to the peers; `manual` only pushes on
+`POST /api/v1/cluster/sync` (UI: Settings -> Cluster -> Push); `off` disables it both ways. Conflicting edits are never
+overwritten: they show in the UI until you push with force or pull. The config path must be writable by warren
+(drop `:ro` from the Docker volume). If you use peer sync, disable the git sync timer (`warren-sync.timer`) or keep
+git as the single source and set `cluster.sync.mode` to `off`: two sync mechanisms will fight.
+
+Both nodes should use the same layout: one shared `config.jsonc` (or the same set of `*.jsonc` fragments) plus a
+per-node `local.jsonc`.

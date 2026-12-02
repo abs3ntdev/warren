@@ -120,15 +120,13 @@ pub struct AppState {
     pub server: Arc<Server>,
     /// Rebuilt when `api` config changes.
     auth: Mutex<(ApiConfig, Arc<Auth>)>,
-    /// Serializes config writes (read-modify-write of the config files).
-    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
     pub fn new(server: Arc<Server>) -> Arc<Self> {
         let api = server.resolver.config().api;
         let auth = Arc::new(Auth::new(&api, &crate::plugins::base_dir(server.config_path.as_deref())));
-        Arc::new(Self { server, auth: Mutex::new((api, auth)), write_lock: Default::default() })
+        Arc::new(Self { server, auth: Mutex::new((api, auth)) })
     }
 
     fn cfg(&self) -> Config {
@@ -525,6 +523,12 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             plugin_proxy(state, &state.cfg().api.history_plugin, "diff", json!({"from": m.get("from"), "to": m.get("to").map(String::as_str).unwrap_or("HEAD")})).await
         }
         ("GET", ["history", rev]) => plugin_proxy(state, &state.cfg().api.history_plugin, "show", json!({"rev": rev})).await,
+        ("GET", ["cluster", "sync"]) => ok(state.server.sync.status(&state.cfg())),
+        ("GET", ["cluster", "sync", "export"]) => sync_export(state, who.as_ref()),
+        ("POST", ["cluster", "sync"]) => sync_push(state, from_body_or_default(b)?).await,
+        ("POST", ["cluster", "sync", "pull"]) => sync_pull(state, from_body_or_default(b)?).await,
+        ("POST", ["cluster", "sync", "receive"]) => sync_receive(state, from_body(b)?).await,
+        ("PUT", ["cluster", "sync", "mode"]) => sync_mode(state, from_body(b)?).await,
         ("GET", ["plugins"]) => ok(plugins(state).await),
         ("GET", ["plugins", name]) => {
             let info = plugins(state).await.into_iter().find(|i| i.get("name").and_then(Value::as_str) == Some(*name));
@@ -554,7 +558,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "topology" | "insights")
+        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "topology" | "cluster" | "insights")
     )
 }
 
@@ -670,7 +674,7 @@ pub fn groups(state: &AppState) -> Vec<Group> {
 /// Read config files, apply `f` to produce new files, validate, write, reload with `source`.
 /// If the reload fails, the previous files are restored.
 async fn modify(state: &AppState, expect_hash: Option<&str>, source: &str, f: impl FnOnce(&Config, &BTreeMap<String, String>, bool) -> ApiResult<BTreeMap<String, String>>) -> ApiResult<Config> {
-    let _g = state.write_lock.lock().await;
+    let _g = state.server.sync.write_lock.lock().await;
     let path = state.server.config_path.clone().ok_or_else(|| ApiError::new(409, "conflict", "server started without a config path"))?;
     let (dir, old) = edit::read_sources(&path)?;
     if let Some(h) = expect_hash
@@ -1052,6 +1056,80 @@ pub async fn querylog(state: &AppState, method: &str, q: &str, client: Option<&s
 // ---------------------------------------------------------------------------
 // Schema
 
+// ---------------------------------------------------------------------------
+// Cluster config sync (`cluster.sync`, src/config_sync.rs)
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPushReq {
+    /// Overwrite peers even if they changed since the last common version (resolves a conflict).
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPullReq {
+    /// Peer URL from `cluster.peers` (default: the first peer).
+    pub peer: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncModeReq {
+    pub mode: crate::config_sync::SyncMode,
+}
+
+fn from_body_or_default<T: DeserializeOwned + Default>(b: &[u8]) -> ApiResult<T> {
+    if b.iter().all(u8::is_ascii_whitespace) { Ok(T::default()) } else { from_body(b) }
+}
+
+fn sync_err(e: crate::config_sync::SyncError) -> ApiError {
+    use crate::config_sync::SyncError;
+    match e {
+        SyncError::Conflict { ours, theirs } => ApiError::new(409, "sync_conflict", format!("this node changed since the last common version (ours {ours}, theirs {theirs}); not overwritten")),
+        SyncError::Disabled(m) => ApiError::conflict(m),
+        SyncError::Invalid(m) => ApiError::bad_request(m),
+        SyncError::Other(e) => ApiError::new(502, "sync_failed", format!("{e:#}")),
+    }
+}
+
+fn sync_export(state: &AppState, who: Option<&Principal>) -> ApiResult<ApiResponse> {
+    // Raw config text: admin only (same as what a push would send).
+    if who.is_some_and(|w| w.role != ApiRole::Admin) {
+        return Err(ApiError::new(403, "forbidden", "admin token required"));
+    }
+    ok(state.server.sync.export(&state.cfg()).map_err(sync_err)?)
+}
+
+async fn sync_push(state: &AppState, r: SyncPushReq) -> ApiResult<ApiResponse> {
+    let results = state.server.sync.push_all(&state.server, r.force).await.map_err(sync_err)?;
+    ok(json!({"results": results, "status": state.server.sync.status(&state.cfg())}))
+}
+
+async fn sync_pull(state: &AppState, r: SyncPullReq) -> ApiResult<ApiResponse> {
+    let (applied, hash, peer) = state.server.sync.pull(&state.server, r.peer.as_deref()).await.map_err(sync_err)?;
+    ok(json!({"applied": applied, "hash": hash, "peer": peer, "status": state.server.sync.status(&state.cfg())}))
+}
+
+async fn sync_receive(state: &AppState, p: crate::config_sync::Payload) -> ApiResult<ApiResponse> {
+    let source = format!("peer:{}", p.node);
+    match state.server.sync.receive(&state.server, p, &source).await {
+        Ok((applied, hash)) => ok(json!({"applied": applied, "hash": hash, "node": crate::config_sync::node_name(&state.cfg())})),
+        // `theirs` = the receiver's hash, from the sender's point of view.
+        Err(crate::config_sync::SyncError::Conflict { ours, theirs }) => Ok(ApiResponse {
+            status: 409,
+            body: Some(json!({"error": {"code": "sync_conflict", "theirs": ours, "message": format!("receiver changed since the last common version; not overwritten (receiver {ours}, sender {theirs})")}})),
+        }),
+        Err(e) => Err(sync_err(e)),
+    }
+}
+
+async fn sync_mode(state: &AppState, r: SyncModeReq) -> ApiResult<ApiResponse> {
+    state.server.sync.set_mode(&state.server, r.mode).await.map_err(sync_err)?;
+    ok(state.server.sync.status(&state.cfg()))
+}
+
 /// JSON Schemas of request/response bodies (draft 2020-12), keyed by type name.
 pub fn schema_json() -> String {
     let mut g = schemars::generate::SchemaSettings::draft2020_12().into_generator();
@@ -1062,9 +1140,11 @@ pub fn schema_json() -> String {
             types.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
         )*};
     }
-    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, topology::Topology);
+    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, SyncPushReq, SyncPullReq, SyncModeReq, topology::Topology);
     use catalog::{CatalogApplied, CatalogApply, CatalogResp, OverlapResp, TestQuery};
     add!(CatalogResp, CatalogApply, CatalogApplied, OverlapResp, TestQuery);
+    use crate::config_sync::{Payload as SyncPayload, PushResult as SyncPushResult, SyncStatus};
+    add!(SyncStatus, SyncPushResult, SyncPayload);
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
