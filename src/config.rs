@@ -246,12 +246,89 @@ impl Default for BlockingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListConfig {
-    /// HTTP(S) URL of a domain list (plain, hosts, `*.domain` or `||domain^` formats).
+    /// HTTP(S) URL of a domain list (gzip / zstd / xz bodies are decompressed).
     #[serde(default)]
     pub url: Option<String>,
     /// Local file path alternative to `url`.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// List format (default `auto`: detected from content).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub format: ListFormat,
+    /// Maximum (decompressed) list size in bytes; larger lists are rejected.
+    #[serde(default = "default_list_max_bytes", skip_serializing_if = "is_default_max_bytes")]
+    pub max_bytes: u64,
+}
+
+impl ListConfig {
+    pub fn url(url: impl Into<String>) -> Self {
+        Self { url: Some(url.into()), path: None, format: ListFormat::Auto, max_bytes: default_list_max_bytes() }
+    }
+    pub fn path(path: impl Into<PathBuf>) -> Self {
+        Self { url: None, path: Some(path.into()), format: ListFormat::Auto, max_bytes: default_list_max_bytes() }
+    }
+}
+
+pub const DEFAULT_LIST_MAX_BYTES: u64 = 256 << 20;
+
+fn default_list_max_bytes() -> u64 {
+    DEFAULT_LIST_MAX_BYTES
+}
+
+fn is_default_max_bytes(v: &u64) -> bool {
+    *v == DEFAULT_LIST_MAX_BYTES
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// Blocklist format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ListFormat {
+    /// Detect from the first lines.
+    #[default]
+    Auto,
+    /// One domain per line (suffix match; `*.d` also suffix).
+    Domains,
+    /// Hagezi wildcard: `*.d` = subdomains and apex, plain `d` = exact.
+    Wildcard,
+    /// `0.0.0.0 domain` hosts file (suffix match).
+    Hosts,
+    /// Hosts file with exact matching.
+    HostsExact,
+    /// Adblock `||d^`, `@@||d^` allow.
+    Adblock,
+    /// dnsmasq `local=/d/`, `address=/d/..`, `server=/d/`.
+    Dnsmasq,
+    /// RPZ zone (`CNAME .` block, `rpz-passthru.` allow).
+    Rpz,
+    /// Unbound `local-zone:`.
+    Unbound,
+    /// Clash / Surge rule sets.
+    Clash,
+    /// Pi-hole style regex, one per line.
+    Regex,
+}
+
+impl From<ListFormat> for crate::blocking::parse::Format {
+    fn from(f: ListFormat) -> Self {
+        use crate::blocking::parse::Format as F;
+        match f {
+            ListFormat::Auto => F::Auto,
+            ListFormat::Domains => F::Domains,
+            ListFormat::Wildcard => F::Wildcard,
+            ListFormat::Hosts => F::Hosts,
+            ListFormat::HostsExact => F::HostsExact,
+            ListFormat::Adblock => F::Adblock,
+            ListFormat::Dnsmasq => F::Dnsmasq,
+            ListFormat::Rpz => F::Rpz,
+            ListFormat::Unbound => F::Unbound,
+            ListFormat::Clash => F::Clash,
+            ListFormat::Regex => F::Regex,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

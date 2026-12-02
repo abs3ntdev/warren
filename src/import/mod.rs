@@ -204,7 +204,7 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
                 continue;
             };
             let name = list_name(&url, &b.lists);
-            b.lists.entry(name.clone()).or_insert(ListConfig { url: Some(url), path: None });
+            b.lists.entry(name.clone()).or_insert(ListConfig::url(url));
             if !lists.contains(&name) {
                 lists.push(name);
             }
@@ -213,7 +213,7 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
         for u in &g.adblock_list_urls {
             if let Some(url) = url_of(u) {
                 let name = list_name(&url, &b.lists);
-                b.lists.entry(name.clone()).or_insert(ListConfig { url: Some(url), path: None });
+                b.lists.entry(name.clone()).or_insert(ListConfig::url(url));
                 if !lists.contains(&name) {
                     lists.push(name);
                 }

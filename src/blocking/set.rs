@@ -28,11 +28,10 @@ fn read_tail(b: &[u8]) -> u64 {
 #[inline(always)]
 pub fn step(h: u64, label: &[u8]) -> u64 {
     let mut h = (h ^ label.len() as u64).wrapping_mul(K).rotate_left(31);
-    let mut chunks = label.chunks_exact(8);
-    for c in &mut chunks {
-        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(K).rotate_left(27);
+    let (chunks, r) = label.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(27);
     }
-    let r = chunks.remainder();
     if !r.is_empty() {
         h = (h ^ read_tail(r)).wrapping_mul(K).rotate_left(27);
     }
@@ -102,6 +101,14 @@ pub fn lower_into(name: &str, buf: &mut [u8; MAX_NAME]) -> Option<usize> {
 /// bits 4..=6 = allow {Suffix, Exact, SubdomainsOnly}.
 pub const SRC_BITS: usize = 8;
 const LANE_SUFFIX: u64 = 0x1111_1111_1111_1111;
+/// Kind bits that apply when the probed suffix is the full query name (Suffix, Exact).
+pub const APPLY_FULL: u64 = 0x3333_3333_3333_3333;
+/// Kind bits that apply when the probed suffix is a proper ancestor (Suffix, SubdomainsOnly).
+pub const APPLY_PROPER: u64 = 0x5555_5555_5555_5555;
+/// Allow bits of every source.
+pub const ALLOW_BITS: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+/// Block bits of every source.
+pub const BLOCK_BITS: u64 = 0x0F0F_0F0F_0F0F_0F0F;
 
 /// Bit index for (`source`, allow?, match kind 0=Suffix 1=Exact 2=SubdomainsOnly).
 pub const fn bit(source: usize, allow: bool, matching: usize) -> usize {
@@ -274,12 +281,24 @@ impl SetBuilder {
         let r = self.row(domain);
         self.masks[r + bit / 64] |= 1 << (bit % 64);
     }
+    /// Number of distinct domains so far.
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    /// Mask rows of every distinct domain.
+    pub fn rows(&self) -> std::slice::ChunksExact<'_, u64> {
+        self.masks.chunks_exact(self.words)
+    }
     /// OR a whole mask (same width) into `domain`.
     pub fn add_mask(&mut self, domain: &str, mask: &[u64]) {
         if mask.iter().all(|&m| m == 0) {
             return;
         }
         let r = self.row(domain);
+        // `mask` may be narrower (fewer sources) than the builder.
         for (d, s) in self.masks[r..r + self.words].iter_mut().zip(mask) {
             *d |= s;
         }

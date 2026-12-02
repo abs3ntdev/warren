@@ -607,6 +607,16 @@
     "ListConfig": {
       "type": "object",
       "properties": {
+        "format": {
+          "description": "List format (default `auto`: detected from content).",
+          "$ref": "#/$defs/ListFormat"
+        },
+        "max_bytes": {
+          "description": "Maximum (decompressed) list size in bytes; larger lists are rejected.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "path": {
           "description": "Local file path alternative to `url`.",
           "type": [
@@ -616,7 +626,7 @@
           "default": null
         },
         "url": {
-          "description": "HTTP(S) URL of a domain list (plain, hosts, `*.domain` or `||domain^` formats).",
+          "description": "HTTP(S) URL of a domain list (gzip / zstd / xz bodies are decompressed).",
           "type": [
             "string",
             "null"
@@ -625,6 +635,66 @@
         }
       },
       "additionalProperties": false
+    },
+    "ListFormat": {
+      "description": "Blocklist format.",
+      "oneOf": [
+        {
+          "description": "Detect from the first lines.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "One domain per line (suffix match; `*.d` also suffix).",
+          "type": "string",
+          "const": "domains"
+        },
+        {
+          "description": "Hagezi wildcard: `*.d` = subdomains and apex, plain `d` = exact.",
+          "type": "string",
+          "const": "wildcard"
+        },
+        {
+          "description": "`0.0.0.0 domain` hosts file (suffix match).",
+          "type": "string",
+          "const": "hosts"
+        },
+        {
+          "description": "Hosts file with exact matching.",
+          "type": "string",
+          "const": "hosts_exact"
+        },
+        {
+          "description": "Adblock `||d^`, `@@||d^` allow.",
+          "type": "string",
+          "const": "adblock"
+        },
+        {
+          "description": "dnsmasq `local=/d/`, `address=/d/..`, `server=/d/`.",
+          "type": "string",
+          "const": "dnsmasq"
+        },
+        {
+          "description": "RPZ zone (`CNAME .` block, `rpz-passthru.` allow).",
+          "type": "string",
+          "const": "rpz"
+        },
+        {
+          "description": "Unbound `local-zone:`.",
+          "type": "string",
+          "const": "unbound"
+        },
+        {
+          "description": "Clash / Surge rule sets.",
+          "type": "string",
+          "const": "clash"
+        },
+        {
+          "description": "Pi-hole style regex, one per line.",
+          "type": "string",
+          "const": "regex"
+        }
+      ]
     },
     "LogHook": {
       "type": "object",

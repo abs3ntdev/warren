@@ -3,8 +3,8 @@
 //! The plugin's result is normalized into [`ListData`] (structured [`ListEntry`]s plus raw list
 //! texts for the host parser), cached at `state_dir/plugins/<name>/blocklist.json` (served at
 //! startup before the first fetch, kept when a fetch fails) and handed to a [`ListSink`].
-//! The sink is the only coupling to the blocking engine: [`BlockerSink`] adapts it to the
-//! current `Blocker::set_list` (suffix block sets only); the compiled-set engine replaces it.
+//! The sink is the only coupling to the blocking engine: [`BlockerSink`] compiles it into the
+//! `Blocker` table with full allow / exact / subdomains-only semantics.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,31 +68,66 @@ pub trait ListSink: Send + Sync {
     fn set_plugin_list(&self, name: &str, data: &ListData) -> usize;
 }
 
-/// Adapter onto the current `Blocker` (suffix sets): block+suffix entries and raw texts
-/// (via `blocking::parse_list`) are applied; allow / exact / subdomains-only entries are not
-/// representable yet and are skipped with a warning.
+/// Adapter onto the compiled-set `Blocker`: structured entries keep their kind and match, and
+/// raw texts go through `blocking::parse` with their declared (or detected) format.
 pub struct BlockerSink(pub crate::blocking::Blocker);
+
+/// Convert plugin list data into a parsed list (entries normalized, IDN -> punycode).
+pub fn to_parsed(data: &ListData) -> crate::blocking::parse::Parsed {
+    use crate::blocking::parse::{self, Entry, Format, Kind, Match, Parsed};
+    let mut out = Parsed::default();
+    for e in &data.entries {
+        out.stats.lines += 1;
+        match parse::normalize_name(&e.domain) {
+            Some(domain) => {
+                out.stats.entries += 1;
+                out.entries.push(Entry {
+                    domain,
+                    kind: match e.kind {
+                        EntryKind::Block => Kind::Block,
+                        EntryKind::Allow => Kind::Allow,
+                    },
+                    matching: match e.matching {
+                        MatchKind::Suffix => Match::Suffix,
+                        MatchKind::Exact => Match::Exact,
+                        MatchKind::SubdomainsOnly => Match::SubdomainsOnly,
+                    },
+                });
+            }
+            None => *out.stats.skipped.entry("invalid_name").or_default() += 1,
+        }
+    }
+    for r in &data.raw {
+        let f: Format = r.format.as_deref().and_then(|f| serde_json::from_value(serde_json::Value::String(f.to_string())).ok()).unwrap_or_else(|| {
+            if let Some(f) = &r.format {
+                tracing::warn!(format = %f, "plugin list: unknown raw format, auto-detecting");
+            }
+            Format::Auto
+        });
+        let p = parse::parse(&r.text, f);
+        out.stats.lines += p.stats.lines;
+        out.stats.entries += p.stats.entries;
+        for (k, v) in p.stats.skipped {
+            *out.stats.skipped.entry(k).or_default() += v;
+        }
+        out.stats.detected = p.stats.detected;
+        out.entries.extend(p.entries);
+        out.regexes.extend(p.regexes);
+    }
+    out
+}
 
 impl ListSink for BlockerSink {
     fn set_plugin_list(&self, name: &str, data: &ListData) -> usize {
-        let mut set = std::collections::HashSet::new();
-        let mut skipped = 0usize;
-        for e in &data.entries {
-            if e.kind == EntryKind::Block && e.matching == MatchKind::Suffix {
-                set.insert(e.domain.clone());
-            } else {
-                skipped += 1;
-            }
+        let b = self.0.clone();
+        let parsed = to_parsed(data);
+        // Rebuild off the async runtime when called from it.
+        let name2 = name.to_string();
+        let run = move || b.set_list(&name2, parsed);
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
+            _ => run(),
         }
-        for r in &data.raw {
-            set.extend(crate::blocking::parse_list(&r.text));
-        }
-        if skipped > 0 {
-            tracing::warn!(list = name, skipped, "plugin list: allow/exact/subdomains-only entries are not supported by the blocking engine yet, skipped");
-        }
-        let n = set.len();
-        self.0.set_list(name, set);
-        n
     }
 }
 
@@ -210,18 +245,31 @@ mod tests {
     }
 
     #[test]
-    fn blocker_sink_applies_supported_entries_and_raw_text() {
+    fn blocker_sink_applies_all_entry_kinds_and_raw_text() {
+        use crate::blocking::BlockDecision as D;
         let b = crate::blocking::Blocker::default();
+        let g: crate::config::GroupConfig = serde_json::from_value(serde_json::json!({"name": "g", "clients": ["0.0.0.0/0"], "lists": ["pl"]})).unwrap();
+        b.set_groups(&[g]);
         let data = ListData {
             entries: vec![
                 e("ads.test", EntryKind::Block, MatchKind::Suffix),
-                e("ok.test", EntryKind::Allow, MatchKind::Suffix),
+                e("ok.ads.test", EntryKind::Allow, MatchKind::Suffix),
                 e("only.test", EntryKind::Block, MatchKind::Exact),
+                e("sub.test", EntryKind::Block, MatchKind::SubdomainsOnly),
             ],
             raw: vec![RawList { text: "0.0.0.0 hosts.test\n||adb.test^\n".into(), format: None }],
         };
-        assert_eq!(BlockerSink(b.clone()).set_plugin_list("pl", &data), 3);
-        assert_eq!(b.list_status()[0].entries, 3);
+        assert_eq!(BlockerSink(b.clone()).set_plugin_list("pl", &data), 6);
+        assert_eq!(b.list_status()[0].entries, 6);
+        let d = |n: &str| b.check(Some("g"), n);
+        assert!(matches!(d("x.ads.test"), D::Blocked { .. }));
+        assert!(matches!(d("a.ok.ads.test"), D::Allowed { .. }));
+        assert!(matches!(d("only.test"), D::Blocked { .. }));
+        assert!(matches!(d("x.only.test"), D::Pass { .. }));
+        assert!(matches!(d("sub.test"), D::Pass { .. }));
+        assert!(matches!(d("a.sub.test"), D::Blocked { .. }));
+        assert!(matches!(d("hosts.test"), D::Blocked { .. }));
+        assert!(matches!(d("adb.test"), D::Blocked { .. }));
     }
 
     #[test]
