@@ -43,7 +43,7 @@ and passes when docker is unavailable).
 | `warren plugin verify <path> [--plugin-config json] [--sha256 hex]` | Offline load + `init` of a component: API version, hooks, filters, sha256. |
 | `warren plugin pull <oci-ref> [--sha256 hex]` | Anonymous OCI pull into `state_dir/plugins/store/`; prints the `source` + `sha256` for the config. |
 | `warren plugin call <name> <method> [json]` | Plugin `control.call` (JSON in/out), e.g. `pg-querylog stats`. |
-| `warren notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `warren_vrrp_state` on the server and sends an ntfy alert. |
+| `warren notify-state MASTER\|BACKUP\|FAULT\|STOP` | keepalived notify hook: records `warren_vrrp_state` on the server (persisted in `state_dir/vrrp_state.json`, restored on start) and sends an ntfy alert. |
 
 `--socket PATH` (or `WARREN_SOCKET`) overrides the control socket, otherwise it is read from `server.control_socket` in the config. `WARREN_CONFIG` overrides `-c`. Logging: `RUST_LOG=debug`.
 

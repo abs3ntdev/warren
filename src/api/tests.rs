@@ -293,3 +293,60 @@ fn schema_lists_types() {
     let committed = std::fs::read_to_string(path).unwrap_or_default();
     assert_eq!(committed, schema_json(), "regenerate: WARREN_UPDATE_API_SCHEMA=1 cargo test --lib api::tests::schema_lists_types");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn topology_aggregates_read_only() {
+    let (d, s) = setup("topology").await;
+    assert_eq!(call(&s, "GET", "/topology", None, None).await.0, 401);
+    assert_eq!(
+        call(&s, "POST", "/topology", Some(ADMIN), None).await.0,
+        405
+    );
+    // Serve one real query so decision/transport counters exist.
+    let _ = s
+        .server
+        .resolver
+        .explain(
+            "nas.lan",
+            hickory_proto::rr::RecordType::A,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, v) = call(&s, "GET", "/topology", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["config_hash"], crate::cluster::config_hash(&s.cfg()));
+    let l = v["listeners"].as_array().unwrap();
+    assert!(
+        l.iter().any(|x| x["proto"] == "udp") && l.iter().any(|x| x["proto"] == "tcp"),
+        "{v}"
+    );
+    assert_eq!(v["groups"][0]["name"], "lan");
+    assert_eq!(v["groups"][0]["block"], 1);
+    assert_eq!(v["rewrites"]["config"], 1);
+    assert_eq!(v["blocklists"][0]["name"], "local");
+    assert_eq!(v["cache"]["enabled"], false);
+    assert_eq!(
+        v["upstream"]["upstreams"][0]["upstream"],
+        "udp://127.0.0.1:9"
+    );
+    assert!(v["decisions"].is_array() && v["plugins"].is_array());
+    assert_eq!(v["cluster"]["peers"], json!([]));
+    assert!(v["querylog_plugin"].is_null() && v["devices_plugin"].is_null());
+    let (_, st) = call(&s, "GET", "/status", Some(READER), None).await;
+    assert_eq!(st["cluster"]["peers"], json!([]), "{st}");
+    // notify-state persists the role in state_dir; a restarted server restores it.
+    crate::metrics::global()
+        .vrrp_state_persist("backup", &crate::server::Server::vrrp_file(&s.cfg()));
+    assert!(d.join("vrrp_state.json").exists());
+    let cfg = s.cfg();
+    s.server.shutdown().await;
+    crate::metrics::global().vrrp_state("fault");
+    assert_eq!(
+        crate::metrics::global()
+            .vrrp_state_restore(&crate::server::Server::vrrp_file(&cfg))
+            .as_deref(),
+        Some("BACKUP")
+    );
+    std::fs::remove_dir_all(d).ok();
+}

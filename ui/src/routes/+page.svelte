@@ -7,6 +7,7 @@
 	import Stat from '#lib/components/Stat.svelte';
 	import TopList from '#lib/components/TopList.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import { clusterLabel } from '#lib/cluster.ts';
 
 	const ranges: { key: string; label: string; ms: number; bucket: Bucket }[] = [
 		{ key: '1h', label: '1h', ms: 3600_000, bucket: '1m' },
@@ -71,7 +72,7 @@
 	const clientLabel = (k: string | null) => (k ? (app.deviceName(k) ? `${app.deviceName(k)} (${k})` : k) : '(none)');
 </script>
 
-<PageHeader title="Dashboard" sub={overview ? `${overview.node} · ${overview.vrrp_state ?? 'standalone'} · up ${fmtUptime(overview.uptime_secs)} · v${overview.version}` : ''}>
+<PageHeader title="Dashboard" sub={overview ? `${overview.node} · ${clusterLabel(overview)} · up ${fmtUptime(overview.uptime_secs)} · v${overview.version}` : ''}>
 	{#snippet actions()}
 		<div class="flex rounded-lg border border-line bg-panel2 p-0.5">
 			{#each ranges as r (r.key)}

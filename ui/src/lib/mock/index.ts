@@ -574,7 +574,8 @@ export async function handle(req: Request): Promise<Response> {
 					plugins: 3,
 					querylog: querylogOn(),
 					devices: true,
-					history: true
+					history: true,
+					cluster: { interval_secs: 60, peers: [{ url: 'http://tower.lan:8053', reachable: true, in_sync: true }, { url: 'http://dietpi.lan:8053', reachable: true, in_sync: false }] }
 				});
 			}
 			case path === '/stats': {

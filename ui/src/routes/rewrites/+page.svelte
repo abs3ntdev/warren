@@ -3,10 +3,11 @@
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type { Rewrite, View } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import { page } from '$app/state';
 
 	let rewrites = $state<Rewrite[]>([]);
 	let views = $state<View[]>([]);
-	let filter = $state('');
+	let filter = $state(page.url.searchParams.get('source') ?? page.url.searchParams.get('q') ?? '');
 	let dirty = $state(false);
 	let draft = $state({ name: '', answer: '', ttl: '' });
 
@@ -22,7 +23,7 @@
 		load();
 	});
 
-	const shown = $derived(rewrites.filter((r) => !filter || r.name.includes(filter.toLowerCase()) || r.answer.some((a) => a.includes(filter))));
+	const shown = $derived(rewrites.filter((r) => !filter || r.source === filter || r.name.includes(filter.toLowerCase()) || r.answer.some((a) => a.includes(filter))));
 
 	function add(e: SubmitEvent) {
 		e.preventDefault();

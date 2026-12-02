@@ -166,7 +166,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         }
         "vrrp.state" => {
             let state = param(&p, "state").context("missing state")?.to_uppercase();
-            crate::metrics::global().vrrp_state(&state);
+            crate::metrics::global().vrrp_state_persist(&state, &crate::server::Server::vrrp_file(&r.config()));
             crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::VrrpState, state.clone(), "");
             json!({"state": state})
         }

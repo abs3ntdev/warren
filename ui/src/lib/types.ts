@@ -142,6 +142,8 @@ export interface Status {
 	querylog: boolean; // query-log plugin configured; /querylog/* available
 	devices: boolean;
 	history: boolean;
+	/** Configured peers + last drift check (newer servers). */
+	cluster?: { interval_secs: number; peers: { url: string; reachable: boolean | null; in_sync: boolean | null }[] };
 }
 
 export type BreakerState = 'closed' | 'open' | 'half_open';

@@ -61,11 +61,25 @@ accepted inline. Changing `api` takes effect on reload.
 
 | method | path | response |
 |---|---|---|
-| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool}` |
+| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}}` (`reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
 | GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, top_names: [{name, qtype, count, client}]}` |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
 | GET | `/upstreams` | `{strategy, divergence_total, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences}]}` |
 | POST | `/cache/flush` | `{flushed: true}` |
+| GET | `/topology` | `Topology` (below) |
+
+`GET /topology` (read role) is one aggregate snapshot for the UI topology map, so the map needs a single
+poll instead of ten. It only reads config, provider/plugin status, the upstream scoreboard and cumulative
+metrics (merged like a `/metrics` scrape) and never resolves anything. Shape: `{node, version, uptime_secs,
+config_hash, vrrp_state, listeners: [{proto: udp|tcp|dot|doh|doq, addr, queries}], acl: {allow, drop_any},
+views: [{name, clients, providers}], groups: [{name, enabled, clients, lists, allow, block, services,
+cname_inspection, block_ips, schedules, active_schedules}], temp_rules, forwarders: [{zone, servers}],
+rewrites: {source: count}, providers: {name: ProviderStatus}, blocklists: [BlockList], cache: {enabled,
+max_entries, entries, hits, stale_hits, misses}, upstream: <GET /upstreams body>, plugins: [{name, enabled,
+provider, exports, load_error, status, breaker}], querylog_plugin, devices_plugin, decisions: [{stage, action,
+count}], cluster: {interval_secs, peers: [{url, reachable, in_sync}]}}`. `listeners[].queries` and
+`decisions[].count` are cumulative since start: rates are deltas between polls. Peer `reachable`/`in_sync`
+are `null` until the first drift check ran.
 
 ## Groups
 
