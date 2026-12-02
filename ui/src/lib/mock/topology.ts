@@ -86,7 +86,11 @@ export async function mockTopology(get: Get): Promise<Topology> {
 			tailscale: status('ok', bySource.tailscale ?? 0, 41),
 			docker: status('error', 0, 0, 'docker socket /var/run/docker.sock not found'),
 			'plugin:devices': status('ok', 0, 12),
-			'plugin:pg-querylog': status('ok', 0, 8)
+			'plugin:pg-querylog': status('ok', 0, 8),
+			// `localStorage['warren.mock.topo.many'] = '1'`: a busier homelab (more than 6 sources) for e2e.
+			...(typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.topo.many') === '1'
+				? { netbox: status('ok', 120, 30), consul: status('ok', 64, 12), k8s: status('stale', 210, 900, 'apiserver timeout'), 'home-assistant': status('ok', 18, 50) }
+				: {})
 		},
 		blocklists: lists,
 		cache: { enabled: true, max_entries: 100_000, entries: 18_442, hits: counter(qps * 0.31), stale_hits: counter(qps * 0.06), misses: counter(qps * 0.45) },

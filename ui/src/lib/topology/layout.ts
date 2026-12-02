@@ -22,16 +22,17 @@ export interface Layout {
 	key: string;
 }
 
+// Sized for 15px titles / 13px subtitles: at the minimum fit scale (0.8) titles stay >= 12px on screen.
 export const SIZE: Record<Kind, [number, number]> = {
-	client: [168, 50],
-	listener: [150, 44],
-	stage: [168, 58],
-	source: [168, 46],
-	list: [168, 46],
-	forward: [168, 44],
-	upstream: [184, 50],
-	answer: [150, 60],
-	sink: [170, 48]
+	client: [212, 64],
+	listener: [190, 58],
+	stage: [212, 72],
+	source: [212, 60],
+	list: [212, 60],
+	forward: [212, 58],
+	upstream: [232, 64],
+	answer: [190, 74],
+	sink: [214, 62]
 };
 
 /** Edges that only position things (clients sit left of listeners). */
@@ -43,7 +44,7 @@ export function layout(g: Graph): Layout {
 	const d = new dagre.graphlib.Graph({ multigraph: false });
 	const n = g.nodes.length;
 	// Denser spacing for large graphs keeps 50+ nodes readable without huge canvases.
-	d.setGraph({ rankdir: 'LR', nodesep: n > 40 ? 8 : 14, ranksep: n > 40 ? 36 : 44, edgesep: 8, marginx: 24, marginy: 24 });
+	d.setGraph({ rankdir: 'LR', nodesep: n > 40 ? 10 : 16, ranksep: n > 40 ? 44 : 56, edgesep: 8, marginx: 24, marginy: 24 });
 	d.setDefaultEdgeLabel(() => ({}));
 	const kind = new Map(g.nodes.map((x) => [x.id, x.kind]));
 	for (const x of g.nodes) {

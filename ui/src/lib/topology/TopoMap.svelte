@@ -23,14 +23,25 @@
 	let fitted = '';
 	let touched = false;
 
-	/** Fit the whole map. `readable` keeps text legible on first load (pan for the rest). */
-	export function fit(readable = false) {
+	/** Smallest scale fit-to-screen goes to: below this labels get too small to read (pan instead). */
+	const MIN_FIT = 0.8;
+	/**
+	 * Fit the map, but never below MIN_FIT. Wide screens fit the height (the pipeline runs left to
+	 * right, so the rest is a horizontal pan); narrow ones fit the width. Overflow starts at the
+	 * top-left (where clients and listeners are) and is reached by dragging / wheel.
+	 */
+	export function fit() {
 		if (!lay) return;
 		const pad = 16;
-		let k = Math.min(1.25, Math.max(0.15, Math.min((box.w - pad * 2) / lay.width, (box.h - pad * 2) / lay.height)));
-		if (readable) k = Math.max(k, 0.45);
-		const x = lay.width * k <= box.w ? (box.w - lay.width * k) / 2 : pad;
-		view = { k, x, y: Math.max(pad, (box.h - lay.height * k) / 2) };
+		const kw = (box.w - pad * 2) / lay.width,
+			kh = (box.h - pad * 2) / lay.height;
+		const desktop = box.w >= 768;
+		const k = Math.min(1.25, Math.max(MIN_FIT, desktop ? kh : Math.min(kw, kh)));
+		const x = lay.width * k <= box.w - pad * 2 ? (box.w - lay.width * k) / 2 : pad;
+		// Taller than the card: center the pipeline spine (where queries flow), clamped to the map.
+		const spine = lay.nodes.get('acl')?.y ?? lay.height / 2;
+		const y = lay.height * k <= box.h - pad * 2 ? (box.h - lay.height * k) / 2 : Math.min(pad, Math.max(box.h - pad - lay.height * k, box.h / 2 - spine * k));
+		view = { k, x, y };
 	}
 	export function zoom(f: number, cx = box.w / 2, cy = box.h / 2) {
 		const k = Math.min(3, Math.max(0.15, view.k * f));
@@ -50,7 +61,7 @@
 		const k = `${lay?.key}@${touched ? 'u' : `${box.w}x${box.h}`}`;
 		if (lay && box.w && k !== fitted) {
 			fitted = k;
-			fit(true);
+			fit();
 		}
 	});
 
@@ -165,7 +176,7 @@
 						{/if}
 						{#if e.label}
 							{@const m = pts[Math.floor(pts.length / 2)]}
-							<text x={m.x} y={m.y - 5} text-anchor="middle" class="fill-muted text-[10px] tabular-nums" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3">{e.label}</text>
+							<text x={m.x} y={m.y - 5} text-anchor="middle" class="fill-muted text-[12px] tabular-nums" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3">{e.label}</text>
 						{/if}
 					</g>
 				{/if}
@@ -197,14 +208,14 @@
 							stroke-width={sel ? 2.5 : trace && on ? 2 : 1}
 						/>
 						<rect x="0" y="8" width="3" height={p.h - 16} rx="1.5" fill={HC[n.health]} />
-						<svg x="10" y={p.h / 2 - 9} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="text-muted">
+						<svg x="11" y={p.h / 2 - 11} width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="text-muted">
 							<path d={n.kind === 'stage' ? (STAGE_ICON[n.id] ?? ICON.stage) : ICON[n.kind]} />
 						</svg>
-						<circle cx={p.w - 10} cy="10" r="3.5" fill={HC[n.health]} class={n.health === 'error' ? 'topo-pulse' : ''}><title>{n.health}</title></circle>
-						<text x="34" y={p.h / 2 - 3} class="fill-fg text-[12px] font-semibold">{clip(n.title, n.badge ? 15 : 20)}</text>
-						<text x="34" y={p.h / 2 + 12} class="fill-muted text-[10px]">{clip(n.sub, Math.floor((p.w - 40) / 5.6))}</text>
+						<circle cx={p.w - 10} cy="10" r="4" fill={HC[n.health]} class={n.health === 'error' ? 'topo-pulse' : ''}><title>{n.health}</title></circle>
+						<text x="40" y={p.h / 2 - 4} class="fill-fg text-[15px] font-semibold" data-label="title">{clip(n.title, n.badge ? 14 : 19)}</text>
+						<text x="40" y={p.h / 2 + 15} class="fill-muted text-[13px]">{clip(n.sub, Math.floor((p.w - 48) / 7.2))}</text>
 						{#if n.badge}
-							<text x={p.w - 18} y={p.h / 2 - 3} text-anchor="end" class="fill-muted text-[10px] font-medium tabular-nums">{n.badge}</text>
+							<text x={p.w - 18} y={p.h / 2 - 4} text-anchor="end" class="fill-muted text-[12px] font-medium tabular-nums">{n.badge}</text>
 						{/if}
 					</g>
 				{/if}

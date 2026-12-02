@@ -3,6 +3,7 @@
 	import TopoMap from '#lib/topology/TopoMap.svelte';
 	import { buildGraph, fmtRate, groupFor, tracePath, type Sample, type TracePath } from '#lib/topology/graph.ts';
 	import { explain, fetchDevices, fetchTopology } from '#lib/topology/client.ts';
+	import { collapse, mapTrace } from '#lib/topology/collapse.ts';
 	import type { Device, Explain } from '#lib/types.ts';
 	import { errText } from '#lib/stores.svelte.ts';
 
@@ -55,8 +56,25 @@
 		else poll();
 	}
 
-	const graph = $derived(cur ? buildGraph(cur, prev, devices) : null);
+	const full = $derived(cur ? buildGraph(cur, prev, devices) : null);
+	// Families with more than 6 members (sources, lists, upstreams ...) show as one expandable node.
+	let expanded = $state<Set<string>>(new Set());
+	const col = $derived(full ? collapse(full, expanded) : null);
+	const graph = $derived(col?.graph ?? null);
 	const node = $derived(graph && selected ? graph.nodes.find((n) => n.id === selected) : null);
+	function pick(id: string) {
+		if (id.startsWith('grp:') && col?.owner.size && !expanded.has(id)) {
+			expanded = new Set([...expanded, id]);
+			selected = null;
+			return;
+		}
+		selected = selected === id ? null : id;
+	}
+	function collapseFamily(id: string) {
+		expanded = new Set([...expanded].filter((x) => x !== id));
+		selected = null;
+	}
+	const familyOf = (id: string) => [...(col?.groups.keys() ?? [])].find((g) => id.startsWith(`${g.slice(4)}:`));
 	const t = $derived(cur?.t);
 
 	// ---- trace a query
@@ -65,6 +83,7 @@
 	let tType = $state('A');
 	let tRes = $state<Explain | null>(null);
 	let trace = $state<TracePath | null>(null);
+	const shown = $derived(col ? mapTrace(trace, col) : trace);
 	let tErr = $state('');
 	let tBusy = $state(false);
 	const clients = $derived(
@@ -78,13 +97,14 @@
 	});
 	async function runTrace(e: SubmitEvent) {
 		e.preventDefault();
-		if (!tName.trim() || !graph) return;
+		if (!tName.trim() || !full) return;
 		tBusy = true;
 		tErr = '';
 		try {
 			tRes = await explain(tName.trim().toLowerCase(), tType, tClient || '127.0.0.1');
-			trace = tracePath(graph, tRes);
-			selected = trace.decidedBy && graph.nodes.some((n) => n.id === trace!.decidedBy) ? trace.decidedBy : null;
+			trace = tracePath(full!, tRes);
+			selected = trace.decidedBy ? (col?.owner.get(trace.decidedBy) ?? trace.decidedBy) : null;
+			if (selected && !graph?.nodes.some((n) => n.id === selected)) selected = null;
 		} catch (err) {
 			tErr = errText(err);
 			trace = null;
@@ -98,7 +118,7 @@
 	}
 	// Re-map the trace when the graph shape changes under it.
 	$effect(() => {
-		if (tRes && graph) trace = tracePath(graph, tRes);
+		if (tRes && full) trace = tracePath(full, tRes);
 	});
 
 	const peerName = (u: string) => u.replace(/^https?:\/\//, '').replace(/:\d+\/?$/, '');
@@ -186,9 +206,9 @@
 </form>
 
 <div class="relative flex flex-col gap-3 lg:flex-row">
-	<div class="card relative h-[62vh] min-h-[420px] flex-1 overflow-hidden !p-0 lg:h-[70vh]">
+	<div class="card relative h-[62vh] min-h-[420px] flex-1 overflow-hidden !p-0 lg:h-[calc(100vh-17rem)] lg:min-h-[480px]">
 		{#if graph}
-			<TopoMap bind:this={map} {graph} {selected} {trace} onselect={(id) => (selected = selected === id ? null : id)} />
+			<TopoMap bind:this={map} {graph} {selected} trace={shown} onselect={pick} />
 			<div class="pointer-events-none absolute bottom-2 left-2 flex flex-wrap gap-2 rounded-lg bg-panel/80 px-2 py-1 text-[10px] text-muted backdrop-blur">
 				{#each [['ok', 'ok'], ['warn', 'degraded'], ['error', 'error'], ['idle', 'idle'], ['off', 'off']] as [h, l] (h)}
 					<span class="flex items-center gap-1"><span class="h-2 w-2 rounded-full {HC[h]}"></span>{l}</span>
@@ -225,6 +245,10 @@
 					<summary class="cursor-pointer text-xs text-muted">config / raw</summary>
 					<pre class="mt-1 max-h-56 overflow-auto rounded-md bg-panel2 p-2 font-mono text-[10px]">{snippet(node.snippet)}</pre>
 				</details>
+			{/if}
+			{#if familyOf(node.id)}
+				{@const fam = familyOf(node.id)!}
+				<button class="btn mt-3 !px-2 !py-1 !text-xs" onclick={() => collapseFamily(fam)}>Collapse {col?.groups.get(fam)} into a group</button>
 			{/if}
 			<div class="mt-3 flex flex-wrap gap-1.5" data-testid="topo-links">
 				{#each node.links as l (l.href + l.label)}<a class="btn !px-2 !py-1 !text-xs" href={l.href}>{l.label} →</a>{/each}
