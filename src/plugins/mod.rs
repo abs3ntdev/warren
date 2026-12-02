@@ -15,6 +15,7 @@ pub mod bg;
 pub mod blocklist;
 pub mod config;
 pub mod hot;
+pub mod net;
 pub mod oci;
 pub mod runtime;
 

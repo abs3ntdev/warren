@@ -33,8 +33,9 @@ reference plugin `plugins/pangolin`.
   `warren_plugin_breaker_trips_total`).
 - [x] Imports: `dns.resolve(name, qtype)` through the server pipeline with plugins disabled (recursion guard,
   `capabilities.dns_resolve`), `host.alert(title, body, priority)` via ntfy, `host.node()` (name, VRRP state,
-  config hash), clock/random from WASI, `wasi:sockets` TCP/UDP restricted to `capabilities.allow_net` (`host:port`,
-  resolved at load; bind only to the wildcard ephemeral address, no listen/accept, no name lookup).
+  config hash), clock/random from WASI, `wasi:sockets` TCP/UDP restricted to `capabilities.allow_net` (`host:port`;
+  bind only to the wildcard ephemeral address, no listen/accept, no wasi name lookup). Names in `allow_net`
+  resolve through the `net.resolve` import (see Capabilities).
 - [x] Reference plugins `plugins/rebinding` (response.post) and `plugins/failover-a` (request.resolve + TCP health
   checks in `rules`, health shared via kv). `just plugins`, CI artifact and the image ship all three at
   `/usr/share/warren/plugins/`.
@@ -149,6 +150,7 @@ ACL -> `request.filter` -> temp rules -> rewrites (static + providers + `rules.r
 - `secret(name)`: values from files/env declared in config; never in plugin config text.
 - `wasi:http` outgoing, restricted to `allow_http` hosts.
 - `wasi:sockets` TCP/UDP, restricted to `allow_net` host:port (e.g. Postgres).
+- `net.resolve(host, port)`: addresses of an `allow_net` name, resolved by the host (background hooks only).
 - `dns.resolve(name, qtype)`: query through the server's own pipeline (cache + upstreams), with recursion guard.
 - `clock`, `random`, `alert(title, body, priority)` via the configured ntfy.
 - `node()`: node name, VRRP state (MASTER/BACKUP), config hash.
@@ -281,8 +283,27 @@ applies; repeated failures open the circuit breaker (`events.on` gets `plugin-br
 ### Capabilities
 
 Everything is denied unless configured: `capabilities.allow_http` (wasi:http hosts), `allow_net` (wasi:sockets
-`ip:port` destinations; plugins cannot resolve names, so configure IPs or let the host resolve `host:port` at load),
+`host:port` destinations, IP literal or name, see below),
 `kv`, `dns_resolve`, `call_plugins`. Secrets come from `secrets` (`file` or `env`) via `host::secret(name)`; never put them in `config`.
+
+**Names in `allow_net` (`net.resolve`).** wasi name lookup stays disabled. Instead, the additive
+`warren:plugin/net` interface (`resolve(host, port) -> result<list<string>, string>`, in `warren:plugin@0.2.0`
+like `view-rules`: components that do not import it are unaffected, no version bump) resolves a name, but only
+when exactly `host:port` is an `allow_net` entry; the returned addresses are what the socket check then allows.
+Rust: `warren_plugin_sdk::resolve_addrs(host, port)` (IP literals return without a host call). Call it before
+every (re)connect so a container that restarts with a new IP is followed.
+- Host side (`src/plugins/net.rs`): system resolver (`/etc/hosts`, `/etc/resolv.conf`), 2 s timeout, single
+  flight per entry, 30 s cache, failing names retried at most every 5 s while the last good addresses stay
+  allowed. Names are also resolved at load (best effort: a failure warns, it does not fail the load). One
+  warning per failure streak, then debug; info on recovery.
+- Only from background hooks (rules, query-log, events, control, blocklist-source). Hot hooks and `init` get an
+  error, so lookups never sit on the DNS request path.
+- Recursion: this is not `dns.resolve` and never enters warren's pipeline. In the docker image
+  `/etc/resolv.conf` points at docker's embedded DNS (127.0.0.11), which answers container names on user networks
+  (e.g. `postgresql18` on `shipyard`) and forwards the rest to the daemon's upstreams. If a bare-metal node's
+  resolv.conf points at warren itself, a lookup is an ordinary client query (bounded by the timeout, cached, and the
+  query's own hot hooks never call `net.resolve`), so there is no loop; it just shows up in the query log. Prefer IP
+  literals there (as on DietPi).
 No filesystem, no environment variables, no process spawning.
 
 ### Plugin-to-plugin calls
@@ -344,7 +365,7 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 {
   "name": "querylog",
   "source": "ghcr.io/abs3ntdev/warren-plugin-pg-querylog:0.3.0", "sha256": "<from warren plugin pull>",
-  "capabilities": { "allow_net": ["192.168.0.20:5432"] },
+  "capabilities": { "allow_net": ["192.168.0.20:5432"] },   // or ["postgresql18:5432"] with "host": "postgresql18"
   "secrets": { "password": { "file": "pg.password" } },
   "hooks": { "log": { "batch_size": 500, "flush_ms": 2000 }, "rules": { "interval_secs": 3600 } }, // rules = retention tick
   "config": { "host": "192.168.0.20", "port": 5432, "db": "dns", "user": "warren", "table": "warren_querylog", "retention_days": 30 }

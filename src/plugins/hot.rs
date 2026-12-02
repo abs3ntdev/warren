@@ -13,8 +13,7 @@
 //! - A circuit breaker opens after `limits.breaker_failures` consecutive failures and
 //!   skips the plugin (applying the `failure` policy) for `limits.breaker_secs`.
 
-use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +29,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::config::{FailurePolicy, PluginConfig};
+use super::net::NetAllow;
 use super::runtime::{AllowList, PluginEnv, TICK, engine};
 use crate::rewrite::{RewriteRule, RewriteTarget, in_zone, normalize};
 
@@ -37,13 +37,18 @@ pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         world: "host-full",
         path: "wit/v0.2",
-        imports: { "warren:plugin/dns.resolve": async | trappable, "warren:plugin/host.call-plugin": async | trappable, default: trappable },
+        imports: {
+            "warren:plugin/dns.resolve": async | trappable,
+            "warren:plugin/net.resolve": async | trappable,
+            "warren:plugin/host.call-plugin": async | trappable,
+            default: trappable,
+        },
         exports: { default: async },
     });
 }
 
 pub(crate) use bindings::exports::warren::plugin as ex;
-use bindings::warren::plugin::{dns, host, kv, types};
+use bindings::warren::plugin::{dns, host, kv, net, types};
 
 pub use host::NodeInfo;
 pub use types::{DnsRecord, Query, Response};
@@ -149,6 +154,8 @@ pub(crate) struct State2 {
     env: Arc<PluginEnv>,
     services: Option<Arc<dyn HostServices>>,
     dns_allowed: bool,
+    /// `capabilities.allow_net` (socket check + `net.resolve`); `None` in the manifest probe.
+    net: Option<Arc<NetAllow>>,
     /// `host.call-plugin` dispatcher and allowlist.
     caller: Option<Arc<dyn PluginCaller>>,
     call_plugins: Arc<std::collections::BTreeMap<String, Vec<String>>>,
@@ -291,6 +298,17 @@ impl dns::Host for State2 {
     }
 }
 
+impl net::Host for State2 {
+    async fn resolve(&mut self, host: String, port: u16) -> wasmtime::Result<Result<Vec<String>, String>> {
+        // Never on the DNS request path: hot hooks and init run with bg = false.
+        if !self.bg {
+            return Ok(Err("net.resolve is only available in background hooks (rules, query-log, events, control, blocklist-source)".into()));
+        }
+        let Some(n) = self.net.clone() else { return Ok(Err("net.resolve unavailable".into())) };
+        Ok(n.resolve(&host, port).await.map(|v| v.iter().map(|a| a.to_string()).collect()))
+    }
+}
+
 fn linker() -> Result<Linker<State2>> {
     let mut l = Linker::new(engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut l)?;
@@ -386,7 +404,7 @@ pub struct HotPlugin {
     idx: Indices,
     env: Arc<PluginEnv>,
     allow_http: Arc<Vec<String>>,
-    allow_net: Arc<Vec<SocketAddr>>,
+    allow_net: Arc<NetAllow>,
     services: Option<Arc<dyn HostServices>>,
     caller: Option<Arc<dyn PluginCaller>>,
     call_plugins: Arc<std::collections::BTreeMap<String, Vec<String>>>,
@@ -429,7 +447,7 @@ impl HotPlugin {
                     // Binding to an ephemeral local address is needed for connect/send.
                     SocketAddrUse::TcpBind | SocketAddrUse::UdpBind => addr.ip().is_unspecified() && addr.port() == 0,
                     SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => false,
-                    SocketAddrUse::TcpConnect | SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow.contains(&addr),
+                    SocketAddrUse::TcpConnect | SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow.allows(&addr),
                 };
                 if !ok {
                     tracing::warn!(target: "warren::plugin", plugin = %name, %addr, ?use_, "plugin socket denied (not in allow_net)");
@@ -450,6 +468,7 @@ impl HotPlugin {
             env: self.env.clone(),
             services: self.services.clone(),
             dns_allowed: self.cfg.capabilities.dns_resolve,
+            net: Some(self.allow_net.clone()),
             caller: self.caller.clone(),
             call_plugins: self.call_plugins.clone(),
             bg: false,
@@ -849,6 +868,7 @@ fn placeholder_state(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> S
         env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
         services: None,
         dns_allowed: false,
+        net: None,
         caller: None,
         call_plugins: Default::default(),
         bg: false,
@@ -881,16 +901,6 @@ pub(crate) fn convert_rules(raw: Vec<types::Rule>) -> Result<Vec<RewriteRule>> {
 /// Is this component a v0.2 plugin (exports `warren:plugin/lifecycle@0.2.0`)?
 pub fn is_v2(component: &wasmtime::component::Component) -> bool {
     component.get_export_index(None, "warren:plugin/lifecycle@0.2.0").is_some()
-}
-
-/// Resolve `allow_net` entries (`host:port`) to socket addresses.
-async fn resolve_allow_net(entries: &[String]) -> Result<Vec<SocketAddr>> {
-    let mut out = BTreeSet::new();
-    for e in entries {
-        let addrs = tokio::net::lookup_host(e.as_str()).await.with_context(|| format!("allow_net: resolving {e}"))?;
-        out.extend(addrs);
-    }
-    Ok(out.into_iter().collect())
 }
 
 /// Load a v0.2 component: link check, schema validation, first `init` (also yields filters),
@@ -957,7 +967,13 @@ pub async fn load(
         idx,
         env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
         allow_http: Arc::new(cfg.capabilities.allow_http.clone()),
-        allow_net: Arc::new(resolve_allow_net(&cfg.capabilities.allow_net).await?),
+        allow_net: {
+            // Names resolve now (best effort, warned on failure) and again on each
+            // `net.resolve`, so a load never fails because a container is briefly down.
+            let n = NetAllow::new(&cfg.name, &cfg.capabilities.allow_net);
+            n.resolve_all().await;
+            Arc::new(n)
+        },
         services,
         caller,
         call_plugins: Arc::new(cfg.capabilities.call_plugins.clone()),

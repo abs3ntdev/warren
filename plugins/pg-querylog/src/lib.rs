@@ -17,7 +17,7 @@ mod pg;
 mod query;
 
 use std::cell::RefCell;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -30,7 +30,7 @@ const SCHEMA: &str = r#"{
   "additionalProperties": false,
   "required": ["host", "db", "user"],
   "properties": {
-    "host": { "type": "string", "description": "PostgreSQL IP literal (sockets cannot resolve names). Must match an allow_net entry." },
+    "host": { "type": "string", "minLength": 1, "description": "PostgreSQL host: IP literal or name (e.g. a docker container name). host:port must be listed in capabilities.allow_net; names are resolved by warren via net.resolve on every (re)connect." },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 5432 },
     "db": { "type": "string" },
     "user": { "type": "string" },
@@ -78,7 +78,6 @@ struct Cfg {
 #[derive(Default)]
 struct St {
     cfg: Option<Cfg>,
-    addr: Option<SocketAddr>,
     conn: Option<pg::Conn>,
     table_ready: bool,
     inserted: u64,
@@ -104,8 +103,22 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
         if st.conn.is_none() {
             let pw = host::secret("password").unwrap_or_default();
             let pw = pw.trim_end_matches(['\n', '\r']);
-            let addr = st.addr.ok_or("not initialized")?;
-            let mut c = pg::Conn::connect(addr, &cfg.user, pw, &cfg.db, Duration::from_millis(cfg.connect_timeout_ms))?;
+            // Resolve on every (re)connect so a database container that comes back with a
+            // new IP is followed (IP literals skip the host call).
+            let addrs = warren_plugin_sdk::resolve_addrs(&cfg.host, cfg.port)?;
+            let timeout = Duration::from_millis(cfg.connect_timeout_ms);
+            let mut last = String::new();
+            let mut conn = None;
+            for addr in addrs {
+                match pg::Conn::connect(addr, &cfg.user, pw, &cfg.db, timeout) {
+                    Ok(c) => {
+                        conn = Some(c);
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            let mut c = conn.ok_or(last)?;
             if cfg.create_table && !st.table_ready {
                 for stmt in query::ddl(&cfg.table) {
                     c.query(&stmt)?;
@@ -157,10 +170,15 @@ impl Plugin for P {
         if !valid_ident(&cfg.table) {
             return Err(format!("invalid table name {:?}", cfg.table));
         }
-        let ip: IpAddr = cfg.host.parse().map_err(|_| format!("host must be an IP literal, got {:?}", cfg.host))?;
+        // IP literal or host name; names resolve at connect time (net.resolve is not
+        // available in init).
+        let h = cfg.host.trim_start_matches('[').trim_end_matches(']');
+        if h.parse::<IpAddr>().is_err() && !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_') {
+            return Err(format!("host must be an IP literal or a host name, got {:?}", cfg.host));
+        }
         ST.with(|s| {
             let mut s = s.borrow_mut();
-            s.addr = Some(SocketAddr::new(ip, cfg.port));
+            s.conn = None;
             s.cfg = Some(cfg);
         });
         Ok(Filters::default())

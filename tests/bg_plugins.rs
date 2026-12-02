@@ -187,8 +187,10 @@ async fn verify_reports_hooks_and_rejects_bad_files() {
     ex.sort();
     // SDK manifest: only declared hooks, not every interface of the `full` world.
     assert_eq!(ex, ["control.call", "log.batch", "rules.refresh"]);
-    let e = warren::plugins::verify(&pg, Some(r#"{"host":"db.example","db":"x","user":"u"}"#), None).await.unwrap_err();
-    assert!(format!("{e:#}").contains("IP literal"), "{e:#}");
+    // Host names are accepted (resolved via net.resolve at connect); junk is not.
+    warren::plugins::verify(&pg, Some(r#"{"host":"db.example","db":"x","user":"u"}"#), None).await.unwrap();
+    let e = warren::plugins::verify(&pg, Some(r#"{"host":"db example","db":"x","user":"u"}"#), None).await.unwrap_err();
+    assert!(format!("{e:#}").contains("IP literal or a host name"), "{e:#}");
     let e = warren::plugins::verify(&pg, None, Some(&"0".repeat(64))).await.unwrap_err();
     assert!(format!("{e:#}").contains("sha256 mismatch"), "{e:#}");
     let junk = d.join("junk.wasm");
@@ -297,7 +299,8 @@ fn docker_pg() -> Option<Pg> {
         eprintln!("SKIPPED pg_querylog_writes_rows_and_prunes: docker is not available (install docker to run the PostgreSQL integration test)");
         return None;
     }
-    let name = format!("warren-pgtest-{}", std::process::id());
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = format!("warren-pgtest-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let out = std::process::Command::new("docker")
         .args(["run", "-d", "--rm", "--name", &name, "-e", "POSTGRES_PASSWORD=s3cret'pw", "-e", "POSTGRES_USER=warren", "-e", "POSTGRES_DB=dns", "-p", "127.0.0.1::5432", "postgres:17-alpine"])
         .output()
@@ -472,6 +475,76 @@ async fn pg_querylog_writes_rows_and_prunes() {
     assert!(v["inserted"].as_u64().unwrap() >= 21 && v["failed"] == 0, "{v}");
     assert_eq!(call(&d, "pglog", "count", Value::Null).await.unwrap()["rows"].as_u64().unwrap(), psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap());
 
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// pg-querylog with a host name (`localhost`) instead of an IP literal: the name is listed in
+/// `allow_net`, resolved by warren via `net.resolve` on connect and again after the backend
+/// is killed (reconnect). A name not in `allow_net` is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_querylog_connects_by_hostname_and_reconnects() {
+    let Some(pg) = docker_pg() else { return };
+    for i in 0..120 {
+        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        if r.status.success() {
+            break;
+        }
+        assert!(i < 119, "postgres did not become ready");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let d = tmpdir("bg-pg-host");
+    std::fs::write(d.join("pgpass"), "s3cret'pw\n").unwrap();
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let plugin = |name: &str, host: &str, allow: &str| {
+        json!({
+            "name": name,
+            "path": build_plugin("pg-querylog"),
+            "capabilities": { "allow_net": [allow] },
+            "secrets": { "password": { "file": d.join("pgpass") } },
+            "hooks": { "log": { "batch_size": 50, "flush_ms": 200, "queue": 1000 } },
+            "limits": { "bg_timeout_ms": 10000 },
+            "config": { "host": host, "port": pg.port, "db": "dns", "user": "warren", "table": name },
+        })
+    };
+    let ok = plugin("pghost", "localhost", &format!("localhost:{}", pg.port));
+    // Host name not in allow_net (only the IP is): net.resolve refuses it.
+    let denied = plugin("pgdenied", "localhost", &format!("127.0.0.1:{}", pg.port));
+    let server = start(&d, &base(&d, up, json!([ok, denied]))).await;
+    let dns = server.dns_addrs[0];
+    let rows = |t: &str| psql(&pg, &format!("SELECT count(*) FROM {t}")).parse::<u64>().unwrap_or(0);
+    let wait_rows = |want: u64| {
+        let pg = &pg;
+        async move {
+            for _ in 0..200 {
+                if psql(pg, "SELECT to_regclass('pghost') IS NOT NULL") == "t" && rows("pghost") >= want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("pghost rows < {want}");
+        }
+    };
+    for i in 0..5 {
+        query_rcode(dns, &format!("h{i}.test")).await.unwrap();
+    }
+    wait_rows(5).await;
+    // Kill the plugin's backend: the next batch fails its write, reconnects (resolving again).
+    psql(&pg, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dns' AND pid <> pg_backend_pid()");
+    for i in 5..10 {
+        query_rcode(dns, &format!("h{i}.test")).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for i in 10..15 {
+        query_rcode(dns, &format!("h{i}.test")).await.unwrap();
+    }
+    wait_rows(10).await;
+    let v = call(&d, "pghost", "status", Value::Null).await.unwrap();
+    assert!(v["inserted"].as_u64().unwrap() >= 10, "{v}");
+    let v = call(&d, "pgdenied", "status", Value::Null).await.unwrap();
+    assert_eq!(v["inserted"], 0, "{v}");
+    assert!(v["last_error"].as_str().unwrap_or_default().contains("not in capabilities.allow_net"), "{v}");
+    assert_eq!(psql(&pg, "SELECT to_regclass('pgdenied') IS NULL"), "t");
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }

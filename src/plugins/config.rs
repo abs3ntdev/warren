@@ -136,8 +136,11 @@ pub struct CapabilitiesConfig {
     pub allow_http: Vec<String>,
     /// Enable the persistent key/value store (`state_dir/plugins/<name>/kv.json`).
     pub kv: bool,
-    /// `wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name, resolved at load).
-    /// Empty = no sockets. Name lookup from inside the plugin is never available.
+    /// `wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name). Names are
+    /// resolved by warren with the system resolver (in docker: 127.0.0.11) at load and again
+    /// when the plugin calls `net.resolve(host, port)` (background hooks only, 30 s cache,
+    /// last good addresses kept on failure). Empty = no sockets. wasi name lookup stays off:
+    /// only exact `host:port` entries listed here can be resolved.
     pub allow_net: Vec<String>,
     /// Allow `dns.resolve` (lookups through this server's pipeline, plugins not re-entered).
     pub dns_resolve: bool,

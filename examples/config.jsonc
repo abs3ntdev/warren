@@ -216,6 +216,19 @@
   //       ],
   //     },
   //   },
+  //   // Query log -> PostgreSQL. `host` may be an IP literal or a name; a name must also be in
+  //   // allow_net as host:port. warren resolves it (net.resolve, 30 s cache) on every
+  //   // (re)connect, so a restarted container with a new IP is followed. Docker (Tower, same
+  //   // `shipyard` network): the container name, answered by docker's DNS at 127.0.0.11.
+  //   // Bare metal (DietPi): keep the IP literal, e.g. "192.168.0.229" / port 5434.
+  //   {
+  //     "name": "querylog",
+  //     "path": "/usr/share/warren/plugins/pg-querylog.wasm",
+  //     "capabilities": { "allow_net": ["postgresql18:5432"] },
+  //     "secrets": { "password": { "file": "pg.password" } },
+  //     "hooks": { "log": { "batch_size": 500, "flush_ms": 2000 }, "rules": { "interval_secs": 3600 } },
+  //     "config": { "host": "postgresql18", "port": 5432, "db": "dns", "user": "warren", "retention_days": 30 },
+  //   },
   // ],
   // --- Alerts (ntfy). Token lives in a file, never in git. ---
   // "alerts": {
