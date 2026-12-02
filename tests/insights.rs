@@ -29,13 +29,16 @@ async fn start(d: &Path) -> Arc<Server> {
         "upstream": { "servers": [format!("udp://{up}")], "timeout_ms": 500 },
         "blocking": { "lists": { "bl": { "path": d.join("bl.txt") } },
                       "groups": [{ "name": "lan", "clients": ["127.0.0.0/8"], "lists": ["bl"] }] },
-        "plugins": [{
-            "name": "insights",
-            "path": build_plugin("insights"),
-            "capabilities": { "kv": true },
-            "hooks": { "log": { "batch_size": 50, "flush_ms": 50 }, "rules": { "interval_secs": 3600 } },
-            "config": {},
-        }],
+        "plugins": [
+            { "name": "devices", "path": build_plugin("devices"), "capabilities": { "kv": true } },
+            {
+                "name": "insights",
+                "path": build_plugin("insights"),
+                "capabilities": { "kv": true, "call_plugins": { "devices": ["list"] } },
+                "hooks": { "log": { "batch_size": 50, "flush_ms": 50 }, "rules": { "interval_secs": 1 } },
+                "config": {},
+            },
+        ],
     });
     let path = write_cfg(d, &cfg);
     Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap()
@@ -65,6 +68,8 @@ async fn insights_top_why_and_http_route() {
     let d = tmpdir("insights");
     let server = start(&d).await;
     let dns = server.dns_addrs[0];
+    // Name the client in the devices plugin; insights picks it up on its next refresh.
+    warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "devices", "method": "label", "params": {"ip": "127.0.0.1", "name": "laptop"}})).await.unwrap();
     for _ in 0..5 {
         query_a(dns, "popular.test.").await;
     }
@@ -76,13 +81,14 @@ async fn insights_top_why_and_http_route() {
     let mut v = Value::Null;
     for _ in 0..200 {
         v = call(&d, "top", json!({"since": "1h"})).await;
-        if v["clients"][0]["queries"].as_u64() == Some(9) {
+        if v["clients"][0]["queries"].as_u64() == Some(9) && v["clients"][0]["name"] == "laptop" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let c = &v["clients"][0];
     assert_eq!(c["client"], "127.0.0.1", "{v}");
+    assert_eq!(c["name"], "laptop", "device name from devices.list via call-plugin: {v} {}", call(&d, "stats", json!(null)).await);
     assert_eq!(c["queries"], 9);
     assert_eq!(c["blocked"], 3);
     assert_eq!(c["new_domains"], 3);
@@ -92,7 +98,7 @@ async fn insights_top_why_and_http_route() {
     // CLI sugar over the plugin.
     let (ok, out) = warren(&d, &["top", "--blocked"]);
     assert!(ok, "{out}");
-    assert!(out.contains("127.0.0.1: 9 queries, 3 blocked") && out.contains("ads.test"), "{out}");
+    assert!(out.contains("laptop (127.0.0.1): 9 queries, 3 blocked") && out.contains("ads.test"), "{out}");
     let (ok, out) = warren(&d, &["top", "--client", "127.0.0.1", "--json"]);
     assert!(ok && out.contains("\"popular.test\""), "{out}");
 

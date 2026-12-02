@@ -9,9 +9,11 @@
 //! - `client {client, since?}`: one client's report.
 //! - `stats`: plugin counters.
 //!
-//! Client names: TODO(call-plugin). Once `host.call-plugin` lands, `rules.refresh` calls
-//! `devices.list` (capability `call_plugins: {"devices": ["list"]}`), caches `ip -> name` in kv
-//! and fills `Stats::names`. This plugin does no name resolution of its own.
+//! Client names come from the `devices` plugin: each `rules.refresh` calls `devices.list` once via
+//! `host.call-plugin` (needs `capabilities.call_plugins: {"devices": ["list"]}`) and stores
+//! `ip -> name` in kv `names`. `refresh` runs in a fresh instance, so kv is the hand-off: the
+//! long-lived instance reads `names` only when it needs them (control calls, alerts), never per
+//! event. This plugin does no name resolution of its own.
 
 // Host-target builds only unit-test `stats`; the plugin glue is wasm-only.
 #![cfg_attr(not(target_family = "wasm"), allow(dead_code, unused_imports))]
@@ -60,6 +62,13 @@ struct Cfg {
     alerts: AlertCfg,
 }
 
+#[derive(Deserialize)]
+struct Device {
+    ip: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
 struct St {
     stats: Stats,
     alerts_sent: u64,
@@ -96,6 +105,12 @@ fn since(p: &serde_json::Value) -> Result<u64, String> {
 
 fn client(p: &serde_json::Value) -> Result<Option<IpAddr>, String> {
     param(p, "client").and_then(|v| v.as_str()).map(|s| s.parse().map_err(|_| format!("bad client ip {s}"))).transpose()
+}
+
+/// Client names last stored by `refresh` (kv `names`).
+fn load_names() -> std::collections::HashMap<IpAddr, String> {
+    let m: std::collections::BTreeMap<String, String> = kv::get("names").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    m.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect()
 }
 
 fn alert(a: &Anomaly, names: &std::collections::HashMap<IpAddr, String>) {
@@ -135,7 +150,7 @@ impl Plugin for P {
     }
 
     fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
-        let (found, names) = with(|st| {
+        let (found, clients) = with(|st| {
             let mut found = vec![];
             for e in &events {
                 // Dropped queries (ACL, malformed) have no rcode: not client activity.
@@ -146,31 +161,41 @@ impl Plugin for P {
                 found.extend(st.stats.record(ip, &e.name, is_blocked(&e.decision), e.timestamp_ms));
             }
             st.alerts_sent += found.len() as u64;
-            let names = if found.is_empty() { Default::default() } else { st.stats.names.clone() };
-            (found, names)
+            (found, st.stats.len())
         })?;
+        host::gauge("clients", &[], clients as f64);
+        let names = if found.is_empty() { Default::default() } else { load_names() };
         for a in &found {
             alert(a, &names);
         }
         Ok(())
     }
 
-    /// Timer: tracked-clients gauge.
-    // TODO(call-plugin): refresh `st.stats.names` from `host::call_plugin("devices", "list", "null")`
-    // (cached in kv under `names`) once the host API is merged.
+    /// Timer (fresh instance): store client names from one `devices.list` call in kv.
     fn refresh() -> Result<Vec<Rule>, String> {
-        with(|st| host::gauge("clients", &[], st.stats.len() as f64))?;
+        match warren_plugin_sdk::call_json::<Vec<Device>>("devices", "list", &serde_json::Value::Null) {
+            Ok(list) => {
+                let names: std::collections::BTreeMap<String, String> =
+                    list.into_iter().filter_map(|d| Some((d.ip.parse::<IpAddr>().ok()?.to_string(), d.name?))).collect();
+                kv::set("names", &serde_json::to_string(&names).unwrap_or_default())?;
+                kv::delete("names_error")?;
+            }
+            // No devices plugin / not allowed: keep the last names.
+            Err(e) => kv::set("names_error", &e)?,
+        }
         Ok(vec![])
     }
 
     fn control(method: String, params: String) -> Result<String, String> {
         let p: serde_json::Value = serde_json::from_str(&params).unwrap_or(serde_json::Value::Null);
         let limit = num(&p, "limit").unwrap_or(10) as usize;
+        let names = load_names();
         let v = match method.as_str() {
             "top" => {
                 let (since, client) = (since(&p)?, client(&p)?);
                 let blocked = param(&p, "blocked").is_some_and(|v| v.as_bool().unwrap_or(v.as_str() == Some("true")));
                 with(|st| {
+                    st.stats.names = names;
                     let mut rows = st.stats.report(client, since, limit);
                     if blocked {
                         rows.retain(|r| r.blocked > 0);
@@ -182,14 +207,20 @@ impl Plugin for P {
             }
             "summary" => {
                 let since = since(&p)?;
-                with(|st| st.stats.summary(since, limit))?
+                with(|st| {
+                    st.stats.names = names;
+                    st.stats.summary(since, limit)
+                })?
             }
             "client" => {
                 let c = client(&p)?.ok_or("missing client")?;
                 let since = since(&p)?;
-                with(|st| serde_json::to_value(st.stats.report(Some(c), since, limit.max(20)).first()).unwrap_or_default())?
+                with(|st| {
+                    st.stats.names = names;
+                    serde_json::to_value(st.stats.report(Some(c), since, limit.max(20)).first()).unwrap_or_default()
+                })?
             }
-            "stats" => with(|st| serde_json::json!({ "clients": st.stats.len(), "events": st.stats.events, "alerts": st.alerts_sent }))?,
+            "stats" => with(|st| serde_json::json!({ "clients": st.stats.len(), "events": st.stats.events, "alerts": st.alerts_sent, "names": names.len(), "names_error": kv::get("names_error") }))?,
             m => return Err(format!("unknown method {m} (top, summary, client, stats)")),
         };
         Ok(v.to_string())

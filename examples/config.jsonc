@@ -234,7 +234,8 @@
   // "plugins": [{
   //   "name": "insights",
   //   "path": "/var/lib/warren/plugins/insights.wasm",
-  //   "capabilities": { "kv": true },
+  //   // Client names from the `devices` plugin (devices.list once per refresh).
+  //   "capabilities": { "kv": true, "call_plugins": { "devices": ["list"] } },
   //   "hooks": { "log": { "batch_size": 500, "flush_ms": 1000 }, "rules": { "interval_secs": 300 } },
   //   "config": {
   //     "max_clients": 1024,
