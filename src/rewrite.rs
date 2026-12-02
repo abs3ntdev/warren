@@ -172,7 +172,9 @@ impl RewriteProvider for StaticProvider {
 
 /// One lookup context used for redundancy checks: `(view name, providers allowed)`.
 /// `(None, None)` is the client in no view.
-pub type ViewContext = (Option<String>, Option<Vec<String>>);
+/// Providers are an `Arc<[String]>` so build-time code never clones a `Vec<String>`: that would
+/// add a caller to the one the lookup path inlines and change its codegen.
+pub type ViewContext = (Option<Arc<str>>, Option<Arc<[String]>>);
 
 /// A specific rule dropped from the index because the rule that answers its name without it
 /// gives an identical response in every view. Kept for explain/status only.
@@ -206,7 +208,7 @@ struct Side {
     contexts: Vec<ViewContext>,
     /// Exact name -> suppressed rules.
     suppressed: HashMap<String, Vec<Suppressed>>,
-    /// `exact` slots that alias a covering wildcard chain (not counted as rules).
+    /// Exact names whose rules are all suppressed (not counted as active rules).
     aliases: usize,
 }
 
@@ -290,18 +292,20 @@ impl Index {
     fn dedupe_exact(&mut self, side: &mut Side) {
         // Configured views plus every view any rule mentions (a store used without
         // `configure` still never drops a view-specific answer), plus a view no rule names.
-        let mut contexts = side.contexts.clone();
-        let mentioned: std::collections::BTreeSet<&String> = self.rules.values().flatten().flat_map(|r| r.view.views.iter().chain(r.view.answers.keys())).collect();
+        let mut contexts: Vec<ViewContext> = side.contexts.iter().map(|(n, p)| (n.clone(), p.clone())).collect();
+        let mentioned: std::collections::BTreeSet<&str> = self.rules.values().flatten().flat_map(|r| r.view.views.iter().chain(r.view.answers.keys())).map(|s| s.as_str()).collect();
         for v in mentioned {
-            if !contexts.iter().any(|(n, _)| n.as_ref() == Some(v)) {
-                contexts.push((Some(v.clone()), None));
+            if !contexts.iter().any(|(n, _)| n.as_deref() == Some(v)) {
+                contexts.push((Some(Arc::from(v)), None));
             }
         }
-        contexts.push((Some("\0unlisted".into()), None));
+        contexts.push((Some(Arc::from("\0unlisted")), None));
         let mut names: Vec<String> = self.exact.keys().cloned().collect();
         names.sort();
         for name in names {
-            let mut entry = self.exact.remove(&name).unwrap_or_default();
+            // Work on a copy: the hot map keeps every rule exactly as base builds it (a redundant
+            // rule answers identically by definition). Suppression is side-table metadata only.
+            let mut entry = self.exact[&name].clone();
             let mut i = entry.len();
             while i > 0 {
                 i -= 1;
@@ -324,14 +328,7 @@ impl Index {
                 }
             }
             if entry.is_empty() && side.suppressed.contains_key(&name) {
-                // Fully suppressed: keep the exact slot base had, now pointing at the covering
-                // wildcard chain (most specific first), so the lookup costs one hash hit as in
-                // base and reports the wildcard. `side.suppressed` is the back-pointer for explain.
-                let alias: Entry = suffixes(&name).skip(1).filter_map(|s| self.wildcard.get(s)).flatten().cloned().collect();
                 side.aliases += 1;
-                self.exact.insert(name, alias);
-            } else if !entry.is_empty() {
-                self.exact.insert(name, entry);
             }
         }
         for v in side.suppressed.values_mut() {
@@ -366,10 +363,10 @@ impl RewriteStore {
 
     /// Set redundancy suppression and the view contexts it must hold in, then rebuild.
     /// `views` are configured views as `(name, providers)`; empty providers = all.
-    pub fn configure(&self, dedupe: bool, views: &[(String, Vec<String>)]) {
+    pub fn configure(&self, dedupe: bool, views: &[(&str, &[String])]) {
         let mut idx = self.inner.write().unwrap();
         let mut contexts: Vec<ViewContext> = vec![(None, None)];
-        contexts.extend(views.iter().map(|(n, ps)| (Some(n.clone()), (!ps.is_empty()).then(|| ps.clone()))));
+        contexts.extend(views.iter().map(|(n, ps)| (Some(Arc::from(*n)), (!ps.is_empty()).then(|| Arc::from(*ps)))));
         let mut side = self.side.write().unwrap();
         if side.dedupe == dedupe && side.contexts == contexts {
             return;
@@ -448,7 +445,7 @@ impl RewriteStore {
     pub fn detached_copy(&self) -> RewriteStore {
         let idx = self.inner.read().unwrap();
         let old = self.side.read().unwrap();
-        let mut side = Side { dedupe: old.dedupe, contexts: old.contexts.clone(), suppressed: HashMap::new(), aliases: 0 };
+        let mut side = Side { dedupe: old.dedupe, contexts: old.contexts.iter().map(|(n, p)| (n.clone(), p.clone())).collect(), suppressed: HashMap::new(), aliases: 0 };
         let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), ..Default::default() };
         n.rebuild(&mut side);
         RewriteStore { inner: Arc::new(RwLock::new(n)), side: Arc::new(RwLock::new(side)) }
@@ -583,7 +580,8 @@ mod tests {
         let sup = s.suppressed_for("app.asdf.cafe");
         assert_eq!(sup[0].covered_by, "static:*.asdf.cafe");
         let m = s.lookup("app.asdf.cafe").unwrap();
-        assert_eq!((m.provider.as_str(), m.rule.pattern.as_str()), ("static", "*.asdf.cafe"));
+        // Hot map is untouched: the rule's own slot answers (identical by definition).
+        assert_eq!((m.provider.as_str(), m.rule.pattern.as_str()), ("docker", "app.asdf.cafe"));
         assert_eq!(ips(&m), ["192.168.0.229"]);
         assert_eq!(ips(&s.lookup("db.asdf.cafe").unwrap()), ["10.0.0.9"]);
         assert_eq!(s.len(), 2);
@@ -644,7 +642,7 @@ mod tests {
     #[test]
     fn dedupe_views_must_match_everywhere() {
         let s = RewriteStore::default();
-        s.configure(true, &[("lan".into(), vec![]), ("tailnet".into(), vec![]), ("guest".into(), vec!["static".into()])]);
+        s.configure(true, &[("lan", &[]), ("tailnet", &[]), ("guest", &["static".to_string()])]);
         let cfg = |v: serde_json::Value| RewriteRule::from_config(&serde_json::from_value(v).unwrap());
         s.sink("static").publish(vec![
             rule("*.asdf.cafe", Some("192.168.0.229")),
@@ -675,7 +673,7 @@ mod tests {
         // In a view that only allows docker, the static wildcard is invisible, so docker's
         // exact rule is the only answer there and must stay.
         let s = RewriteStore::default();
-        s.configure(true, &[("iot".into(), vec!["docker".into()])]);
+        s.configure(true, &[("iot", &["docker".to_string()])]);
         s.sink("static").publish(vec![rule("*.asdf.cafe", Some("192.168.0.229"))]);
         s.sink("docker").publish(vec![rule("app.asdf.cafe", Some("192.168.0.229"))]);
         assert_eq!(s.suppressed_count(), 0);
@@ -713,13 +711,12 @@ mod tests {
         use std::mem::size_of;
         assert_eq!(size_of::<Index>(), size_of::<Vec<String>>() + 3 * size_of::<HashMap<String, Entry>>());
         assert_eq!(size_of::<(usize, RewriteRule)>(), size_of::<usize>() + size_of::<RewriteRule>());
-        // A fully suppressed name keeps its exact slot (as in base), aliased to the wildcard.
+        // The hot map is untouched by dedupe: a suppressed rule keeps its own exact slot.
         let s = base();
         s.sink("docker").publish(vec![rule("app.asdf.cafe", Some("192.168.0.229"))]);
-        let idx = s.inner.read().unwrap();
-        let slot = &idx.exact["app.asdf.cafe"];
-        assert_eq!((slot.len(), slot[0].1.pattern.as_str()), (1, "*.asdf.cafe"));
-        drop(idx);
+        assert_eq!(s.suppressed_count(), 1);
+        let slot = s.inner.read().unwrap().exact["app.asdf.cafe"].clone();
+        assert_eq!((slot.len(), slot[0].1.pattern.as_str()), (1, "app.asdf.cafe"));
         assert_eq!(s.len(), 1);
     }
 }

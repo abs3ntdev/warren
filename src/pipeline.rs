@@ -300,7 +300,7 @@ impl Resolver {
     fn publish_static(&self, cfg: &Config) {
         // Static rules are published synchronously so they are live before the first query.
         let rules: Vec<RewriteRule> = cfg.rewrites.iter().map(RewriteRule::from_config).collect();
-        let views: Vec<(String, Vec<String>)> = cfg.views.iter().map(|v| (v.name.clone(), v.providers.clone())).collect();
+        let views: Vec<(&str, &[String])> = cfg.views.iter().map(|v| (v.name.as_str(), v.providers.as_slice())).collect();
         self.inner.rewrites.configure(cfg.rewrite.dedupe, &views);
         self.inner.rewrites.sink(STATIC_PROVIDER).publish(rules);
     }
@@ -860,7 +860,15 @@ impl Resolver {
         req.add_query(Query::query(Name::from_ascii(format!("{}.", normalize(name)))?, qtype));
         let (out, mut trace) = self.handle(client, &req).await;
         if trace.decided_by == Some(Stage::Rewrite) || trace.steps.iter().any(|s| s.stage == Stage::Rewrite && s.decision == "upstream") {
-            for s in self.inner.rewrites.suppressed_for(&normalize(name)) {
+            let sup = self.inner.rewrites.suppressed_for(&normalize(name));
+            // The hot index still serves a redundant rule from its own slot (same answer by
+            // definition); explain reports the rule that covers it.
+            for step in trace.steps.iter_mut().filter(|s| s.stage == Stage::Rewrite) {
+                if let Some(s) = sup.iter().find(|s| step.rule.as_deref() == Some(&format!("{}:{}", s.provider, s.rule.pattern))) {
+                    step.rule = Some(s.covered_by.clone());
+                }
+            }
+            for s in sup {
                 let rule = Some(format!("{}:{}", s.provider, s.rule.pattern));
                 trace.steps.push(TraceStep { stage: Stage::Rewrite, decision: "suppressed".into(), rule, detail: Some(format!("redundant, covered by {}", s.covered_by)) });
             }
