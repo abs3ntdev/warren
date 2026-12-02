@@ -546,6 +546,37 @@
       ],
       "type": "object"
     },
+    "Conflict": {
+      "properties": {
+        "at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "direction": {
+          "description": "`push` (our push was refused) or `receive` (we refused theirs).",
+          "type": "string"
+        },
+        "ours": {
+          "type": "string"
+        },
+        "peer": {
+          "description": "Peer URL (outgoing push) or peer node name (incoming push).",
+          "type": "string"
+        },
+        "theirs": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "peer",
+        "ours",
+        "theirs",
+        "direction",
+        "at"
+      ],
+      "type": "object"
+    },
     "Decision": {
       "properties": {
         "action": {
@@ -1097,6 +1128,48 @@
       ],
       "type": "object"
     },
+    "Payload": {
+      "description": "Body of a peer push (`POST /api/v1/cluster/sync/receive`) and of `GET .../export`.",
+      "properties": {
+        "dir": {
+          "type": "boolean"
+        },
+        "files": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Shared files (never `local.jsonc`).",
+          "type": "object"
+        },
+        "force": {
+          "default": false,
+          "description": "Overwrite even on conflict (manual resolution).",
+          "type": "boolean"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "history": {
+          "default": [],
+          "description": "Hashes the sender has had, oldest first (includes `hash`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "node": {
+          "description": "Sender node name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node",
+        "dir",
+        "files",
+        "hash"
+      ],
+      "type": "object"
+    },
     "PeerInfo": {
       "properties": {
         "in_sync": {
@@ -1118,6 +1191,50 @@
       },
       "required": [
         "url"
+      ],
+      "type": "object"
+    },
+    "PeerSync": {
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "description": "Peer's shared-config hash at the last contact.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_ok": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "node": {
+          "description": "Peer node name, once known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "`unknown`, `in_sync`, `conflict`, `error`.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "status"
       ],
       "type": "object"
     },
@@ -1210,6 +1327,34 @@
         "name",
         "homepage",
         "license"
+      ],
+      "type": "object"
+    },
+    "PushResult": {
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer": {
+          "type": "string"
+        },
+        "result": {
+          "description": "`in_sync`, `applied`, `conflict`, `error`, `skipped`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "peer",
+        "result"
       ],
       "type": "object"
     },
@@ -1535,6 +1680,120 @@
       ],
       "type": "object"
     },
+    "SyncMode": {
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Push every local change to the peers (debounced) and accept peer pushes.",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "Accept peer pushes; push only on `POST /api/v1/cluster/sync`.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "No sync in either direction.",
+          "type": "string"
+        }
+      ]
+    },
+    "SyncModeReq": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/SyncMode"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "SyncPullReq": {
+      "additionalProperties": false,
+      "properties": {
+        "peer": {
+          "description": "Peer URL from `cluster.peers` (default: the first peer).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SyncPushReq": {
+      "additionalProperties": false,
+      "properties": {
+        "force": {
+          "default": false,
+          "description": "Overwrite peers even if they changed since the last common version (resolves a conflict).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "SyncStatus": {
+      "properties": {
+        "conflicts": {
+          "items": {
+            "$ref": "#/$defs/Conflict"
+          },
+          "type": "array"
+        },
+        "hash": {
+          "description": "Shared-config hash of this node (files without `local.jsonc`).",
+          "type": "string"
+        },
+        "last_push": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_receive": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/SyncMode"
+        },
+        "node": {
+          "type": "string"
+        },
+        "peers": {
+          "items": {
+            "$ref": "#/$defs/PeerSync"
+          },
+          "type": "array"
+        },
+        "pending": {
+          "description": "A local change is waiting for the debounce to push.",
+          "type": "boolean"
+        },
+        "token_configured": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "node",
+        "hash",
+        "pending",
+        "token_configured",
+        "peers",
+        "conflicts"
+      ],
+      "type": "object"
+    },
     "TempRuleReq": {
       "additionalProperties": false,
       "properties": {
@@ -1843,6 +2102,24 @@
     },
     "Status": {
       "$ref": "#/$defs/Status"
+    },
+    "SyncModeReq": {
+      "$ref": "#/$defs/SyncModeReq"
+    },
+    "SyncPayload": {
+      "$ref": "#/$defs/Payload"
+    },
+    "SyncPullReq": {
+      "$ref": "#/$defs/SyncPullReq"
+    },
+    "SyncPushReq": {
+      "$ref": "#/$defs/SyncPushReq"
+    },
+    "SyncPushResult": {
+      "$ref": "#/$defs/PushResult"
+    },
+    "SyncStatus": {
+      "$ref": "#/$defs/SyncStatus"
     },
     "TempRuleReq": {
       "$ref": "#/$defs/TempRuleReq"
