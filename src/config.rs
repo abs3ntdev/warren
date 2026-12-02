@@ -150,6 +150,10 @@ pub struct AclConfig {
     pub allow: Vec<IpNet>,
     /// Silently drop ANY queries.
     pub drop_any: bool,
+    /// Clients (IPs or CIDRs) whose queries are always dropped, even inside `allow`
+    /// ("block this client" in the UI).
+    #[schemars(with = "Vec<String>")]
+    pub deny: Vec<IpNet>,
 }
 
 impl Default for AclConfig {
@@ -160,6 +164,7 @@ impl Default for AclConfig {
                 .map(|s| s.parse().unwrap())
                 .collect(),
             drop_any: true,
+            deny: vec![],
         }
     }
 }

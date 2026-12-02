@@ -61,7 +61,7 @@ accepted inline. Changing `api` takes effect on reload.
 
 | method | path | response |
 |---|---|---|
-| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool}` |
+| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, pause: Pause \| null}` |
 | GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, top_names: [{name, qtype, count, client}]}` |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
 | GET | `/upstreams` | `{strategy, divergence_total, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences}]}` |
@@ -88,6 +88,48 @@ cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [stri
 | GET | `/temp-rules` | none | `[{id, domain, action: allow\|block, group, expires_at, reason?}]` |
 | POST | `/temp-rules` | `{domain, action, ttl_secs, group?, reason?}` | `201` rule |
 | DELETE | `/temp-rules/{id}` | none | `{removed: true}` (`404` if unknown) |
+
+## Clients, pause and one-click rules
+
+Built on existing state (implementation: `src/api/clients.rs`):
+
+- **Pause** = a temp rule `allow *` (`domain: "*"` matches every name) scoped globally, to a group or to one
+  client. Persisted in `state_dir/temp_rules.json`, so it survives restarts, and listed by `GET /temp-rules`.
+  "Until resumed" = `ttl_secs` omitted (stored as a 100-year rule, `forever: true`).
+- **Group assignment** = an exact `/32` (`/128`) entry in the group's `clients` (longest prefix wins).
+- **Block client** = `acl.deny` (queries silently dropped, like `acl.allow` misses).
+- **Permanent allow/block** = the group's `allow` / `block` through the comment-preserving editor.
+- Temp rules may carry `client` (an IP). Precedence: client-scoped rules beat unscoped ones, then the longest
+  domain; `*` is the least specific, so an explicit temp block still wins over an unscoped pause.
+
+`Pause = {id, expires_at, forever, group, client}` (`id` is the temp rule id).
+`ClientInfo = {ip, group, group_exact, view, blocked, pause: Pause | null, temp_rules: [TempRule]}`. `pause`
+is the one that applies to the client (its own, else its group's, else the global one).
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/pause` | none | `{pause: Pause \| null, peers: []}` |
+| POST | `/pause` | `{ttl_secs?}` or empty (= until resumed) | `{pause, peers: [{peer, ok, error}]}` |
+| DELETE | `/pause` | none | `{pause: null, peers}` |
+| GET | `/clients/{ip}` | none | `ClientInfo` |
+| PUT | `/clients/{ip}/group` | `{group: string \| null}` (`null` removes the exact assignment) | `ClientInfo` (`404` unknown group) |
+| PUT | `/clients/{ip}/blocked` | `{blocked: bool}` | `ClientInfo` (`409` if a wider `acl.deny` network still covers it) |
+| POST | `/clients/{ip}/pause` | `{ttl_secs?}` or empty | `ClientInfo` |
+| DELETE | `/clients/{ip}/pause` | none | `ClientInfo` |
+| POST | `/rules` | `{domain, action: allow\|block, scope: client\|group\|everyone, client?, group?, ttl_secs?, reason?}` | `201 {kind: temp\|config, rule: TempRule \| null, domain, action, groups}` |
+| POST | `/rules/remove` | `{domain, action, groups}` | `{removed: true}` (undo of a `kind: config` result) |
+
+`/rules`: with `ttl_secs` it adds a temp rule (`scope: client` needs `client`; `scope: group` takes `group` or
+the group of `client`). Without `ttl_secs` it is permanent: `group` scope edits that group, `everyone` edits
+every group, and the domain is also removed from the opposite list. `scope: client` cannot be permanent
+(`400`; assign the client its own group). Undo: `DELETE /temp-rules/{id}` (temp) or `POST /rules/remove` with
+the returned `groups` (config).
+
+**Peer sync.** `POST`/`DELETE /pause` is mirrored to every `cluster.peers` URL as the same call with
+`?from_peer=1` (which is never forwarded again) and the caller's `Authorization` header, so it works when peers
+share the synced token config. Session tokens are node-local, so a session-authenticated pause reports the
+peer as `ok: false, error: "HTTP 401"` and does not sync; use a static admin token (the UI shows the per-peer
+result). Per-client pauses and one-click temp rules are not mirrored (temp rules are node-local state).
 
 ## Blocklists
 

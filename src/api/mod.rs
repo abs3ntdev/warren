@@ -9,6 +9,7 @@
 //! Contract: `docs/API.md`; machine-readable shapes: [`schema_json`] (`docs/api.schema.json`).
 
 pub mod auth;
+pub mod clients;
 pub mod edit;
 pub mod http;
 
@@ -215,6 +216,8 @@ pub struct Status {
     pub querylog: bool,
     pub devices: bool,
     pub history: bool,
+    /// Global blocking pause (`null` = blocking active).
+    pub pause: Option<clients::Pause>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
@@ -532,6 +535,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             plugin_proxy(state, &state.cfg().api.devices_plugin, "label", json!({"ip": ip, "name": v.get("name")})).await
         }
         ("DELETE", ["devices", ip]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "forget", json!({"ip": ip})).await,
+        (_, ["clients", ..] | ["pause"] | ["rules", ..]) => clients_route(state, req, &m, &p).await,
         _ => Err(ApiError::new(if known_path(&p) { 405 } else { 404 }, if known_path(&p) { "method_not_allowed" } else { "not_found" }, format!("{m} {}", req.path))),
     }
 }
@@ -539,7 +543,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices")
+        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices")
     )
 }
 
@@ -611,6 +615,7 @@ pub async fn status(state: &AppState) -> Status {
         querylog: querylog_plugin(&cfg).is_some(),
         devices: has_plugin(&cfg, &cfg.api.devices_plugin),
         history: has_plugin(&cfg, &cfg.api.history_plugin),
+        pause: clients::global_pause(state),
     }
 }
 
@@ -683,6 +688,27 @@ pub fn files_hash(files: &BTreeMap<String, String>) -> String {
         h.update([0]);
     }
     h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn clients_route(state: &AppState, req: &ApiRequest, m: &str, p: &[&str]) -> ApiResult<ApiResponse> {
+    use clients as c;
+    let b = &req.body;
+    match (m, p) {
+        ("GET", ["clients", ip]) => ok(c::client_info(state, ip)?),
+        ("PUT", ["clients", ip, "group"]) => c::client_group(state, ip, from_body(b)?).await,
+        ("PUT", ["clients", ip, "blocked"]) => c::client_block(state, ip, from_body(b)?).await,
+        ("POST", ["clients", ip, "pause"]) => c::client_pause(state, ip, from_body::<Option<c::PauseReq>>(b)?.unwrap_or_default()),
+        ("DELETE", ["clients", ip, "pause"]) => c::client_resume(state, ip),
+        ("GET", ["pause"]) => ok(c::PauseState { pause: c::global_pause(state), peers: vec![] }),
+        ("POST" | "DELETE", ["pause"]) => {
+            let from_peer = query_map(&req.query).contains_key("from_peer");
+            let body = if m == "POST" { Some(from_body::<Option<c::PauseReq>>(b)?.unwrap_or_default()) } else { None };
+            c::pause_set(state, body, req.authorization.as_deref(), from_peer).await
+        }
+        ("POST", ["rules"]) => c::rule_add(state, from_body(b)?).await,
+        ("POST", ["rules", "remove"]) => c::rule_remove(state, from_body(b)?).await,
+        _ => Err(ApiError::new(405, "method_not_allowed", format!("{m} {}", req.path))),
+    }
 }
 
 fn set_groups(files: &BTreeMap<String, String>, groups: &[GroupConfig]) -> ApiResult<BTreeMap<String, String>> {
@@ -1042,6 +1068,10 @@ pub fn schema_json() -> String {
         )*};
     }
     add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery);
+    {
+        use clients::*;
+        add!(Pause, PauseReq, PauseState, ClientInfo, ClientGroupReq, ClientBlockReq, RuleReq, RuleResult, RuleRemoveReq);
+    }
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",

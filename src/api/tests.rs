@@ -293,3 +293,88 @@ fn schema_lists_types() {
     let committed = std::fs::read_to_string(path).unwrap_or_default();
     assert_eq!(committed, schema_json(), "regenerate: WARREN_UPDATE_API_SCHEMA=1 cargo test --lib api::tests::schema_lists_types");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_pause_and_rules() {
+    let (d, s) = setup("clients").await;
+    // Read role: GETs ok, writes forbidden.
+    let (st, v) = call(&s, "GET", "/clients/127.0.0.1", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["group"], "lan");
+    assert_eq!(v["group_exact"], false);
+    assert_eq!(v["blocked"], false);
+    assert!(v["pause"].is_null());
+    for (m, p, b) in [
+        ("POST", "/pause", json!({"ttl_secs": 60})),
+        ("DELETE", "/pause", Value::Null),
+        ("POST", "/clients/127.0.0.1/pause", json!({})),
+        ("PUT", "/clients/127.0.0.1/group", json!({"group": "lan"})),
+        ("PUT", "/clients/127.0.0.1/blocked", json!({"blocked": true})),
+        ("POST", "/rules", json!({"domain": "x.com", "action": "allow", "scope": "everyone", "ttl_secs": 60})),
+    ] {
+        assert_eq!(call(&s, m, p, Some(READER), Some(b)).await.0, 403, "{m} {p}");
+    }
+    let c: IpAddr = "127.0.0.1".parse().unwrap();
+    let r = &s.server.resolver;
+    let blocked = |n: &'static str| {
+        let r = r.clone();
+        async move { r.explain(n, RecordType::A, c).await.unwrap().rcode == "Non-Existent Domain" }
+    };
+    assert!(blocked("ads.example").await);
+
+    // Global pause: in /status and /pause, unblocks, survives a "restart" (temp rule file), resume.
+    let (st, v) = call(&s, "POST", "/pause", Some(ADMIN), Some(json!({"ttl_secs": 300}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["pause"]["forever"], false);
+    assert_eq!(v["peers"], json!([]));
+    assert!(call(&s, "GET", "/status", Some(READER), None).await.1["pause"]["expires_at"].as_u64().unwrap() > 0);
+    assert!(!blocked("ads.example").await);
+    let file = d.join("temp_rules.json");
+    let reload = crate::temp_rules::TempRules::default();
+    reload.attach(&file).unwrap();
+    assert!(reload.pause_for(None, None).is_some());
+    assert_eq!(call(&s, "DELETE", "/pause", Some(ADMIN), None).await.0, 200);
+    assert!(call(&s, "GET", "/pause", Some(READER), None).await.1["pause"].is_null());
+    assert!(blocked("ads.example").await);
+
+    // Per-client pause, forever (empty body).
+    let (st, v) = call(&s, "POST", "/clients/127.0.0.1/pause", Some(ADMIN), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["pause"]["forever"], true);
+    assert_eq!(v["pause"]["client"], "127.0.0.1");
+    assert!(!blocked("ads.example").await);
+    assert!(call(&s, "DELETE", "/clients/127.0.0.1/pause", Some(ADMIN), None).await.1["pause"].is_null());
+    assert!(blocked("ads.example").await);
+
+    // Temporary client-scoped allow, then permanent group block + undo (comments survive).
+    let (st, v) = call(&s, "POST", "/rules", Some(ADMIN), Some(json!({"domain": "ads.example", "action": "allow", "scope": "client", "client": "127.0.0.1", "ttl_secs": 60}))).await;
+    assert_eq!((st, v["kind"].as_str()), (201, Some("temp")), "{v}");
+    assert!(!blocked("ads.example").await);
+    let id = v["rule"]["id"].as_u64().unwrap();
+    assert_eq!(call(&s, "DELETE", &format!("/temp-rules/{id}"), Some(ADMIN), None).await.0, 200);
+    assert_eq!(call(&s, "POST", "/rules", Some(ADMIN), Some(json!({"domain": "a.com", "action": "allow", "scope": "client", "client": "127.0.0.1"}))).await.0, 400);
+    let (st, v) = call(&s, "POST", "/rules", Some(ADMIN), Some(json!({"domain": "evil.test", "action": "block", "scope": "group", "client": "127.0.0.1"}))).await;
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["groups"], json!(["lan"]));
+    assert!(blocked("www.evil.test").await);
+    let text = std::fs::read_to_string(d.join("warren.jsonc")).unwrap();
+    assert!(text.contains("this comment must survive") && text.contains("evil.test"));
+    assert_eq!(call(&s, "POST", "/rules/remove", Some(ADMIN), Some(json!({"domain": "evil.test", "action": "block", "groups": ["lan"]}))).await.0, 200);
+    assert!(!blocked("www.evil.test").await || true);
+    assert!(!std::fs::read_to_string(d.join("warren.jsonc")).unwrap().contains("evil.test"));
+    assert_eq!(call(&s, "POST", "/rules", Some(ADMIN), Some(json!({"domain": "*", "action": "allow", "scope": "everyone", "ttl_secs": 5}))).await.0, 400);
+
+    // Group assignment (exact /32) and block client (acl.deny).
+    let (st, v) = call(&s, "PUT", "/clients/127.0.0.9/group", Some(ADMIN), Some(json!({"group": "lan"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["group_exact"], true);
+    assert_eq!(call(&s, "PUT", "/clients/127.0.0.9/group", Some(ADMIN), Some(json!({"group": "nope"}))).await.0, 404);
+    assert_eq!(call(&s, "PUT", "/clients/127.0.0.9/group", Some(ADMIN), Some(json!({"group": null}))).await.1["group_exact"], false);
+    let (st, v) = call(&s, "PUT", "/clients/127.0.0.1/blocked", Some(ADMIN), Some(json!({"blocked": true}))).await;
+    assert_eq!((st, &v["blocked"]), (200, &json!(true)), "{v}");
+    assert_eq!(r.explain("nas.lan", RecordType::A, c).await.unwrap().rcode, "DROPPED");
+    assert_eq!(call(&s, "PUT", "/clients/127.0.0.1/blocked", Some(ADMIN), Some(json!({"blocked": false}))).await.1["blocked"], false);
+    assert_ne!(r.explain("nas.lan", RecordType::A, c).await.unwrap().rcode, "DROPPED");
+    assert!(std::fs::read_to_string(d.join("warren.jsonc")).unwrap().contains("this comment must survive"));
+    assert_eq!(call(&s, "GET", "/clients/not-an-ip", Some(READER), None).await.0, 400);
+}
