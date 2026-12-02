@@ -327,6 +327,9 @@ async fn pg_querylog_writes_rows_and_prunes() {
         assert!(i < 119, "postgres did not become ready");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // A v0.2-shaped table with one legacy row: the plugin must migrate it in place.
+    psql(&pg, "CREATE TABLE qlog (ts timestamptz NOT NULL, client inet NOT NULL, qname text NOT NULL, qtype integer NOT NULL, rcode integer, answer text[] NOT NULL DEFAULT '{}', decision text NOT NULL, rule text, client_group text, latency_us integer NOT NULL)");
+    psql(&pg, "INSERT INTO qlog VALUES (now() - interval '1 hour', '10.9.9.9', 'legacy.ads.test', 1, 3, '{}', 'blocking:nxdomain', 'oisd', 'kids', 42)");
     let d = tmpdir("bg-pg");
     std::fs::write(d.join("pgpass"), "s3cret'pw\n").unwrap();
     let up = fake_upstream_ips(&["203.0.113.7", "203.0.113.8"]).await;
@@ -359,11 +362,113 @@ async fn pg_querylog_writes_rows_and_prunes() {
     let row = psql(&pg, "SELECT array_to_string(answer, ','), decision FROM qlog WHERE qname = 'q3.test'");
     assert!(row.starts_with("203.0.113.7,203.0.113.8|upstream:"), "{row}");
 
+    // Migration: legacy row backfilled; new columns populated for new rows.
+    assert_eq!(psql(&pg, "SELECT stage, action, result, id IS NOT NULL FROM qlog WHERE qname = 'legacy.ads.test'"), "blocking|nxdomain|blocked|t");
+    let row = psql(&pg, "SELECT stage, result, upstream IS NOT NULL FROM qlog WHERE qname = 'q3.test'");
+    assert_eq!(row, "upstream|allowed|t");
+    assert_eq!(psql(&pg, "SELECT result FROM qlog WHERE qname = 'static.test'"), "rewrite");
+    let idx = psql(&pg, "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'qlog'");
+    for i in ["qlog_ts_id", "qlog_client_ts", "qlog_qname_pat", "qlog_qname_trgm"] {
+        assert!(idx.contains(i), "{idx}");
+    }
+    // Synthetic rows across clients / groups / results (the test server runs without a cache).
+    psql(
+        &pg,
+        "INSERT INTO qlog (ts, client, qname, qtype, rcode, decision, rule, client_group, latency_us, stage, action, result) VALUES
+         (now() - interval '10 minutes', '10.0.0.5', 'tracker.ads.test', 1, 3, 'blocking:nxdomain', 'oisd', 'kids', 5, 'blocking', 'nxdomain', 'blocked'),
+         (now() - interval '10 minutes', '10.0.0.5', 'x.tracker.ads.test', 28, 3, 'blocking:nxdomain', 'oisd', 'kids', 5, 'blocking', 'nxdomain', 'blocked'),
+         (now() - interval '9 minutes', '10.0.0.5', 'notads.test', 1, 2, 'upstream:servfail', NULL, 'kids', 900, 'upstream', 'servfail', 'error'),
+         (now() - interval '7 minutes', '127.0.0.1', 'q7.test', 1, 0, 'cache:hit', NULL, NULL, 3, 'cache', 'hit', 'cached'),
+         (now() - interval '8 minutes', '10.0.0.6', 'it''s_100%.test', 1, 0, 'upstream:no error', 'u1', NULL, 7, 'upstream', 'no error', 'allowed')",
+    );
+
+    let search = |p: Value| {
+        let d = d.clone();
+        async move { call(&d, "pglog", "search", p).await.unwrap() }
+    };
+    let names = |v: &Value| v["rows"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    // Result filter + suffix domain (excludes notads.test, includes the apex and subdomains).
+    let v = search(json!({"result": "blocked", "domain": "*.ads.test"})).await;
+    assert_eq!(names(&v), ["x.tracker.ads.test", "tracker.ads.test", "legacy.ads.test"], "{v}");
+    let r = &v["rows"][2];
+    assert_eq!((r["client"].as_str(), r["stage"].as_str(), r["action"].as_str(), r["group"].as_str(), r["duration_us"].as_i64()), (Some("10.9.9.9"), Some("blocking"), Some("nxdomain"), Some("kids"), Some(42)), "{r}");
+    assert!(v["next_cursor"].is_null());
+    let v = search(json!({"domain": "ads.test", "domain_match": "suffix", "qtype": 28})).await;
+    assert_eq!(names(&v), ["x.tracker.ads.test"]);
+    // Substring with LIKE metacharacters and quotes is literal, not a pattern / injection.
+    assert_eq!(names(&search(json!({"domain": "s_100%"})).await), ["it's_100%.test"]);
+    assert_eq!(names(&search(json!({"domain": "%"})).await), ["it's_100%.test"]);
+    assert!(names(&search(json!({"domain": "'; DROP TABLE qlog; --"})).await).is_empty());
+    // Client, group, error, cached, time window.
+    assert_eq!(names(&search(json!({"client": "10.0.0.6"})).await), ["it's_100%.test"]);
+    assert_eq!(search(json!({"group": "kids"})).await["rows"].as_array().unwrap().len(), 4);
+    assert_eq!(names(&search(json!({"result": "error"})).await), ["notads.test"]);
+    let v = search(json!({"result": "cached"})).await;
+    assert_eq!((v["rows"][0]["name"].as_str(), v["rows"][0]["stage"].as_str()), (Some("q7.test"), Some("cache")), "{v}");
+    let v = search(json!({"result": "allowed", "domain": "q3.test"})).await;
+    let r = &v["rows"][0];
+    assert!(r["upstream"].is_string() && r["answer"] == json!(["203.0.113.7", "203.0.113.8"]) && r["rcode"] == 0, "{r}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    assert_eq!(names(&search(json!({"until": now - 30 * 60_000})).await), ["legacy.ads.test"]);
+    assert_eq!(search(json!({"since": now - 30 * 60_000, "until": now - 5 * 60_000})).await["rows"].as_array().unwrap().len(), 5);
+    // Keyset pagination: pages are disjoint, ordered and cover everything.
+    let total: usize = psql(&pg, "SELECT count(*) FROM qlog").parse().unwrap();
+    let (mut seen, mut cursor, mut pages) = (Vec::new(), Value::Null, 0);
+    loop {
+        let mut p = json!({"limit": 4});
+        if !cursor.is_null() {
+            p["cursor"] = cursor.clone();
+        }
+        let v = search(p).await;
+        let rows = v["rows"].as_array().unwrap();
+        assert!(rows.len() <= 4);
+        seen.extend(rows.iter().map(|r| (r["ts"].as_str().unwrap().to_string(), r["name"].as_str().unwrap().to_string())));
+        pages += 1;
+        cursor = v["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), total, "pages {pages}");
+    assert!(seen.windows(2).all(|w| w[0].0 >= w[1].0), "not descending");
+    let mut uniq = seen.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(uniq.len(), total, "duplicate rows across pages");
+    // Validation errors.
+    assert!(call(&d, "pglog", "search", json!({"result": "nope"})).await.is_err());
+    assert!(call(&d, "pglog", "search", json!({"cursor": "garbage"})).await.is_err());
+    assert!(call(&d, "pglog", "search", json!({"bogus": 1})).await.is_err());
+    assert_eq!(search(json!({"limit": 5000})).await["rows"].as_array().unwrap().len(), total.min(1000));
+
+    // stats: buckets + top lists.
+    let v = call(&d, "pglog", "stats", json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3})).await.unwrap();
+    assert_eq!(v["totals"]["total"].as_u64().unwrap() as usize, total, "{v}");
+    assert_eq!(v["totals"]["blocked"], 3, "{v}");
+    assert_eq!(v["totals"]["error"], 1, "{v}");
+    assert!(v["totals"]["cached"].as_u64().unwrap() >= 1, "{v}");
+    let series = v["series"].as_array().unwrap();
+    assert!(series.len() >= 3 && series.iter().all(|b| b["t"].as_i64().unwrap() % 60_000 == 0), "{v}");
+    assert_eq!(series.iter().map(|b| b["total"].as_u64().unwrap()).sum::<u64>() as usize, total);
+    assert_eq!(v["top_clients"][0]["key"], "127.0.0.1", "{v}");
+    assert_eq!(v["top_blocked"].as_array().unwrap().len(), 3);
+    assert_eq!(v["top_domains"].as_array().unwrap().len(), 3);
+    assert!(v["inserted"].as_u64().unwrap() >= 21, "status counters merged: {v}");
+    let v = call(&d, "pglog", "stats", json!({"bucket": "1h"})).await.unwrap();
+    assert_eq!(v["bucket_secs"], 3600);
+    assert!(call(&d, "pglog", "stats", json!({"bucket": "7m"})).await.is_err());
+
+    // client_summary.
+    let v = call(&d, "pglog", "client_summary", json!({"client": "10.0.0.5", "since": now - 3_600_000})).await.unwrap();
+    assert_eq!((v["total"].as_i64(), v["blocked"].as_i64(), v["error"].as_i64(), v["distinct_domains"].as_i64()), (Some(3), Some(2), Some(1), Some(3)), "{v}");
+    assert_eq!(v["groups"][0]["key"], "kids", "{v}");
+    assert!(call(&d, "pglog", "client_summary", json!({"client": "not-an-ip"})).await.is_err());
+
     // Retention: backdate 5 rows, prune via control.call.
     psql(&pg, "UPDATE qlog SET ts = now() - interval '30 days' WHERE qname IN ('q0.test','q1.test','q2.test','q3.test','q4.test')");
     let v = call(&d, "pglog", "prune", Value::Null).await.unwrap();
     assert_eq!(v["deleted"], 5, "{v}");
-    let v = call(&d, "pglog", "stats", Value::Null).await.unwrap();
+    let v = call(&d, "pglog", "status", Value::Null).await.unwrap();
     assert!(v["inserted"].as_u64().unwrap() >= 21 && v["failed"] == 0, "{v}");
     assert_eq!(call(&d, "pglog", "count", Value::Null).await.unwrap()["rows"].as_u64().unwrap(), psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap());
 

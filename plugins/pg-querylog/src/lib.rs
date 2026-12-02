@@ -6,11 +6,15 @@
 //! `retention_days`. The table is created on first use when `create_table` is true.
 //!
 //! Control methods (`warren plugin call pg-querylog <method>`):
-//! - `stats`: inserted / failed counters and the last error.
+//! - `search`, `stats`, `client_summary`: query-history read API for the web UI (see
+//!   PLUGINS.md; params/results are a stable JSON contract). `stats` also carries the
+//!   plugin counters below.
+//! - `status`: inserted / failed / pruned counters and the last error (no database access).
 //! - `prune`: run retention now.
 //! - `count`: rows in the table.
 
 mod pg;
+mod query;
 
 use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr};
@@ -103,7 +107,16 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
             let addr = st.addr.ok_or("not initialized")?;
             let mut c = pg::Conn::connect(addr, &cfg.user, pw, &cfg.db, Duration::from_millis(cfg.connect_timeout_ms))?;
             if cfg.create_table && !st.table_ready {
-                c.query(&ddl(&cfg.table))?;
+                for stmt in query::ddl(&cfg.table) {
+                    c.query(&stmt)?;
+                }
+                // Trigram index speeds up substring search; optional (needs pg_trgm + privileges).
+                for stmt in query::trigram_ddl(&cfg.table) {
+                    if let Err(e) = c.query(&stmt) {
+                        log::info(format!("pg_trgm index skipped: {e}"));
+                        break;
+                    }
+                }
             }
             st.table_ready = true;
             st.conn = Some(c);
@@ -117,60 +130,6 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
         }
     }
     unreachable!()
-}
-
-fn ddl(table: &str) -> String {
-    let idx = table.replace('.', "_");
-    format!(
-        "CREATE TABLE IF NOT EXISTS {table} (
-            ts timestamptz NOT NULL,
-            client inet NOT NULL,
-            qname text NOT NULL,
-            qtype integer NOT NULL,
-            rcode integer,
-            answer text[] NOT NULL DEFAULT '{{}}',
-            decision text NOT NULL,
-            rule text,
-            client_group text,
-            latency_us integer NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS {idx}_ts ON {table} (ts);
-        CREATE INDEX IF NOT EXISTS {idx}_qname ON {table} (qname, ts)"
-    )
-}
-
-fn opt(s: &Option<String>) -> String {
-    s.as_deref().map(pg::lit).unwrap_or_else(|| "NULL".into())
-}
-
-fn insert_sql(table: &str, events: &[QueryEvent]) -> String {
-    let mut sql = format!("INSERT INTO {table} (ts, client, qname, qtype, rcode, answer, decision, rule, client_group, latency_us) VALUES ");
-    for (i, e) in events.iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        let answers = if e.answers.is_empty() {
-            "'{}'::text[]".to_string()
-        } else {
-            format!("ARRAY[{}]::text[]", e.answers.iter().map(|a| pg::lit(a)).collect::<Vec<_>>().join(","))
-        };
-        // client is validated as an IP so the inet cast cannot fail on garbage.
-        let client = e.client.parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_else(|_| "0.0.0.0".into());
-        sql.push_str(&format!(
-            "(to_timestamp({}::double precision / 1000),{},{},{},{},{},{},{},{},{})",
-            e.timestamp_ms,
-            pg::lit(&client),
-            pg::lit(&e.name),
-            e.qtype,
-            e.rcode.map(|r| r.to_string()).unwrap_or_else(|| "NULL".into()),
-            answers,
-            pg::lit(&e.decision),
-            opt(&e.rule),
-            opt(&e.group),
-            e.latency_us,
-        ));
-    }
-    sql
 }
 
 fn prune(st: &mut St) -> Result<u64, String> {
@@ -214,7 +173,7 @@ impl Plugin for P {
         ST.with(|s| {
             let mut s = s.borrow_mut();
             let n = events.len() as u64;
-            match with_conn(&mut s, |c, cfg| c.query(&insert_sql(&cfg.table, &events))) {
+            match with_conn(&mut s, |c, cfg| query::insert(c, &cfg.table, &events)) {
                 Ok(_) => {
                     s.inserted += n;
                     host::counter("rows_inserted", &[], n);
@@ -251,21 +210,40 @@ impl Plugin for P {
         })
     }
 
-    fn control(method: String, _params: String) -> Result<String, String> {
+    fn control(method: String, params: String) -> Result<String, String> {
         ST.with(|s| {
             let mut s = s.borrow_mut();
-            let v = match method.as_str() {
-                "stats" => serde_json::json!({
+            let status = |s: &St| {
+                serde_json::json!({
                     "inserted": s.inserted, "failed": s.failed, "pruned": s.pruned,
                     "connected": s.conn.is_some(), "last_error": s.last_error,
-                }),
+                })
+            };
+            let now = host_now_ms();
+            let v = match method.as_str() {
+                "status" => status(&s),
+                "stats" => {
+                    let r = with_conn(&mut s, |c, cfg| query::stats(c, &cfg.table, &params, now));
+                    let mut v = match r {
+                        Ok(v) => v,
+                        // Without params this used to be the counters call: keep it working offline.
+                        Err(e) if params.trim().is_empty() || params.trim() == "null" => serde_json::json!({ "error": e }),
+                        Err(e) => return Err(e),
+                    };
+                    if let (Some(o), serde_json::Value::Object(st)) = (v.as_object_mut(), status(&s)) {
+                        o.extend(st);
+                    }
+                    v
+                }
+                "search" => with_conn(&mut s, |c, cfg| query::search(c, &cfg.table, &params))?,
+                "client_summary" => with_conn(&mut s, |c, cfg| query::client_summary(c, &cfg.table, &params, now))?,
                 "prune" => serde_json::json!({ "deleted": prune(&mut s)? }),
                 "count" => {
                     let r = with_conn(&mut s, |c, cfg| c.query(&format!("SELECT count(*) FROM {}", cfg.table)))?;
                     let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
                     serde_json::json!({ "rows": n })
                 }
-                m => return Err(format!("unknown method {m} (stats, prune, count)")),
+                m => return Err(format!("unknown method {m} (search, stats, client_summary, status, prune, count)")),
             };
             Ok(v.to_string())
         })
@@ -273,3 +251,7 @@ impl Plugin for P {
 }
 
 warren_plugin_sdk::export!(P);
+
+fn host_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
