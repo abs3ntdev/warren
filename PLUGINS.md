@@ -164,7 +164,7 @@ No filesystem, no env, no process spawning.
 - Health in `/health` per plugin + per hook; metrics for calls, latency, errors, timeouts, fuel.
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
-- Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `config-history` (events + control: config versions, diff, rollback, GitHub backup).
+- Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `config-history` (events + control: config versions, diff, rollback, GitHub backup), `insights` (log + rules + control: query analytics, uses `devices` names via call-plugin).
 
 ## Authoring guide
 
