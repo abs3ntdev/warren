@@ -1,0 +1,191 @@
+<script lang="ts">
+	import { api } from '#lib/api.ts';
+	import { app, errText } from '#lib/stores.svelte.ts';
+	import type { BlockList, Group, Schedule, Weekday } from '#lib/types.ts';
+	import PageHeader from '#lib/components/PageHeader.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import TagInput from '#lib/components/TagInput.svelte';
+	import WeekTimeline from '#lib/components/WeekTimeline.svelte';
+
+	let groups = $state<Group[]>([]);
+	let lists = $state<BlockList[]>([]);
+	let services = $state<string[]>([]);
+	let error = $state('');
+
+	let editOpen = $state(false);
+	let edit = $state<Group | null>(null);
+	let editOrig = $state<string | undefined>(undefined);
+	let schedIdx = $state<number | null>(null);
+	let saving = $state(false);
+
+	async function load() {
+		try {
+			[groups, lists, services] = await Promise.all([api.groups(), api.lists(), api.services()]);
+		} catch (e) {
+			error = errText(e);
+		}
+	}
+	$effect(() => {
+		load();
+	});
+
+	const blank = (): Group => ({ name: '', clients: [], enabled: true, lists: [], allow: [], block: [], services: [], cname_inspection: true, block_ips: [], schedules: [] });
+	const blankSchedule = (): Schedule => ({ name: 'new-window', days: ['mon', 'tue', 'wed', 'thu', 'fri'], start: '21:00', end: '07:00', tz: null, block: [], services: [], lists: [], block_all: false });
+
+	function open(g?: Group) {
+		edit = g ? structuredClone($state.snapshot(g)) : blank();
+		editOrig = g?.name;
+		schedIdx = null;
+		editOpen = true;
+	}
+
+	async function save() {
+		if (!edit) return;
+		saving = true;
+		try {
+			await api.saveGroup(edit, editOrig);
+			app.notify(`Saved group ${edit.name}`);
+			editOpen = false;
+			await load();
+		} catch (e) {
+			app.notify(errText(e), 'err');
+		} finally {
+			saving = false;
+		}
+	}
+	async function toggle(g: Group) {
+		try {
+			await api.saveGroup({ ...g, enabled: !g.enabled }, g.name);
+			await load();
+		} catch (e) {
+			app.notify(errText(e), 'err');
+		}
+	}
+	async function remove() {
+		if (!editOrig || !confirm(`Delete group ${editOrig}?`)) return;
+		try {
+			await api.deleteGroup(editOrig);
+			editOpen = false;
+			await load();
+		} catch (e) {
+			app.notify(errText(e), 'err');
+		}
+	}
+	const allDays: Weekday[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+	const memberCount = (g: Group) => app.devices.filter((d) => g.clients.some((c) => inCidr(d.ip, c))).length;
+	function inCidr(ip: string, cidr: string): boolean {
+		const [net, bits = '32'] = cidr.split('/');
+		const toN = (s: string) => s.split('.').reduce((a, o) => (a << 8) + Number(o), 0) >>> 0;
+		if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip) || !/^\d+\.\d+\.\d+\.\d+$/.test(net)) return false;
+		const m = Number(bits) === 0 ? 0 : (~0 << (32 - Number(bits))) >>> 0;
+		return (toN(ip) & m) === (toN(net) & m);
+	}
+</script>
+
+<PageHeader title="Groups & schedules" sub="Clients are matched by longest CIDR prefix. Schedules add blocking while active.">
+	{#snippet actions()}<button class="btn-primary" onclick={() => open()}>+ New group</button>{/snippet}
+</PageHeader>
+
+{#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
+
+<div class="grid items-start gap-4 lg:grid-cols-2">
+	{#each groups as g (g.name)}
+		<div class="card {g.enabled ? '' : 'opacity-60'}">
+			<div class="flex items-start justify-between gap-3">
+				<div>
+					<div class="flex items-center gap-2">
+						<h2 class="text-lg font-semibold">{g.name}</h2>
+						{#each g.active_schedules ?? [] as a (a)}<span class="chip bg-block/15 text-block">● {a} active</span>{/each}
+					</div>
+					<p class="mt-0.5 font-mono text-xs text-muted">{g.clients.join(', ') || 'no clients'} · {memberCount(g)} known devices</p>
+				</div>
+				<div class="flex items-center gap-2">
+					<label class="relative inline-flex cursor-pointer items-center" title={g.enabled ? 'enabled' : 'disabled'}>
+						<input type="checkbox" class="peer sr-only" checked={g.enabled} onchange={() => toggle(g)} aria-label="enable {g.name}" />
+						<span class="h-5 w-9 rounded-full bg-line peer-checked:bg-accent after:absolute after:top-0.5 after:left-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-4"></span>
+					</label>
+					<button class="btn" onclick={() => open(g)}>Edit</button>
+				</div>
+			</div>
+			<div class="mt-3 flex flex-wrap gap-1.5 text-xs">
+				{#each g.lists as l (l)}<span class="chip bg-panel2">{l}</span>{/each}
+				{#each g.services as s (s)}<span class="chip bg-block/10 text-block">⛔ {s}</span>{/each}
+				{#if g.allow.length}<span class="chip bg-accent/10 text-accent">{g.allow.length} allowed</span>{/if}
+				{#if g.block.length}<span class="chip bg-block/10 text-block">{g.block.length} blocked</span>{/if}
+				{#if g.cname_inspection}<span class="chip bg-panel2 text-muted">CNAME inspection</span>{/if}
+			</div>
+			{#if g.schedules.length}
+				<div class="mt-4 border-t border-line pt-3">
+					<WeekTimeline schedules={g.schedules} onpick={(i) => (open(g), (schedIdx = i))} />
+				</div>
+			{/if}
+		</div>
+	{/each}
+</div>
+
+<Modal bind:open={editOpen} title={editOrig ? `Edit ${editOrig}` : 'New group'} wide>
+	{#if edit}
+		<div class="space-y-4">
+			<div class="grid gap-3 sm:grid-cols-2">
+				<label class="space-y-1"><span class="label">Name</span><input class="input w-full" bind:value={edit.name} /></label>
+				<div class="flex items-end gap-4 text-sm">
+					<label class="flex items-center gap-2"><input type="checkbox" bind:checked={edit.enabled} /> enabled</label>
+					<label class="flex items-center gap-2"><input type="checkbox" bind:checked={edit.cname_inspection} /> CNAME inspection</label>
+				</div>
+			</div>
+			<label class="block space-y-1"><span class="label">Clients (CIDR)</span><TagInput bind:values={edit.clients} placeholder="192.168.0.0/24" suggestions={app.devices.map((d) => `${d.ip}/32`)} /></label>
+			<label class="block space-y-1"><span class="label">Blocklists</span><TagInput bind:values={edit.lists} suggestions={lists.map((l) => l.name)} /></label>
+			<label class="block space-y-1"><span class="label">Blocked services</span><TagInput bind:values={edit.services} suggestions={services} /></label>
+			<div class="grid gap-3 sm:grid-cols-2">
+				<label class="block space-y-1"><span class="label">Always allow</span><TagInput bind:values={edit.allow} placeholder="example.com" /></label>
+				<label class="block space-y-1"><span class="label">Always block</span><TagInput bind:values={edit.block} placeholder="example.com" /></label>
+			</div>
+			<label class="block space-y-1"><span class="label">Block answers in CIDRs</span><TagInput bind:values={edit.block_ips} placeholder="0.0.0.0/8" /></label>
+
+			<div class="border-t border-line pt-4">
+				<div class="mb-2 flex items-center justify-between">
+					<span class="label">Schedules</span>
+					<button class="btn" onclick={() => edit && ((edit.schedules = [...edit.schedules, blankSchedule()]), (schedIdx = edit.schedules.length - 1))}>+ Add window</button>
+				</div>
+				<WeekTimeline schedules={edit.schedules} onpick={(i) => (schedIdx = i)} />
+				{#if schedIdx !== null && edit.schedules[schedIdx]}
+					{@const s = edit.schedules[schedIdx]}
+					<div class="mt-3 space-y-3 rounded-lg border border-line p-3">
+						<div class="grid gap-3 sm:grid-cols-4">
+							<label class="space-y-1 sm:col-span-2"><span class="label">Name</span><input class="input w-full" bind:value={s.name} /></label>
+							<label class="space-y-1"><span class="label">Start</span><input class="input w-full" type="time" bind:value={s.start} /></label>
+							<label class="space-y-1"><span class="label">End</span><input class="input w-full" type="time" bind:value={s.end} /></label>
+						</div>
+						<div class="flex flex-wrap gap-1.5">
+							{#each allDays as d (d)}
+								<button
+									class="chip px-2.5 py-1 uppercase {s.days.includes(d) ? 'bg-accent/20 text-accent' : 'bg-panel2 text-muted'}"
+									onclick={() => (s.days = s.days.includes(d) ? s.days.filter((x) => x !== d) : allDays.filter((x) => x === d || s.days.includes(x)))}>{d}</button
+								>
+							{/each}
+							<span class="self-center text-xs text-muted">{s.days.length === 0 ? 'every day' : ''} {s.end <= s.start && s.end !== s.start ? '· crosses midnight' : ''}</span>
+						</div>
+						<label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={s.block_all} /> Block everything (except allow list)</label>
+						{#if !s.block_all}
+							<div class="grid gap-3 sm:grid-cols-2">
+								<label class="block space-y-1"><span class="label">Services</span><TagInput bind:values={s.services} suggestions={services} /></label>
+								<label class="block space-y-1"><span class="label">Extra lists</span><TagInput bind:values={s.lists} suggestions={lists.map((l) => l.name)} /></label>
+							</div>
+							<label class="block space-y-1"><span class="label">Extra domains</span><TagInput bind:values={s.block} /></label>
+						{/if}
+						<label class="block space-y-1"><span class="label">Time zone (blank = server local)</span><input class="input w-full" placeholder="America/Los_Angeles" value={s.tz ?? ''} oninput={(e) => (s.tz = e.currentTarget.value || null)} /></label>
+						<button class="btn-danger" onclick={() => edit && ((edit.schedules = edit.schedules.filter((_, i) => i !== schedIdx)), (schedIdx = null))}>Remove window</button>
+					</div>
+				{/if}
+			</div>
+
+			<div class="flex justify-between border-t border-line pt-4">
+				{#if editOrig}<button class="btn-danger" onclick={remove}>Delete group</button>{:else}<span></span>{/if}
+				<div class="flex gap-2">
+					<button class="btn" onclick={() => (editOpen = false)}>Cancel</button>
+					<button class="btn-primary" disabled={saving || !edit.name} onclick={save}>{saving ? 'Saving…' : 'Save & reload'}</button>
+				</div>
+			</div>
+		</div>
+	{/if}
+</Modal>

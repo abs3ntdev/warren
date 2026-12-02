@@ -1,0 +1,829 @@
+// In-browser mock of /api/v1. Data is generated deterministically and shaped exactly like
+// the real wire format; query-history endpoints reproduce pg-querylog semantics (filters,
+// `(ts, id)` keyset cursor, half-open time range, bucketed stats). New rows trickle in so
+// the live query log has something to show.
+
+import type {
+	BlockList,
+	ClientSummary,
+	Device,
+	Explain,
+	Group,
+	ListReq,
+	QueryResult,
+	QueryRow,
+	Rewrite,
+	SeriesPoint,
+	Snapshot,
+	TempRule,
+	TopEntry,
+	TraceStep,
+	UpstreamRow
+} from '../types';
+
+// ---------------------------------------------------------------- deterministic randomness
+let seed = 0x5eed;
+function rnd() {
+	seed = (seed * 1664525 + 1013904223) >>> 0;
+	return seed / 0x100000000;
+}
+const pick = <T>(a: readonly T[]): T => a[Math.floor(rnd() * a.length)];
+function weighted<T>(a: readonly [T, number][]): T {
+	const total = a.reduce((s, [, w]) => s + w, 0);
+	let r = rnd() * total;
+	for (const [v, w] of a) if ((r -= w) <= 0) return v;
+	return a[a.length - 1][0];
+}
+
+const now = () => Date.now();
+const nowS = () => Math.floor(Date.now() / 1000);
+
+// ---------------------------------------------------------------- seed data
+export const devices: Device[] = [
+	{ ip: '192.168.0.10', mac: 'a4:83:e7:12:9b:01', name: 'abs-desktop', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.11', mac: 'f0:18:98:44:2c:aa', name: 'macbook', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.23', mac: '3c:22:fb:90:11:7e', name: 'pixel-8', source: 'label', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.31', mac: '00:17:88:6a:40:12', name: 'hue-bridge', source: 'ptr', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.42', mac: 'd8:3a:dd:01:77:c3', name: 'living-room-tv', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.57', mac: '6c:5a:b0:2e:ee:09', name: 'kids-ipad', source: 'label', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.58', mac: '9e:01:4c:33:12:af', name: 'kids-switch', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.80', mac: 'b8:27:eb:5f:00:21', name: 'tower', source: 'ptr', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '100.101.7.3', mac: null, name: 'phone-tailnet', source: 'ptr', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.99', mac: '02:42:ac:11:00:02', name: null, source: null, first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.150', mac: '28:6d:97:aa:01:5c', name: 'printer', source: 'lease:router', first_seen: null, last_seen: null, queries: 0 }
+];
+const activeClients: [string, number][] = [
+	['192.168.0.10', 30],
+	['192.168.0.11', 18],
+	['192.168.0.23', 14],
+	['192.168.0.31', 6],
+	['192.168.0.42', 16],
+	['192.168.0.57', 9],
+	['192.168.0.58', 5],
+	['192.168.0.80', 22],
+	['100.101.7.3', 4],
+	['192.168.0.99', 2]
+];
+const groupOf = (ip: string): string | null =>
+	ip.startsWith('100.') ? 'tailnet' : ip === '192.168.0.57' || ip === '192.168.0.58' ? 'kids' : ip === '192.168.0.31' || ip === '192.168.0.42' ? 'iot' : 'lan';
+
+const allowedDomains: [string, number][] = [
+	['www.google.com', 40],
+	['github.com', 22],
+	['api.github.com', 18],
+	['i.ytimg.com', 14],
+	['www.youtube.com', 12],
+	['discord.com', 10],
+	['gateway.discord.gg', 8],
+	['time.cloudflare.com', 6],
+	['crates.io', 5],
+	['static.crates.io', 5],
+	['registry.npmjs.org', 7],
+	['en.wikipedia.org', 6],
+	['news.ycombinator.com', 5],
+	['open.spotify.com', 9],
+	['api.spotify.com', 8],
+	['icloud.com', 7],
+	['gateway.icloud.com', 6],
+	['ntp.ubuntu.com', 3],
+	['connectivitycheck.gstatic.com', 9],
+	['clients4.google.com', 6],
+	['fonts.gstatic.com', 5],
+	['netflix.com', 6],
+	['ipv4-c001.1.nflxvideo.net', 6],
+	['nintendo.net', 2],
+	['diag.meethue.com', 4],
+	['ws.meethue.com', 4],
+	['www.reddit.com', 7],
+	['steamcommunity.com', 3]
+];
+const blockedDomains: [string, number][] = [
+	['doubleclick.net', 18],
+	['googleads.g.doubleclick.net', 14],
+	['app-measurement.com', 10],
+	['graph.facebook.com', 8],
+	['telemetry.microsoft.com', 6],
+	['ads.youtube.com', 4],
+	['events.data.microsoft.com', 7],
+	['metrics.icloud.com', 5],
+	['sentry.io', 3],
+	['ssl.google-analytics.com', 9],
+	['adservice.google.com', 8],
+	['samsungads.com', 6],
+	['device-metrics-us.amazon.com', 4],
+	['tiktokcdn.com', 3],
+	['logs.roku.com', 5]
+];
+const localNames: [string, string[]][] = [
+	['grafana.lan', ['192.168.0.80']],
+	['jellyfin.lan', ['192.168.0.80']],
+	['nas.lan', ['192.168.0.81']],
+	['ha.lan', ['192.168.0.82']]
+];
+export const upstreamLabels = ['https://dns.quad9.net/dns-query', 'tls://1.1.1.1', 'https://dns.google/dns-query', 'udp://9.9.9.10'];
+
+function ipFor(name: string): string[] {
+	let h = 0;
+	for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+	const n = 1 + (h % 2);
+	return Array.from({ length: n }, (_, i) => `${104 + ((h >> (i * 3)) % 60)}.${(h >> 8) % 255}.${(h >> 16) % 255}.${10 + i}`);
+}
+
+interface StoredRow extends QueryRow {
+	id: number;
+	tsMs: number;
+}
+
+const rows: StoredRow[] = []; // ascending by (tsMs, id)
+let nextId = 1;
+
+function makeRow(tsMs: number, client?: string): StoredRow {
+	client ??= weighted(activeClients);
+	const group = groupOf(client);
+	const kind = weighted<QueryResult>([
+		['allowed', 52],
+		['cached', 28],
+		['blocked', group === 'kids' ? 22 : 14],
+		['rewrite', 4],
+		['error', 1.2]
+	]);
+	const qtype = weighted([
+		[1, 62],
+		[28, 30],
+		[65, 6],
+		[12, 2]
+	]);
+	let name: string,
+		stage: string,
+		action: string,
+		rule: string | null = null,
+		upstream: string | null = null,
+		rcode: number | null = 0,
+		answer: string[] = [],
+		duration: number;
+	switch (kind) {
+		case 'blocked':
+			name = weighted(blockedDomains);
+			if (rnd() < 0.4 && !name.includes('.', name.indexOf('.') + 1)) name = `${pick(['ads', 'stats', 'pixel', 'track', 'cdn'])}.${name}`;
+			stage = rnd() < 0.05 ? 'temp_rules' : 'blocking';
+			action = 'nxdomain';
+			rule = stage === 'blocking' ? pick(['oisd', 'hagezi-pro', 'oisd', 'easyprivacy']) : `#3 block ${name}`;
+			rcode = 3;
+			duration = 40 + Math.floor(rnd() * 120);
+			break;
+		case 'rewrite': {
+			const [n, ips] = pick(localNames);
+			name = n;
+			stage = 'rewrite';
+			action = 'answer';
+			rule = `config:${n}`;
+			answer = qtype === 1 ? ips : [];
+			duration = 30 + Math.floor(rnd() * 80);
+			break;
+		}
+		case 'cached':
+			name = weighted(allowedDomains);
+			stage = 'cache';
+			action = rnd() < 0.08 ? 'stale' : 'hit';
+			answer = qtype === 1 ? ipFor(name) : qtype === 28 ? [`2606:4700::${name.length.toString(16)}`] : [];
+			duration = 25 + Math.floor(rnd() * 90);
+			break;
+		case 'error':
+			name = weighted(allowedDomains);
+			stage = 'upstream';
+			action = 'servfail';
+			upstream = null;
+			rcode = 2;
+			duration = 1200000 + Math.floor(rnd() * 800000);
+			break;
+		default:
+			name = weighted(allowedDomains);
+			stage = 'upstream';
+			upstream = weighted([
+				[upstreamLabels[0], 50],
+				[upstreamLabels[1], 35],
+				[upstreamLabels[2], 12],
+				[upstreamLabels[3], 3]
+			]);
+			rule = upstream;
+			action = 'no error';
+			answer = qtype === 1 ? ipFor(name) : qtype === 28 ? [`2606:4700::${name.length.toString(16)}`] : [];
+			duration = 6000 + Math.floor(rnd() * rnd() * 60000);
+	}
+	return {
+		id: nextId++,
+		tsMs,
+		ts: new Date(tsMs).toISOString().replace(/\.(\d{3})Z$/, '.$1000Z'),
+		client,
+		name,
+		qtype,
+		rcode,
+		stage,
+		action,
+		group,
+		upstream,
+		duration_us: duration,
+		answer,
+		result: kind,
+		rule
+	};
+}
+
+function seedRows() {
+	const end = now();
+	let t = end - 24 * 3600_000;
+	while (t < end) {
+		// Diurnal load: quieter overnight, peak in the evening.
+		const hour = new Date(t).getHours();
+		const load = 0.25 + 0.75 * Math.max(0, Math.sin(((hour - 6) / 24) * Math.PI * 2 - 0.3) * 0.5 + 0.5);
+		t += Math.floor((8000 / load) * (0.2 + rnd()));
+		if (t < end) rows.push(makeRow(t));
+	}
+}
+seedRows();
+
+let lastTick = now();
+function trickle() {
+	const t = now();
+	if (t - lastTick < 1000) return;
+	const n = Math.floor((t - lastTick) / 1000) * (1 + Math.floor(rnd() * 3));
+	for (let i = 0; i < Math.min(n, 200); i++) rows.push(makeRow(lastTick + Math.floor(((t - lastTick) * (i + 1)) / (n + 1))));
+	lastTick = t;
+}
+
+function deviceView(): Device[] {
+	const stat = new Map<string, { first: number; last: number; n: number }>();
+	for (const r of rows) {
+		const s = stat.get(r.client) ?? { first: r.tsMs, last: r.tsMs, n: 0 };
+		s.last = r.tsMs;
+		s.n++;
+		stat.set(r.client, s);
+	}
+	return devices
+		.map((d) => {
+			const s = stat.get(d.ip);
+			return s ? { ...d, first_seen: Math.floor(s.first / 1000) - 86400 * 20, last_seen: Math.floor(s.last / 1000), queries: s.n * 7 } : { ...d };
+		})
+		.sort((a, b) => (b.last_seen ?? 0) - (a.last_seen ?? 0) || a.ip.localeCompare(b.ip));
+}
+
+// ---------------------------------------------------------------- config-backed state
+const week = ['mon', 'tue', 'wed', 'thu', 'fri'] as const;
+export const groups: Group[] = [
+	{
+		name: 'lan',
+		clients: ['192.168.0.0/24'],
+		enabled: true,
+		lists: ['oisd', 'hagezi-pro'],
+		allow: ['s.youtube.com', 'clients4.google.com'],
+		block: [],
+		services: [],
+		cname_inspection: true,
+		block_ips: [],
+		schedules: []
+	},
+	{
+		name: 'kids',
+		clients: ['192.168.0.57/32', '192.168.0.58/32'],
+		enabled: true,
+		lists: ['oisd', 'hagezi-pro', 'nsfw'],
+		allow: ['khanacademy.org'],
+		block: ['roblox.com'],
+		services: ['tiktok'],
+		cname_inspection: true,
+		block_ips: [],
+		schedules: [
+			{ name: 'school-night', days: ['sun', ...week.slice(0, 4)], start: '21:00', end: '07:00', tz: null, block: [], services: [], lists: [], block_all: true },
+			{ name: 'homework', days: [...week], start: '15:30', end: '18:00', tz: null, block: [], services: ['youtube', 'twitch', 'discord'], lists: [], block_all: false },
+			{ name: 'weekend-gaming', days: ['sat', 'sun'], start: '12:00', end: '14:00', tz: null, block: ['roblox.com'], services: [], lists: [], block_all: false }
+		]
+	},
+	{
+		name: 'iot',
+		clients: ['192.168.0.31/32', '192.168.0.42/32'],
+		enabled: true,
+		lists: ['oisd', 'smart-tv'],
+		allow: [],
+		block: ['samsungcloudsolution.com'],
+		services: [],
+		cname_inspection: true,
+		block_ips: ['0.0.0.0/8'],
+		schedules: []
+	},
+	{
+		name: 'tailnet',
+		clients: ['100.64.0.0/10'],
+		enabled: false,
+		lists: ['oisd'],
+		allow: [],
+		block: [],
+		services: [],
+		cname_inspection: false,
+		block_ips: [],
+		schedules: []
+	}
+];
+
+const listsState: BlockList[] = [
+	{ name: 'oisd', url: 'https://big.oisd.nl/', source: 'config', path: null, format: 'adblock', entries: 218_442, updated_at: 0, error: null, used_by: [] },
+	{ name: 'hagezi-pro', url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.txt', source: 'config', path: null, format: 'wildcard', entries: 161_027, updated_at: 0, error: null, used_by: [] },
+	{ name: 'easyprivacy', url: 'https://v.firebog.net/hosts/Easyprivacy.txt', source: 'config', path: null, format: 'hosts', entries: 41_870, updated_at: 0, error: null, used_by: [] },
+	{ name: 'nsfw', url: 'https://nsfw.oisd.nl/', source: 'config', path: null, format: 'adblock', entries: 302_118, updated_at: 0, error: null, used_by: [] },
+	{ name: 'smart-tv', url: 'https://perflyst.github.io/PiHoleBlocklist/SmartTV.txt', source: 'config', path: null, format: 'hosts', entries: 0, updated_at: null, error: 'HTTP 503 Service Unavailable (keeping previous list)', used_by: [] },
+	{ name: 'plugin:threat-intel', source: 'plugin', url: null, path: null, format: null, entries: 12_904, updated_at: 0, error: null, used_by: [] }
+];
+for (const l of listsState) if (l.updated_at === 0) l.updated_at = nowS() - Math.floor(rnd() * 20000);
+
+let rewritesState: Rewrite[] = [
+	{ name: 'grafana.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 300, source: 'config' },
+	{ name: 'jellyfin.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 300, source: 'config' },
+	{ name: 'nas.lan', answer: ['192.168.0.81'], action: 'answer', ttl: null, source: 'config' },
+	{ name: '*.home.example.com', answer: ['192.168.0.80'], action: 'answer', ttl: 60, source: 'config' },
+	{ name: 'vpn.home.example.com', answer: [], action: 'upstream', ttl: null, source: 'config' },
+	{ name: 'ha.lan', answer: ['192.168.0.82'], action: 'answer', ttl: null, source: 'pangolin' },
+	{ name: 'tower.tail1234.ts.net', answer: ['100.101.7.1'], action: 'answer', ttl: 60, source: 'tailscale' },
+	{ name: 'paperless.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 30, source: 'docker' }
+];
+let tempState: TempRule[] = [
+	{ id: 3, domain: 'roblox.com', action: 'block', group: 'kids', expires_at: nowS() + 2 * 3600, reason: 'until chores are done' },
+	{ id: 4, domain: 'ads.example-shop.com', action: 'allow', group: null, expires_at: nowS() + 1500, reason: 'checkout broken' }
+];
+let tempId = 5;
+
+const services = ['amazon', 'discord', 'disneyplus', 'epic_games', 'facebook', 'instagram', 'netflix', 'reddit', 'roblox', 'snapchat', 'spotify', 'steam', 'tiktok', 'twitch', 'twitter', 'whatsapp', 'youtube'];
+
+const configText = () => `{
+  // warren config (mock)
+  "server": { "listen": ["0.0.0.0:53", "[::]:53"], "http": "127.0.0.1:8053" },
+  "upstream": {
+    "strategy": "fastest_n",
+    "servers": ${JSON.stringify(upstreamLabels)}
+  },
+  "cache": { "enabled": true, "max_entries": 100000 },
+  "rewrites": ${JSON.stringify(
+		rewritesState.filter((r) => r.source === 'config').map((r) => ({ name: r.name, ...(r.answer.length ? { answer: r.answer } : {}), ...(r.action === 'upstream' ? { action: 'upstream' } : {}), ...(r.ttl ? { ttl: r.ttl } : {}) })),
+		null,
+		2
+	).replace(/\n/g, '\n  ')},
+  "blocking": {
+    "lists": ${JSON.stringify(Object.fromEntries(listsState.filter((l) => l.source === 'config').map((l) => [l.name, { url: l.url, format: l.format }])), null, 2).replace(/\n/g, '\n    ')},
+    "groups": ${JSON.stringify(groups.map(({ active_schedules: _a, ...g }) => g), null, 2).replace(/\n/g, '\n    ')}
+  }
+}
+`;
+let cfgHash = 'b41f9a0c';
+const snaps: Snapshot[] = [
+	{ id: '20261202T174411Z-b41f9a0c', created_at: nowS() - 3600 * 2, hash: 'b41f9a0c', reason: 'ui: group kids updated' },
+	{ id: '20261201T090102Z-77ae10d2', created_at: nowS() - 86400 - 3600 * 10, hash: '77ae10d2', reason: 'reload (SIGHUP)' },
+	{ id: '20261128T201530Z-0c9e5512', created_at: nowS() - 86400 * 4, hash: '0c9e5512', reason: 'sync from primary' },
+	{ id: '20261120T081200Z-e1d0aa93', created_at: nowS() - 86400 * 12, hash: 'e1d0aa93', reason: 'rollback to 20261118T...' }
+];
+
+// config-history plugin state: rev 1 is oldest. Each entry keeps the files it recorded.
+const historyState: { rev: number; id: string; time_ms: number; source: string; hash: string; files: Record<string, string> }[] = [];
+function recordHistory(source: string, text: string) {
+	const rev = historyState.length + 1;
+	historyState.push({ rev, id: `h${rev}-${cfgHash}`, time_ms: Date.now(), source, hash: cfgHash, files: { 'warren.jsonc': text } });
+}
+{
+	const base = configText();
+	const seedHist: [string, number, string][] = [
+		['startup', 86400_000 * 12, base.replace('"max_entries": 100000', '"max_entries": 50000')],
+		['reload (SIGHUP)', 86400_000 * 4, base.replace('// warren config (mock)', '// warren config (mock, before sync)')],
+		['api: group kids updated', 3600_000 * 2, base]
+	];
+	seedHist.forEach(([source, ago, text], i) => historyState.push({ rev: i + 1, id: `h${i + 1}`, time_ms: Date.now() - ago, source, hash: i === 2 ? cfgHash : `0${i}c9e551`, files: { 'warren.jsonc': text } }));
+}
+let liveText: string | null = null;
+const currentText = () => liveText ?? configText();
+
+// ---------------------------------------------------------------- helpers
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+const err = (status: number, code: string, message: string) => json({ error: { code, message } }, status);
+const configDoc = (text: string) => ({ hash: cfgHash, config_hash: `c${cfgHash}`, dir: false, text, files: { 'warren.jsonc': text } });
+const usedBy = (list: string) => groups.filter((g) => g.lists.includes(list) || g.schedules.some((s) => s.lists.includes(list))).map((g) => g.name);
+const noContent = () => new Response(null, { status: 204 });
+
+function parseTime(v: string | null): number | null {
+	if (v === null || v === '') return null;
+	if (/^-?\d+$/.test(v)) return Number(v);
+	const t = Date.parse(v);
+	if (Number.isNaN(t)) throw new Error(`bad time ${v}`);
+	return t;
+}
+
+function filterRows(p: URLSearchParams): StoredRow[] {
+	const since = parseTime(p.get('since'));
+	const until = parseTime(p.get('until'));
+	const client = p.get('client');
+	const qtype = p.get('qtype');
+	const result = p.get('result');
+	const group = p.get('group');
+	let domain = p.get('domain')?.trim().replace(/\.$/, '').toLowerCase() ?? '';
+	let suffix = p.get('domain_match') === 'suffix';
+	if (domain.startsWith('*.')) [domain, suffix] = [domain.slice(2), true];
+	else if (domain.startsWith('.')) [domain, suffix] = [domain.slice(1), true];
+	if (result && !['allowed', 'blocked', 'cached', 'rewrite', 'error'].includes(result)) throw new Error(`result must be one of allowed, blocked, cached, rewrite, error`);
+	return rows.filter(
+		(r) =>
+			(since === null || r.tsMs >= since) &&
+			(until === null || r.tsMs < until) &&
+			(!client || r.client === client) &&
+			(!qtype || r.qtype === Number(qtype)) &&
+			(!result || r.result === result) &&
+			(!group || r.group === group) &&
+			(!domain || (suffix ? r.name === domain || r.name.endsWith(`.${domain}`) : r.name.includes(domain)))
+	);
+}
+
+const strip = ({ id: _i, tsMs: _t, ...r }: StoredRow): QueryRow => r;
+
+function top(rs: StoredRow[], key: (r: StoredRow) => string | null, n: number): TopEntry[] {
+	const m = new Map<string | null, number>();
+	for (const r of rs) m.set(key(r), (m.get(key(r)) ?? 0) + 1);
+	return [...m.entries()]
+		.sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
+		.slice(0, n)
+		.map(([key, count]) => ({ key, count }));
+}
+
+const count = (rs: StoredRow[]) => ({
+	total: rs.length,
+	blocked: rs.filter((r) => r.result === 'blocked').length,
+	cached: rs.filter((r) => r.result === 'cached').length,
+	error: rs.filter((r) => r.result === 'error').length,
+	rewrite: rs.filter((r) => r.result === 'rewrite').length
+});
+
+function explainFor(name: string, qtype: string, client: string): Explain {
+	const group = groupOf(client);
+	const g = groups.find((x) => x.name === group);
+	const hit = [...rows].reverse().find((r) => r.name === name && r.client === client) ?? [...rows].reverse().find((r) => r.name === name);
+	const steps: TraceStep[] = [{ stage: 'acl', decision: 'pass' }];
+	const temp = tempState.find((t) => name === t.domain || name.endsWith(`.${t.domain}`));
+	if (temp) steps.push({ stage: 'temp_rules', decision: temp.action === 'allow' ? 'allow' : 'nxdomain', rule: `#${temp.id} ${temp.action} ${temp.domain}`, detail: temp.action === 'allow' ? 'blocking skipped' : null });
+	const rw = rewritesState.find((r) => r.name === name);
+	steps.push(rw ? { stage: 'rewrite', decision: 'answer', rule: `${rw.source}:${rw.name}` } : { stage: 'rewrite', decision: 'pass' });
+	steps.push({ stage: 'forwarder', decision: 'pass' });
+	let decided: Explain['decided_by'] = 'upstream';
+	let rcode = 'NoError';
+	let answers = hit?.answer ?? ipFor(name);
+	if (rw) {
+		decided = 'rewrite';
+		answers = rw.answer;
+		return { name, qtype, client, group, steps, decided_by: decided, rcode, answers };
+	}
+	if (temp?.action === 'block') {
+		return { name, qtype, client, group, steps, decided_by: 'temp_rules', rcode: 'NXDomain', answers: [] };
+	}
+	if (hit?.result === 'blocked' && !temp) {
+		steps.push({ stage: 'blocking', decision: 'nxdomain', rule: hit.rule ?? 'oisd', detail: `${hit.rule ?? 'oisd'} (group ${group})` });
+		return { name, qtype, client, group, steps, decided_by: 'blocking', rcode: 'NXDomain', answers: [] };
+	}
+	const allowed = g?.allow.find((a) => name === a || name.endsWith(`.${a}`));
+	steps.push(allowed ? { stage: 'blocking', decision: 'allow', rule: allowed, detail: `group ${group}` } : { stage: 'blocking', decision: 'pass', detail: group ? `group ${group}` : 'no group' });
+	if (hit?.result === 'cached') {
+		steps.push({ stage: 'cache', decision: 'hit' });
+		decided = 'cache';
+	} else {
+		steps.push({ stage: 'cache', decision: 'miss' });
+		if (hit?.result === 'error') {
+			steps.push({ stage: 'upstream', decision: 'servfail', detail: 'all upstreams failed: timeout' });
+			rcode = 'ServFail';
+			answers = [];
+		} else steps.push({ stage: 'upstream', decision: 'no error', rule: hit?.upstream ?? upstreamLabels[0] });
+		steps.push({ stage: 'rebinding', decision: 'pass' });
+	}
+	return { name, qtype, client, group, steps, decided_by: decided, rcode, answers };
+}
+
+function upstreamRows(): UpstreamRow[] {
+	const recent = rows.filter((r) => r.tsMs > now() - 3600_000 && r.upstream);
+	return upstreamLabels.map((u, i) => {
+		const mine = recent.filter((r) => r.upstream === u);
+		const lat = mine.length ? mine.reduce((s, r) => s + r.duration_us, 0) / mine.length / 1000 : null;
+		const open = i === 3;
+		return {
+			upstream: u,
+			state: open ? 'open' : 'closed',
+			score: open ? 0 : Math.round((1 / (1 + (lat ?? 50) / 20)) * 1000) / 1000,
+			latency_ms: open ? null : lat && Math.round(lat * 10) / 10,
+			error_rate: open ? 1 : [0.002, 0.004, 0.011, 0][i],
+			timeout_rate: open ? 0.92 : [0.001, 0.0, 0.006, 0][i],
+			divergence_rate: [0, 0.001, 0.003, 0][i],
+			queries: mine.length * 12 + [9000, 6000, 2100, 400][i],
+			failures: [12, 18, 41, 390][i],
+			consecutive_failures: open ? 14 : 0,
+			ejections: [0, 1, 2, 9][i],
+			divergences: [0, 3, 7, 0][i]
+		};
+	});
+}
+
+// ---------------------------------------------------------------- router
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export async function handle(req: Request): Promise<Response> {
+	await delay(60 + Math.floor(Math.random() * 120));
+	trickle();
+	const url = new URL(req.url);
+	const path = url.pathname.replace(/^\/api\/v1/, '');
+	const p = url.searchParams;
+	const m = req.method;
+	const body = async <T>() => (await req.json()) as T;
+
+	// Auth mirrors the server: username = token name, password = token value. Any non-empty pair
+	// logs in as admin; a token name of "read" gets the read role (admin routes answer 403).
+	if (path === '/auth/login' && m === 'POST') {
+		const { username, password } = await body<{ username: string; password: string }>();
+		if (!username || !password) return err(401, 'invalid_credentials', 'invalid token name or token');
+		const role = username === 'read' ? 'read' : 'admin';
+		return json({ token: `mock.${role}.${btoa(username)}.${Date.now()}`, user: username, role, expires_at: nowS() + 43200 });
+	}
+	const auth = req.headers.get('Authorization');
+	if (!auth?.startsWith('Bearer ') || auth.length <= 7) return err(401, 'unauthorized', 'missing or invalid bearer token');
+	if (auth.slice(7) === 'invalid') return err(401, 'unauthorized', 'invalid bearer token');
+	const session = auth.slice(7).split('.');
+	const role = session[1] === 'read' ? 'read' : 'admin';
+	if (path === '/auth/logout' && m === 'POST') return noContent();
+	if (path === '/auth/me') return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: session[0] === 'mock' && session.length >= 4 ? nowS() + 43200 : null });
+	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
+
+	try {
+		let mt: RegExpMatchArray | null;
+		switch (true) {
+			case path === '/status' || path === '/overview': {
+				const day = rows.filter((r) => r.tsMs > now() - 86400_000);
+				const hits = day.filter((r) => r.result === 'cached').length * 9;
+				return json({
+					version: '0.1.0-mock',
+					uptime_secs: 3 * 86400 + 4021 + Math.floor((now() - lastTick) / 1000),
+					node: 'dns-a',
+					vrrp_state: 'MASTER',
+					dns_listen: ['0.0.0.0:53', '[::]:53'],
+					cache: { entries: 18_442, hits, stale_hits: Math.floor(hits * 0.05), misses: day.filter((r) => r.result === 'allowed').length * 9 },
+					rewrites: rewritesState.length,
+					lists: listsState.map((l) => ({ name: l.name, entries: l.entries })),
+					temp_rules: tempState.length,
+					http_listen: '127.0.0.1:8053',
+					config_hash: cfgHash,
+					providers: { pangolin: { ok: true }, docker: { ok: true }, tailscale: { ok: true } },
+					plugins: 3,
+					querylog: true,
+					devices: true,
+					history: true
+				});
+			}
+			case path === '/upstreams':
+				return json({ strategy: 'fastest_n', divergence_total: 10, upstreams: upstreamRows() });
+			case path === '/cache/flush':
+				return json({ flushed: true });
+			case path === '/querylog/search': {
+				const limit = Math.min(Math.max(Number(p.get('limit') ?? 100), 1), 1000);
+				let rs = filterRows(p);
+				const cur = p.get('cursor');
+				if (cur) {
+					const mm = /^(\d+)_(\d+)$/.exec(cur);
+					if (!mm) return err(400, 'bad_request', `invalid cursor "${cur}"`);
+					const [cts, cid] = [Number(mm[1]) / 1000, Number(mm[2])];
+					rs = rs.filter((r) => r.tsMs < cts || (r.tsMs === cts && r.id < cid));
+				}
+				const page = rs.slice(-limit - 1).reverse();
+				const more = page.length > limit;
+				const out = page.slice(0, limit);
+				const last = out[out.length - 1];
+				return json({ rows: out.map(strip), next_cursor: more && last ? `${last.tsMs * 1000}_${last.id}` : null });
+			}
+			case path === '/querylog/stats': {
+				const bucket = p.get('bucket') ?? '5m';
+				const secs = { '1m': 60, '5m': 300, '1h': 3600 }[bucket];
+				if (!secs) return err(400, 'bad_request', `bucket must be 1m, 5m or 1h, got "${bucket}"`);
+				if (!p.get('since')) p.set('since', String(now() - 86400_000));
+				const rs = filterRows(p);
+				const n = Math.min(Math.max(Number(p.get('top') ?? 10), 1), 100);
+				const series = new Map<number, SeriesPoint>();
+				for (const r of rs) {
+					const t = Math.floor(r.tsMs / 1000 / secs) * secs * 1000;
+					const s = series.get(t) ?? { t, total: 0, blocked: 0, cached: 0, error: 0, rewrite: 0 };
+					s.total++;
+					if (r.result !== 'allowed') s[r.result]++;
+					series.set(t, s);
+				}
+				return json({
+					bucket,
+					bucket_secs: secs,
+					totals: count(rs),
+					series: [...series.values()].sort((a, b) => a.t - b.t),
+					top_domains: top(rs, (r) => r.name, n),
+					top_clients: top(rs, (r) => r.client, n),
+					top_blocked: top(
+						rs.filter((r) => r.result === 'blocked'),
+						(r) => r.name,
+						n
+					)
+				});
+			}
+			case !!(mt = path.match(/^\/querylog\/clients\/(.+)$/)): {
+				const client = decodeURIComponent(mt![1]);
+				if (!/^[\d.]+$|:/.test(client)) return err(400, 'bad_request', `client must be an IP address, got "${client}"`);
+				const q = new URLSearchParams({ client, since: p.get('since') ?? String(now() - 86400_000) });
+				const rs = filterRows(q);
+				const blocked = rs.filter((r) => r.result === 'blocked');
+				const s: ClientSummary = {
+					client,
+					...count(rs),
+					distinct_domains: new Set(rs.map((r) => r.name)).size,
+					first_seen: rs[0]?.ts ?? null,
+					last_seen: rs[rs.length - 1]?.ts ?? null,
+					avg_duration_us: rs.length ? Math.round(rs.reduce((a, r) => a + r.duration_us, 0) / rs.length) : null,
+					groups: top(rs, (r) => r.group, 10),
+					qtypes: top(rs, (r) => String(r.qtype), 10),
+					top_domains: top(rs, (r) => r.name, 10),
+					top_blocked: top(blocked, (r) => r.name, 10)
+				};
+				return json(s);
+			}
+			case path === '/explain':
+				return json(explainFor(p.get('name') ?? '', p.get('qtype') ?? 'A', p.get('client') ?? '127.0.0.1'));
+			case path === '/temp-rules' && m === 'GET':
+				tempState = tempState.filter((t) => t.expires_at > nowS());
+				return json(tempState);
+			case path === '/temp-rules' && m === 'POST': {
+				const b = await body<{ domain: string; action: 'allow' | 'block'; ttl_secs: number; group?: string | null; reason?: string }>();
+				if (b.group && !groups.some((g) => g.name === b.group)) return err(400, 'bad_request', `unknown group ${b.group}`);
+				const t: TempRule = { id: tempId++, domain: b.domain, action: b.action, group: b.group ?? null, expires_at: nowS() + b.ttl_secs, reason: b.reason };
+				tempState.push(t);
+				return json(t, 201);
+			}
+			case !!(mt = path.match(/^\/temp-rules\/(\d+)$/)) && m === 'DELETE': {
+				const before = tempState.length;
+				tempState = tempState.filter((t) => t.id !== Number(mt![1]));
+				if (tempState.length === before) return err(404, 'not_found', `no temporary rule ${mt![1]}`);
+				return json({ removed: true });
+			}
+			case path === '/allow' && m === 'POST': {
+				const { domain, group } = await body<{ domain: string; group: string | null }>();
+				for (const g of groups) if ((!group || g.name === group) && !g.allow.includes(domain)) g.allow.push(domain);
+				return json(groups);
+			}
+			case path === '/devices':
+				return json(deviceView());
+			case !!(mt = path.match(/^\/devices\/([^/]+)\/label$/)) && m === 'PUT': {
+				const ip = decodeURIComponent(mt![1]);
+				const d = devices.find((x) => x.ip === ip);
+				if (!d) return err(404, 'not_found', `no device ${ip}`);
+				const { name } = await body<{ name: string }>();
+				d.name = name || null;
+				d.source = name ? 'label' : null;
+				return json(deviceView().find((x) => x.ip === ip));
+			}
+			case !!(mt = path.match(/^\/devices\/([^/]+)$/)) && m === 'DELETE': {
+				const ip = decodeURIComponent(mt![1]);
+				const i = devices.findIndex((x) => x.ip === ip);
+				if (i >= 0) devices.splice(i, 1);
+				return json({ ip, forgotten: i >= 0 });
+			}
+			case path === '/groups' && m === 'GET':
+				return json(groups.map((g) => ({ ...g, active_schedules: g.schedules.filter((s) => scheduleActive(s, new Date())).map((s) => s.name) })));
+			case path === '/groups' && m === 'POST': {
+				const g = await body<Group>();
+				if (groups.some((x) => x.name === g.name)) return err(409, 'conflict', `group ${g.name} exists`);
+				groups.push(g);
+				return json(g, 201);
+			}
+			case !!(mt = path.match(/^\/groups\/([^/]+)$/)): {
+				const name = decodeURIComponent(mt![1]);
+				const i = groups.findIndex((g) => g.name === name);
+				if (i < 0) return err(404, 'not_found', `no group ${name}`);
+				if (m === 'DELETE') {
+					groups.splice(i, 1);
+					return noContent();
+				}
+				const { active_schedules: _a, ...g } = await body<Group>();
+				groups[i] = g;
+				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
+				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: `ui: group ${g.name} updated` });
+				return json(g);
+			}
+			case path === '/services':
+				return json(services);
+			case (path === '/blocklists' || path === '/lists') && m === 'GET':
+				return json(listsState.map((l) => ({ ...l, used_by: usedBy(l.name) })));
+			case (path === '/blocklists' || path === '/lists') && m === 'POST': {
+				const l = await body<ListReq>();
+				if (!l.name || (!l.url && !l.path)) return err(400, 'bad_request', 'a list needs a name and a url or path');
+				if (listsState.some((x) => x.name === l.name)) return err(409, 'conflict', `list ${l.name} exists`);
+				const n: BlockList = { name: l.name, source: 'config', url: l.url ?? null, path: l.path ?? null, format: l.format ?? 'auto', entries: 0, updated_at: null, error: null, used_by: [] };
+				listsState.push(n);
+				return json(n, 201);
+			}
+			case /^\/(blocklists|lists)\/refresh$/.test(path) && m === 'POST':
+				return json(listsState.map((l) => (l.error ? { name: l.name, entries: null, error: l.error } : ((l.updated_at = nowS()), { name: l.name, entries: l.entries, error: null }))));
+			case !!(mt = path.match(/^\/(?:blocklists|lists)\/([^/]+)$/)): {
+				const name = decodeURIComponent(mt![1]);
+				const i = listsState.findIndex((l) => l.name === name);
+				if (i < 0) return err(404, 'not_found', `no list ${name}`);
+				if (listsState[i].source !== 'config') return err(400, 'bad_request', `list ${name} comes from a plugin and is read-only`);
+				const users = usedBy(name);
+				if (m === 'DELETE') {
+					if (users.length) return err(409, 'conflict', `list ${name} is used by ${users.join(', ')}`);
+					listsState.splice(i, 1);
+					return noContent();
+				}
+				const l = await body<ListReq>();
+				if (l.name !== name && users.length) return err(409, 'conflict', `list ${name} is used by ${users.join(', ')}; cannot rename`);
+				listsState[i] = { ...listsState[i], name: l.name, url: l.url ?? null, path: l.path ?? null, format: l.format ?? 'auto' };
+				return json({ ...listsState[i], used_by: usedBy(l.name) });
+			}
+			case path === '/rewrites' && m === 'GET':
+				return json(rewritesState);
+			case path === '/rewrites' && m === 'PUT': {
+				const rw = await body<Rewrite[]>();
+				rewritesState = [...rw.map((r) => ({ ...r, source: 'config' })), ...rewritesState.filter((r) => r.source !== 'config')];
+				return json(rewritesState);
+			}
+			case path === '/views':
+				return json([]);
+			case path === '/config' && m === 'GET':
+				return json(configDoc(currentText()));
+			case path === '/config' && m === 'PUT': {
+				const b = await body<{ text: string; hash: string }>();
+				if (b.hash !== cfgHash) return err(409, 'conflict', 'config changed since it was read (stale hash)');
+				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
+				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: 'ui: config edited' });
+				liveText = b.text;
+				recordHistory('api: config edited', b.text);
+				return json(configDoc(b.text));
+			}
+			case path === '/config/apply' && m === 'POST': {
+				const b = await body<{ text?: string; files?: Record<string, string>; hash?: string; source?: string }>();
+				if (b.hash && b.hash !== cfgHash) return err(409, 'conflict', 'config changed since it was read (stale hash)');
+				const text = b.text ?? Object.values(b.files ?? {})[0];
+				if (text === undefined) return err(400, 'bad_request', 'need text or files');
+				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
+				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: b.source ?? 'api' });
+				liveText = text;
+				recordHistory(b.source ?? 'api', text);
+				return json(configDoc(text));
+			}
+			case path === '/config/diff' && m === 'POST': {
+				const b = await body<{ text: string }>();
+				const lines = b.text.split("\n").length - currentText().split('\n').length;
+				const changed = b.text !== currentText();
+				const differences = lines
+					? [{ name: 'ads.example.com', qtype: 'A', client: '192.168.0.31', count: 412, current: { rcode: 'NOERROR', answers: ['A 93.184.216.34'], decided_by: 'upstream' }, candidate: { rcode: 'NXDOMAIN', answers: [], decided_by: 'blocking' } }]
+					: [];
+				return json({ changed, sections: changed ? ['blocking'] : [], answers: { checked: 200, changed: differences.length, differences } });
+			}
+			case path === '/history' && m === 'GET': {
+				const n = Math.max(Number(p.get('n') ?? 20), 1);
+				return json(historyState.slice(-n).reverse().map(({ files: _f, ...h }) => h));
+			}
+			case path === '/history/diff' && m === 'GET': {
+				const pick = (v: string | null) => (v === null || v === 'HEAD' ? historyState[historyState.length - 1] : historyState.find((h) => h.rev === Number(v)));
+				const [a, b] = [pick(p.get('from')), pick(p.get('to'))];
+				if (!a || !b) return err(404, 'not_found', 'no such revision');
+				const [la, lb] = [a.files['warren.jsonc'].split('\n'), b.files['warren.jsonc'].split('\n')];
+				const changes: { path: string; old?: string; new?: string }[] = [];
+				for (let i = 0; i < Math.max(la.length, lb.length); i++)
+					if (la[i] !== lb[i]) changes.push({ path: `warren.jsonc:${i + 1}`, ...(la[i] !== undefined ? { old: la[i].trim() } : {}), ...(lb[i] !== undefined ? { new: lb[i].trim() } : {}) });
+				const text = changes.map((c) => `${c.path}\n${c.old !== undefined ? `- ${c.old}\n` : ''}${c.new !== undefined ? `+ ${c.new}` : ''}`).join('\n');
+				return json({ from: a.rev, to: b.rev, changes, text });
+			}
+			case !!(mt = path.match(/^\/history\/(\d+)$/)) && m === 'GET': {
+				const h = historyState.find((x) => x.rev === Number(mt![1]));
+				if (!h) return err(404, 'not_found', 'no such revision');
+				return json({ ...h, dir: false });
+			}
+			case path === '/snapshots':
+				return json(snaps);
+			case !!(mt = path.match(/^\/snapshots\/([^/]+)\/rollback$/)): {
+				const s = snaps.find((x) => x.id === decodeURIComponent(mt![1]));
+				if (!s) return err(404, 'not_found', 'no such snapshot');
+				cfgHash = s.hash;
+				return json({ rolled_back_to: s.id, config_hash: s.hash });
+			}
+			case !!(mt = path.match(/^\/snapshots\/([^/]+)$/)):
+			{
+				const s = snaps.find((x) => x.id === decodeURIComponent(mt![1]));
+				if (!s) return err(404, 'not_found', 'no such snapshot');
+				const text = configText();
+				return json({ ...s, dir: false, text, files: { 'warren.jsonc': text } });
+			}
+		}
+	} catch (e) {
+		return err(400, 'bad_request', (e as Error).message);
+	}
+	return err(404, 'not_found', `no route ${m} ${path}`);
+}
+
+// Mirrors the server's schedule semantics: `end <= start` crosses midnight; equal = all day.
+const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
+export function scheduleActive(s: { days: string[]; start: string; end: string }, d: Date): boolean {
+	const mins = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+	const [a, b, cur] = [mins(s.start), mins(s.end), d.getHours() * 60 + d.getMinutes()];
+	const on = (day: number) => s.days.length === 0 || s.days.includes(dayKeys[(day + 7) % 7]);
+	if (a === b) return on(d.getDay());
+	if (a < b) return on(d.getDay()) && cur >= a && cur < b;
+	return (on(d.getDay()) && cur >= a) || (on(d.getDay() - 1) && cur < b);
+}

@@ -1,0 +1,82 @@
+<script lang="ts">
+	import '../app.css';
+	import { page } from '$app/state';
+	import { app } from '#lib/stores.svelte.ts';
+	import { mockEnabled } from '#lib/api.ts';
+	import Login from '#lib/components/Login.svelte';
+
+	let { children } = $props();
+	let menu = $state(false);
+	let dark = $state(document.documentElement.classList.contains('dark'));
+
+	const nav = [
+		{ href: '/', label: 'Dashboard', icon: 'M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z' },
+		{ href: '/querylog', label: 'Query log', icon: 'M4 6h16M4 12h16M4 18h10' },
+		{ href: '/devices', label: 'Devices', icon: 'M4 5h16v10H4zM8 19h8M12 15v4' },
+		{ href: '/groups', label: 'Groups', icon: 'M16 11a4 4 0 1 0-8 0M3 20a9 9 0 0 1 18 0' },
+		{ href: '/blocklists', label: 'Blocklists', icon: 'M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z' },
+		{ href: '/rewrites', label: 'Rewrites', icon: 'M4 7h12l-3-3M20 17H8l3 3' },
+		{ href: '/history', label: 'History', icon: 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4' },
+		{ href: '/upstreams', label: 'Upstreams', icon: 'M12 3v18M5 10l7-7 7 7' },
+		{ href: '/settings', label: 'Settings', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 9 4.6V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 9h.1a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.6 2z' }
+	];
+	const active = (href: string) => (href === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(href));
+
+	function toggleTheme() {
+		dark = !dark;
+		document.documentElement.classList.toggle('dark', dark);
+		localStorage.setItem('warren.theme', dark ? 'dark' : 'light');
+	}
+
+	$effect(() => {
+		if (app.authed) app.loadDevices();
+	});
+	$effect(() => {
+		void page.url.pathname;
+		menu = false;
+	});
+</script>
+
+{#if !app.authed}
+	<Login />
+{:else}
+	<div class="min-h-screen md:flex">
+		<!-- mobile top bar -->
+		<header class="sticky top-0 z-30 flex items-center justify-between border-b border-line bg-panel/90 px-4 py-3 backdrop-blur md:hidden">
+			<a href="/" class="flex items-center gap-2 font-semibold"><img src="/favicon.svg" alt="" class="h-6 w-6" />warren</a>
+			<button class="btn" aria-label="Menu" onclick={() => (menu = !menu)}>☰</button>
+		</header>
+
+		<aside class="{menu ? 'block' : 'hidden'} fixed inset-x-0 top-[57px] bottom-0 z-20 border-r border-line bg-panel p-3 md:sticky md:top-0 md:block md:h-screen md:w-56 md:shrink-0">
+			<a href="/" class="mb-6 hidden items-center gap-2 px-2 pt-2 text-lg font-semibold md:flex"><img src="/favicon.svg" alt="" class="h-7 w-7" />warren</a>
+			<nav class="space-y-0.5">
+				{#each nav as n (n.href)}
+					<a
+						href={n.href}
+						class="flex items-center gap-3 rounded-lg px-3 py-2 text-sm {active(n.href) ? 'bg-accent/15 font-medium text-accent' : 'text-muted hover:bg-panel2 hover:text-fg'}"
+					>
+						<svg viewBox="0 0 24 24" class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={n.icon} /></svg>
+						{n.label}
+					</a>
+				{/each}
+			</nav>
+			<div class="absolute inset-x-3 bottom-3 space-y-2 text-xs text-muted">
+				{#if mockEnabled()}<div class="rounded-md bg-warn/15 px-2 py-1 text-warn">demo data (mock API)</div>{/if}
+				<div class="flex items-center justify-between">
+					<button class="hover:text-fg" onclick={toggleTheme}>{dark ? '☀ light' : '☾ dark'}</button>
+					<button class="hover:text-fg" onclick={() => app.logout()}>sign out</button>
+				</div>
+			</div>
+		</aside>
+
+		<main class="min-w-0 flex-1 p-4 md:p-8">
+			<div class="mx-auto max-w-7xl">{@render children()}</div>
+		</main>
+	</div>
+{/if}
+
+{#if app.toast}
+	<div class="fixed right-4 bottom-4 z-50 rounded-lg border px-4 py-2 text-sm shadow-lg {app.toast.kind === 'ok' ? 'border-accent/40 bg-panel text-fg' : 'border-block/50 bg-panel text-block'}" role="status">
+		{app.toast.text}
+	</div>
+{/if}

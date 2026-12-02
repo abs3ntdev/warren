@@ -1,0 +1,326 @@
+// Wire types for /api/v1 (see docs/API.md). Query-history shapes mirror the pg-querylog
+// control contract in PLUGINS.md exactly; devices mirror the devices plugin `list`.
+
+export type QueryResult = 'allowed' | 'blocked' | 'cached' | 'rewrite' | 'error';
+export type Bucket = '1m' | '5m' | '1h';
+
+export interface QueryRow {
+	ts: string; // RFC 3339 UTC
+	client: string;
+	name: string;
+	qtype: number;
+	rcode: number | null;
+	stage: string;
+	action: string;
+	group: string | null;
+	upstream: string | null;
+	duration_us: number;
+	answer: string[];
+	result: QueryResult;
+	rule: string | null;
+}
+
+export interface SearchParams {
+	since?: number | string;
+	until?: number | string;
+	client?: string;
+	domain?: string;
+	domain_match?: 'substring' | 'suffix';
+	qtype?: number;
+	result?: QueryResult;
+	group?: string;
+	limit?: number;
+	cursor?: string;
+}
+
+export interface SearchResponse {
+	rows: QueryRow[];
+	next_cursor: string | null;
+}
+
+export interface TopEntry {
+	key: string | null;
+	count: number;
+}
+
+export interface Counts {
+	total: number;
+	blocked: number;
+	cached: number;
+	error: number;
+	rewrite: number;
+}
+
+export interface SeriesPoint extends Counts {
+	t: number; // epoch ms, bucket start
+}
+
+export interface StatsParams {
+	since?: number | string;
+	until?: number | string;
+	bucket?: Bucket;
+	top?: number;
+	client?: string;
+	group?: string;
+}
+
+export interface StatsResponse {
+	bucket: Bucket;
+	bucket_secs: number;
+	totals: Counts;
+	series: SeriesPoint[];
+	top_domains: TopEntry[];
+	top_clients: TopEntry[];
+	top_blocked: TopEntry[];
+}
+
+export interface ClientSummary extends Counts {
+	client: string;
+	distinct_domains: number;
+	first_seen: string | null;
+	last_seen: string | null;
+	avg_duration_us: number | null;
+	groups: TopEntry[];
+	qtypes: TopEntry[];
+	top_domains: TopEntry[];
+	top_blocked: TopEntry[];
+}
+
+export interface Device {
+	ip: string;
+	mac: string | null;
+	name: string | null;
+	source: string | null; // label | lease:<name> | ptr
+	first_seen: number | null; // unix seconds
+	last_seen: number | null;
+	queries: number;
+}
+
+export type Stage = 'acl' | 'temp_rules' | 'rewrite' | 'forwarder' | 'blocking' | 'cache' | 'upstream' | 'rebinding' | 'plugin';
+
+export interface TraceStep {
+	stage: Stage;
+	decision: string;
+	rule?: string | null;
+	detail?: string | null;
+}
+
+export interface Explain {
+	name: string;
+	qtype: string;
+	client: string;
+	group: string | null;
+	steps: TraceStep[];
+	decided_by: Stage | null;
+	rcode: string;
+	answers: string[];
+}
+
+export interface TempRule {
+	id: number;
+	domain: string;
+	action: 'allow' | 'block';
+	group: string | null;
+	expires_at: number; // unix seconds
+	reason?: string;
+}
+
+export interface Status {
+	version: string;
+	node: string;
+	uptime_secs: number;
+	vrrp_state: string | null;
+	dns_listen: string[];
+	http_listen: string | null;
+	config_hash: string;
+	cache: { entries: number; hits: number; stale_hits: number; misses: number };
+	rewrites: number;
+	lists: { name: string; entries: number }[];
+	temp_rules: number;
+	providers: Record<string, unknown>;
+	plugins: number;
+	querylog: boolean; // query-log plugin configured; /querylog/* available
+	devices: boolean;
+	history: boolean;
+}
+
+export type BreakerState = 'closed' | 'open' | 'half_open';
+
+export interface UpstreamRow {
+	upstream: string;
+	state: BreakerState;
+	score: number;
+	latency_ms: number | null;
+	error_rate: number;
+	timeout_rate: number;
+	divergence_rate: number;
+	queries: number;
+	failures: number;
+	consecutive_failures: number;
+	ejections: number;
+	divergences: number;
+}
+
+export interface Upstreams {
+	strategy: string;
+	divergence_total: number;
+	upstreams: UpstreamRow[];
+}
+
+export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+export interface Schedule {
+	name: string;
+	days: Weekday[];
+	start: string; // HH:MM
+	end: string;
+	tz?: string | null;
+	block: string[];
+	services: string[];
+	lists: string[];
+	block_all: boolean;
+}
+
+export interface Group {
+	name: string;
+	clients: string[];
+	enabled: boolean;
+	lists: string[];
+	allow: string[];
+	block: string[];
+	services: string[];
+	cname_inspection: boolean;
+	block_ips: string[];
+	schedules: Schedule[];
+	/** Read-only: schedules currently active (server-computed). */
+	active_schedules?: string[];
+}
+
+export interface BlockList {
+	name: string;
+	/** `config` (editable) or `plugin` (blocklist-source plugin, read-only). */
+	source: string;
+	url?: string | null;
+	path?: string | null;
+	format?: string | null;
+	entries: number;
+	updated_at?: number | null; // unix seconds of last successful fetch
+	error?: string | null;
+	used_by: string[]; // groups referencing the list
+}
+
+export type ListFormat = 'auto' | 'domains' | 'wildcard' | 'hosts' | 'hosts_exact' | 'adblock' | 'dnsmasq' | 'rpz' | 'unbound' | 'clash' | 'regex' | 'ips';
+
+export interface ListReq {
+	name: string;
+	url?: string | null;
+	path?: string | null;
+	format?: ListFormat;
+	max_bytes?: number;
+}
+
+export interface RefreshResult {
+	name: string;
+	entries?: number | null;
+	error?: string | null;
+}
+
+export interface Rewrite {
+	name: string;
+	answer: string[];
+	action: 'answer' | 'upstream';
+	ttl: number | null;
+	/** Provider-sourced rewrites (pangolin, docker, tailscale) are read-only. */
+	source: string;
+}
+
+/** `GET /views` returns `[]` until views land server-side; element shape is not specified yet. */
+export type View = unknown;
+
+export interface Snapshot {
+	id: string;
+	created_at: number;
+	hash: string;
+	reason: string;
+}
+
+export interface ConfigDoc {
+	/** Content hash of the raw files; pass back as `hash` on writes (409 if stale). */
+	hash: string;
+	/** Cluster-comparable hash of the parsed config. */
+	config_hash: string;
+	/** Config path is a directory of fragments (`text` is null, edit `files`). */
+	dir: boolean;
+	text: string | null;
+	files: Record<string, string>;
+}
+
+export interface SnapshotDoc extends Snapshot {
+	dir: boolean;
+	text: string | null;
+	files: Record<string, string>;
+}
+
+export interface DiffAnswer {
+	rcode: string;
+	answers: string[]; // `TYPE rdata`, sorted, TTL-free
+	decided_by: string | null;
+}
+
+export interface AnswerDifference {
+	name: string;
+	qtype: string;
+	client: string;
+	count: number;
+	current: DiffAnswer;
+	candidate: DiffAnswer;
+}
+
+export interface ConfigDiff {
+	changed: boolean;
+	sections: string[];
+	answers: { checked: number; changed: number; differences: AnswerDifference[] };
+}
+
+export interface Rollback {
+	rolled_back_to: string;
+	config_hash: string;
+}
+
+export type Role = 'read' | 'admin';
+
+export interface Session {
+	token: string;
+	user: string;
+	role: Role;
+	expires_at: number;
+}
+
+export interface Principal {
+	user: string;
+	role: Role;
+	expires_at: number | null; // null for static tokens
+}
+
+/** config-history plugin `history` entry. */
+export interface HistoryEntry {
+	rev: number;
+	id: string;
+	time_ms: number;
+	source: string;
+	hash: string;
+}
+
+/** config-history plugin `show`. */
+export interface HistoryRev extends HistoryEntry {
+	dir: boolean;
+	files: Record<string, string>;
+}
+
+/** config-history plugin `diff`. */
+export interface HistoryDiff {
+	from: number | string;
+	to: number | string;
+	changes: { path: string; old?: unknown; new?: unknown }[];
+	text: string;
+}

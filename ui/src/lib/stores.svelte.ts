@@ -1,0 +1,72 @@
+import { api, getToken, setToken, onAuthLost } from './api';
+import type { Device, Role } from './types';
+
+/** Session + small shared caches (device names for IP labels). */
+class AppState {
+	authed = $state(!!getToken());
+	user = $state<string | null>(null);
+	role = $state<Role | null>(null);
+	devices = $state<Device[]>([]);
+	toast = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
+	#toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor() {
+		onAuthLost(() => {
+			this.authed = false;
+			this.user = this.role = null;
+		});
+		// A stored token (session or pasted static token): load its principal.
+		if (this.authed) this.whoami();
+	}
+
+	async whoami() {
+		const p = await api.me().catch(() => null);
+		if (p) [this.user, this.role] = [p.user, p.role];
+	}
+	/** Use a static API token directly as the bearer (no session), verified through `/auth/me`. */
+	async useToken(t: string) {
+		setToken(t.trim());
+		try {
+			const p = await api.me();
+			[this.user, this.role] = [p.user, p.role];
+			this.authed = true;
+		} catch (e) {
+			setToken(null);
+			throw e;
+		}
+	}
+	get readOnly() {
+		return this.role === 'read';
+	}
+
+	async login(u: string, p: string) {
+		const s = await api.login(u, p);
+		setToken(s.token);
+		this.user = s.user;
+		this.role = s.role;
+		this.authed = true;
+	}
+	async logout() {
+		await api.logout().catch(() => {});
+		setToken(null);
+		this.authed = false;
+		this.user = this.role = null;
+	}
+	async loadDevices() {
+		this.devices = await api.devices().catch(() => this.devices);
+	}
+	deviceName(ip: string): string | null {
+		return this.devices.find((d) => d.ip === ip)?.name ?? null;
+	}
+	notify(text: string, kind: 'ok' | 'err' = 'ok') {
+		this.toast = { text, kind };
+		clearTimeout(this.#toastTimer);
+		this.#toastTimer = setTimeout(() => (this.toast = null), 3500);
+	}
+}
+
+export const app = new AppState();
+
+export function errText(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
+}
