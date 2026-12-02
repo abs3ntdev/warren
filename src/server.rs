@@ -37,9 +37,17 @@ impl Server {
         cfg.server.state_dir.join("cache.bin")
     }
 
+    /// Last keepalived state reported via `notify-state`, restored at startup.
+    pub fn vrrp_file(cfg: &Config) -> PathBuf {
+        cfg.server.state_dir.join("vrrp_state.json")
+    }
+
     /// Bind all listeners and start background jobs.
     pub async fn start(cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let resolver = Resolver::new(&cfg)?;
+        if let Some(st) = crate::metrics::global().vrrp_state_restore(&Self::vrrp_file(&cfg)) {
+            tracing::info!("restored last VRRP state {st}");
+        }
         let temp_file = cfg.server.state_dir.join("temp_rules.json");
         match resolver.temp_rules().attach(&temp_file) {
             Ok(n) => tracing::info!("restored {n} temp rules"),
