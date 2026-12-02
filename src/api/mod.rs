@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod edit;
+pub mod http;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;

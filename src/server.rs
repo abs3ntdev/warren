@@ -327,6 +327,7 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
 }
 
 async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<bool>) {
+    let api = crate::api::AppState::new(server.clone());
     let handler: HttpHandler = Arc::new(move |path: &str| match path {
         "/health" => (
             http::StatusCode::OK,
@@ -351,14 +352,14 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
             "{\"error\":\"not found\"}".to_string(),
         ),
     });
-    serve_http_with(l, handler, stop).await
+    serve_http_with(l, handler, Some(api), stop).await
 }
 
 /// Maps a request path to `(status, content-type, body)`.
 type HttpHandler = Arc<dyn Fn(&str) -> (http::StatusCode, &'static str, String) + Send + Sync>;
 
 /// HTTP/1.1 server (hyper) for the health/metrics endpoints.
-async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::Receiver<bool>) {
+async fn serve_http_with(l: TcpListener, handler: HttpHandler, api: Option<Arc<crate::api::AppState>>, mut stop: watch::Receiver<bool>) {
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper_util::rt::{TokioIo, TokioTimer};
@@ -368,15 +369,22 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::
             r = l.accept() => {
                 let Ok((s, _)) = r else { continue };
                 let handler = handler.clone();
+                let api = api.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let (status, ctype, body) = handler(req.uri().path());
-                        let resp = hyper::Response::builder()
-                            .status(status)
-                            .header(http::header::CONTENT_TYPE, ctype)
-                            .body(Full::new(Bytes::from(body)))
-                            .expect("valid response");
-                        async move { Ok::<_, std::convert::Infallible>(resp) }
+                        let api = api.clone().filter(|_| req.uri().path().starts_with(crate::api::PREFIX));
+                        let fixed = api.is_none().then(|| handler(req.uri().path()));
+                        async move {
+                            if let Some(api) = api {
+                                return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req).await);
+                            }
+                            let (status, ctype, body) = fixed.expect("set when not api");
+                            Ok(hyper::Response::builder()
+                                .status(status)
+                                .header(http::header::CONTENT_TYPE, ctype)
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("valid response"))
+                        }
                     });
                     let conn = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -509,7 +517,7 @@ mod tests {
                 "{\"error\":\"not found\"}".into(),
             ),
         });
-        tokio::spawn(serve_http_with(l, handler, rx));
+        tokio::spawn(serve_http_with(l, handler, None, rx));
         (addr, tx)
     }
 
