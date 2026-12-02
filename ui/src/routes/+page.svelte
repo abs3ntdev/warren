@@ -111,12 +111,13 @@
 	{:else if stats}
 		<Chart
 			x={stats.series.map((p) => p.t)}
-			ys={[allowed, stats.series.map((p) => p.cached), stats.series.map((p) => p.blocked), stats.series.map((p) => p.rewrite + p.error)]}
+			ys={[allowed, stats.series.map((p) => p.cached), stats.series.map((p) => p.blocked), stats.series.map((p) => p.rewrite), stats.series.map((p) => p.error)]}
 			series={[
 				{ label: 'allowed', color: '#34d399', fill: true },
 				{ label: 'cached', color: '#60a5fa', fill: true },
 				{ label: 'blocked', color: '#f87171', fill: true },
-				{ label: 'rewrite/error', color: '#c084fc' }
+				{ label: 'rewrite', color: '#c084fc' },
+				{ label: 'error', color: '#fbbf24' }
 			]}
 		/>
 	{:else}
