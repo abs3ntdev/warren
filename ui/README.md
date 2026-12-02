@@ -48,6 +48,25 @@ pnpm screenshots                            # after build: refresh docs/*.png (n
 The build is plain static files. Serve `ui/build/` at `/` with `index.html` as the fallback for any
 unknown non-`/api` path (SPA routing). The UI expects the API on the same origin.
 
+warren does not serve the UI itself. Build with `VITE_MOCK=0 pnpm build` and put it behind a reverse
+proxy. Example Caddy site (keep it LAN/tailnet only, since the API is an admin surface). Use `route` so
+the `abort` runs before the proxy (Caddy otherwise reorders directives), and don't allow the docker
+bridge ranges if tunnels like newt/cloudflared reach Caddy from there:
+
+```caddyfile
+@warren_ui host warren.example.com
+route @warren_ui {
+	@outside not remote_ip 192.168.0.0/16 100.64.0.0/10
+	abort @outside
+	reverse_proxy /api/* 192.168.0.229:8053
+	root * /srv/warren-ui
+	try_files {path} /index.html
+	file_server
+}
+```
+
+Log in with an `api.tokens` entry: username = token name, password = token value.
+
 ## Layout
 
 ```

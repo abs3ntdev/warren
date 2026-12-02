@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/abs3ntdev/warren</Support>
   <Project>https://github.com/abs3ntdev/warren</Project>
-  <Overview>Fast split-DNS server with blocking, Pangolin and Docker providers. Managed via config files (JSONC), the warren CLI and the /api/v1 management API (token in config `api.tokens`). The web UI (ui/) is not bundled in the image yet.</Overview>
+  <Overview>Fast split-DNS server with blocking, Pangolin and Docker providers. Managed via config files (JSONC), the warren CLI and the /api/v1 management API (token in config `api.tokens`). The web UI (ui/) is served separately, see ui/README.md (Serving).</Overview>
   <Category>Network:DNS</Category>
   <WebUI></WebUI>
   <Icon></Icon>
