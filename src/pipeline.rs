@@ -183,6 +183,10 @@ struct Inner {
     flights: crate::singleflight::Group<String, Flight>,
     /// Recently queried `name|qtype` counts (feeds `diff` and cache warming).
     top: crate::snapshot::TopNames,
+    /// Hour-of-week popularity for predictive prefetch (`cache.predictive`).
+    predictor: crate::cache::predict::Predictor<PredictCtx>,
+    /// Predictive prefetch loop started (lazily, on the first recorded query).
+    predictor_started: std::sync::atomic::AtomicBool,
     /// Sandbox resolvers (used by `diff`) never cache, prefetch, count or emit metrics.
     sandbox: bool,
     /// Hot-hook plugins (empty for sandboxes: `diff` never runs plugins).
@@ -268,6 +272,8 @@ impl Resolver {
                 flights: Default::default(),
                 rewrites,
                 top: Default::default(),
+                predictor: crate::cache::predict::Predictor::new(cfg.cache.predictive.max_names),
+                predictor_started: Default::default(),
                 sandbox: false,
                 hot: Default::default(),
             }),
@@ -287,6 +293,7 @@ impl Resolver {
         let rt = Runtime::new(cfg)?;
         self.publish_static(cfg);
         self.inner.blocker.set_groups(&cfg.blocking.groups);
+        self.inner.predictor.set_max_names(cfg.cache.predictive.max_names);
         *self.inner.rt.write().unwrap() = Arc::new(rt);
         Ok(())
     }
@@ -349,6 +356,8 @@ impl Resolver {
                 flights: Default::default(),
                 rewrites,
                 top: Default::default(),
+                predictor: crate::cache::predict::Predictor::new(1),
+                predictor_started: Default::default(),
                 sandbox: true,
                 hot: Default::default(),
             }),
@@ -598,7 +607,13 @@ impl Resolver {
         // 6. Cache, then upstream. DO and non-DO answers are cached separately.
         let dnssec = dnssec_ok(req);
         let key = cache_key(&name, &q, dnssec);
+        if rt.cfg.cache.predictive.enabled && !self.inner.sandbox {
+            self.predict_record(&key, route, &q, dnssec, local);
+        }
         if let Some(hit) = self.inner.cache.get(&key) {
+            if hit.predicted {
+                crate::cache::predict::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let label = match hit.freshness {
                 Freshness::Fresh => "hit",
                 Freshness::Prefetch => "hit_prefetch",
@@ -661,6 +676,11 @@ impl Resolver {
     /// the shared result and whether this caller joined an in-flight fetch.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_coalesced(&self, key: String, route: &str, q: Query, dnssec: bool, servers: Vec<Upstream>, local: bool, rt: Arc<Runtime>) -> (Flight, bool) {
+        self.fetch_coalesced_origin(key, route, q, dnssec, servers, local, rt, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_coalesced_origin(&self, key: String, route: &str, q: Query, dnssec: bool, servers: Vec<Upstream>, local: bool, rt: Arc<Runtime>, predicted: bool) -> (Flight, bool) {
         let me = self.clone();
         let fkey = format!("{key}@{route}");
         let (res, joined) = self
@@ -675,7 +695,7 @@ impl Resolver {
                 // Per-group verdict computed once here; cache hits then test a single bit.
                 let verdict = (!info.is_empty()).then(|| me.inner.blocker.answer_verdict(&info));
                 if !me.inner.sandbox {
-                    me.inner.cache.insert_with(key, &up, info.clone(), verdict);
+                    me.inner.cache.insert_origin(key, &up, info.clone(), verdict, predicted);
                 }
                 Ok(Arc::new(Fetched { msg: up, label, steps: scratch.steps, info, verdict }))
             })
@@ -697,6 +717,68 @@ impl Resolver {
         tokio::spawn(async move {
             let _ = me.fetch_coalesced(key, &route, q, dnssec, servers, local, rt).await;
         });
+    }
+
+    /// Count a cache-eligible query for predictive prefetch; starts the loop on first use.
+    fn predict_record(&self, key: &str, route: &str, q: &Query, dnssec: bool, local: bool) {
+        let ctx = || PredictCtx { route: route.to_string(), q: q.clone(), dnssec, local };
+        self.inner.predictor.record(key, ctx, crate::cache::predict::now());
+        if !self.inner.predictor_started.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            h.spawn(self.clone().predict_loop());
+        }
+    }
+
+    /// Background loop: every `interval_secs`, refresh names expected in the current or next
+    /// hour-of-week whose cache entry is missing or expires within `lead_secs`. Rate limited.
+    /// Holds only a weak handle so a dropped resolver ends the loop.
+    async fn predict_loop(self) {
+        let weak = Arc::downgrade(&self.inner);
+        drop(self);
+        loop {
+            let interval = {
+                let Some(inner) = weak.upgrade() else { return };
+                let me = Resolver { inner };
+                let rt = me.rt();
+                let pc = rt.cfg.cache.predictive.clone();
+                if pc.enabled {
+                    me.predict_pass(&rt, &pc).await;
+                }
+                Duration::from_secs(pc.interval_secs.max(1))
+            };
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    /// One prediction pass. Returns the number of refreshes issued.
+    async fn predict_pass(&self, rt: &Arc<Runtime>, pc: &crate::config::PredictiveConfig) -> usize {
+        let t = crate::cache::predict::now();
+        let limit = crate::cache::predict::RateLimit::new(pc.max_qps);
+        let budget = (pc.max_qps as u64 * pc.interval_secs.max(1)) as usize;
+        let mut n = 0;
+        for (key, ctx, _) in self.inner.predictor.candidates(t, pc.min_count, budget) {
+            if self.inner.cache.ttl_left(&key).is_some_and(|l| l > pc.lead_secs) {
+                continue;
+            }
+            // Upstream set for the route as of now (forwarder zones may have changed on reload).
+            let servers = match rt.forwarders.iter().find(|f| f.zone == ctx.route) {
+                Some(f) => f.servers.clone(),
+                None if ctx.route.is_empty() => rt.upstreams.clone(),
+                None => continue,
+            };
+            while !limit.try_take() {
+                tokio::time::sleep(Duration::from_millis(1000 / pc.max_qps.max(1) as u64)).await;
+            }
+            crate::cache::predict::PREFETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            n += 1;
+            let me = self.clone();
+            let rt = rt.clone();
+            tokio::spawn(async move {
+                let _ = me.fetch_coalesced_origin(key, &ctx.route, ctx.q, ctx.dnssec, servers, ctx.local, rt, true).await;
+            });
+        }
+        n
     }
 
     /// 7. Strip private addresses from public answers.
@@ -770,6 +852,15 @@ fn answer_blocked(trace: &mut Trace, b: crate::blocking::AnswerBlock) {
             trace.decide(Stage::Blocking, "ip", Some(net), Some(format!("answer {ip} (group {group})")));
         }
     }
+}
+
+/// What predictive prefetch needs to re-issue a query.
+#[derive(Clone)]
+struct PredictCtx {
+    route: String,
+    q: Query,
+    dnssec: bool,
+    local: bool,
 }
 
 /// Cache key: `name|qtype`, plus `|CLASS` for non-IN and `|do` for DNSSEC OK queries.
@@ -947,5 +1038,90 @@ mod tests {
         for p in ["1.1.1.1", "2606:4700::1111", "100.128.0.1"] {
             assert!(!is_private(p.parse().unwrap()), "{p}");
         }
+    }
+    /// UDP upstream answering A 203.0.113.9 (TTL 60), counting queries.
+    async fn counting_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((len, peer)) = sock.recv_from(&mut buf).await else { return };
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                let q = req.queries[0].clone();
+                resp.add_query(q.clone());
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(q.name.clone(), 60, RData::A(A("203.0.113.9".parse().unwrap()))));
+                sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+            }
+        });
+        (format!("udp://{addr}"), n)
+    }
+
+    fn a_query(name: &str, id: u16) -> Message {
+        let mut m = Message::query();
+        m.metadata.id = id;
+        m.metadata.recursion_desired = true;
+        m.add_query(Query::query(hickory_proto::rr::Name::from_ascii(name).unwrap(), RecordType::A));
+        m
+    }
+
+    #[tokio::test]
+    async fn predictive_prefetch_refreshes_expected_names() {
+        let (up, count) = counting_upstream().await;
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![up];
+        cfg.blocking.enabled = false;
+        cfg.cache.predictive = crate::config::PredictiveConfig { enabled: true, interval_secs: 3600, lead_secs: 300, min_count: 3, max_qps: 100, max_names: 100 };
+        let r = Resolver::new(&cfg).unwrap();
+        let client: IpAddr = "127.0.0.1".parse().unwrap();
+        // Popular name (3 queries this hour) and a one-off.
+        for i in 0..3 {
+            r.handle(client, &a_query("popular.test.", i)).await;
+        }
+        r.handle(client, &a_query("rare.test.", 9)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2, "one upstream fetch per name");
+        let rt = r.rt();
+        let pc = rt.cfg.cache.predictive.clone();
+        // Cached entry has 60s left (< lead_secs): popular is refreshed, rare is below min_count.
+        let before = crate::cache::predict::prefetched_total();
+        assert_eq!(r.predict_pass(&rt, &pc).await, 1);
+        assert!(crate::cache::predict::prefetched_total() > before);
+        for _ in 0..100 {
+            if count.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // Hit on the predicted entry is attributed.
+        let hits = crate::cache::predict::hits_total();
+        for _ in 0..100 {
+            if r.inner.cache.get("popular.test|A").is_some_and(|h| h.predicted) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (_, trace) = r.handle(client, &a_query("popular.test.", 10)).await;
+        assert_eq!(trace.decided_by, Some(Stage::Cache));
+        assert!(crate::cache::predict::hits_total() > hits);
+        // With a long lead time not needed (entry fresh beyond lead), nothing is refreshed.
+        let pc2 = crate::config::PredictiveConfig { lead_secs: 10, ..pc };
+        assert_eq!(r.predict_pass(&rt, &pc2).await, 0);
+    }
+
+    #[tokio::test]
+    async fn predictive_disabled_records_nothing() {
+        let (up, _) = counting_upstream().await;
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![up];
+        cfg.blocking.enabled = false;
+        let r = Resolver::new(&cfg).unwrap();
+        r.handle("127.0.0.1".parse().unwrap(), &a_query("x.test.", 1)).await;
+        assert!(r.inner.predictor.is_empty());
+        assert!(!r.inner.predictor_started.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

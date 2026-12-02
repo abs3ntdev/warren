@@ -31,6 +31,10 @@ TYPE warren_upstream_state gauge
 warren_upstream_state{upstream,state}
 TYPE warren_upstream_divergence_total counter
 warren_upstream_divergence_total{}
+TYPE warren_cache_predictive_prefetch_total counter
+warren_cache_predictive_prefetch_total{}
+TYPE warren_cache_predictive_hits_total counter
+warren_cache_predictive_hits_total{}
 TYPE warren_upstream_errors_total counter
 warren_upstream_errors_total{upstream}
 TYPE warren_upstream_connections_opened_total counter

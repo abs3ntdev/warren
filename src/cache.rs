@@ -1,5 +1,7 @@
 //! Response cache with serve-stale (RFC 8767), prefetch signalling and disk persistence.
 
+pub mod predict;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +59,8 @@ struct Entry {
     info: Arc<AnswerInfo>,
     /// Insert-time blocking verdict `(blocker generation, per-group blocked bits)`.
     verdict: Option<(u64, u64)>,
+    /// Inserted by a predictive prefetch (for hit attribution).
+    predicted: bool,
 }
 
 struct Wire {
@@ -126,6 +130,8 @@ pub struct CacheHit {
     wire: Arc<Wire>,
     pub info: Arc<AnswerInfo>,
     pub verdict: Option<(u64, u64)>,
+    /// Entry came from a predictive prefetch.
+    pub predicted: bool,
 }
 
 impl CacheHit {
@@ -215,6 +221,11 @@ impl Cache {
 
     /// Insert with a precomputed [`AnswerInfo`] and blocking verdict.
     pub fn insert_with(&self, key: String, m: &Message, info: Arc<AnswerInfo>, verdict: Option<(u64, u64)>) {
+        self.insert_origin(key, m, info, verdict, false);
+    }
+
+    /// [`Self::insert_with`], tagging whether a predictive prefetch produced the entry.
+    pub fn insert_origin(&self, key: String, m: &Message, info: Arc<AnswerInfo>, verdict: Option<(u64, u64)>, predicted: bool) {
         if !self.cfg.enabled
             || !matches!(
                 m.metadata.response_code,
@@ -236,6 +247,7 @@ impl Cache {
                 ttl: self.ttl_of(m),
                 info,
                 verdict,
+                predicted,
             },
         );
     }
@@ -284,7 +296,14 @@ impl Cache {
             wire: e.wire,
             info: e.info,
             verdict: e.verdict,
+            predicted: e.predicted,
         })
+    }
+
+    /// Seconds of TTL left for `key` (0 when expired), without touching hit/miss stats.
+    pub fn ttl_left(&self, key: &str) -> Option<u64> {
+        let e = self.inner.peek(key)?;
+        Some((e.stored_at + e.ttl as u64).saturating_sub(now()))
     }
 
     pub fn clear(&self) {
@@ -358,6 +377,7 @@ impl Cache {
                     Entry {
                         info,
                         verdict: None,
+                        predicted: false,
                         message: Arc::new(message),
                         wire: Arc::new(wire),
                         stored_at,

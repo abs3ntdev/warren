@@ -50,6 +50,14 @@
         "negative_ttl": 300,
         "persist": true,
         "persist_interval_secs": 300,
+        "predictive": {
+          "enabled": false,
+          "interval_secs": 60,
+          "lead_secs": 300,
+          "max_names": 5000,
+          "max_qps": 20,
+          "min_count": 3
+        },
         "prefetch_secs": 10,
         "serve_stale_secs": 259200,
         "stale_answer_ttl": 30
@@ -299,6 +307,18 @@
           "format": "uint64",
           "default": 300,
           "minimum": 0
+        },
+        "predictive": {
+          "description": "Predictive prefetch: learn hour-of-week popularity and refresh names before they\nare expected (or before expiry when likely re-queried soon). Off by default.",
+          "$ref": "#/$defs/PredictiveConfig",
+          "default": {
+            "enabled": false,
+            "interval_secs": 60,
+            "lead_secs": 300,
+            "max_names": 5000,
+            "max_qps": 20,
+            "min_count": 3
+          }
         },
         "prefetch_secs": {
           "description": "Refresh entries in background when remaining TTL drops below this.",
@@ -1037,6 +1057,52 @@
       "required": [
         "name"
       ]
+    },
+    "PredictiveConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "interval_secs": {
+          "description": "Seconds between prediction passes.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        },
+        "lead_secs": {
+          "description": "Refresh when the cached entry would expire within this many seconds (or is missing)\nand the name is expected in the current or next hour-of-week.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 300,
+          "minimum": 0
+        },
+        "max_names": {
+          "description": "Names tracked (top by query count; memory ~400 B per name, up to 2x while pruning).",
+          "type": "integer",
+          "format": "uint",
+          "default": 5000,
+          "minimum": 0
+        },
+        "max_qps": {
+          "description": "Maximum predictive upstream refreshes per second.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 20,
+          "minimum": 0
+        },
+        "min_count": {
+          "description": "Minimum historical queries in the current/next hour-of-week slot to qualify.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 3,
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "ProvidersConfig": {
       "type": "object",

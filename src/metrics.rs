@@ -401,6 +401,10 @@ impl Metrics {
         }
 
         crate::upstream::score::board().render(&mut o);
+        head(&mut o, "warren_cache_predictive_prefetch_total", "counter", "Upstream refreshes issued by predictive prefetch.");
+        let _ = writeln!(o, "warren_cache_predictive_prefetch_total {}", crate::cache::predict::prefetched_total());
+        head(&mut o, "warren_cache_predictive_hits_total", "counter", "Cache hits served from entries inserted by predictive prefetch.");
+        let _ = writeln!(o, "warren_cache_predictive_hits_total {}", crate::cache::predict::hits_total());
         head(&mut o, "warren_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
         for (u, n) in &s.upstream_errors {
             let _ = writeln!(o, "warren_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
