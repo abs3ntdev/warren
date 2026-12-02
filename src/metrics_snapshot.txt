@@ -21,6 +21,23 @@ warren_query_duration_seconds_bucket{le="5"}
 warren_query_duration_seconds_bucket{le="+Inf"}
 warren_query_duration_seconds_sum{}
 warren_query_duration_seconds_count{}
+TYPE warren_query_source_duration_seconds histogram
+warren_query_source_duration_seconds_bucket{source,le="0.0005"}
+warren_query_source_duration_seconds_bucket{source,le="0.001"}
+warren_query_source_duration_seconds_bucket{source,le="0.0025"}
+warren_query_source_duration_seconds_bucket{source,le="0.005"}
+warren_query_source_duration_seconds_bucket{source,le="0.01"}
+warren_query_source_duration_seconds_bucket{source,le="0.025"}
+warren_query_source_duration_seconds_bucket{source,le="0.05"}
+warren_query_source_duration_seconds_bucket{source,le="0.1"}
+warren_query_source_duration_seconds_bucket{source,le="0.25"}
+warren_query_source_duration_seconds_bucket{source,le="0.5"}
+warren_query_source_duration_seconds_bucket{source,le="1"}
+warren_query_source_duration_seconds_bucket{source,le="2.5"}
+warren_query_source_duration_seconds_bucket{source,le="5"}
+warren_query_source_duration_seconds_bucket{source,le="+Inf"}
+warren_query_source_duration_seconds_sum{source}
+warren_query_source_duration_seconds_count{source}
 TYPE warren_blocklist_last_success_timestamp_seconds gauge
 warren_blocklist_last_success_timestamp_seconds{list}
 TYPE warren_blocklist_update_failures_total counter

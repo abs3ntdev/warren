@@ -6,6 +6,7 @@
 	import Chart from '#lib/components/Chart.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import TopList from '#lib/components/TopList.svelte';
+	import LatencyCard from '#lib/components/LatencyCard.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import { clusterLabel } from '#lib/cluster.ts';
 
@@ -125,6 +126,8 @@
 		<div class="h-[220px] animate-pulse rounded-lg bg-panel2"></div>
 	{/if}
 </div>
+
+{#if core}<div class="mt-4"><LatencyCard latency={core.query_latency} /></div>{/if}
 
 {#if noLog}
 <div class="mt-4 grid gap-4 lg:grid-cols-3">

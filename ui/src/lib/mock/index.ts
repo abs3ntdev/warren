@@ -267,6 +267,16 @@ function deviceView(): Device[] {
 		.sort((a, b) => (b.last_seen ?? 0) - (a.last_seen ?? 0) || a.ip.localeCompare(b.ip));
 }
 
+const lat = (count: number, p50: number, p95: number, p99: number) => ({ count, mean_ms: p50 * 1.3, p50_ms: count ? p50 : null, p95_ms: count ? p95 : null, p99_ms: count ? p99 : null });
+function mockLatency() {
+	const t = Math.floor(now() / 60_000) * 60;
+	return {
+		total: lat(48_211, 0.4, 18.2, 61.5),
+		by_source: { cache: lat(31_022, 0.3, 0.48, 0.9), local: lat(2_410, 0.28, 0.45, 0.5), blocked: lat(6_870, 0.31, 0.47, 0.8), upstream: lat(7_909, 14.8, 48.3, 210.4), other: lat(0, 0, 0, 0) },
+		series: Array.from({ length: 30 }, (_, i) => ({ ts: t - (29 - i) * 60, ...lat(800 + ((i * 37) % 200), 0.4 + (i % 5) * 0.05, 15 + ((i * 7) % 11), 55 + ((i * 13) % 40)) }))
+	};
+}
+
 // ---------------------------------------------------------------- config-backed state
 const week = ['mon', 'tue', 'wed', 'thu', 'fri'] as const;
 export const groups: Group[] = [
@@ -597,6 +607,7 @@ export async function handle(req: Request): Promise<Response> {
 					cache: { entries: 18_442, hits, stale_hits: Math.floor(hits * 0.05), misses: st.filter((r) => r.result === 'allowed').length * 9 },
 					blocklist: { raw_total: 1_105_319, unique: 1_043_878, pruned: 34, stored: 1_043_844 },
 					upstream_coalesced: 17,
+					query_latency: mockLatency(),
 					top_names: [...m.values()].sort((a, b) => b.count - a.count).slice(0, n)
 				});
 			}

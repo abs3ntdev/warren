@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { page } from '$app/state';
+	import { replaceState } from '$app/navigation';
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, fmtInt } from '#lib/format.ts';
@@ -11,12 +13,53 @@
 		app.loadDevices();
 	});
 
+	type Col = 'name' | 'ip' | 'mac' | 'source' | 'last_seen' | 'queries';
+	const cols: Col[] = ['name', 'ip', 'mac', 'source', 'last_seen', 'queries'];
+	const sp = page.url.searchParams;
+	const initSort: Col = cols.includes(sp.get('sort') as Col) ? (sp.get('sort') as Col) : 'queries';
+	const defDir = (c: Col) => (c === 'queries' || c === 'last_seen' ? 'desc' : 'asc');
+	let sort = $state<Col>(initSort);
+	let dir = $state<'asc' | 'desc'>(sp.get('dir') === 'asc' ? 'asc' : sp.get('dir') === 'desc' ? 'desc' : defDir(initSort));
+	function sortBy(c: Col) {
+		if (sort === c) dir = dir === 'asc' ? 'desc' : 'asc';
+		else [sort, dir] = [c, defDir(c)];
+		replaceState(`?sort=${sort}&dir=${dir}`, {});
+	}
+	// Numeric IP key: IPv4 before IPv6, both zero-padded so string order is numeric order.
+	const ipKey = (ip: string) => {
+		if (ip.includes(':')) {
+			const [h, t = ''] = ip.split('::');
+			const a = h ? h.split(':') : [];
+			const b = t ? t.split(':') : [];
+			const parts = ip.includes('::') ? [...a, ...Array(8 - a.length - b.length).fill('0'), ...b] : a;
+			return '1' + parts.map((x) => x.padStart(4, '0')).join('');
+		}
+		return '0' + ip.split('.').map((x) => x.padStart(3, '0')).join('');
+	};
+	const key = (d: (typeof app.devices)[number], c: Col): string | number | null =>
+		c === 'ip' ? ipKey(d.ip) : c === 'source' ? (d.source === null ? null : sourceLabel(d.source).toLowerCase()) : c === 'name' ? (d.name?.toLowerCase() ?? null) : d[c];
 	const shown = $derived(
-		app.devices.filter((d) => {
-			const f = filter.toLowerCase();
-			return !f || d.ip.includes(f) || (d.name ?? '').toLowerCase().includes(f) || (d.mac ?? '').includes(f);
-		})
+		app.devices
+			.filter((d) => {
+				const f = filter.toLowerCase();
+				return !f || d.ip.includes(f) || (d.name ?? '').toLowerCase().includes(f) || (d.mac ?? '').includes(f);
+			})
+			.sort((x, y) => {
+				const [a, b] = [key(x, sort), key(y, sort)];
+				// null / unnamed always last, regardless of direction
+				if (a === null || b === null) return a === b ? ipKey(x.ip).localeCompare(ipKey(y.ip)) : a === null ? 1 : -1;
+				const r = typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b));
+				return (dir === 'asc' ? r : -r) || ipKey(x.ip).localeCompare(ipKey(y.ip));
+			})
 	);
+	const heads: [Col, string, string][] = [
+		['name', 'Device', ''],
+		['ip', 'IP', ''],
+		['mac', 'MAC', 'hidden md:table-cell'],
+		['source', 'Name source', 'hidden lg:table-cell'],
+		['last_seen', 'Last seen', ''],
+		['queries', 'Queries', 'text-right']
+	];
 	const online = (t: number | null) => t != null && Date.now() / 1000 - t < 600;
 
 	async function save(ip: string) {
@@ -49,7 +92,18 @@
 
 <div class="card overflow-x-auto p-0">
 	<table class="tbl">
-		<thead><tr><th>Device</th><th>IP</th><th class="hidden md:table-cell">MAC</th><th class="hidden lg:table-cell">Name source</th><th>Last seen</th><th class="text-right">Queries</th><th></th></tr></thead>
+		<thead>
+			<tr>
+				{#each heads as [c, label, cls] (c)}
+					<th class={cls} aria-sort={sort === c ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+						<button class="inline-flex items-center gap-1 hover:text-fg {sort === c ? 'text-fg' : ''}" onclick={() => sortBy(c)}>
+							{label}<span aria-hidden="true" class="w-2 text-[10px]">{sort === c ? (dir === 'asc' ? '▲' : '▼') : ''}</span>
+						</button>
+					</th>
+				{/each}
+				<th></th>
+			</tr>
+		</thead>
 		<tbody>
 			{#each shown as d (d.ip)}
 				<tr class="hover:bg-panel2/50">

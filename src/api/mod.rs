@@ -235,6 +235,8 @@ pub struct Stats {
     #[schemars(with = "Value")]
     pub blocklist: crate::blocking::BuildStats,
     pub upstream_coalesced: u64,
+    /// End-to-end latency of every answered query (cache hits, local rewrites, blocked, upstream).
+    pub query_latency: crate::metrics::QueryLatency,
     #[schemars(with = "Vec<Value>")]
     pub top_names: Vec<crate::snapshot::TopEntry>,
 }
@@ -630,6 +632,7 @@ pub fn stats(state: &AppState, q: StatsQuery) -> Stats {
         cache: r.cache().stats(),
         blocklist: (*r.blocker().stats()).clone(),
         upstream_coalesced: crate::metrics::global().upstream_coalesced_total(),
+        query_latency: crate::metrics::global().query_latency(),
         top_names: r.top_names().top(q.top.unwrap_or(20).min(1000)),
     }
 }

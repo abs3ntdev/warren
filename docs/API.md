@@ -62,7 +62,7 @@ accepted inline. Changing `api` takes effect on reload.
 | method | path | response |
 |---|---|---|
 | GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}}` (`reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
-| GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, top_names: [{name, qtype, count, client}]}` |
+| GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}` |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
 | GET | `/upstreams` | `{strategy, divergence_total, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences}]}` |
 | POST | `/cache/flush` | `{flushed: true}` |
@@ -80,6 +80,14 @@ provider, exports, load_error, status, breaker}], querylog_plugin, devices_plugi
 count}], cluster: {interval_secs, peers: [{url, reachable, in_sync}]}}`. `listeners[].queries` and
 `decisions[].count` are cumulative since start: rates are deltas between polls. Peer `reachable`/`in_sync`
 are `null` until the first drift check ran.
+
+`query_latency` is the end-to-end latency (request received to response built) of every answered query, not just
+upstream round trips: `{total, by_source: {cache, local, blocked, upstream, other}, series: [{ts, ...}]}`. Each
+summary is `{count, mean_ms, p50_ms, p95_ms, p99_ms}` (percentiles interpolated within the
+`warren_query_duration_seconds` buckets, `null` when `count` is 0). `total`/`by_source` are since start, `series` holds
+one point per 60 s window (`ts` = window end), oldest first, up to 60. `local` = rewrite/view answers, `blocked` =
+blocklist, group or temp rule, `upstream` includes forwarders, `other` = ACL drops and plugin answers. Prometheus:
+`warren_query_duration_seconds` (all) and `warren_query_source_duration_seconds{source}`.
 
 ## Groups
 
