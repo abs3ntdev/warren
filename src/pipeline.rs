@@ -1,9 +1,8 @@
 //! The resolution pipeline. Each request flows through ordered stages; every
 //! stage appends a [`TraceStep`] so `explain` can show exactly who decided.
 
-use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -68,6 +67,21 @@ impl Trace {
     }
 }
 
+/// Shared result of one coalesced upstream fetch: the post-rebinding upstream
+/// message, the winning upstream label and the rebinding trace steps.
+#[derive(Clone)]
+pub(crate) struct Fetched {
+    msg: Message,
+    label: String,
+    steps: Vec<TraceStep>,
+}
+type Flight = std::result::Result<Arc<Fetched>, Arc<str>>;
+
+/// Whether the client set the EDNS DNSSEC OK bit.
+fn dnssec_ok(req: &Message) -> bool {
+    req.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok)
+}
+
 pub enum Outcome {
     /// Silently drop (ACL, ANY, malformed).
     Drop,
@@ -114,7 +128,8 @@ struct Inner {
     blocker: Blocker,
     cache: Arc<Cache>,
     temp: TempRules,
-    refreshing: Mutex<HashSet<String>>,
+    /// In-flight upstream fetches keyed by cache key + forwarder zone. Only touched on cache miss / refresh.
+    flights: crate::singleflight::Group<String, Flight>,
     /// Recently queried `name|qtype` counts (feeds `diff` and cache warming).
     top: crate::snapshot::TopNames,
     /// Sandbox resolvers (used by `diff`) never cache, prefetch, count or emit metrics.
@@ -179,6 +194,8 @@ pub fn response_for(req: &Message, rcode: ResponseCode) -> Message {
     if req.edns.is_some() {
         let mut e = Edns::new();
         e.set_max_payload(1232);
+        // RFC 3225: echo DO. Local answers never set AD.
+        e.set_dnssec_ok(dnssec_ok(req));
         m.set_edns(e);
     }
     m
@@ -193,7 +210,7 @@ impl Resolver {
                 blocker: Blocker::new(&cfg.blocking),
                 cache: Arc::new(Cache::new(&cfg.cache)),
                 temp: TempRules::default(),
-                refreshing: Mutex::new(HashSet::new()),
+                flights: Default::default(),
                 rewrites,
                 top: Default::default(),
                 sandbox: false,
@@ -277,7 +294,7 @@ impl Resolver {
                 // Read-only view of the live cache so both sides of a diff see the same upstream answers.
                 cache: self.inner.cache.clone(),
                 temp: self.inner.temp.detached_copy(),
-                refreshing: Mutex::new(HashSet::new()),
+                flights: Default::default(),
                 rewrites,
                 top: Default::default(),
                 sandbox: true,
@@ -468,8 +485,10 @@ impl Resolver {
 
         // 4. Conditional forwarders.
         let mut servers = &rt.upstreams;
+        let mut route = "";
         if let Some(f) = rt.forwarders.iter().find(|f| in_zone(&name, &f.zone)) {
             servers = &f.servers;
+            route = &f.zone;
             local = true;
             trace.step(Stage::Forwarder, "forward", Some(f.zone.clone()), Some(f.servers.iter().map(|s| s.label()).collect::<Vec<_>>().join(",")));
         } else {
@@ -519,8 +538,9 @@ impl Resolver {
             }
         }
 
-        // 6. Cache, then upstream.
-        let key = cache::key(&name, q.query_type);
+        // 6. Cache, then upstream. DO and non-DO answers are cached separately.
+        let dnssec = dnssec_ok(req);
+        let key = cache_key(&name, &q, dnssec);
         if let Some(hit) = self.inner.cache.get(&key) {
             let label = match hit.freshness {
                 Freshness::Fresh => "hit",
@@ -528,7 +548,7 @@ impl Resolver {
                 Freshness::Stale => "stale",
             };
             if hit.freshness != Freshness::Fresh && !self.inner.sandbox {
-                self.spawn_refresh(key.clone(), q.clone(), servers.clone(), local, rt.clone());
+                self.spawn_refresh(key.clone(), route, q.clone(), dnssec, servers.clone(), local, rt.clone());
             }
             trace.decide(Stage::Cache, label, None, None);
             let mut resp = hit.message;
@@ -538,13 +558,16 @@ impl Resolver {
         }
         trace.step(Stage::Cache, "miss", None, None);
 
-        match self.fetch(&q, servers, &rt).await {
-            Ok((mut up, label)) => {
-                trace.decide(Stage::Upstream, &up.metadata.response_code.to_string().to_lowercase(), Some(label), None);
-                self.rebinding(&mut up, &name, local, &rt, &mut trace);
-                if !self.inner.sandbox {
-                    self.inner.cache.insert(key, &up);
-                }
+        let (res, joined) = self.fetch_coalesced(key, route, q.clone(), dnssec, servers.clone(), local, rt.clone()).await;
+        match res {
+            Ok(f) => {
+                let f = Arc::unwrap_or_clone(f);
+                trace.decide(Stage::Upstream, &f.msg.metadata.response_code.to_string().to_lowercase(), Some(f.label), joined.then(|| "coalesced".into()));
+                // Rebinding runs after the upstream decision so `decided_by` stays Upstream.
+                let decided = trace.decided_by;
+                trace.steps.extend(f.steps);
+                trace.decided_by = decided;
+                let up = f.msg;
                 let mut resp = response_for(req, up.metadata.response_code);
                 resp.metadata.authentic_data = up.metadata.authentic_data;
                 resp.answers = up.answers;
@@ -553,35 +576,59 @@ impl Resolver {
                 (Outcome::Respond(resp), trace, pq)
             }
             Err(e) => {
-                trace.decide(Stage::Upstream, "servfail", None, Some(format!("{e:#}")));
+                trace.decide(Stage::Upstream, "servfail", None, Some(e.to_string()));
                 (Outcome::Respond(response_for(req, ResponseCode::ServFail)), trace, pq)
             }
         }
     }
 
-    async fn fetch(&self, q: &Query, servers: &[Upstream], rt: &Runtime) -> Result<(Message, String)> {
+    async fn fetch(&self, q: &Query, dnssec: bool, servers: &[Upstream], rt: &Runtime) -> Result<(Message, String)> {
         let mut up_req = Message::query();
         up_req.metadata.recursion_desired = true;
         up_req.add_query(q.clone());
         let mut e = Edns::new();
         e.set_max_payload(1232);
+        e.set_dnssec_ok(dnssec);
         up_req.set_edns(e);
         upstream::race(servers, &up_req, Duration::from_millis(rt.cfg.upstream.timeout_ms)).await
     }
 
-    fn spawn_refresh(&self, key: String, q: Query, servers: Vec<Upstream>, local: bool, rt: Arc<Runtime>) {
-        if !self.inner.refreshing.lock().unwrap().insert(key.clone()) {
+    /// Fetch + rebinding + cache insert, coalesced per (cache key, route). Returns
+    /// the shared result and whether this caller joined an in-flight fetch.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_coalesced(&self, key: String, route: &str, q: Query, dnssec: bool, servers: Vec<Upstream>, local: bool, rt: Arc<Runtime>) -> (Flight, bool) {
+        let me = self.clone();
+        let fkey = format!("{key}@{route}");
+        let (res, joined) = self
+            .inner
+            .flights
+            .run(fkey, move || async move {
+                let (mut up, label) = me.fetch(&q, dnssec, &servers, &rt).await.map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
+                let name = normalize(&q.name.to_ascii());
+                let mut scratch = Trace { name: name.clone(), qtype: String::new(), client: IpAddr::from([0, 0, 0, 0]), group: None, steps: vec![], decided_by: None };
+                me.rebinding(&mut up, &name, local, &rt, &mut scratch);
+                if !me.inner.sandbox {
+                    me.inner.cache.insert(key, &up);
+                }
+                Ok(Arc::new(Fetched { msg: up, label, steps: scratch.steps }))
+            })
+            .await;
+        if joined && !self.inner.sandbox {
+            crate::metrics::global().upstream_coalesced();
+        }
+        (res, joined)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_refresh(&self, key: String, route: &str, q: Query, dnssec: bool, servers: Vec<Upstream>, local: bool, rt: Arc<Runtime>) {
+        // Cheap pre-check; `run` dedups anyway if two refreshes race here.
+        let route = route.to_string();
+        if self.inner.flights.in_flight(&format!("{key}@{route}")) {
             return;
         }
         let me = self.clone();
         tokio::spawn(async move {
-            if let Ok((mut up, _)) = me.fetch(&q, &servers, &rt).await {
-                let name = normalize(&q.name.to_ascii());
-                let mut scratch = Trace { name: name.clone(), qtype: String::new(), client: IpAddr::from([0, 0, 0, 0]), group: None, steps: vec![], decided_by: None };
-                me.rebinding(&mut up, &name, local, &rt, &mut scratch);
-                me.inner.cache.insert(key.clone(), &up);
-            }
-            me.inner.refreshing.lock().unwrap().remove(&key);
+            let _ = me.fetch_coalesced(key, &route, q, dnssec, servers, local, rt).await;
         });
     }
 
@@ -643,6 +690,19 @@ impl Resolver {
         };
         Ok(Explain { trace, rcode, answers })
     }
+}
+
+/// Cache key: `name|qtype`, plus `|CLASS` for non-IN and `|do` for DNSSEC OK queries.
+fn cache_key(name: &str, q: &Query, dnssec: bool) -> String {
+    let mut k = cache::key(name, q.query_type);
+    if q.query_class != hickory_proto::rr::DNSClass::IN {
+        k.push('|');
+        k.push_str(&q.query_class.to_string());
+    }
+    if dnssec {
+        k.push_str("|do");
+    }
+    k
 }
 
 /// Plugin view of the query (cheap to clone into hooks).

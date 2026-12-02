@@ -88,6 +88,8 @@ struct State {
 #[derive(Default)]
 pub struct Metrics {
     state: Mutex<State>,
+    /// Lock-free: bumped on the cache-miss path for every waiter that joined an in-flight fetch.
+    upstream_coalesced: std::sync::atomic::AtomicU64,
 }
 
 pub fn global() -> &'static Metrics {
@@ -122,6 +124,15 @@ impl Metrics {
 
     pub fn upstream_ok(&self, upstream: &str, elapsed: Duration) {
         self.state.lock().unwrap().upstream_latency.entry(upstream.to_string()).or_default().observe(elapsed.as_secs_f64());
+    }
+
+    /// A cache miss or refresh joined an in-flight upstream fetch instead of sending its own.
+    pub fn upstream_coalesced(&self) {
+        self.upstream_coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn upstream_coalesced_total(&self) -> u64 {
+        self.upstream_coalesced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn upstream_err(&self, upstream: &str) {
@@ -253,6 +264,8 @@ impl Metrics {
         for (u, n) in &s.upstream_errors {
             let _ = writeln!(o, "warren_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
         }
+        head(&mut o, "warren_upstream_coalesced_total", "counter", "Cache misses/refreshes that joined an in-flight upstream query instead of sending a new one.");
+        let _ = writeln!(o, "warren_upstream_coalesced_total {}", self.upstream_coalesced_total());
         head(&mut o, "warren_upstream_duration_seconds", "histogram", "Successful upstream query latency.");
         for (u, h) in &s.upstream_latency {
             h.render(&mut o, "warren_upstream_duration_seconds", &format!("upstream=\"{}\"", esc(u)));
