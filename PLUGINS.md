@@ -337,7 +337,7 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 ```jsonc
 {
   "name": "querylog",
-  "source": "ghcr.io/abs3ntdev/warren-plugin-pg-querylog:0.2.0", "sha256": "<from warren plugin pull>",
+  "source": "ghcr.io/abs3ntdev/warren-plugin-pg-querylog:0.3.0", "sha256": "<from warren plugin pull>",
   "capabilities": { "allow_net": ["192.168.0.20:5432"] },
   "secrets": { "password": { "file": "pg.password" } },
   "hooks": { "log": { "batch_size": 500, "flush_ms": 2000 }, "rules": { "interval_secs": 3600 } }, // rules = retention tick
@@ -346,8 +346,37 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 ```
 
 Table (created when `create_table`, default true): `ts timestamptz, client inet, qname text, qtype int, rcode int,
-answer text[], decision text, rule text, client_group text, latency_us int`, indexed on `ts` and `(qname, ts)`.
-Control methods: `stats`, `count`, `prune`. Plain TCP only (no TLS): keep Postgres on a trusted network.
+answer text[], decision text, rule text, client_group text, latency_us int` plus (schema v2) `id bigint identity,
+stage text, action text, result text, upstream text`. On connect the plugin runs an idempotent migration: missing v2
+columns are added with `ADD COLUMN IF NOT EXISTS` and v0.2 rows are backfilled from `decision`/`rule`, so existing
+tables keep working and old rows are searchable. Indexes: `ts`, `(qname, ts)`, `(ts DESC, id DESC)`, `(client, ts DESC)`,
+`(result, ts DESC)`, `qname text_pattern_ops`, and a `pg_trgm` GIN index on `qname` when the extension can be created
+(skipped otherwise). Retention (`retention_days`, on each `rules` tick or `prune`) applies to all rows.
+Writes and the read API use bind parameters (extended protocol); user input is never spliced into SQL.
+Plain TCP only (no TLS): keep Postgres on a trusted network.
+
+#### Query-history API (stable contract)
+
+`warren plugin call <name> <method> '<json>'` (control `plugins.call`). Params are JSON objects (unknown keys are
+rejected); omitted keys mean "no filter". Times in params are Unix epoch **milliseconds** or RFC 3339 strings; times in
+results are RFC 3339 UTC strings (`ts`, `first_seen`, `last_seen`) or epoch ms (`series[].t`).
+
+`result` classification (derived from the query-log `decision` = `stage:action`):
+`cached` (stage `cache`), `blocked` (`blocking`, `temp_rules`, `acl`, or `plugin:nxdomain|refused|drop`),
+`rewrite` (`rewrite`, `plugin:answer`), `error` (`*:servfail`, rcode SERVFAIL, or dropped), otherwise `allowed`.
+
+| method | params | result |
+|---|---|---|
+| `search` | `since`, `until` (half-open `[since, until)`), `client` (IP), `domain`, `domain_match` (`substring` default, or `suffix`; a `*.`/`.` prefix on `domain` also means suffix = that domain and its subdomains), `qtype` (number), `result`, `group`, `limit` (default 100, clamped to 1..1000), `cursor` | `{rows: [{ts, client, name, qtype, rcode, stage, action, group, upstream, duration_us, answer: [string], result, rule}], next_cursor: string\|null}` newest first |
+| `stats` | `since` (default now-24h), `until`, `bucket` (`1m`, `5m` default, `1h`), `top` (default 10, max 100), `client`, `group` | `{bucket, bucket_secs, totals: {total, blocked, cached, error, rewrite}, series: [{t, total, blocked, cached, error, rewrite}], top_domains, top_clients, top_blocked: [{key, count}], inserted, failed, pruned, connected, last_error}` (empty buckets are omitted) |
+| `client_summary` | `client` (required IP), `since` (default now-24h), `top` | `{client, total, blocked, cached, error, rewrite, distinct_domains, first_seen, last_seen, avg_duration_us, groups, qtypes, top_domains, top_blocked: [{key, count}]}` |
+| `status` | none | `{inserted, failed, pruned, connected, last_error}` (no database access) |
+| `count` / `prune` | none | `{rows}` / `{deleted}` |
+
+Pagination is keyset on `(ts, id)`: pass `next_cursor` back as `cursor` with the same filters until it is `null`.
+Cursors are opaque strings. `upstream` is set for upstream-answered rows (the upstream label from the decision `rule`);
+`rcode`, `group` and `upstream` may be `null`. `stats` called without params also returns the counters when the
+database is unreachable (`{error, inserted, ...}`), as in v0.2.
 
 ### devices
 

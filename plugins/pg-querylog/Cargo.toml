@@ -1,6 +1,6 @@
 [package]
 name = "warren-plugin-pg-querylog"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "warren query-log plugin: batch query events into PostgreSQL"
 

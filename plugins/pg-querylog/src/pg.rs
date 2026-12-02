@@ -164,11 +164,49 @@ impl Conn {
         }
     }
 
-    /// Run one or more `;`-separated statements via the simple-query protocol.
+    /// Run one or more `;`-separated statements via the simple-query protocol. Only for
+    /// static SQL (DDL, fixed statements): never interpolate user input into `sql`.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, String> {
         let mut buf = BytesMut::new();
         frontend::query(sql, &mut buf).map_err(ioe("query"))?;
         self.send(&buf)?;
+        self.collect()
+    }
+
+    /// One statement via the extended protocol with text-format parameters (`$1`, `$2`, ...;
+    /// cast them in SQL, e.g. `$1::inet`). `None` binds SQL NULL. Results are text format.
+    pub fn query_params(&mut self, sql: &str, params: &[Option<String>]) -> Result<QueryResult, String> {
+        if params.len() > i16::MAX as usize {
+            return Err("too many parameters".into());
+        }
+        let mut buf = BytesMut::new();
+        frontend::parse("", sql, std::iter::empty(), &mut buf).map_err(ioe("parse"))?;
+        frontend::bind(
+            "",
+            "",
+            std::iter::once(0i16),
+            params.iter(),
+            |p, b| match p {
+                Some(v) => {
+                    b.extend_from_slice(v.replace('\0', "").as_bytes());
+                    Ok(postgres_protocol::IsNull::No)
+                }
+                None => Ok(postgres_protocol::IsNull::Yes),
+            },
+            std::iter::once(0i16),
+            &mut buf,
+        )
+        .map_err(|e| match e {
+            frontend::BindError::Conversion(e) => format!("bind: {e}"),
+            frontend::BindError::Serialization(e) => format!("bind: {e}"),
+        })?;
+        frontend::execute("", 0, &mut buf).map_err(ioe("execute"))?;
+        frontend::sync(&mut buf);
+        self.send(&buf)?;
+        self.collect()
+    }
+
+    fn collect(&mut self) -> Result<QueryResult, String> {
         let mut out = QueryResult::default();
         let mut err = None;
         loop {
@@ -188,18 +226,5 @@ impl Conn {
                 _ => {}
             }
         }
-    }
-}
-/// SQL string literal (standard_conforming_strings = on, the default since PG 9.1).
-pub fn lit(s: &str) -> String {
-    format!("'{}'", s.replace('\0', "").replace('\'', "''"))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn literal_escaping() {
-        assert_eq!(super::lit("it's"), "'it''s'");
-        assert_eq!(super::lit("a\0b"), "'ab'");
     }
 }
