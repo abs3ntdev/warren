@@ -7,6 +7,7 @@ pub mod cache;
 pub mod cli;
 pub mod cluster;
 pub mod config;
+pub mod config_sync;
 pub mod control;
 pub mod import;
 pub mod metrics;

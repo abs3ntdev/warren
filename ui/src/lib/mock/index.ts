@@ -372,6 +372,17 @@ const configText = () => `{
 }
 `;
 let cfgHash = 'b41f9a0c';
+const syncState = {
+	mode: 'auto' as 'auto' | 'manual' | 'off',
+	node: 'tower',
+	hash: '6c1d93e0a7b2f415',
+	pending: false,
+	token_configured: true,
+	last_push: nowS() - 3600,
+	last_receive: nowS() - 7200,
+	peers: [{ url: 'http://dietpi:8053', node: 'dietpi', hash: '6c1d93e0a7b2f415', status: 'in_sync', error: null as string | null, last_ok: nowS() - 60 }],
+	conflicts: [] as { peer: string; ours: string; theirs: string; direction: string; at: number }[]
+};
 const snaps: Snapshot[] = [
 	{ id: '20261202T174411Z-b41f9a0c', created_at: nowS() - 3600 * 2, hash: 'b41f9a0c', reason: 'ui: group kids updated' },
 	{ id: '20261201T090102Z-77ae10d2', created_at: nowS() - 86400 - 3600 * 10, hash: '77ae10d2', reason: 'reload (SIGHUP)' },
@@ -797,6 +808,34 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path === '/snapshots':
 				return json(snaps);
+			case path === '/cluster/sync' && m === 'GET':
+				return json(syncState);
+			case path === '/cluster/sync' && m === 'POST': {
+				const force = !!(await body<{ force?: boolean }>().catch(() => null))?.force;
+				const results = syncState.peers.map((p) => {
+					if (syncState.conflicts.length && !force) return { peer: p.url, result: 'conflict', hash: p.hash, error: null };
+					p.hash = syncState.hash;
+					p.status = 'in_sync';
+					return { peer: p.url, result: 'applied', hash: p.hash, error: null };
+				});
+				if (force || !syncState.conflicts.length) syncState.conflicts = [];
+				syncState.last_push = nowS();
+				return json({ results, status: syncState });
+			}
+			case path === '/cluster/sync/pull' && m === 'POST': {
+				const p = syncState.peers[0];
+				syncState.hash = p.hash;
+				p.status = 'in_sync';
+				syncState.conflicts = [];
+				syncState.last_receive = nowS();
+				return json({ applied: true, hash: p.hash, peer: p.url, status: syncState });
+			}
+			case path === '/cluster/sync/mode' && m === 'PUT': {
+				const mode = (await body<{ mode?: string }>()).mode;
+				if (mode !== 'auto' && mode !== 'manual' && mode !== 'off') return err(400, 'bad_request', 'mode must be auto, manual or off');
+				syncState.mode = mode;
+				return json(syncState);
+			}
 			case !!(mt = path.match(/^\/snapshots\/([^/]+)\/rollback$/)): {
 				const s = snaps.find((x) => x.id === decodeURIComponent(mt![1]));
 				if (!s) return err(404, 'not_found', 'no such snapshot');

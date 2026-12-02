@@ -293,3 +293,53 @@ fn schema_lists_types() {
     let committed = std::fs::read_to_string(path).unwrap_or_default();
     assert_eq!(committed, schema_json(), "regenerate: WARREN_UPDATE_API_SCHEMA=1 cargo test --lib api::tests::schema_lists_types");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_sync_handlers() {
+    let (d, s) = setup("sync").await;
+    // Status works for read tokens; no peers configured.
+    let (st, v) = call(&s, "GET", "/cluster/sync", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["mode"], "auto");
+    assert_eq!(v["token_configured"], false);
+    assert_eq!(v["hash"].as_str().unwrap().len(), 16);
+    // Writes and export need admin.
+    assert_eq!(call(&s, "POST", "/cluster/sync", Some(READER), None).await.0, 403);
+    assert_eq!(call(&s, "GET", "/cluster/sync/export", Some(READER), None).await.0, 403);
+    assert_eq!(call(&s, "POST", "/cluster/sync/receive", Some(READER), Some(json!({}))).await.0, 403);
+    // Push without a peer token: 409 with a clear message.
+    let (st, v) = call(&s, "POST", "/cluster/sync", Some(ADMIN), None).await;
+    assert_eq!((st, code(&v)), (409, "conflict"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("peer_token_file"));
+    // Export never includes local.jsonc; a single file is keyed config.jsonc.
+    std::fs::write(d.join("local.jsonc"), "{ \"cluster\": { \"node_name\": \"n1\" } }").unwrap();
+    let (st, v) = call(&s, "GET", "/cluster/sync/export", Some(ADMIN), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["files"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["config.jsonc"]);
+    // Receive: hash mismatch -> 400; unrelated history -> 409 sync_conflict, file untouched.
+    let before = std::fs::read_to_string(d.join("warren.jsonc")).unwrap();
+    let text = before.replace("10.0.0.5", "10.0.0.6");
+    let files = std::collections::BTreeMap::from([("config.jsonc".to_string(), text.clone())]);
+    let hash = crate::config_sync::shared_hash(&files);
+    let bad = json!({"node": "x", "dir": false, "files": files, "hash": "0000", "history": []});
+    assert_eq!(call(&s, "POST", "/cluster/sync/receive", Some(ADMIN), Some(bad)).await.0, 400);
+    let p = json!({"node": "x", "dir": false, "files": files, "hash": hash, "history": ["deadbeef"]});
+    let (st, v) = call(&s, "POST", "/cluster/sync/receive", Some(ADMIN), Some(p)).await;
+    assert_eq!((st, code(&v)), (409, "sync_conflict"), "{v}");
+    assert_eq!(std::fs::read_to_string(d.join("warren.jsonc")).unwrap(), before);
+    // Fast-forward: the sender has our hash in its history -> applied, origin recorded, local kept.
+    let ours = s.server.sync.hash();
+    let p = json!({"node": "x", "dir": false, "files": files, "hash": hash, "history": [ours, hash]});
+    let (st, v) = call(&s, "POST", "/cluster/sync/receive", Some(ADMIN), Some(p)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["applied"], true);
+    assert_eq!(std::fs::read_to_string(d.join("warren.jsonc")).unwrap(), text);
+    assert_eq!(s.cfg().cluster.node_name.as_deref(), Some("n1"), "local.jsonc still applied");
+    let snaps = s.server.snapshots().list().unwrap();
+    assert_eq!(snaps[0].reason, "peer:x", "snapshot/history tagged with the peer origin");
+    // Mode toggle validates the value.
+    assert_eq!(call(&s, "PUT", "/cluster/sync/mode", Some(ADMIN), Some(json!({"mode": "sometimes"}))).await.0, 400);
+    let (st, v) = call(&s, "PUT", "/cluster/sync/mode", Some(ADMIN), Some(json!({"mode": "manual"}))).await;
+    assert_eq!((st, v["mode"].as_str()), (200, Some("manual")), "{v}");
+    s.server.shutdown().await;
+}

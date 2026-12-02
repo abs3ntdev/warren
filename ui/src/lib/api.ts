@@ -25,6 +25,9 @@ import type {
 	Snapshot,
 	SnapshotDoc,
 	Status,
+	SyncMode,
+	SyncPushResult,
+	SyncStatus,
 	StatsParams,
 	StatsResponse,
 	TempRule,
@@ -175,6 +178,14 @@ export const api = {
 	snapshots: () => request<Snapshot[]>('GET', '/snapshots'),
 	snapshot: (id: string) => request<SnapshotDoc>('GET', `/snapshots/${enc(id)}`),
 	rollback: (id: string) => request<Rollback>('POST', `/snapshots/${enc(id)}/rollback`),
+
+	// cluster config sync
+	syncStatus: () => request<SyncStatus>('GET', '/cluster/sync'),
+	/** Push the shared config to every peer. `force` overwrites peers that diverged (resolves a conflict). */
+	syncPush: (force = false) => request<{ results: SyncPushResult[]; status: SyncStatus }>('POST', '/cluster/sync', { body: { force } }),
+	/** Replace this node's shared config with the peer's (default: first peer). */
+	syncPull: (peer?: string) => request<{ applied: boolean; hash: string; peer: string; status: SyncStatus }>('POST', '/cluster/sync/pull', { body: peer ? { peer } : {} }),
+	setSyncMode: (mode: SyncMode) => request<SyncStatus>('PUT', '/cluster/sync/mode', { body: { mode } }),
 
 	// config history (config-history plugin; 404 not_found when not configured)
 	history: (n?: number) => request<HistoryEntry[]>('GET', '/history', { query: { n } }),

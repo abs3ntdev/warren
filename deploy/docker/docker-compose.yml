@@ -12,7 +12,7 @@ services:
       WARREN_CONFIG: /etc/warren
       # PANGOLIN_API_KEY: set via Unraid template / .env, never in config
     volumes:
-      - /mnt/user/appdata/warren/config:/etc/warren:ro        # git checkout of *.jsonc files, synced by sync.sh
+      - /mnt/user/appdata/warren/config:/etc/warren            # *.jsonc + local.jsonc; writable for API edits and peer sync
       - /mnt/user/appdata/warren/state:/var/lib/warren
       - /mnt/user/appdata/warren/run:/run/warren              # control socket for host CLI
       - /var/run/docker.sock:/var/run/docker.sock:ro

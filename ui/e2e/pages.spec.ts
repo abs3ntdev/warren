@@ -110,3 +110,16 @@ test('history: rollback with a stale hash (409) is refused and offers reload', a
 	await page.getByRole('button', { name: 'Reload history' }).click();
 	await expect(page.getByRole('button', { name: /api: config edited/ })).toBeVisible();
 });
+
+test('settings: cluster sync panel: push, mode toggle, pull', async ({ page, apiCalls }) => {
+	await page.goto('/settings');
+	const card = page.getByTestId('cluster-sync');
+	await expect(card).toContainText('dietpi');
+	await expect(page.getByTestId('sync-indicator')).toContainText('in sync (auto)');
+	await card.getByRole('button', { name: 'Push to peers' }).click();
+	await expect.poll(() => apiCalls.some((c) => c.method === 'POST' && c.path === '/cluster/sync')).toBe(true);
+	await card.getByLabel('sync mode').selectOption('manual');
+	await expect.poll(() => apiCalls.find((c) => c.method === 'PUT' && c.path === '/cluster/sync/mode')?.body).toEqual({ mode: 'manual' });
+	await card.getByRole('button', { name: 'Pull' }).click();
+	await expect.poll(() => apiCalls.find((c) => c.path === '/cluster/sync/pull')?.body).toEqual({ peer: 'http://dietpi:8053' });
+});
