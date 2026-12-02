@@ -175,14 +175,23 @@ impl PluginManager {
         // Stop removed / disabled plugins and withdraw their rules.
         let gone: Vec<String> = running.keys().filter(|n| !wanted.contains_key(n.as_str())).cloned().collect();
         for n in gone {
-            if let Some(r) = running.remove(&n)
-                && r.instance.v2().is_some_and(|h| h.exports.blocklist)
-            {
-                let list = r.instance.cfg().blocklist_name();
-                if let Some(s) = self.list_sink.lock().unwrap().clone() {
-                    s.set_plugin_list(&list, &blocklist::ListData::default());
+            if let Some(mut r) = running.remove(&n) {
+                // Abort and wait: a task mid-poll on another worker could otherwise write its
+                // status (e.g. blocklist `failed`) after we remove it below, leaving a stale entry.
+                let tasks: Vec<_> = r.task.take().into_iter().chain(std::mem::take(&mut r.bg)).collect();
+                for t in &tasks {
+                    t.abort();
                 }
-                self.statuses.remove(&blocklist::status_name(&list));
+                for t in tasks {
+                    let _ = t.await;
+                }
+                if r.instance.v2().is_some_and(|h| h.exports.blocklist) {
+                    let list = r.instance.cfg().blocklist_name();
+                    if let Some(s) = self.list_sink.lock().unwrap().clone() {
+                        s.set_plugin_list(&list, &blocklist::ListData::default());
+                    }
+                    self.statuses.remove(&blocklist::status_name(&list));
+                }
             }
             self.store.sink(&provider_name(&n)).publish(vec![]);
             self.statuses.remove(&provider_name(&n));
