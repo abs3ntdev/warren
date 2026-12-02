@@ -101,6 +101,23 @@ cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [stri
 | PUT | `/blocklists/{name}` | same (rename refused while referenced) | `BlockList` |
 | DELETE | `/blocklists/{name}` | none | `204` (`409` while a group references it) |
 | POST | `/blocklists/refresh` | none | `[{name, entries \| null, error \| null}]` |
+| GET | `/blocklists/catalog` | none | `CatalogResp` |
+| POST | `/blocklists/catalog/apply` | `{enable: [id], disable: [id], groups?: [name], hash?, refresh?: bool}` (admin) | `{enabled: [[id, list]], disabled: [[id, list]], catalog}` (`409` stale `hash`) |
+| GET | `/blocklists/overlap` | none | `{generation, total, lists: [{name, entries, unique}], pairs: [[n]], compute_ms, catalog_ids}` |
+| GET | `/blocklists/test?name&client?&qtype?` | none | `{name, matches: [{kind: list\|group, source, rule, action, matching, catalog_id}], explain}` |
+
+### Catalog
+
+Curated, versioned list catalog embedded from `src/blocking/catalog.jsonc` (HaGeZi first, then OISD, 1Hosts,
+StevenBlack, AdGuard, EasyList, URLhaus, Phishing Army, Firebog ticked, Block List Project, Perflyst), optionally
+extended/overridden by id from `blocking.catalog_file`. `CatalogResp = {version, updated, hash, providers, lists:
+[entry + {enabled, live: {name, url, entries, unique, updated_at, error, used_by} | null}], unmatched: [list],
+bytes_per_entry}`. A configured list is "enabled" for an entry when its URL matches any of the entry's format URLs
+(GitHub raw / jsDelivr / github.io mirrors fold together). `apply` adds `blocking.lists.<id>` (the entry's `url`,
+plus `format` if set) and appends it to every group (or `groups`), removes disabled lists and their group/schedule
+references, via the comment-preserving editor, then reloads and fetches the new lists in the background.
+`includes` / `exclusive` drive the UI's redundancy warnings. Overlap is computed from the compiled table on first
+request after each rebuild (off the DNS path) and cached per table generation.
 
 ## Rewrites
 

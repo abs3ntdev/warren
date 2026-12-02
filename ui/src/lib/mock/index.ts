@@ -552,6 +552,10 @@ export async function handle(req: Request): Promise<Response> {
 	if (path === '/auth/me') return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: session[0] === 'mock' && session.length >= 4 ? nowS() + 43200 : null });
 	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
 
+	if (/^\/blocklists\/(catalog|overlap|test)/.test(path)) {
+		const { catalogMock } = await import('./catalog');
+		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });
+	}
 	try {
 		let mt: RegExpMatchArray | null;
 		switch (true) {
