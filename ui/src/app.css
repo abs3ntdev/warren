@@ -1,0 +1,68 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+	--color-bg: #f6f7f9;
+	--color-panel: #ffffff;
+	--color-panel2: #eef0f3;
+	--color-line: #dde1e7;
+	--color-fg: #111827;
+	--color-muted: #6b7280;
+	--color-accent: #059669;
+	--color-block: #dc2626;
+	--color-cache: #2563eb;
+	--color-warn: #d97706;
+	--font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
+	--font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dark {
+	--color-bg: #0b0f14;
+	--color-panel: #121821;
+	--color-panel2: #19212c;
+	--color-line: #253041;
+	--color-fg: #e5e9f0;
+	--color-muted: #8b97a8;
+	--color-accent: #34d399;
+	--color-block: #f87171;
+	--color-cache: #60a5fa;
+	--color-warn: #fbbf24;
+}
+
+@layer components {
+	.card {
+		@apply rounded-xl border border-line bg-panel p-4;
+	}
+	.btn {
+		@apply inline-flex items-center gap-1.5 rounded-lg border border-line bg-panel2 px-3 py-1.5 text-sm hover:border-accent disabled:opacity-50;
+	}
+	.btn-primary {
+		@apply inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-black hover:opacity-90 disabled:opacity-50;
+	}
+	.btn-danger {
+		@apply inline-flex items-center gap-1.5 rounded-lg border border-block/50 px-3 py-1.5 text-sm text-block hover:bg-block/10;
+	}
+	.input {
+		@apply rounded-lg border border-line bg-panel2 px-3 py-1.5 text-sm outline-none focus:border-accent;
+	}
+	.label {
+		@apply text-xs font-medium tracking-wide text-muted uppercase;
+	}
+	.chip {
+		@apply inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium;
+	}
+	.tbl {
+		@apply w-full text-left text-sm;
+	}
+	.tbl th {
+		@apply border-b border-line px-3 py-2 text-xs font-medium text-muted uppercase;
+	}
+	.tbl td {
+		@apply border-b border-line/60 px-3 py-2;
+	}
+}
+
+.uplot .u-legend {
+	@apply text-xs text-muted;
+}

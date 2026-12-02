@@ -56,3 +56,7 @@ go-example:
 go-bindings:
     cp wit/v0.2/warren-plugin.wit sdk/go/wit/deps/warren-plugin/
     cd sdk/go && rm -rf gen && wit-bindgen-go generate --world plugin --out gen --package-root github.com/abs3ntdev/warren/sdk/go/gen ./wit
+
+# Web UI (ui/): install, type-check and build static files into ui/build (needs node + pnpm).
+ui:
+    cd ui && pnpm install --frozen-lockfile && pnpm check && pnpm build
