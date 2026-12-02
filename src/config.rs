@@ -440,6 +440,23 @@ pub struct DockerConfig {
     /// Ignore the on-disk snapshot cache (`state_dir/providers/<name>.json`) at startup when
     /// it is older than this many seconds. Unset: no expiry.
     pub cache_max_age_secs: Option<u64>,
+    /// Subscribe to the Docker `/events` stream (container start/stop/die/health_status) and
+    /// refresh immediately. Polling every `refresh_secs` stays on as a fallback.
+    pub events: bool,
+    /// ntfy alerts (via `alerts.ntfy`) for containers that have DNS rules: `die`, `unhealthy`,
+    /// `gone` (its name stopped resolving, i.e. the rule was removed). Empty: no alerts.
+    pub alert_on: Vec<DockerAlert>,
+    /// Minimum seconds between repeated alerts for the same container + kind.
+    pub alert_cooldown_secs: u64,
+}
+
+/// Docker container conditions that can raise an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DockerAlert {
+    Die,
+    Unhealthy,
+    Gone,
 }
 
 impl Default for DockerConfig {
@@ -454,6 +471,9 @@ impl Default for DockerConfig {
             refresh_secs: 30,
             caddy_map_out: None,
             cache_max_age_secs: None,
+            events: true,
+            alert_on: vec![DockerAlert::Die, DockerAlert::Unhealthy],
+            alert_cooldown_secs: 900,
         }
     }
 }

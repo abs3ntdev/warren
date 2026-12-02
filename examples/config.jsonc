@@ -104,6 +104,12 @@
       "suffix": "asdf.cafe",
       "answer": ["192.168.0.229"],
       // "caddy_map_out": "/etc/caddy/local_services.caddy",
+      // Follow the Docker /events stream for instant refresh (polling stays as fallback).
+      "events": true,
+      // ntfy alerts (needs `alerts.ntfy`) for containers with DNS rules:
+      // "die", "unhealthy", "gone" (name stopped resolving).
+      "alert_on": ["die", "unhealthy"],
+      "alert_cooldown_secs": 900,
     },
     // Tailnet devices -> <host>.ts.asdf.cafe (A/AAAA to 100.x / fd7a: IPs).
     // source "api": key in env TS_API_KEY, or OAuth client in TS_OAUTH_CLIENT_ID/_SECRET.

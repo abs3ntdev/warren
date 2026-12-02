@@ -371,9 +371,36 @@
       },
       "additionalProperties": false
     },
+    "DockerAlert": {
+      "description": "Docker container conditions that can raise an alert.",
+      "type": "string",
+      "enum": [
+        "die",
+        "unhealthy",
+        "gone"
+      ]
+    },
     "DockerConfig": {
       "type": "object",
       "properties": {
+        "alert_cooldown_secs": {
+          "description": "Minimum seconds between repeated alerts for the same container + kind.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 900,
+          "minimum": 0
+        },
+        "alert_on": {
+          "description": "ntfy alerts (via `alerts.ntfy`) for containers that have DNS rules: `die`, `unhealthy`,\n`gone` (its name stopped resolving, i.e. the rule was removed). Empty: no alerts.",
+          "type": "array",
+          "default": [
+            "die",
+            "unhealthy"
+          ],
+          "items": {
+            "$ref": "#/$defs/DockerAlert"
+          }
+        },
         "answer": {
           "type": "array",
           "default": [
@@ -403,6 +430,11 @@
           "default": null
         },
         "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "events": {
+          "description": "Subscribe to the Docker `/events` stream (container start/stop/die/health_status) and\nrefresh immediately. Polling every `refresh_secs` stays on as a fallback.",
           "type": "boolean",
           "default": true
         },

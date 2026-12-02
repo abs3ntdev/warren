@@ -3,11 +3,16 @@
 //! Talks to the Docker Engine API over its unix socket (`GET /containers/json`
 //! filtered by network). The host name is the `warren.host` label, otherwise the
 //! container name lowercased. Optionally writes a Caddy `map` snippet.
+//!
+//! With `events` (default) the provider also follows `GET /events` (container type) and
+//! refreshes immediately on start/stop/die/health_status, reconnecting with exponential
+//! backoff; the `refresh_secs` poll stays as a fallback. Containers that currently have DNS
+//! rules raise ntfy alerts (`alert_on`: die, unhealthy, gone) with a per-container cooldown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
@@ -16,7 +21,7 @@ use tokio::net::UnixStream;
 
 use super::ProviderStatuses;
 use super::cache::{SnapshotCache, key_hash};
-use crate::config::DockerConfig;
+use crate::config::{DockerAlert, DockerConfig};
 use crate::rewrite::{RewriteProvider, RewriteRule, RewriteSink, RewriteTarget, normalize};
 
 pub const NAME: &str = "docker";
@@ -91,10 +96,76 @@ pub async fn unix_get_host(socket: &Path, host: &str, path: &str) -> Result<Stri
     String::from_utf8(body.to_vec()).context("non-utf8 response")
 }
 
+/// Alert hook: `(key, title, message)`. Defaults to [`crate::alerts::fire`].
+pub type AlertFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// One `/events` record (only the fields we use).
+#[derive(Debug, Deserialize)]
+pub struct Event {
+    #[serde(rename = "Type", default)]
+    pub typ: String,
+    #[serde(rename = "Action", default)]
+    pub action: String,
+    #[serde(rename = "Actor", default)]
+    pub actor: Actor,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Actor {
+    #[serde(rename = "Attributes", default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+/// Stream a newline-delimited JSON body from a unix-socket GET, calling `f` per line.
+/// Returns when the server closes the stream (Ok) or on error.
+pub async fn unix_stream_lines(socket: &Path, path: &str, mut f: impl FnMut(&str)) -> Result<()> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Bytes;
+    let s = UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("connecting {}", socket.display()))?;
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await?;
+    let conn = tokio::spawn(conn);
+    let req = hyper::Request::get(path)
+        .header(http::header::HOST, "docker")
+        .body(Empty::<Bytes>::new())?;
+    let resp = sender.send_request(req).await.with_context(|| format!("unix API {path}"))?;
+    if resp.status() != http::StatusCode::OK {
+        bail!("unix API {path}: {}", resp.status());
+    }
+    let mut body = resp.into_body();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame?.into_data() else { continue };
+        buf.extend_from_slice(&data);
+        while let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim();
+            if !line.is_empty() {
+                f(line);
+            }
+        }
+        if buf.len() > 1 << 20 {
+            bail!("event line too long");
+        }
+    }
+    conn.abort();
+    Ok(())
+}
+
 pub struct DockerProvider {
     cfg: DockerConfig,
     statuses: ProviderStatuses,
     cache: Option<SnapshotCache>,
+    /// Woken by the events watcher to refresh now.
+    wake: Arc<tokio::sync::Notify>,
+    alert: AlertFn,
+    /// container name -> fqdn from the last live refresh (None before the first one).
+    known: Mutex<Option<BTreeMap<String, String>>>,
+    /// alert key -> last sent.
+    sent: Mutex<HashMap<String, Instant>>,
 }
 
 impl DockerProvider {
@@ -103,6 +174,97 @@ impl DockerProvider {
             cfg,
             statuses,
             cache: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            alert: Arc::new(|k, t, m| crate::alerts::fire(k, t, m, crate::alerts::Priority::High)),
+            known: Mutex::new(None),
+            sent: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Replace the alert hook (tests).
+    pub fn with_alert(mut self, f: AlertFn) -> Self {
+        self.alert = f;
+        self
+    }
+
+    /// Send an alert if enabled for `kind` and outside the cooldown window.
+    fn raise(&self, kind: DockerAlert, container: &str, fqdn: &str) {
+        if !self.cfg.alert_on.contains(&kind) {
+            return;
+        }
+        let key = format!("docker:{kind:?}:{container}").to_lowercase();
+        {
+            let mut sent = self.sent.lock().unwrap();
+            let cd = Duration::from_secs(self.cfg.alert_cooldown_secs);
+            if sent.get(&key).is_some_and(|t| t.elapsed() < cd) {
+                return;
+            }
+            sent.insert(key.clone(), Instant::now());
+        }
+        let (title, msg) = match kind {
+            DockerAlert::Die => (format!("container {container} died"), format!("{fqdn} points at a container that died")),
+            DockerAlert::Unhealthy => (format!("container {container} unhealthy"), format!("{fqdn} is served by an unhealthy container")),
+            DockerAlert::Gone => (format!("{fqdn} stopped resolving"), format!("container {container} no longer on network; rule removed")),
+        };
+        tracing::warn!(container, fqdn, "docker alert: {title}");
+        (self.alert)(&key, &title, &msg);
+    }
+
+    /// Handle one `/events` line. Returns whether a refresh should be triggered.
+    pub fn on_event(&self, line: &str) -> bool {
+        let Ok(ev) = serde_json::from_str::<Event>(line) else { return false };
+        if ev.typ != "container" {
+            return false;
+        }
+        let name = ev.actor.attributes.get("name").map(String::as_str).unwrap_or("");
+        let fqdn = self.known.lock().unwrap().as_ref().and_then(|k| k.get(name).cloned());
+        match ev.action.as_str() {
+            "die" => {
+                if let Some(f) = &fqdn {
+                    self.raise(DockerAlert::Die, name, f);
+                }
+                true
+            }
+            "start" | "stop" | "destroy" => true,
+            a if a.starts_with("health_status") => {
+                if a.ends_with("unhealthy")
+                    && let Some(f) = &fqdn
+                {
+                    self.raise(DockerAlert::Unhealthy, name, f);
+                }
+                true
+            }
+            a if a.starts_with("network:") || a == "connect" || a == "disconnect" => true,
+            _ => false,
+        }
+    }
+
+    /// Follow `/events` forever: wake the refresh loop on relevant events, reconnect with
+    /// exponential backoff (1s..60s, reset after a stream that delivered data).
+    pub async fn watch_events(self: Arc<Self>) {
+        let filter = serde_json::json!({ "type": ["container", "network"] }).to_string();
+        let path = format!("/events?filters={}", urlencode(&filter));
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let mut got = false;
+            let res = unix_stream_lines(&self.cfg.socket, &path, |l| {
+                got = true;
+                if self.on_event(l) {
+                    self.wake.notify_one();
+                }
+            })
+            .await;
+            if got {
+                backoff = Duration::from_secs(1);
+            }
+            match res {
+                Ok(()) => tracing::info!("docker events stream closed, reconnecting in {backoff:?}"),
+                Err(e) => tracing::warn!("docker events stream failed, reconnecting in {backoff:?}: {e:#}"),
+            }
+            // Catch up on anything missed while disconnected.
+            self.wake.notify_one();
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     }
 
@@ -168,6 +330,13 @@ impl DockerProvider {
         match res {
             Ok(cs) => {
                 let hosts = self.hosts(&cs);
+                let by_name: BTreeMap<String, String> = hosts.iter().map(|(h, c)| (c.clone(), h.clone())).collect();
+                let prev = self.known.lock().unwrap().replace(by_name.clone());
+                for (c, h) in prev.iter().flatten() {
+                    if by_name.get(c) != Some(h) && !hosts.contains_key(h) {
+                        self.raise(DockerAlert::Gone, c, h);
+                    }
+                }
                 let rules = self.rules(&hosts);
                 let n = rules.len();
                 if let Some(c) = &self.cache
@@ -239,9 +408,26 @@ impl RewriteProvider for DockerProvider {
     fn run(self: Arc<Self>, sink: RewriteSink) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move {
             let mut last_map = None;
+            // Aborted with the provider task (the guard drops when `run` is cancelled).
+            struct Abort(Option<tokio::task::JoinHandle<()>>);
+            impl Drop for Abort {
+                fn drop(&mut self) {
+                    if let Some(h) = &self.0 {
+                        h.abort();
+                    }
+                }
+            }
+            let _watcher = Abort(self.cfg.events.then(|| tokio::spawn(self.clone().watch_events())));
             loop {
                 let _ = self.refresh(&sink, &mut last_map).await;
-                tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1))).await;
+                let poll = tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1)));
+                tokio::select! {
+                    _ = poll => {}
+                    _ = self.wake.notified() => {
+                        // Debounce bursts (stop+die+destroy arrive together).
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
             }
         })
     }
@@ -296,6 +482,147 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
+    }
+
+    /// Fake Docker daemon: `/containers/json` returns `containers` (mutable), `/events`
+    /// connections pop the next scripted stream (lines sent with delays, then close).
+    struct FakeDaemon {
+        path: std::path::PathBuf,
+        containers: Arc<Mutex<String>>,
+        events_conns: Arc<std::sync::atomic::AtomicUsize>,
+        streams: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
+    }
+
+    async fn fake_daemon() -> FakeDaemon {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = std::env::temp_dir().join(format!("warren-dev-{}-{}.sock", std::process::id(), rand_suffix()));
+        let _ = std::fs::remove_file(&path);
+        let l = tokio::net::UnixListener::bind(&path).unwrap();
+        let containers = Arc::new(Mutex::new("[]".to_string()));
+        let events_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let (c2, e2) = (containers.clone(), events_conns.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let (c2, e2, rx) = (c2.clone(), e2.clone(), rx.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = s.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    if req.starts_with(b"GET /events?") {
+                        e2.fetch_add(1, Ordering::SeqCst);
+                        let lines = rx.lock().await.recv().await.unwrap_or_default();
+                        s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                        for l in lines {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let l = format!("{l}\n");
+                            // Split each event across two chunks to exercise line buffering.
+                            let (a, b) = l.split_at(l.len() / 2);
+                            for part in [a, b] {
+                                s.write_all(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes()).await.unwrap();
+                            }
+                        }
+                        let _ = s.write_all(b"0\r\n\r\n").await;
+                    } else {
+                        let body = c2.lock().unwrap().clone();
+                        let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                        s.write_all(r.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        FakeDaemon { path, containers, events_conns, streams: tx }
+    }
+
+    fn ev(action: &str, name: &str) -> String {
+        serde_json::json!({"Type": "container", "Action": action, "Actor": {"ID": "x", "Attributes": {"name": name}}}).to_string()
+    }
+
+    async fn until(mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn events_refresh_alert_cooldown_and_reconnect() {
+        use std::sync::atomic::Ordering;
+        let d = fake_daemon().await;
+        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]},{"Names":["/sonarr"]}]"#.into();
+        let alerts: Arc<Mutex<Vec<String>>> = Default::default();
+        let a2 = alerts.clone();
+        let cfg = DockerConfig {
+            socket: d.path.clone(),
+            refresh_secs: 3600, // polling effectively off: only events refresh
+            alert_on: vec![DockerAlert::Die, DockerAlert::Unhealthy, DockerAlert::Gone],
+            alert_cooldown_secs: 3600,
+            ..Default::default()
+        };
+        let prov = DockerProvider::new(cfg, ProviderStatuses::default())
+            .with_alert(Arc::new(move |k, _t, _m| a2.lock().unwrap().push(k.to_string())));
+        let store = crate::rewrite::RewriteStore::default();
+        let h = store.spawn(Arc::new(prov));
+        until(|| store.lookup("sonarr.asdf.cafe").is_some()).await;
+
+        // sonarr dies and disappears; jellyfin goes unhealthy twice (cooldown) and dies twice.
+        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]}]"#.into();
+        d.streams
+            .send(vec![
+                ev("health_status: unhealthy", "jellyfin"),
+                ev("health_status: unhealthy", "jellyfin"),
+                ev("die", "sonarr"),
+                ev("die", "sonarr"),
+                ev("exec_start: sh", "jellyfin"),
+                r#"{"Type":"image","Action":"pull"}"#.into(),
+                "not json".into(),
+            ])
+            .unwrap();
+        until(|| store.lookup("sonarr.asdf.cafe").is_none()).await;
+        assert!(store.lookup("jellyfin.asdf.cafe").is_some());
+        until(|| alerts.lock().unwrap().len() >= 3).await;
+        let mut got = alerts.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec!["docker:die:sonarr", "docker:gone:sonarr", "docker:unhealthy:jellyfin"]);
+
+        // Stream closed -> reconnect with backoff; new stream still drives refreshes.
+        until(|| d.events_conns.load(Ordering::SeqCst) >= 2).await;
+        tokio::time::sleep(Duration::from_millis(400)).await; // let the catch-up refresh settle
+        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]},{"Names":["/radarr"]}]"#.into();
+        d.streams.send(vec![ev("start", "radarr")]).unwrap();
+        until(|| store.lookup("radarr.asdf.cafe").is_some()).await;
+        // Unknown container (no DNS rule) dying does not alert.
+        assert!(!alerts.lock().unwrap().iter().any(|k| k.contains("radarr")));
+        h.abort();
+        let _ = std::fs::remove_file(&d.path);
+    }
+
+    #[test]
+    fn alert_filter_respects_alert_on() {
+        let alerts: Arc<Mutex<Vec<String>>> = Default::default();
+        let a2 = alerts.clone();
+        let cfg = DockerConfig { alert_on: vec![DockerAlert::Unhealthy], ..Default::default() };
+        let p = DockerProvider::new(cfg, ProviderStatuses::default())
+            .with_alert(Arc::new(move |k, _t, _m| a2.lock().unwrap().push(k.to_string())));
+        *p.known.lock().unwrap() = Some([("web".to_string(), "web.asdf.cafe".to_string())].into());
+        assert!(p.on_event(&ev("die", "web")));
+        assert!(p.on_event(&ev("health_status: healthy", "web")));
+        assert!(!p.on_event(&ev("exec_create", "web")));
+        assert!(alerts.lock().unwrap().is_empty());
+        assert!(p.on_event(&ev("health_status: unhealthy", "web")));
+        assert_eq!(*alerts.lock().unwrap(), vec!["docker:unhealthy:web"]);
     }
 
     #[tokio::test]
