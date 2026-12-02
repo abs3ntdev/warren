@@ -41,7 +41,10 @@ impl Server {
         let temp_file = cfg.server.state_dir.join("temp_rules.json");
         match resolver.temp_rules().attach(&temp_file) {
             Ok(n) => tracing::info!("restored {n} temp rules"),
-            Err(e) => tracing::warn!("temp rules not restored from {}: {e:#}", temp_file.display()),
+            Err(e) => tracing::warn!(
+                "temp rules not restored from {}: {e:#}",
+                temp_file.display()
+            ),
         }
         crate::alerts::configure(&cfg.alerts);
         if cfg.cache.persist {
@@ -69,7 +72,9 @@ impl Server {
 
         let http_addr = match cfg.server.http_listen {
             Some(a) => {
-                let l = TcpListener::bind(a).await.with_context(|| format!("binding http {a}"))?;
+                let l = TcpListener::bind(a)
+                    .await
+                    .with_context(|| format!("binding http {a}"))?;
                 let local = l.local_addr()?;
                 tracing::info!("http listening on {local}");
                 Some((l, local))
@@ -109,7 +114,12 @@ impl Server {
         }
         // Providers register after `static` (done in Resolver::new), giving static > pangolin > docker.
         // They stop on shutdown; config reload does not restart them.
-        for h in crate::providers::start(&cfg.providers, &cfg.server.state_dir, server.resolver.rewrites(), &server.providers) {
+        for h in crate::providers::start(
+            &cfg.providers,
+            &cfg.server.state_dir,
+            server.resolver.rewrites(),
+            &server.providers,
+        ) {
             // Abort the provider when the server's task set is aborted on shutdown.
             struct AbortOnDrop(tokio::task::AbortHandle);
             impl Drop for AbortOnDrop {
@@ -126,8 +136,14 @@ impl Server {
                 }
             });
         }
-        server.plugins.set_services(Arc::new(PluginServices(server.resolver.downgrade())));
-        server.plugins.set_list_sink(Arc::new(crate::plugins::blocklist::BlockerSink(server.resolver.blocker().clone())));
+        server
+            .plugins
+            .set_services(Arc::new(PluginServices(server.resolver.downgrade())));
+        server
+            .plugins
+            .set_list_sink(Arc::new(crate::plugins::blocklist::BlockerSink(
+                server.resolver.blocker().clone(),
+            )));
         // Plugins register after the built-in providers: static > pangolin > docker > plugins.
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;
@@ -143,14 +159,21 @@ impl Server {
 
     /// Reload and, on success, store a config snapshot tagged with `reason`.
     pub async fn reload_with_reason(&self, reason: &str) -> Result<()> {
-        let path = self.config_path.as_ref().context("server started without a config path")?;
+        let path = self
+            .config_path
+            .as_ref()
+            .context("server started without a config path")?;
         let cfg = Config::load(path)?;
         self.resolver.reload(&cfg)?;
         // A plugin whose new version fails to load keeps its previous instance.
         self.plugins.apply(&cfg.plugins).await;
         crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
-        crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ConfigReloaded, crate::cluster::config_hash(&self.resolver.config()), reason.to_string());
+        crate::plugins::bg::emit(
+            crate::plugins::hot::ex::events::EventKind::ConfigReloaded,
+            crate::cluster::config_hash(&self.resolver.config()),
+            reason.to_string(),
+        );
         self.snapshot(&cfg, reason);
         Ok(())
     }
@@ -161,7 +184,9 @@ impl Server {
     }
 
     fn snapshot(&self, cfg: &Config, reason: &str) {
-        let Some(path) = &self.config_path else { return };
+        let Some(path) = &self.config_path else {
+            return;
+        };
         match crate::snapshot::SnapshotStore::new(&cfg.server.state_dir).record(path, cfg, reason) {
             Ok(Some(m)) => tracing::info!(id = %m.id, "config snapshot stored"),
             Ok(None) => {}
@@ -175,10 +200,20 @@ impl Server {
             .providers
             .snapshot()
             .into_iter()
-            .map(|(n, s)| crate::metrics::ProviderMetric { up: s.state == "ok", last_success_unix: s.last_success_unix, cached_at_unix: s.cached_at_unix, name: n })
+            .map(|(n, s)| crate::metrics::ProviderMetric {
+                up: s.state == "ok",
+                last_success_unix: s.last_success_unix,
+                cached_at_unix: s.cached_at_unix,
+                name: n,
+            })
             .collect();
         let hash = crate::cluster::config_hash(&self.resolver.config());
-        crate::metrics::global().render(Some(&self.resolver), &providers, &hash, self.started.elapsed().as_secs())
+        crate::metrics::global().render(
+            Some(&self.resolver),
+            &providers,
+            &hash,
+            self.started.elapsed().as_secs(),
+        )
     }
 
     pub fn save_cache(&self) -> Result<usize> {
@@ -191,7 +226,10 @@ impl Server {
         let _ = self.shutdown.send(true);
         self.plugins.shutdown().await;
         let mut tasks = std::mem::take(&mut *self.tasks.lock().await);
-        let _ = tokio::time::timeout(Duration::from_secs(2), async { while tasks.join_next().await.is_some() {} }).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
         tasks.abort_all();
         let cfg = self.resolver.config();
         if cfg.cache.enabled && cfg.cache.persist {
@@ -207,7 +245,9 @@ impl Server {
 /// Bind UDP and TCP on the same port (handles port 0 by retrying).
 async fn bind_pair(addr: SocketAddr) -> Result<(UdpSocket, TcpListener)> {
     for _ in 0..20 {
-        let udp = UdpSocket::bind(addr).await.with_context(|| format!("binding udp {addr}"))?;
+        let udp = UdpSocket::bind(addr)
+            .await
+            .with_context(|| format!("binding udp {addr}"))?;
         let local = udp.local_addr()?;
         match TcpListener::bind(local).await {
             Ok(tcp) => return Ok((udp, tcp)),
@@ -286,35 +326,63 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
     }
 }
 
-async fn serve_http(l: TcpListener, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<bool>) {
+    let handler: HttpHandler = Arc::new(move |path: &str| match path {
+        "/health" => (
+            http::StatusCode::OK,
+            "application/json",
+            serde_json::json!({
+                "status": "ok",
+                "uptime_secs": server.started.elapsed().as_secs(),
+                "providers": server.providers.snapshot(),
+                "config_hash": crate::cluster::config_hash(&server.resolver.config()),
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+            .to_string(),
+        ),
+        "/metrics" => (
+            http::StatusCode::OK,
+            "text/plain; version=0.0.4",
+            server.render_metrics(),
+        ),
+        _ => (
+            http::StatusCode::NOT_FOUND,
+            "application/json",
+            "{\"error\":\"not found\"}".to_string(),
+        ),
+    });
+    serve_http_with(l, handler, stop).await
+}
+
+/// Maps a request path to `(status, content-type, body)`.
+type HttpHandler = Arc<dyn Fn(&str) -> (http::StatusCode, &'static str, String) + Send + Sync>;
+
+/// HTTP/1.1 server (hyper) for the health/metrics endpoints.
+async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::Receiver<bool>) {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper_util::rt::{TokioIo, TokioTimer};
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
-                let Ok((mut s, _)) = r else { continue };
-                let server = server.clone();
+                let Ok((s, _)) = r else { continue };
+                let handler = handler.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 2048];
-                    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await else { return };
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req.split_whitespace().nth(1).unwrap_or("/");
-                    let (status, body) = match path {
-                        "/health" => ("200 OK", serde_json::json!({
-                            "status": "ok",
-                            "uptime_secs": server.started.elapsed().as_secs(),
-                            "providers": server.providers.snapshot(),
-                            "config_hash": crate::cluster::config_hash(&server.resolver.config()),
-                            "version": env!("CARGO_PKG_VERSION"),
-                        }).to_string()),
-                        "/metrics" => ("200 OK", server.render_metrics()),
-                        _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
-                    };
-                    let ctype = if path == "/metrics" { "text/plain; version=0.0.4" } else { "application/json" };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
+                    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let (status, ctype, body) = handler(req.uri().path());
+                        let resp = hyper::Response::builder()
+                            .status(status)
+                            .header(http::header::CONTENT_TYPE, ctype)
+                            .body(Full::new(Bytes::from(body)))
+                            .expect("valid response");
+                        async move { Ok::<_, std::convert::Infallible>(resp) }
+                    });
+                    let conn = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .serve_connection(TokioIo::new(s), svc);
+                    let _ = tokio::time::timeout(Duration::from_secs(60), conn).await;
                 });
             }
         }
@@ -324,7 +392,12 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, mut stop: watch::Receiv
 async fn list_refresher(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
     loop {
         let cfg = server.resolver.config();
-        blocking::refresh_all(server.resolver.blocker(), &cfg.blocking, &cfg.server.state_dir).await;
+        blocking::refresh_all(
+            server.resolver.blocker(),
+            &cfg.blocking,
+            &cfg.server.state_dir,
+        )
+        .await;
         tokio::select! {
             _ = stop.changed() => return,
             _ = tokio::time::sleep(Duration::from_secs(cfg.blocking.refresh_secs.max(60))) => {}
@@ -354,7 +427,12 @@ async fn provider_watcher(server: Arc<Server>, mut stop: watch::Receiver<bool>) 
             let key = format!("provider:{name}");
             if st.state == "stale" || st.state == "error" {
                 if bad.insert(name.clone()) {
-                    crate::alerts::fire(&key, format!("Provider {name} failing"), format!("state {}: {}", st.state, st.last_error.unwrap_or_default()), crate::alerts::Priority::High);
+                    crate::alerts::fire(
+                        &key,
+                        format!("Provider {name} failing"),
+                        format!("state {}: {}", st.state, st.last_error.unwrap_or_default()),
+                        crate::alerts::Priority::High,
+                    );
                 }
             } else if st.state == "ok" && bad.remove(&name) {
                 crate::alerts::resolved(&key);
@@ -372,14 +450,24 @@ async fn provider_watcher(server: Arc<Server>, mut stop: watch::Receiver<bool>) 
 struct PluginServices(crate::pipeline::WeakResolver);
 
 impl crate::plugins::hot::HostServices for PluginServices {
-    fn resolve(&self, name: String, qtype: u16) -> futures::future::BoxFuture<'static, Result<Vec<crate::plugins::hot::DnsRecord>, String>> {
+    fn resolve(
+        &self,
+        name: String,
+        qtype: u16,
+    ) -> futures::future::BoxFuture<'static, Result<Vec<crate::plugins::hot::DnsRecord>, String>>
+    {
         let r = self.0.upgrade();
         Box::pin(async move {
             let r = r.ok_or("server stopped")?;
             let rt = hickory_proto::rr::RecordType::from(qtype);
-            let m = r.resolve_for_plugin(&name, rt).await.map_err(|e| format!("{e:#}"))?;
+            let m = r
+                .resolve_for_plugin(&name, rt)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
             match m.metadata.response_code {
-                hickory_proto::op::ResponseCode::NoError => Ok(crate::pipeline::to_plugin_records(&m.answers)),
+                hickory_proto::op::ResponseCode::NoError => {
+                    Ok(crate::pipeline::to_plugin_records(&m.answers))
+                }
                 rc => Err(rc.to_string()),
             }
         })
@@ -389,7 +477,83 @@ impl crate::plugins::hot::HostServices for PluginServices {
         crate::plugins::hot::NodeInfo {
             name: crate::plugins::hot::node_name(),
             vrrp_state: crate::metrics::global().current_vrrp_state(),
-            config_hash: self.0.upgrade().map(|r| crate::cluster::config_hash(&r.config())).unwrap_or_default(),
+            config_hash: self
+                .0
+                .upgrade()
+                .map(|r| crate::cluster::config_hash(&r.config()))
+                .unwrap_or_default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn start() -> (SocketAddr, watch::Sender<bool>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let handler: HttpHandler = Arc::new(|p: &str| match p {
+            "/health" => (
+                http::StatusCode::OK,
+                "application/json",
+                "{\"status\":\"ok\"}".into(),
+            ),
+            _ => (
+                http::StatusCode::NOT_FOUND,
+                "application/json",
+                "{\"error\":\"not found\"}".into(),
+            ),
+        });
+        tokio::spawn(serve_http_with(l, handler, rx));
+        (addr, tx)
+    }
+
+    async fn roundtrip(addr: SocketAddr, parts: &[&str]) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        for p in parts {
+            s.write_all(p.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn request_in_partial_writes() {
+        let (addr, _tx) = start().await;
+        let out = roundtrip(
+            addr,
+            &[
+                "GE",
+                "T /hea",
+                "lth?x=1 HTTP/1.1\r\nHo",
+                "st: a\r\nConnection: close\r\n",
+                "\r\n",
+            ],
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        assert!(
+            out.to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "{out}"
+        );
+        assert!(out.ends_with("{\"status\":\"ok\"}"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn not_found() {
+        let (addr, _tx) = start().await;
+        let out = roundtrip(
+            addr,
+            &["GET /nope HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"],
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 404 Not Found\r\n"), "{out}");
+        assert!(out.ends_with("{\"error\":\"not found\"}"), "{out}");
     }
 }

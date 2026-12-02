@@ -35,6 +35,8 @@ zstd = "0.13"
 liblzma = "0.4.9"
 regex = "1"
 arc-swap = "1.9.5"
+hyper = { version = "1.13", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
 criterion = "0.8"

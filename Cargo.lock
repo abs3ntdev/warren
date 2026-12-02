@@ -3373,6 +3373,8 @@ dependencies = [
  "hickory-proto",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "idna",
  "ipnet",
  "jsonc-parser",
