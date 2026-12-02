@@ -56,6 +56,7 @@ jobs:
             plugins/blocklist-http
             plugins/tailscale
             plugins/devices
+            plugins/config-history
             tests/plugins/misbehave
             tests/plugins/hotprobe
       # mold: much faster linking of the many large wasmtime test binaries.
@@ -94,9 +95,10 @@ jobs:
             plugins/blocklist-http
             plugins/tailscale
             plugins/devices
+            plugins/config-history
       - run: |
           mkdir -p plugins/dist
-          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices; do
+          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history; do
             (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2)
             cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_${p//-/_}.wasm plugins/dist/$p.wasm
           done
@@ -125,7 +127,7 @@ jobs:
       - run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
       - run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices; do
+          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history; do
             version=$(sed -n 's/^version = "\(.*\)"/\1/p' "plugins/$p/Cargo.toml" | head -1)
             ref="ghcr.io/$owner/warren-plugin-$p"
             cd plugins/dist

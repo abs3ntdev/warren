@@ -164,7 +164,7 @@ No filesystem, no env, no process spawning.
 - Health in `/health` per plugin + per hook; metrics for calls, latency, errors, timeouts, fuel.
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
-- Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks).
+- Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `config-history` (events + control: config versions, diff, rollback, GitHub backup).
 
 ## Authoring guide
 
@@ -412,3 +412,24 @@ plugins): `dev:<ip>` `{first_seen,last_seen,queries}`, `lease:<ip>` `{name,mac,s
 `ptr:<ip>` `{name,checked}`, `label:<ip>` text, `meta:started` unix seconds. Metrics:
 `warren_plugin_devices`, `warren_plugin_devices_new_total`, `warren_plugin_leases{source}`,
 `warren_plugin_ptr_lookups_total`.
+
+### config-history
+
+Versions every config change (start, `reload`, `warren config apply`, rollbacks) in the plugin's kv, from the
+`config-reloaded` event (detail JSON `{source, hash, dir, files, config}`: raw files with comments plus the parsed
+config). Optional off-box backup: each new version is committed to a GitHub repo via the contents API.
+
+```jsonc
+{
+  "name": "config-history",                       // the CLI looks for this name (override: WARREN_HISTORY_PLUGIN)
+  "path": "/usr/share/warren/plugins/config-history.wasm",
+  "capabilities": { "kv": true, "allow_http": ["api.github.com"] },   // allow_http only for github
+  "secrets": { "github_token": { "env": "WARREN_GITHUB_TOKEN" } },    // never logged
+  "config": { "keep": 200, "github": { "repo": "me/dns-config", "branch": "main", "path": "warren" } }
+}
+```
+
+CLI: `warren history [-n 20]`, `warren diff <rev> [<rev2>]` (semantic diff of the parsed config, rules matched by
+`name`, plus a line diff of the raw files), `warren rollback <rev>` (plugin `show` + core `config.apply`: validate,
+write, reload; recorded as `rollback to N`). Revisions: `HEAD`, `HEAD~N`, a revision number, or an id/config-hash
+prefix. Control methods: `history {n}`, `show {rev}`, `diff {from, to}`.

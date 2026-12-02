@@ -78,10 +78,13 @@ pub enum Cmd {
     /// List stored config snapshots (newest first).
     Snapshots,
     /// Restore a snapshot into the config path and reload. Default: newest snapshot that differs from the running config.
+    /// With the `config-history` plugin loaded, `id` may be a history revision (`HEAD~1`, `7`, id prefix).
     Rollback { id: Option<String> },
     /// Compare answers for the most-queried names between the running config and a candidate (file or directory).
+    /// If `candidate` is not a path, it is a `config-history` revision: semantic diff `<rev>` -> `<rev2>` (default HEAD).
     Diff {
-        candidate: PathBuf,
+        candidate: String,
+        rev2: Option<String>,
         /// Number of top queried names to check.
         #[arg(long, default_value_t = 1000)]
         top: usize,
@@ -90,6 +93,16 @@ pub enum Cmd {
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
+    },
+    /// Config versions recorded by the `config-history` plugin, newest first.
+    History {
+        #[arg(short = 'n', default_value_t = 20)]
+        n: usize,
+    },
+    /// Generic config changes on the running server.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
     },
     /// Report a keepalived VRRP transition (call from keepalived `notify`).
     /// Sends an ntfy alert directly and records the state on the running server.
@@ -150,6 +163,17 @@ pub enum BlocklistCmd {
     /// Raw / unique / pruned counts, per-list unique contribution, skipped lines by reason,
     /// table / arena / mask bytes and build time of the current table.
     Stats,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Validate a config file (`-` = stdin) and, if valid, write it to the config path and reload.
+    /// The change is tagged with `--source` (e.g. for history).
+    Apply {
+        file: PathBuf,
+        #[arg(long, default_value = "apply")]
+        source: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -373,11 +397,58 @@ async fn run(cli: Cli) -> Result<()> {
                     .join("\n")
             });
         }
+        Cmd::Rollback { id: Some(id) } if !looks_like_snapshot_id(id) => {
+            let v = history_call(&cli, "show", json!({"rev": id})).await?;
+            let reason = format!("rollback to {} ({})", v["rev"], v["id"].as_str().unwrap_or("?"));
+            let r = control::call(&socket_path(&cli), "config.apply", json!({"files": v["files"], "dir": v["dir"], "source": reason})).await?;
+            let out = json!({"rolled_back_to": v["rev"], "id": v["id"], "config_hash": r["config_hash"]});
+            print(cli.json, &out, |_| reason.clone());
+        }
         Cmd::Rollback { id } => {
             let v = control::call(&socket_path(&cli), "snapshots.rollback", json!({"id": id})).await?;
             print(cli.json, &v, |v| format!("rolled back to {}", v["rolled_back_to"]["id"].as_str().unwrap_or("?")));
         }
-        Cmd::Diff { candidate, top } => {
+        Cmd::Diff { candidate, rev2, .. } if rev2.is_some() || !Path::new(candidate).exists() => {
+            let v = history_call(&cli, "diff", json!({"from": candidate, "to": rev2.as_deref().unwrap_or("HEAD")})).await?;
+            print(cli.json, &v, history_diff_text);
+        }
+        Cmd::History { n } => {
+            let v = history_call(&cli, "history", json!({"n": n})).await?;
+            print(cli.json, &v, |v| {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| {
+                        format!(
+                            "{:>4}  {}  {}  {}",
+                            e["rev"],
+                            e["id"].as_str().unwrap_or(""),
+                            humantime::format_rfc3339_seconds(std::time::UNIX_EPOCH + std::time::Duration::from_millis(e["time_ms"].as_u64().unwrap_or(0))),
+                            e["source"].as_str().unwrap_or(""),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        }
+        Cmd::Config { cmd: ConfigCmd::Apply { file, source } } => {
+            let text = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
+            };
+            Config::from_jsonc(&text, &file.display().to_string()).context("config does not validate")?;
+            // Single-file target: keep the config file's own name; directory target: use the input's name.
+            let name = if cli.config.is_dir() {
+                file.file_name().filter(|_| file.as_os_str() != "-").map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "warren.jsonc".into())
+            } else {
+                cli.config.file_name().context("config path has no file name")?.to_string_lossy().into_owned()
+            };
+            let v = control::call(&socket_path(&cli), "config.apply", json!({"files": {name: text}, "source": source})).await?;
+            print(cli.json, &v, |v| format!("applied ({source}), config_hash {}", v["config_hash"].as_str().unwrap_or("?")));
+        }
+        Cmd::Diff { candidate, top, .. } => {
+            let candidate = Path::new(candidate);
             let cand = Config::load(candidate).context("candidate config invalid")?;
             let text = serde_json::to_string(&cand)?;
             let v = control::call(&socket_path(&cli), "diff", json!({"config": text, "limit": top})).await?;
@@ -468,6 +539,34 @@ pub async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Plugin name serving history (`WARREN_HISTORY_PLUGIN`, default `config-history`).
+async fn history_call(cli: &Cli, method: &str, params: Value) -> Result<Value> {
+    let name = std::env::var("WARREN_HISTORY_PLUGIN").unwrap_or_else(|_| "config-history".into());
+    control::call(&socket_path(cli), "plugins.call", json!({"name": name, "method": method, "params": params}))
+        .await
+        .with_context(|| format!("config history (is the `{name}` plugin loaded?)"))
+}
+
+/// Built-in snapshot ids are `<unix_millis>-<hash>`.
+fn looks_like_snapshot_id(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(ms, _)| ms.len() >= 12 && ms.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn history_diff_text(v: &Value) -> String {
+    let rev = |e: &Value| format!("rev {} ({})", e["rev"], e["id"].as_str().unwrap_or("?"));
+    let changes = v["changes"].as_array().cloned().unwrap_or_default();
+    let mut o = format!("{} -> {}: {} change(s)", rev(&v["from"]), rev(&v["to"]), changes.len());
+    for c in &changes {
+        let f = |x: &Value| if x.is_null() { "-".to_string() } else { x.to_string() };
+        o += &format!("\n  {}: {} -> {}", c["path"].as_str().unwrap_or(""), f(&c["old"]), f(&c["new"]));
+    }
+    if let Some(t) = v["text"].as_str().filter(|t| !t.is_empty()) {
+        o += "\n\n";
+        o += t.trim_end();
+    }
+    o
 }
 
 /// Used by `validate` callers in tests.

@@ -142,7 +142,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   `bg_call`, `refresh`, `fetch_blocklist`), refused when `State2.nested` (the target of a call), 1 MiB caps,
   bounded wait on the target's bg mutex (`busy`). Metric `warren_plugin_xcalls_total{from,to,result}`.
   Tests: `tests/xcall_plugins.rs` (hotprobe `call`/`big`/`spin_ms`/`xcall_*`).
-  `just plugins` builds all seven into `plugins/dist/`.
+  `just plugins` builds all eight (incl. `plugins/config-history`) into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
