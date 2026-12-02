@@ -381,6 +381,9 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::
                     let conn = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(5))
+                        // Match the previous wire format: `Content-Type` casing, one request per connection.
+                        .title_case_headers(true)
+                        .keep_alive(false)
                         .serve_connection(TokioIo::new(s), svc);
                     let _ = tokio::time::timeout(Duration::from_secs(60), conn).await;
                 });
