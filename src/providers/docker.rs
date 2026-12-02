@@ -317,6 +317,7 @@ impl DockerProvider {
                     ips: self.cfg.answer.clone(),
                     ttl: self.cfg.ttl,
                 },
+                view: Default::default(),
             })
             .collect()
     }

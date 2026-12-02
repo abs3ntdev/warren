@@ -28,6 +28,10 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub rebinding: RebindingConfig,
+    /// Split-horizon client views, first match by client IP wins. A view without `clients`
+    /// matches everyone (put it last). Clients matching no view use `default` answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ViewConfig>,
     /// Static split-DNS rewrites. Most specific wins (exact > longer wildcard).
     #[serde(default)]
     pub rewrites: Vec<RewriteConfig>,
@@ -266,6 +270,32 @@ pub struct RewriteConfig {
     pub action: Option<RewriteAction>,
     #[serde(default)]
     pub ttl: Option<u32>,
+    /// Per-view answers: `{"lan": "192.168.0.229", "tailnet": ["100.64.0.5"], "default": "..."}`.
+    /// `default` answers clients whose view has no entry (and clients in no view). Without
+    /// `default` (or `answer`), views lacking an entry fall through to less specific rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<BTreeMap<String, OneOrMany<IpAddr>>>,
+    /// Only apply this rewrite to clients in these views (empty = everyone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<String>,
+}
+
+/// Name of the implicit fallback view key in rewrite `answers`.
+pub const DEFAULT_VIEW: &str = "default";
+
+/// A split-horizon client view.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewConfig {
+    pub name: String,
+    /// Client networks in this view. Empty = every client (catch-all).
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    pub clients: Vec<IpNet>,
+    /// Rewrite providers whose rules apply in this view (`static`, `pangolin`, `docker`,
+    /// `tailscale`, `plugin:<name>`). Empty = all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -778,10 +808,27 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let mut view_names = std::collections::HashSet::new();
+        for v in &self.views {
+            if !view_names.insert(v.name.as_str()) {
+                bail!("views: duplicate name {}", v.name);
+            }
+        }
         for r in &self.rewrites {
             let action = r.action.unwrap_or(RewriteAction::Answer);
-            if action == RewriteAction::Answer && r.answer.is_none() {
-                bail!("rewrite {}: needs `answer` or `\"action\": \"upstream\"`", r.name);
+            if action == RewriteAction::Answer && r.answer.is_none() && r.answers.as_ref().is_none_or(|a| a.is_empty()) {
+                bail!("rewrite {}: needs `answer`, `answers` or `\"action\": \"upstream\"`", r.name);
+            }
+            if r.answers.is_some() && action == RewriteAction::Upstream {
+                bail!("rewrite {}: `answers` needs an answer action", r.name);
+            }
+            if r.answer.is_some() && r.answers.as_ref().is_some_and(|a| a.contains_key(DEFAULT_VIEW)) {
+                bail!("rewrite {}: set either `answer` or `answers.default`", r.name);
+            }
+            for v in r.views.iter().chain(r.answers.iter().flat_map(|a| a.keys())) {
+                if v != DEFAULT_VIEW && !view_names.contains(v.as_str()) {
+                    bail!("rewrite {}: unknown view {v}", r.name);
+                }
             }
             if r.name.trim_start_matches("*.").contains('*') {
                 bail!("rewrite {}: only a leading `*.` wildcard is supported", r.name);

@@ -164,6 +164,7 @@ impl PangolinProvider {
                 } else {
                     RewriteTarget::Upstream
                 },
+                view: Default::default(),
             })
             .collect()
     }

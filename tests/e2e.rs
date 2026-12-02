@@ -329,3 +329,39 @@ async fn services_and_active_schedule_in_explain() {
     assert_eq!(steps.last().unwrap()["detail"], "schedule:always block (group kids)");
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_horizon_views() {
+    let h = Harness::start(r#""acl": { "allow": ["127.0.0.0/8"] },"#).await;
+    // Second fragment in a config directory: arrays append to the harness config.
+    let cdir = h.dir.join("conf.d");
+    std::fs::create_dir_all(&cdir).unwrap();
+    std::fs::copy(h.dir.join("config.jsonc"), cdir.join("00-base.jsonc")).unwrap();
+    std::fs::write(
+        cdir.join("10-views.jsonc"),
+        r#"{
+  "views": [ { "name": "lan", "clients": ["127.0.0.1/32"] }, { "name": "tailnet", "clients": ["127.0.0.2/32"] } ],
+  "rewrites": [
+    { "name": "jf.views.test", "answers": { "lan": "192.168.0.229", "tailnet": "100.64.0.5", "default": "203.0.113.1" } },
+    { "name": "lan-only.views.test", "answer": "10.1.1.1", "views": ["lan"] },
+  ],
+}"#,
+    )
+    .unwrap();
+    let cfg = Config::load(&cdir).unwrap();
+    h.server.resolver.reload(&cfg).unwrap();
+    let a = |m: Message| ips(&m).iter().map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(a(h.query_from("127.0.0.1", "jf.views.test.", RecordType::A).await.unwrap()), ["192.168.0.229"]);
+    assert_eq!(a(h.query_from("127.0.0.2", "jf.views.test.", RecordType::A).await.unwrap()), ["100.64.0.5"]);
+    assert_eq!(a(h.query_from("127.0.0.3", "jf.views.test.", RecordType::A).await.unwrap()), ["203.0.113.1"]);
+    assert_eq!(a(h.query_from("127.0.0.1", "lan-only.views.test.", RecordType::A).await.unwrap()), ["10.1.1.1"]);
+    // Not in lan: goes upstream (fake upstream answer).
+    assert_eq!(a(h.query_from("127.0.0.2", "lan-only.views.test.", RecordType::A).await.unwrap()), ["93.184.216.34"]);
+    // Rewrite answers are never cached, so the view order cannot leak answers.
+    assert_eq!(a(h.query_from("127.0.0.1", "jf.views.test.", RecordType::A).await.unwrap()), ["192.168.0.229"]);
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "jf.views.test", "client": "127.0.0.2"})).await.unwrap();
+    let steps = v["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s| s["decision"] == "view" && s["rule"] == "tailnet"), "{v}");
+    assert_eq!(steps.last().unwrap()["detail"], "100.64.0.5 (view tailnet)");
+    h.stop().await;
+}

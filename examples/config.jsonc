@@ -45,7 +45,16 @@
     "enabled": true,
     "private_domains": ["home.arpa", "lan", "asdf.cafe"],
   },
+  // Split-horizon views: first match by client IP wins; a view without `clients` is a
+  // catch-all. `providers` limits which rewrite providers apply in a view (empty = all).
+  "views": [
+    { "name": "lan", "clients": ["192.168.0.0/16"] },
+    { "name": "tailnet", "clients": ["100.64.0.0/10"] },
+  ],
   "rewrites": [
+    // Per-view answers; `default` covers every other client. Rules can also be limited to
+    // views with `"views": ["lan"]`.
+    { "name": "jellyfin.asdf.cafe", "answers": { "lan": "192.168.0.229", "tailnet": "100.64.0.229", "default": "203.0.113.10" } },
     // Split DNS: everything under asdf.cafe goes to Caddy on Tower...
     { "name": "*.asdf.cafe", "answer": "192.168.0.229" },
     // ...except Pangolin itself, which must resolve publicly.

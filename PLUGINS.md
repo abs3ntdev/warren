@@ -261,6 +261,12 @@ from `rules.refresh` (use it as a timer). TinyGo components are ~1 MB vs ~100-35
 | `events.on` | `on_event` | background | bg |
 | `control.call` | `control` | `warren plugin call` | bg |
 | `blocklist-source.fetch` | `fetch_blocklist` | timer `hooks.blocklist.interval_secs` | fresh per call |
+| `view-rules.refresh` | (raw WIT) | timer `hooks.rules.interval_secs`, replaces `rules.refresh` when exported | fresh per call |
+
+`view-rules` is an additive interface in `warren:plugin@0.2.0` (no version bump: existing components never
+import or export it and keep working). Each `view-rule` wraps a normal `rule` plus `views` (scope to client views
+from the `views` config, empty = everyone) and `answers` (per-view IPs, key `default` = fallback). Build it with the
+`view-rule-provider` world, or add `export view-rules` to your own world (and list `view-rules` in `manifest`).
 
 Without an SDK, pick a narrow world from `wit/v0.2/warren-plugin.wit` (`filter`, `resolver`, `blocker`,
 `post-processor`, `rule-provider`, `query-logger`, `event-handler`, `blocklist-provider`) or `full` plus a `manifest` export.

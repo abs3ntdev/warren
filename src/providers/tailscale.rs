@@ -260,7 +260,7 @@ impl TailscaleProvider {
             .filter(|(_, ips)| !ips.is_empty())
             .map(|(pattern, mut ips)| {
                 ips.sort();
-                RewriteRule { pattern, target: RewriteTarget::Answer { ips, ttl: self.cfg.ttl } }
+                RewriteRule { pattern, target: RewriteTarget::Answer { ips, ttl: self.cfg.ttl }, view: Default::default() }
             })
             .collect()
     }

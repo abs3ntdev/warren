@@ -149,9 +149,16 @@ struct Runtime {
     upstreams: Vec<Upstream>,
     forwarders: Vec<Forwarder>,
     private_domains: Vec<String>,
+    /// Split-horizon views in config order (first match wins).
+    views: Vec<crate::config::ViewConfig>,
 }
 
 impl Runtime {
+    /// The client's view: first view whose `clients` contains it (empty `clients` = any).
+    fn view_for(&self, client: IpAddr) -> Option<&crate::config::ViewConfig> {
+        self.views.iter().find(|v| v.clients.is_empty() || v.clients.iter().any(|n| n.contains(&client)))
+    }
+
     fn new(cfg: &Config) -> Result<Self> {
         upstream::set_idle_timeout(Duration::from_millis(cfg.upstream.idle_timeout_ms));
         upstream::score::configure(&cfg.upstream);
@@ -169,6 +176,7 @@ impl Runtime {
             upstreams: parse(&cfg.upstream.servers)?,
             forwarders,
             private_domains: cfg.rebinding.private_domains.iter().map(|d| normalize(d)).collect(),
+            views: cfg.views.clone(),
         })
     }
 }
@@ -491,17 +499,21 @@ impl Resolver {
         }
 
         // 3. Rewrites.
+        // Rewrite answers are never cached, so view-dependent answers need no cache-key change.
         let mut local = false;
-        match self.inner.rewrites.lookup(&name) {
-            Some(m) => match &m.rule.target {
+        let view = rt.view_for(client).map(|v| crate::rewrite::ViewCtx { name: &v.name, providers: (!v.providers.is_empty()).then_some(v.providers.as_slice()) });
+        if let Some(v) = view {
+            trace.step(Stage::Rewrite, "view", Some(v.name.to_string()), None);
+        }
+        match self.inner.rewrites.lookup_view(&name, view) {
+            Some(m) => match &m.target {
                 RewriteTarget::Answer { ips, ttl } => {
                     let resp = self.synth(req, &q, ips, *ttl);
-                    trace.decide(
-                        Stage::Rewrite,
-                        "answer",
-                        Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                        Some(ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
-                    );
+                    let mut detail = ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                    if let Some(v) = &m.view {
+                        detail.push_str(&format!(" (view {v})"));
+                    }
+                    trace.decide(Stage::Rewrite, "answer", Some(format!("{}:{}", m.provider, m.rule.pattern)), Some(detail));
                     return (Outcome::Respond(resp), trace, pq);
                 }
                 RewriteTarget::Upstream => {

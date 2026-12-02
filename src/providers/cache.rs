@@ -119,7 +119,7 @@ mod tests {
     }
 
     fn rules() -> Vec<RewriteRule> {
-        vec![RewriteRule { pattern: "a.example".into(), target: RewriteTarget::Upstream }]
+        vec![RewriteRule { pattern: "a.example".into(), target: RewriteTarget::Upstream, view: Default::default() }]
     }
 
     #[test]
