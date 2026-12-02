@@ -126,6 +126,13 @@
         ]
       }
     },
+    "rewrite": {
+      "description": "Rewrite store behavior (`rewrites` itself is the rule list).",
+      "$ref": "#/$defs/RewriteSettings",
+      "default": {
+        "dedupe": true
+      }
+    },
     "rewrites": {
       "description": "Static split-DNS rewrites. Most specific wins (exact > longer wildcard).",
       "type": "array",
@@ -1469,6 +1476,18 @@
       "required": [
         "name"
       ]
+    },
+    "RewriteSettings": {
+      "description": "Rewrite store behavior.",
+      "type": "object",
+      "properties": {
+        "dedupe": {
+          "description": "Suppress exact rules (from config or any provider) whose name is already answered\nidentically (same IP set and TTL, in every view) by a less specific rule, e.g.\n`app.asdf.cafe -> 192.168.0.229` under `*.asdf.cafe -> 192.168.0.229`. Suppressed\nrules come back automatically when the covering rule changes.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
     },
     "RulesHook": {
       "type": "object",

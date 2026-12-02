@@ -1694,6 +1694,13 @@
           },
           "type": "array"
         },
+        "covered_by": {
+          "description": "Set when this rule is suppressed as redundant: `provider:pattern` of the rule that\nanswers instead (e.g. `static:*.asdf.cafe`). Ignored on write.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -2025,6 +2032,21 @@
           "minimum": 0,
           "type": "integer"
         },
+        "rewrites_suppressed_by_provider": {
+          "additionalProperties": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Suppressed rule counts per provider.",
+          "type": "object"
+        },
+        "rewrites_suppressed_redundant": {
+          "description": "Exact rewrite rules suppressed as redundant (covered by a less specific rule).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "temp_rules": {
           "format": "uint",
           "minimum": 0,
@@ -2053,6 +2075,8 @@
         "config_hash",
         "cache",
         "rewrites",
+        "rewrites_suppressed_redundant",
+        "rewrites_suppressed_by_provider",
         "lists",
         "temp_rules",
         "providers",

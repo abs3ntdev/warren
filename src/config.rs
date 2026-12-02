@@ -35,6 +35,9 @@ pub struct Config {
     /// Static split-DNS rewrites. Most specific wins (exact > longer wildcard).
     #[serde(default)]
     pub rewrites: Vec<RewriteConfig>,
+    /// Rewrite store behavior (`rewrites` itself is the rule list).
+    #[serde(default)]
+    pub rewrite: RewriteSettings,
     /// Conditional forwarders: zone suffix -> servers.
     #[serde(default)]
     pub forwarders: Vec<ForwarderConfig>,
@@ -687,6 +690,24 @@ impl Default for DockerConfig {
             alert_on: vec![DockerAlert::Die, DockerAlert::Unhealthy],
             alert_cooldown_secs: 900,
         }
+    }
+}
+
+/// Rewrite store behavior.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RewriteSettings {
+    /// Suppress exact rules (from config or any provider) whose name is already answered
+    /// identically (same IP set and TTL, in every view) by a less specific rule, e.g.
+    /// `app.asdf.cafe -> 192.168.0.229` under `*.asdf.cafe -> 192.168.0.229`. Suppressed
+    /// rules come back automatically when the covering rule changes.
+    #[serde(default = "yes")]
+    pub dedupe: bool,
+}
+
+impl Default for RewriteSettings {
+    fn default() -> Self {
+        Self { dedupe: true }
     }
 }
 

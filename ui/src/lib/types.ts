@@ -234,6 +234,8 @@ export interface Rewrite {
 	ttl: number | null;
 	/** Provider-sourced rewrites (pangolin, docker, tailscale) are read-only. */
 	source: string;
+	/** Set when suppressed as redundant: `provider:pattern` of the rule answering instead. */
+	covered_by?: string | null;
 }
 
 /** `GET /views` returns `[]` until views land server-side; element shape is not specified yet. */
