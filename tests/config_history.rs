@@ -236,3 +236,52 @@ async fn backs_up_to_github_contents_api() {
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Management API `/history*` proxies to the real config-history plugin (method names and
+/// params must match its control contract: `history {n}`, `show {rev}`, `diff {from, to}`).
+#[tokio::test(flavor = "multi_thread")]
+async fn api_history_proxy_matches_plugin_methods() {
+    let _g = SERIAL.lock().await;
+    // SAFETY: test-only env var, set before the server starts.
+    unsafe { std::env::set_var("WARREN_TEST_HIST_API", "hist-admin") };
+    let d = tmpdir("cfghist-api");
+    let path = d.join("warren.jsonc");
+    let with_api = |answer: &str| {
+        let mut v: Value = serde_json::from_str(cfg(&d, answer, plugin(None)).trim_start_matches("// managed by test\n")).unwrap();
+        v["api"] = json!({ "tokens": [{ "name": "root", "role": "admin", "secret": { "env": "WARREN_TEST_HIST_API" } }] });
+        serde_json::to_string_pretty(&v).unwrap()
+    };
+    std::fs::write(&path, with_api("10.0.0.1")).unwrap();
+    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone())).await.unwrap();
+    wait_revs(&d, 1).await;
+    std::fs::write(&path, with_api("10.0.0.2")).unwrap();
+    server.reload_with_reason("edit").await.unwrap();
+    wait_revs(&d, 2).await;
+
+    let base = format!("http://{}/api/v1", server.http_addr.unwrap());
+    let c = reqwest::Client::new();
+    let get = |p: &str| {
+        let r = c.get(format!("{base}{p}")).bearer_auth("hist-admin").send();
+        async move {
+            let r = r.await.unwrap();
+            let s = r.status();
+            let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+            assert_eq!(s, 200, "{v}");
+            v
+        }
+    };
+    let st = get("/status").await;
+    assert_eq!(st["history"], true, "{st}");
+    let h = get("/history?n=5").await;
+    assert_eq!(h.as_array().unwrap().len(), 2, "{h}");
+    assert_eq!((h[0]["rev"].as_u64(), h[0]["source"].as_str()), (Some(2), Some("edit")));
+    let one = get("/history/1").await;
+    assert_eq!(one["rev"], 1);
+    assert!(one["files"].as_object().is_some_and(|f| !f.is_empty()), "{one}");
+    let diff = get("/history/diff?from=HEAD~1").await;
+    let changes = diff["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|c| c["path"] == "rewrites[name=app.lan].answer" && c["new"] == "10.0.0.2"), "{diff}");
+    assert_eq!(diff["to"]["rev"], 2);
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
