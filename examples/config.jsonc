@@ -105,6 +105,16 @@
       "answer": ["192.168.0.229"],
       // "caddy_map_out": "/etc/caddy/local_services.caddy",
     },
+    // Tailnet devices -> <host>.ts.asdf.cafe (A/AAAA to 100.x / fd7a: IPs).
+    // source "api": key in env TS_API_KEY, or OAuth client in TS_OAUTH_CLIENT_ID/_SECRET.
+    // source "local": read tailscaled's LocalAPI socket instead (no credentials).
+    // "tailscale": {
+    //   "source": "api",
+    //   "suffix": "ts.asdf.cafe",
+    //   "tags": ["tag:server"],      // empty = all devices
+    //   "exclude_tags": ["tag:ephemeral"],
+    //   // "socket": "/var/run/tailscale/tailscaled.sock",
+    // },
   },
   // --- Alerts (ntfy). Token lives in a file, never in git. ---
   // "alerts": {

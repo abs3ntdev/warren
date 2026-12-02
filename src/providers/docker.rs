@@ -55,6 +55,11 @@ impl Container {
 
 /// HTTP/1.1 GET over a unix socket (hyper client). Returns the body on 200.
 pub async fn unix_get(socket: &Path, path: &str) -> Result<String> {
+    unix_get_host(socket, "docker", path).await
+}
+
+/// [`unix_get`] with an explicit `Host` header (tailscaled LocalAPI checks it).
+pub async fn unix_get_host(socket: &Path, host: &str, path: &str) -> Result<String> {
     use http_body_util::{BodyExt, Empty};
     use hyper::body::Bytes;
     let s = UnixStream::connect(socket)
@@ -64,19 +69,19 @@ pub async fn unix_get(socket: &Path, path: &str) -> Result<String> {
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await?;
     let conn = tokio::spawn(conn);
     let req = hyper::Request::get(path)
-        .header(http::header::HOST, "docker")
+        .header(http::header::HOST, host)
         .body(Empty::<Bytes>::new())?;
     let resp = sender
         .send_request(req)
         .await
-        .with_context(|| format!("docker API {path}"))?;
+        .with_context(|| format!("unix API {path}"))?;
     let status = resp.status();
     let body = resp.into_body().collect().await?.to_bytes();
     drop(sender);
     let _ = conn.await;
     if status != http::StatusCode::OK {
         bail!(
-            "docker API {path}: {status}: {}",
+            "unix API {path}: {status}: {}",
             String::from_utf8_lossy(&body)
                 .chars()
                 .take(200)
