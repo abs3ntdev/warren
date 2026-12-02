@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/abs3ntdev/warren</Support>
   <Project>https://github.com/abs3ntdev/warren</Project>
-  <Overview>Fast split-DNS server with blocking, Pangolin and Docker providers. Managed via config files (JSONC) and the warren CLI. No web UI.</Overview>
+  <Overview>Fast split-DNS server with blocking, Pangolin and Docker providers. Managed via config files (JSONC), the warren CLI and the /api/v1 management API (token in config `api.tokens`). The web UI (ui/) is not bundled in the image yet.</Overview>
   <Category>Network:DNS</Category>
   <WebUI></WebUI>
   <Icon></Icon>
@@ -17,10 +17,14 @@
   <PostArgs>serve</PostArgs>
   <Config Name="DNS UDP" Target="53" Default="53" Mode="udp" Description="DNS over UDP" Type="Port" Display="always" Required="true" Mask="false">53</Config>
   <Config Name="DNS TCP" Target="53" Default="53" Mode="tcp" Description="DNS over TCP" Type="Port" Display="always" Required="true" Mask="false">53</Config>
-  <Config Name="Health/Metrics" Target="8053" Default="8053" Mode="tcp" Description="/health and /metrics (set server.http_listen to 0.0.0.0:8053)" Type="Port" Display="always" Required="false" Mask="false">8053</Config>
+  <Config Name="Health/Metrics" Target="8053" Default="8053" Mode="tcp" Description="/health, /metrics and /api/v1 (set server.http_listen to 0.0.0.0:8053)" Type="Port" Display="always" Required="false" Mask="false">8053</Config>
   <Config Name="Config" Target="/etc/warren" Default="/mnt/user/appdata/warren/config" Mode="rw" Description="Directory of *.jsonc config files" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/warren/config</Config>
   <Config Name="State" Target="/var/lib/warren" Default="/mnt/user/appdata/warren/state" Mode="rw" Description="Cache, snapshots, temp rules, query log" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/warren/state</Config>
   <Config Name="Docker socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Optional: Docker provider" Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
   <Config Name="PANGOLIN_API_KEY" Target="PANGOLIN_API_KEY" Default="" Mode="" Description="Optional: Pangolin API key (or use api_key_file)" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
+  <Config Name="DoT" Target="853" Default="853" Mode="tcp" Description="Optional: DNS-over-TLS (server.tls.dot_listen)" Type="Port" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="DoQ" Target="853" Default="853" Mode="udp" Description="Optional: DNS-over-QUIC (server.tls.doq_listen)" Type="Port" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="DoH" Target="8443" Default="8443" Mode="tcp" Description="Optional: DNS-over-HTTPS (server.tls.doh_listen, 8443 avoids a reverse proxy on 443)" Type="Port" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="CLOUDFLARE_API_TOKEN" Target="CLOUDFLARE_API_TOKEN" Default="" Mode="" Description="Optional: ACME DNS-01 token (Zone.DNS:Edit) for server.tls.acme" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
   <Config Name="TZ" Target="TZ" Default="America/Los_Angeles" Mode="" Description="Timezone" Type="Variable" Display="advanced" Required="false" Mask="false">America/Los_Angeles</Config>
 </Container>
