@@ -72,6 +72,12 @@ async function request<T>(method: string, path: string, opts: { query?: Query; b
 	if (token) headers.Authorization = `Bearer ${token}`;
 	if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
 	const init: RequestInit = { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) };
+	// e2e tests observe outgoing calls through this optional hook (absent in normal use).
+	(globalThis as { __warrenApiHook?: (m: string, p: string, b: string | null) => void }).__warrenApiHook?.(
+		method,
+		`${path}${qs(opts.query)}`,
+		typeof init.body === 'string' ? init.body : null
+	);
 	let res: Response;
 	if (mockEnabled()) {
 		const { handle } = await import('./mock');

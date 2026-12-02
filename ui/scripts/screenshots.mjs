@@ -1,6 +1,6 @@
 // Screenshot the built app (mock API) into docs/. Usage: pnpm build && pnpm screenshots
 // Needs a Chromium: CHROMIUM=/path/to/chrome, else playwright's bundled one or /usr/bin/chromium.
-import { chromium } from 'playwright-core';
+import { chromium } from '@playwright/test';
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';

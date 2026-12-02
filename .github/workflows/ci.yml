@@ -93,6 +93,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+        env:
+          CI: "true"
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: ui-playwright
+          path: ui/test-results
 
   plugins:
     runs-on: ubuntu-latest

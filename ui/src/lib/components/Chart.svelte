@@ -8,7 +8,7 @@
 		color: string;
 		fill?: boolean;
 	}
-	let { x, ys, series, height = 220, stacked = false }: { x: number[]; ys: number[][]; series: Series[]; height?: number; stacked?: boolean } = $props();
+	let { x, ys, series, height = 220 }: { x: number[]; ys: number[][]; series: Series[]; height?: number } = $props();
 
 	let el: HTMLDivElement;
 	let plot: uPlot | null = null;
@@ -21,6 +21,11 @@
 		return [x.map((t) => t / 1000), ...ys];
 	}
 
+	function showLatest(u: uPlot) {
+		const n = u.data[0]?.length ?? 0;
+		if (n) u.setLegend({ idx: n - 1 });
+	}
+
 	function build() {
 		plot?.destroy();
 		const muted = css('--color-muted');
@@ -31,6 +36,12 @@
 				width: el.clientWidth || 600,
 				height,
 				legend: { show: true, live: true },
+				hooks: {
+					// With no cursor over the plot, show the latest point instead of "--".
+					setCursor: [(u) => u.cursor.idx == null && showLatest(u)],
+					ready: [showLatest],
+					setData: [(u) => u.cursor.idx == null && showLatest(u)]
+				},
 				cursor: { points: { size: 6 } },
 				scales: { x: { time: true } },
 				axes: [axis, { ...axis, size: 48 }],
@@ -41,9 +52,8 @@
 						stroke: s.color,
 						width: 1.6,
 						fill: s.fill ? s.color + '26' : undefined,
-						points: { show: false },
-						paths: stacked ? undefined : undefined
-					}))
+						points: { show: false }
+											}))
 				]
 			},
 			data(),

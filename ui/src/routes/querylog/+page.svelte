@@ -165,27 +165,25 @@
 	{/snippet}
 </PageHeader>
 
-<div class="card mb-4 grid grid-cols-2 gap-2 md:grid-cols-6">
-	<input class="input col-span-2" placeholder="domain (substring, or *.example.com)" bind:value={domain} aria-label="domain filter" />
-	<input class="input" placeholder="client IP" bind:value={client} aria-label="client filter" list="clients" />
+<div class="card mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-[minmax(14rem,2fr)_minmax(9rem,1fr)_repeat(3,minmax(8.5rem,auto))_minmax(7.5rem,auto)]">
+	<input class="input col-span-2 min-w-0 sm:col-span-4 xl:col-span-1" placeholder="domain (substring, or *.example.com)" bind:value={domain} aria-label="domain filter" />
+	<input class="input min-w-0" placeholder="client IP" bind:value={client} aria-label="client filter" list="clients" />
 	<datalist id="clients">{#each app.devices as d (d.ip)}<option value={d.ip}>{d.name ?? ''}</option>{/each}</datalist>
-	<select class="input" bind:value={result} aria-label="result filter">
+	<select class="input min-w-0" bind:value={result} aria-label="result filter">
 		<option value="">all results</option>
 		{#each ['allowed', 'blocked', 'cached', 'rewrite', 'error'] as r (r)}<option value={r}>{r}</option>{/each}
 	</select>
-	<select class="input" bind:value={qtype} aria-label="type filter">
+	<select class="input min-w-0" bind:value={qtype} aria-label="type filter">
 		<option value="">all types</option>
 		{#each QTYPE_OPTIONS as q (q)}<option value={String(q)}>{qtypeName(q)}</option>{/each}
 	</select>
-	<div class="col-span-2 flex gap-2 md:col-span-1">
-		<select class="input min-w-0 flex-1" bind:value={group} aria-label="group filter">
-			<option value="">all groups</option>
-			{#each groups as g (g)}<option value={g}>{g}</option>{/each}
-		</select>
-		<select class="input" bind:value={window_} aria-label="time window">
-			{#each Object.keys(windows) as w (w)}<option value={w}>{w}</option>{/each}
-		</select>
-	</div>
+	<select class="input min-w-0" bind:value={group} aria-label="group filter">
+		<option value="">all groups</option>
+		{#each groups as g (g)}<option value={g}>{g}</option>{/each}
+	</select>
+	<select class="input col-span-2 min-w-0 sm:col-span-1" bind:value={window_} aria-label="time window">
+		{#each Object.keys(windows) as w (w)}<option value={w}>{w === 'all' ? 'all time' : `last ${w}`}</option>{/each}
+	</select>
 </div>
 
 {#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
