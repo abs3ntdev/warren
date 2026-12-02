@@ -91,7 +91,7 @@
 						<tr class={r.burst ? 'bg-warn/5' : ''}>
 							<td class="whitespace-nowrap text-muted" title={r.first_seen}>{fmtAgo(r.first_seen_ms)}</td>
 							{#if !client}
-								<td class="whitespace-nowrap"><a class="hover:text-accent" href="/devices/{r.client}">{name(r.client) ?? r.client}</a></td>
+								<td class="whitespace-nowrap"><a class="hover:text-accent" href="/clients/{r.client}">{name(r.client) ?? r.client}</a></td>
 							{/if}
 							<td class="font-mono break-all">{r.name}{#if r.burst}<span class="chip ml-2 bg-warn/15 text-warn">burst</span>{/if}</td>
 							<td>{#if r.result}<ResultChip result={r.result} />{/if}</td>

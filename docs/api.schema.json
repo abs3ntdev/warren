@@ -411,6 +411,83 @@
       ],
       "type": "object"
     },
+    "ClientBlockReq": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "blocked"
+      ],
+      "type": "object"
+    },
+    "ClientGroupReq": {
+      "additionalProperties": false,
+      "properties": {
+        "group": {
+          "description": "Target group, or `null` to drop the exact assignment (back to CIDR matching).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ClientInfo": {
+      "properties": {
+        "blocked": {
+          "description": "In `acl.deny`: every query is dropped.",
+          "type": "boolean"
+        },
+        "group": {
+          "description": "Group by longest CIDR match (`null` = no group, not filtered).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group_exact": {
+          "description": "The group was assigned to exactly this IP (`/32` / `/128` in its `clients`).",
+          "type": "boolean"
+        },
+        "ip": {
+          "type": "string"
+        },
+        "pause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Pause that applies to this client (its own, its group's or the global one)."
+        },
+        "temp_rules": {
+          "description": "Temp rules scoped to this client.",
+          "items": true,
+          "type": "array"
+        },
+        "view": {
+          "description": "Split-horizon view.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ip",
+        "group_exact",
+        "blocked",
+        "temp_rules"
+      ],
+      "type": "object"
+    },
     "ClusterInfo": {
       "properties": {
         "interval_secs": {
@@ -1128,6 +1205,87 @@
       ],
       "type": "object"
     },
+    "Pause": {
+      "description": "An active blocking pause.",
+      "properties": {
+        "client": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "Unix seconds. Far in the future when `forever`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "forever": {
+          "description": "Paused \"until resumed\".",
+          "type": "boolean"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Temp rule id (`DELETE /temp-rules/{id}` also resumes).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "expires_at",
+        "forever"
+      ],
+      "type": "object"
+    },
+    "PauseReq": {
+      "additionalProperties": false,
+      "properties": {
+        "ttl_secs": {
+          "default": null,
+          "description": "Seconds. Omitted / `null` = until resumed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PauseState": {
+      "properties": {
+        "pause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`null` = blocking active."
+        },
+        "peers": {
+          "description": "Result of mirroring the change to `cluster.peers` (empty when none or when this call came from a peer).",
+          "items": {
+            "$ref": "#/$defs/PeerSync2"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "peers"
+      ],
+      "type": "object"
+    },
     "Payload": {
       "description": "Body of a peer push (`POST /api/v1/cluster/sync/receive`) and of `GET .../export`.",
       "properties": {
@@ -1235,6 +1393,27 @@
       "required": [
         "url",
         "status"
+      ],
+      "type": "object"
+    },
+    "PeerSync2": {
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "peer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "peer",
+        "ok"
       ],
       "type": "object"
     },
@@ -1476,6 +1655,115 @@
       ],
       "type": "object"
     },
+    "RuleRemoveReq": {
+      "additionalProperties": false,
+      "description": "Undo of a permanent rule: removes `domain` from `allow` / `block` of `groups`.",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "groups": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "domain",
+        "action",
+        "groups"
+      ],
+      "type": "object"
+    },
+    "RuleReq": {
+      "additionalProperties": false,
+      "description": "One-click allow/block. Temporary (`ttl_secs` set) = temp rule, permanent = config.",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "client": {
+          "default": null,
+          "description": "Required for `scope: client`; for `scope: group` it picks the client's group when `group` is omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain": {
+          "type": "string"
+        },
+        "group": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "ttl_secs": {
+          "default": null,
+          "description": "Temporary rule lifetime. `null` = permanent (config; not allowed for `scope: client`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "domain",
+        "action",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "RuleResult": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "domain": {
+          "description": "Normalized domain.",
+          "type": "string"
+        },
+        "groups": {
+          "description": "Groups whose config `allow` / `block` was changed (`kind: config`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "description": "`temp` or `config`.",
+          "type": "string"
+        },
+        "rule": {
+          "description": "The temp rule (`kind: temp`)."
+        }
+      },
+      "required": [
+        "kind",
+        "domain",
+        "action",
+        "groups"
+      ],
+      "type": "object"
+    },
     "ScheduleConfig": {
       "additionalProperties": false,
       "description": "A recurring time window that adds blocking to its group while active.",
@@ -1543,6 +1831,14 @@
         "end"
       ],
       "type": "object"
+    },
+    "Scope": {
+      "enum": [
+        "client",
+        "group",
+        "everyone"
+      ],
+      "type": "string"
     },
     "Stats": {
       "properties": {
@@ -1622,6 +1918,17 @@
         },
         "node": {
           "type": "string"
+        },
+        "pause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global blocking pause (`null` = blocking active)."
         },
         "plugins": {
           "format": "uint",
@@ -2046,6 +2353,15 @@
     "CatalogResp": {
       "$ref": "#/$defs/CatalogResp"
     },
+    "ClientBlockReq": {
+      "$ref": "#/$defs/ClientBlockReq"
+    },
+    "ClientGroupReq": {
+      "$ref": "#/$defs/ClientGroupReq"
+    },
+    "ClientInfo": {
+      "$ref": "#/$defs/ClientInfo"
+    },
     "ConfigApply": {
       "$ref": "#/$defs/ConfigApply"
     },
@@ -2079,6 +2395,15 @@
     "OverlapResp": {
       "$ref": "#/$defs/OverlapResp"
     },
+    "Pause": {
+      "$ref": "#/$defs/Pause"
+    },
+    "PauseReq": {
+      "$ref": "#/$defs/PauseReq"
+    },
+    "PauseState": {
+      "$ref": "#/$defs/PauseState"
+    },
     "Principal": {
       "$ref": "#/$defs/Principal"
     },
@@ -2093,6 +2418,15 @@
     },
     "Rollback": {
       "$ref": "#/$defs/Rollback"
+    },
+    "RuleRemoveReq": {
+      "$ref": "#/$defs/RuleRemoveReq"
+    },
+    "RuleReq": {
+      "$ref": "#/$defs/RuleReq"
+    },
+    "RuleResult": {
+      "$ref": "#/$defs/RuleResult"
     },
     "Stats": {
       "$ref": "#/$defs/Stats"

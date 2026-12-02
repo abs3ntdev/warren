@@ -38,13 +38,15 @@ test('expand blocked row shows explain chain; allow buttons call the API', async
 	await expect(page.locator('main ol li').filter({ hasText: 'blocking' })).toContainText('nxdomain');
 	expect(apiCalls.some((c) => c.path.startsWith('/explain') && c.path.includes(`name=${encodeURIComponent(name)}`))).toBe(true);
 
-	await page.getByRole('button', { name: 'Allow 1h' }).click();
-	await expect(page.getByRole('status')).toContainText(`Allowed ${name} for 1 hour`);
-	const temp = apiCalls.find((c) => c.method === 'POST' && c.path === '/temp-rules');
-	expect(temp?.body).toMatchObject({ domain: name, action: 'allow', ttl_secs: 3600 });
+	const actions = page.getByTestId('rule-actions');
+	await actions.getByLabel('duration').selectOption({ label: '1h' });
+	await actions.getByRole('button', { name: 'Allow' }).click();
+	await expect(page.getByTestId('undo-toast')).toContainText(`Allowed ${name} for`);
+	expect(apiCalls.find((c) => c.method === 'POST' && c.path === '/rules')?.body).toMatchObject({ domain: name, action: 'allow', scope: 'client', ttl_secs: 3600 });
 
-	await page.getByRole('button', { name: /Allow forever/ }).click();
-	await expect(page.getByRole('status')).toContainText(`Allowed ${name} permanently`);
-	const allow = apiCalls.find((c) => c.method === 'POST' && c.path === '/allow');
-	expect(allow?.body).toMatchObject({ domain: name });
+	await actions.getByLabel('scope').selectOption({ index: 1 });
+	await actions.getByLabel('duration').selectOption({ label: 'forever' });
+	await actions.getByRole('button', { name: 'Allow' }).click();
+	await expect(page.getByTestId('undo-toast')).toContainText(`Allowed ${name} for group`);
+	expect(apiCalls.filter((c) => c.method === 'POST' && c.path === '/rules').at(-1)?.body).toMatchObject({ domain: name, scope: 'group', ttl_secs: null });
 });

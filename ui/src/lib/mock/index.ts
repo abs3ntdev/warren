@@ -20,6 +20,7 @@ import type {
 	TraceStep,
 	UpstreamRow
 } from '../types';
+import { handleClients, pauseFor, type MockCtx } from './clients';
 
 // ---------------------------------------------------------------- deterministic randomness
 let seed = 0x5eed;
@@ -167,7 +168,8 @@ function makeRow(tsMs: number, client?: string): StoredRow {
 			if (rnd() < 0.4 && !name.includes('.', name.indexOf('.') + 1)) name = `${pick(['ads', 'stats', 'pixel', 'track', 'cdn'])}.${name}`;
 			stage = rnd() < 0.05 ? 'temp_rules' : 'blocking';
 			action = 'nxdomain';
-			rule = stage === 'blocking' ? pick(['oisd', 'hagezi-pro', 'oisd', 'easyprivacy']) : `#3 block ${name}`;
+			// Live shape: `rule` is the matched list entry (a suffix of `name`); the list is in explain's detail.
+			rule = stage === 'blocking' ? (blockedDomains.find(([d]) => name === d || name.endsWith(`.${d}`))?.[0] ?? name) : `#3 block ${name}`;
 			rcode = 3;
 			duration = 40 + Math.floor(rnd() * 120);
 			break;
@@ -359,6 +361,16 @@ let tempState: TempRule[] = [
 	{ id: 4, domain: 'ads.example-shop.com', action: 'allow', group: null, expires_at: nowS() + 1500, reason: 'checkout broken' }
 ];
 let tempId = 5;
+const clientsCtx: MockCtx = {
+	temp: () => tempState,
+	setTemp: (t) => (tempState = t),
+	nextId: () => tempId++,
+	groups,
+	groupOf: (ip) => groupOf(ip),
+	json: (v, s) => json(v, s),
+	err: (s, c, msg) => err(s, c, msg),
+	config: { deny: [] }
+};
 
 const services = ['amazon', 'discord', 'disneyplus', 'epic_games', 'facebook', 'instagram', 'netflix', 'reddit', 'roblox', 'snapchat', 'spotify', 'steam', 'tiktok', 'twitch', 'twitter', 'whatsapp', 'youtube'];
 
@@ -481,7 +493,8 @@ function explainFor(name: string, qtype: string, client: string): Explain {
 	const g = groups.find((x) => x.name === group);
 	const hit = [...rows].reverse().find((r) => r.name === name && r.client === client) ?? [...rows].reverse().find((r) => r.name === name);
 	const steps: TraceStep[] = [{ stage: 'acl', decision: 'pass' }];
-	const temp = tempState.find((t) => name === t.domain || name.endsWith(`.${t.domain}`));
+	const live = tempState.filter((t) => t.expires_at > nowS() && (!t.group || t.group === group) && (!(t as { client?: string }).client || (t as { client?: string }).client === client));
+	const temp = live.find((t) => (t as { client?: string }).client && t.domain !== '*' && (name === t.domain || name.endsWith(`.${t.domain}`))) ?? live.find((t) => (t as { client?: string }).client && t.domain === '*') ?? live.find((t) => t.domain !== '*' && (name === t.domain || name.endsWith(`.${t.domain}`))) ?? live.find((t) => t.domain === '*');
 	if (temp) steps.push({ stage: 'temp_rules', decision: temp.action === 'allow' ? 'allow' : 'nxdomain', rule: `#${temp.id} ${temp.action} ${temp.domain}`, detail: temp.action === 'allow' ? 'blocking skipped' : null });
 	const rw = rewritesState.find((r) => r.name === name);
 	steps.push(rw ? { stage: 'rewrite', decision: 'answer', rule: `${rw.source}:${rw.name}` } : { stage: 'rewrite', decision: 'pass' });
@@ -497,8 +510,10 @@ function explainFor(name: string, qtype: string, client: string): Explain {
 	if (temp?.action === 'block') {
 		return { name, qtype, client, group, steps, decided_by: 'temp_rules', rcode: 'NXDomain', answers: [] };
 	}
-	if (hit?.result === 'blocked' && !temp) {
-		steps.push({ stage: 'blocking', decision: 'nxdomain', rule: hit.rule ?? 'oisd', detail: `${hit.rule ?? 'oisd'} (group ${group})` });
+	if ((hit?.result === 'blocked' || blockedDomains.some(([d]) => name === d || name.endsWith(`.${d}`))) && !temp) {
+		const entry = blockedDomains.find(([d]) => name === d || name.endsWith(`.${d}`))?.[0] ?? hit?.rule ?? name;
+		const list = ['oisd', 'hagezi-pro', 'easyprivacy'][entry.length % 3];
+		steps.push({ stage: 'blocking', decision: 'nxdomain', rule: entry, detail: `list:${list} (group ${group})` });
 		return { name, qtype, client, group, steps, decided_by: 'blocking', rcode: 'NXDomain', answers: [] };
 	}
 	const allowed = g?.allow.find((a) => name === a || name.endsWith(`.${a}`));
@@ -580,6 +595,8 @@ export async function handle(req: Request): Promise<Response> {
 		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });
 	}
 	try {
+		const own = await handleClients(clientsCtx, path, m, req, p);
+		if (own) return own;
 		let mt: RegExpMatchArray | null;
 		switch (true) {
 			case path === '/status' || path === '/overview': {
@@ -602,7 +619,8 @@ export async function handle(req: Request): Promise<Response> {
 					querylog: querylogOn(),
 					devices: true,
 					history: true,
-					cluster: { interval_secs: 60, peers: [{ url: 'http://tower.lan:8053', reachable: true, in_sync: true }, { url: 'http://dietpi.lan:8053', reachable: true, in_sync: false }] }
+					cluster: { interval_secs: 60, peers: [{ url: 'http://tower.lan:8053', reachable: true, in_sync: true }, { url: 'http://dietpi.lan:8053', reachable: true, in_sync: false }] },
+					pause: pauseFor(clientsCtx, null, null)
 				});
 			}
 			case path === '/stats': {

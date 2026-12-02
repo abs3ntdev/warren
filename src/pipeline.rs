@@ -153,6 +153,8 @@ struct Forwarder {
 struct Runtime {
     cfg: Config,
     acl: Vec<IpNet>,
+    /// `acl.deny`: clients dropped even when inside `acl.allow`.
+    deny: Vec<IpNet>,
     upstreams: Vec<Upstream>,
     forwarders: Vec<Forwarder>,
     private_domains: Vec<String>,
@@ -180,6 +182,7 @@ impl Runtime {
         Ok(Self {
             cfg: cfg.clone(),
             acl: cfg.acl.allow.clone(),
+            deny: cfg.acl.deny.clone(),
             upstreams: parse(&cfg.upstream.servers)?,
             forwarders,
             private_domains: cfg.rebinding.private_domains.iter().map(|d| normalize(d)).collect(),
@@ -437,6 +440,10 @@ impl Resolver {
             trace.decide(Stage::Acl, "drop", None, Some("client not in acl.allow".into()));
             return (Outcome::Drop, trace, None);
         }
+        if !rt.deny.is_empty() && rt.deny.iter().any(|n| n.contains(&client)) {
+            trace.decide(Stage::Acl, "drop", None, Some("client in acl.deny".into()));
+            return (Outcome::Drop, trace, None);
+        }
         let Some(q) = q else {
             trace.decide(Stage::Acl, "drop", None, Some("no question".into()));
             return (Outcome::Drop, trace, None);
@@ -497,7 +504,7 @@ impl Resolver {
 
         // 2. Temporary rules.
         let mut temp_allow = false;
-        if let Some(r) = self.inner.temp.lookup(&name, group.as_deref()) {
+        if let Some(r) = self.inner.temp.lookup_client(&name, group.as_deref(), Some(client)) {
             match r.action {
                 TempAction::Block => {
                     trace.decide(Stage::TempRules, "nxdomain", Some(format!("#{} block {}", r.id, r.domain)), None);

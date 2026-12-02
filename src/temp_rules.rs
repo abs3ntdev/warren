@@ -4,7 +4,9 @@
 //! over the control socket. When attached to a file ([`TempRules::attach`]) every
 //! change is persisted so live rules survive restarts; expired rules are pruned.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +30,9 @@ pub struct TempRule {
     pub action: TempAction,
     /// `None` = all groups.
     pub group: Option<String>,
+    /// Only this client IP (`None` = every client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<IpAddr>,
     /// Unix seconds.
     pub expires_at: u64,
     /// Free-text note (who/why).
@@ -50,9 +55,16 @@ struct State {
     file: Option<PathBuf>,
 }
 
+/// Domain that matches every name: an `allow` on it pauses blocking (globally, per group or per client).
+pub const ANY: &str = "*";
+/// TTL used for "until resumed" (100 years).
+pub const FOREVER: Duration = Duration::from_secs(100 * 365 * 86400);
+
 #[derive(Clone, Default)]
 pub struct TempRules {
     inner: Arc<RwLock<State>>,
+    /// Number of stored rules (live or not yet pruned). `0` = the pipeline skips the lock entirely.
+    len: Arc<AtomicUsize>,
 }
 
 impl TempRules {
@@ -73,13 +85,14 @@ impl TempRules {
             }
         }
         g.file = Some(path.to_path_buf());
-        Self::save(&mut g);
+        Self::save(&mut g, &self.len);
         Ok(g.rules.len())
     }
 
-    fn save(g: &mut State) {
+    fn save(g: &mut State, len: &AtomicUsize) {
         let t = now();
         g.rules.retain(|r| r.expires_at > t);
+        len.store(g.rules.len(), Ordering::Release);
         let Some(p) = g.file.clone() else { return };
         let res = (|| -> Result<()> {
             if let Some(d) = p.parent() {
@@ -113,6 +126,19 @@ impl TempRules {
         ttl: Duration,
         reason: Option<String>,
     ) -> TempRule {
+        self.add_for_client(domain, action, group, None, ttl, reason)
+    }
+
+    /// Like [`Self::add_with_reason`], optionally scoped to one client IP. `domain` [`ANY`] matches every name.
+    pub fn add_for_client(
+        &self,
+        domain: &str,
+        action: TempAction,
+        group: Option<String>,
+        client: Option<IpAddr>,
+        ttl: Duration,
+        reason: Option<String>,
+    ) -> TempRule {
         let mut g = self.inner.write().unwrap();
         g.next_id += 1;
         let r = TempRule {
@@ -120,11 +146,12 @@ impl TempRules {
             domain: crate::rewrite::normalize(domain),
             action,
             group,
-            expires_at: now() + ttl.as_secs(),
+            client,
+            expires_at: now().saturating_add(ttl.as_secs()),
             reason,
         };
         g.rules.push(r.clone());
-        Self::save(&mut g);
+        Self::save(&mut g, &self.len);
         r
     }
 
@@ -133,7 +160,7 @@ impl TempRules {
         let before = g.rules.len();
         g.rules.retain(|r| r.id != id);
         let removed = g.rules.len() != before;
-        Self::save(&mut g);
+        Self::save(&mut g, &self.len);
         removed
     }
 
@@ -149,18 +176,44 @@ impl TempRules {
             .collect()
     }
 
-    /// Most specific live rule matching name + group.
+    /// Most specific live rule matching name + group (any client).
     pub fn lookup(&self, name: &str, group: Option<&str>) -> Option<TempRule> {
+        self.lookup_client(name, group, None)
+    }
+
+    /// Most specific live rule for `name` / `group` / `client`: client-scoped beats unscoped,
+    /// then the longest domain ([`ANY`] is the least specific). Costs one atomic load when the store is empty.
+    #[inline]
+    pub fn lookup_client(&self, name: &str, group: Option<&str>, client: Option<IpAddr>) -> Option<TempRule> {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let t = now();
         self.inner
             .read()
             .unwrap()
             .rules
             .iter()
-            .filter(|r| r.expires_at > t && in_zone(name, &r.domain))
+            .filter(|r| r.expires_at > t && (r.domain == ANY || in_zone(name, &r.domain)))
             .filter(|r| r.group.is_none() || r.group.as_deref() == group)
-            .max_by_key(|r| r.domain.len())
+            .filter(|r| r.client.is_none() || r.client == client)
+            .max_by_key(|r| (r.client.is_some(), if r.domain == ANY { 0 } else { r.domain.len() + 1 }))
             .cloned()
+    }
+
+    /// Live blocking pause: `allow` on [`ANY`] for exactly this scope.
+    pub fn pause_for(&self, group: Option<&str>, client: Option<IpAddr>) -> Option<TempRule> {
+        self.list().into_iter().filter(|r| r.domain == ANY && r.action == TempAction::Allow && r.group.as_deref() == group && r.client == client).max_by_key(|r| r.expires_at)
+    }
+
+    /// Remove every pause for exactly this scope. Returns how many were removed.
+    pub fn resume(&self, group: Option<&str>, client: Option<IpAddr>) -> usize {
+        let mut g = self.inner.write().unwrap();
+        let before = g.rules.len();
+        g.rules.retain(|r| !(r.domain == ANY && r.action == TempAction::Allow && r.group.as_deref() == group && r.client == client));
+        let n = before - g.rules.len();
+        Self::save(&mut g, &self.len);
+        n
     }
 
     /// Copy of all live rules into a detached store (used by `diff` sandboxes).
@@ -172,6 +225,7 @@ impl TempRules {
                 rules: g.rules.clone(),
                 file: None,
             })),
+            len: Arc::new(AtomicUsize::new(g.rules.len())),
         }
     }
 }
@@ -237,6 +291,29 @@ mod tests {
         let c = TempRules::default();
         assert_eq!(c.attach(&p).unwrap(), 1);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn client_scope_and_pause() {
+        let t = TempRules::default();
+        assert!(t.lookup_client("a.com", None, None).is_none());
+        let c: IpAddr = "10.0.0.7".parse().unwrap();
+        let other: IpAddr = "10.0.0.8".parse().unwrap();
+        t.add_for_client(ANY, TempAction::Allow, None, Some(c), FOREVER, None);
+        t.add_for_client("ads.com", TempAction::Block, None, None, Duration::from_secs(60), None);
+        // Client-scoped pause beats an unscoped specific block.
+        assert_eq!(t.lookup_client("x.ads.com", None, Some(c)).unwrap().action, TempAction::Allow);
+        assert_eq!(t.lookup_client("x.ads.com", None, Some(other)).unwrap().action, TempAction::Block);
+        assert!(t.lookup_client("b.com", None, Some(other)).is_none());
+        assert!(t.pause_for(None, Some(c)).is_some());
+        assert!(t.pause_for(None, None).is_none());
+        // Global pause is less specific than a domain block.
+        t.add_for_client(ANY, TempAction::Allow, None, None, Duration::from_secs(60), None);
+        assert_eq!(t.lookup_client("ads.com", None, Some(other)).unwrap().action, TempAction::Block);
+        assert_eq!(t.lookup_client("b.com", None, Some(other)).unwrap().domain, ANY);
+        assert_eq!(t.resume(None, Some(c)), 1);
+        assert_eq!(t.resume(None, None), 1);
+        assert!(t.pause_for(None, Some(c)).is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 import { api } from '../api';
 import { app } from '../stores.svelte';
 import type { Explain } from '../types';
+import { pauseStore } from '../clients/state.svelte';
 import { registerCommand, registerDomainAction, registerPage, registerSource, invalidateSources, type PaletteContext } from './registry';
 
 const enc = encodeURIComponent;
@@ -22,6 +23,7 @@ for (const [href, label, keywords] of [
 	['/rewrites', 'Rewrites & views', ['dns', 'records', 'local']],
 	['/history', 'Config history', ['history', 'revisions', 'rollback']],
 	['/upstreams', 'Upstreams', ['resolvers', 'forwarders', 'latency']],
+	['/broken', 'Why is this site broken?', ['fix', 'broken site', 'unblock', 'troubleshoot', 'allow']],
 	['/settings', 'Settings', ['config', 'jsonc']]
 ] as [string, string, string[]][])
 	registerPage({ href, label, keywords });
@@ -62,26 +64,33 @@ registerCommand({
 	}
 });
 
-// The management API has no global pause yet (docs/API.md: temp rules are per domain). Until it
-// does, this explains that and points at group toggles instead of faking a call.
+// Global pause (POST/DELETE /pause, synced to cluster peers). Runs through the shared store so the
+// header button and countdown banner update immediately.
+for (const [id, title, secs] of [
+	['cmd:pause-5m', 'Pause blocking 5m', 300],
+	['cmd:pause-30m', 'Pause blocking 30m', 1800]
+] as [string, string, number][])
+	registerCommand({
+		id,
+		title,
+		subtitle: 'disable blocking for everyone, then resume automatically',
+		keywords: ['pause', 'disable', 'stop', 'off', 'snooze'],
+		admin: true,
+		run: async (ctx) => {
+			await pauseStore.set(secs);
+			ctx.close();
+		}
+	});
 registerCommand({
-	id: 'cmd:pause-5m',
-	title: 'Pause blocking 5m',
-	subtitle: 'disable blocking for 5 minutes',
-	keywords: ['disable', 'stop', 'off', 'snooze'],
+	id: 'cmd:resume-blocking',
+	title: 'Resume blocking',
+	keywords: ['pause', 'unpause', 'enable', 'on'],
 	admin: true,
-	run: (ctx) =>
-		ctx.show({
-			title: 'Pause blocking 5m',
-			lines: [
-				{ label: 'status', value: 'not supported by the server yet', tone: 'warn' },
-				{ label: 'why', value: 'docs/API.md has no pause endpoint, and temp rules need a domain' },
-				{ label: 'meanwhile', value: 'disable a group, or allow one domain for 1h with "Allow <domain>"', tone: 'muted' }
-			],
-			link: { href: '/groups', label: 'Open groups' }
-		})
+	run: async (ctx) => {
+		await pauseStore.resume();
+		ctx.close();
+	}
 });
-
 registerCommand({ id: 'cmd:theme', title: 'Toggle dark mode', keywords: ['theme', 'light', 'dark'], run: (ctx) => {
 	const dark = document.documentElement.classList.toggle('dark');
 	localStorage.setItem('warren.theme', dark ? 'dark' : 'light');
@@ -103,7 +112,7 @@ registerSource({
 			title: d.name ?? d.ip,
 			subtitle: [d.name ? d.ip : null, d.mac].filter(Boolean).join(' · '),
 			keywords: [d.ip, d.mac ?? ''],
-			href: `/devices/${enc(d.ip)}`
+			href: `/clients/${enc(d.ip)}`
 		}))
 });
 registerSource({

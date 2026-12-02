@@ -63,7 +63,7 @@ Control method `vrrp.state {state}` backs `notify-state`.
 Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` names the stage that produced the answer.
 
 1. `acl`: drop clients outside `acl.allow`, ANY queries, malformed/non-query opcodes.
-2. `temp_rules`: expiring allow/block per group (`src/temp_rules.rs`).
+2. `temp_rules`: expiring allow/block per group and optional client IP (`src/temp_rules.rs`). Domain `*` = pause blocking (global / group / client). Empty store = one atomic load. `acl.deny` drops listed clients in stage 1.
 3. `rewrite`: most specific wins (exact > longer wildcard > shorter). `answer` IPs or `action = "upstream"` to punch a hole in a wildcard. Ties go to the earliest registered provider (`static` first).
 4. `forwarder`: conditional forwarding by zone suffix (longest zone wins). Forwarded names skip blocking and rebinding.
 5. `blocking`: client -> group by longest CIDR match; group `allow` > `block` > lists. Suffix matching. NXDOMAIN with SOA TTL `blocking.nxdomain_ttl`.

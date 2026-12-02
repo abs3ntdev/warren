@@ -34,7 +34,7 @@ test('find a device by ip and mac, navigate with the keyboard, then see it in re
 	await page.keyboard.press('ArrowDown');
 	await page.keyboard.press('ArrowUp');
 	await page.keyboard.press('Enter');
-	await expect(page).toHaveURL(/\/devices\/192\.168\.0\.57$/);
+	await expect(page).toHaveURL(/\/clients\/192\.168\.0\.57$/);
 	await expect(page.getByRole('heading', { level: 1, name: 'kids-ipad' })).toBeVisible();
 	expect(apiCalls.some((c) => c.method === 'GET' && c.path.startsWith('/devices'))).toBe(true);
 
@@ -112,4 +112,21 @@ test.describe('mobile', () => {
 		await expect(page).toHaveURL(/\/upstreams$/);
 		await expect(dlg).toBeHidden();
 	});
+});
+
+test('palette: pause blocking command and broken-site page', async ({ page, apiCalls }) => {
+	await ready(page);
+	await page.keyboard.press('Control+k');
+	await page.keyboard.type('pause blocking 30m');
+	await page.getByRole('option', { name: /Pause blocking 30m/ }).first().click();
+	await expect(page.getByTestId('pause-banner')).toBeVisible();
+	expect(apiCalls.find((c) => c.method === 'POST' && c.path === '/pause')?.body).toEqual({ ttl_secs: 1800 });
+	await page.keyboard.press('Control+k');
+	await page.keyboard.type('resume blocking');
+	await page.getByRole('option', { name: /Resume blocking/ }).first().click();
+	await expect(page.getByTestId('pause-banner')).toHaveCount(0);
+	await page.keyboard.press('Control+k');
+	await page.keyboard.type('site broken');
+	await page.getByRole('option', { name: /Why is this site broken/ }).first().click();
+	await expect(page).toHaveURL(/\/broken$/);
 });

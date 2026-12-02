@@ -141,7 +141,7 @@
 <div class="mt-4 grid gap-4 lg:grid-cols-3">
 	<TopList title="Top domains" items={stats?.top_domains ?? []} href={(k) => `/querylog?domain=${encodeURIComponent(k)}`} />
 	<TopList title="Top blocked" items={stats?.top_blocked ?? []} color="bg-block" href={(k) => `/querylog?domain=${encodeURIComponent(k)}&result=blocked`} />
-	<TopList title="Top clients" items={stats?.top_clients ?? []} color="bg-cache" label={clientLabel} href={(k) => `/devices/${encodeURIComponent(k)}`} />
+	<TopList title="Top clients" items={stats?.top_clients ?? []} color="bg-cache" label={clientLabel} href={(k) => `/clients/${encodeURIComponent(k)}`} />
 </div>
 {/if}
 

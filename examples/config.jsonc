@@ -30,6 +30,7 @@
   "acl": {
     "allow": ["127.0.0.1/32", "::1/128", "192.168.0.0/16", "100.64.0.0/10"],
     "drop_any": true,
+    "deny": [], // clients always dropped ("block this client" in the UI)
   },
   "upstream": {
     "servers": [

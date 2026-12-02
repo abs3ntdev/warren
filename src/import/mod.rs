@@ -273,7 +273,7 @@ fn import_rebinding(r: Rebinding, out: &mut Import) {
 }
 
 fn import_drop(d: DropRequests, out: &mut Import) {
-    let mut acl = AclConfig { allow: vec![], drop_any: false };
+    let mut acl = AclConfig { allow: vec![], drop_any: false, deny: vec![] };
     if d.enable_blocking {
         for n in &d.allowed_networks {
             match parse_net(n) {

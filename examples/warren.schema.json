@@ -20,6 +20,7 @@
           "192.168.0.0/16",
           "100.64.0.0/10"
         ],
+        "deny": [],
         "drop_any": true
       }
     },
@@ -183,6 +184,14 @@
             "192.168.0.0/16",
             "100.64.0.0/10"
           ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "description": "Clients (IPs or CIDRs) whose queries are always dropped, even inside `allow`\n(\"block this client\" in the UI).",
+          "type": "array",
+          "default": [],
           "items": {
             "type": "string"
           }
