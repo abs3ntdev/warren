@@ -48,6 +48,9 @@ fn bench(c: &mut Criterion) {
     });
     g.bench_function("lookup_covered_exact", |b| b.iter(|| black_box(s.lookup(black_box("svc17.asdf.cafe")))));
     g.bench_function("lookup_miss", |b| b.iter(|| black_box(s.lookup(black_box("www.example.com")))));
+    for n in names {
+        g.bench_function(format!("per_name/{n}"), |b| b.iter(|| black_box(s.lookup_view(black_box(n), view))));
+    }
     g.finish();
 }
 

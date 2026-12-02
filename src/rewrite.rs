@@ -194,12 +194,19 @@ struct Index {
     /// are view-scoped (a later one may apply where an earlier one does not).
     exact: HashMap<String, Entry>,
     wildcard: HashMap<String, Entry>,
+    /// Dedupe settings and results. Boxed so the hot fields keep their original layout.
+    cold: Box<Cold>,
+}
+
+struct Cold {
     /// Drop exact rules that are fully covered by a less specific rule.
     dedupe: bool,
     /// Every client context a lookup can run in (configured views plus no view).
     contexts: Vec<ViewContext>,
-    /// Exact name -> suppressed rules (cold data, never read on lookups).
+    /// Exact name -> suppressed rules (never read on lookups).
     suppressed: HashMap<String, Vec<Suppressed>>,
+    /// `exact` slots that only alias a wildcard chain (not counted as rules).
+    aliases: usize,
 }
 
 impl Default for Index {
@@ -209,9 +216,7 @@ impl Default for Index {
             rules: HashMap::new(),
             exact: HashMap::new(),
             wildcard: HashMap::new(),
-            dedupe: true,
-            contexts: vec![(None, None)],
-            suppressed: HashMap::new(),
+            cold: Box::new(Cold { dedupe: true, contexts: vec![(None, None)], suppressed: HashMap::new(), aliases: 0 }),
         }
     }
 }
@@ -257,7 +262,8 @@ impl Index {
     fn rebuild(&mut self) {
         self.exact.clear();
         self.wildcard.clear();
-        self.suppressed.clear();
+        self.cold.suppressed.clear();
+        self.cold.aliases = 0;
         for (pi, p) in self.order.iter().enumerate() {
             for r in self.rules.get(p).into_iter().flatten() {
                 let (map, key) = match r.pattern.strip_prefix("*.") {
@@ -271,7 +277,7 @@ impl Index {
                 }
             }
         }
-        if self.dedupe {
+        if self.cold.dedupe {
             self.dedupe_exact();
         }
     }
@@ -282,7 +288,7 @@ impl Index {
     fn dedupe_exact(&mut self) {
         // Configured views plus every view any rule mentions (a store used without
         // `configure` still never drops a view-specific answer), plus a view no rule names.
-        let mut contexts = self.contexts.clone();
+        let mut contexts = self.cold.contexts.clone();
         let mentioned: std::collections::BTreeSet<&String> = self.rules.values().flatten().flat_map(|r| r.view.views.iter().chain(r.view.answers.keys())).collect();
         for v in mentioned {
             if !contexts.iter().any(|(n, _)| n.as_ref() == Some(v)) {
@@ -313,14 +319,20 @@ impl Index {
                 // in views nobody is in still documents intent.
                 if redundant && let Some(covered_by) = covered_by {
                     let (pi, rule) = entry.remove(i);
-                    self.suppressed.entry(name.clone()).or_default().push(Suppressed { provider: self.order[pi].clone(), rule, covered_by });
+                    self.cold.suppressed.entry(name.clone()).or_default().push(Suppressed { provider: self.order[pi].clone(), rule, covered_by });
                 }
             }
-            if !entry.is_empty() {
+            if entry.is_empty() && self.cold.suppressed.contains_key(&name) {
+                // Alias slot: the wildcard chain the name falls through to (most specific first),
+                // so lookups for it stay one hash hit and still report the wildcard rule.
+                let alias: Entry = suffixes(&name).skip(1).filter_map(|s| self.wildcard.get(s)).flatten().cloned().collect();
+                self.cold.aliases += 1;
+                self.exact.insert(name, alias);
+            } else if !entry.is_empty() {
                 self.exact.insert(name, entry);
             }
         }
-        for v in self.suppressed.values_mut() {
+        for v in self.cold.suppressed.values_mut() {
             v.reverse();
         }
     }
@@ -355,11 +367,11 @@ impl RewriteStore {
         let mut idx = self.inner.write().unwrap();
         let mut contexts: Vec<ViewContext> = vec![(None, None)];
         contexts.extend(views.iter().map(|(n, ps)| (Some(n.clone()), (!ps.is_empty()).then(|| ps.clone()))));
-        if idx.dedupe == dedupe && idx.contexts == contexts {
+        if idx.cold.dedupe == dedupe && idx.cold.contexts == contexts {
             return;
         }
-        idx.dedupe = dedupe;
-        idx.contexts = contexts;
+        idx.cold.dedupe = dedupe;
+        idx.cold.contexts = contexts;
         idx.rebuild();
     }
 
@@ -382,19 +394,34 @@ impl RewriteStore {
     /// Most specific rule that applies in `view`. Precedence is unchanged: exact > longer
     /// wildcard; within a pattern the earlier provider wins among rules that apply.
     pub fn lookup_view(&self, name: &str, view: Option<ViewCtx>) -> Option<RewriteMatch> {
+        // Kept identical to the pre-dedupe hot path; `Index::lookup` is the build-time twin.
         let idx = self.inner.read().unwrap();
-        idx.lookup(idx.exact.get(name).map(|e| e.as_slice()), name, view)
+        let pick = |c: &Vec<(usize, RewriteRule)>| {
+            c.iter().find_map(|(pi, r)| {
+                let provider = &idx.order[*pi];
+                if let Some(ps) = view.and_then(|v| v.providers)
+                    && !ps.iter().any(|p| p == provider)
+                {
+                    return None;
+                }
+                let target = r.target_for(view.map(|v| v.name))?;
+                let v = (!r.view.is_empty()).then(|| view.map(|v| v.name.to_string())).flatten();
+                Some(RewriteMatch { provider: provider.clone(), rule: r.clone(), target, view: v })
+            })
+        };
+        // `*.example.com` matches `a.example.com` and deeper names, not the apex.
+        idx.exact.get(name).and_then(pick).or_else(|| suffixes(name).skip(1).find_map(|s| idx.wildcard.get(s).and_then(pick)))
     }
 
     /// Rules suppressed as redundant for exactly `name` (for explain; not a hot path).
     pub fn suppressed_for(&self, name: &str) -> Vec<Suppressed> {
-        self.inner.read().unwrap().suppressed.get(name).cloned().unwrap_or_default()
+        self.inner.read().unwrap().cold.suppressed.get(name).cloned().unwrap_or_default()
     }
 
     /// Every suppressed rule, names sorted.
     pub fn suppressed(&self) -> Vec<Suppressed> {
         let idx = self.inner.read().unwrap();
-        let mut v: Vec<_> = idx.suppressed.values().flatten().cloned().collect();
+        let mut v: Vec<_> = idx.cold.suppressed.values().flatten().cloned().collect();
         v.sort_by(|a, b| a.rule.pattern.cmp(&b.rule.pattern).then_with(|| a.provider.cmp(&b.provider)));
         v
     }
@@ -403,21 +430,23 @@ impl RewriteStore {
     pub fn suppressed_by_provider(&self) -> BTreeMap<String, usize> {
         let idx = self.inner.read().unwrap();
         let mut m = BTreeMap::new();
-        for s in idx.suppressed.values().flatten() {
+        for s in idx.cold.suppressed.values().flatten() {
             *m.entry(s.provider.clone()).or_default() += 1;
         }
         m
     }
 
     pub fn suppressed_count(&self) -> usize {
-        self.inner.read().unwrap().suppressed.values().map(Vec::len).sum()
+        self.inner.read().unwrap().cold.suppressed.values().map(Vec::len).sum()
     }
 
     /// Independent copy of all providers' current rules (static included; it is
     /// republished by whoever uses the copy).
     pub fn detached_copy(&self) -> RewriteStore {
         let idx = self.inner.read().unwrap();
-        let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), dedupe: idx.dedupe, contexts: idx.contexts.clone(), ..Default::default() };
+        let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), ..Default::default() };
+        n.cold.dedupe = idx.cold.dedupe;
+        n.cold.contexts = idx.cold.contexts.clone();
         n.rebuild();
         RewriteStore { inner: Arc::new(RwLock::new(n)) }
     }
@@ -431,7 +460,7 @@ impl RewriteStore {
     /// Active (indexed) patterns; suppressed rules are not counted.
     pub fn len(&self) -> usize {
         let idx = self.inner.read().unwrap();
-        idx.exact.len() + idx.wildcard.len()
+        idx.exact.len() - idx.cold.aliases + idx.wildcard.len()
     }
 
     pub fn is_empty(&self) -> bool {
