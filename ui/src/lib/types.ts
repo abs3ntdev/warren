@@ -330,5 +330,22 @@ export interface CoreStats {
 	cache: { entries: number; hits: number; stale_hits: number; misses: number };
 	blocklist: { raw_total: number; unique: number; pruned: number; stored: number; [k: string]: unknown };
 	upstream_coalesced: number;
+	/** End-to-end latency of every answered query. Absent on servers older than this field. */
+	query_latency?: QueryLatency;
 	top_names: { name: string; qtype: string; count: number; client: string | null }[];
+}
+
+export interface LatencySummary {
+	count: number;
+	mean_ms: number | null;
+	p50_ms: number | null;
+	p95_ms: number | null;
+	p99_ms: number | null;
+}
+export type LatencySource = 'cache' | 'local' | 'blocked' | 'upstream' | 'other';
+export interface QueryLatency {
+	total: LatencySummary;
+	by_source: Record<LatencySource, LatencySummary>;
+	/** One point per 60 s window (ts = window end, unix seconds), oldest first. */
+	series: (LatencySummary & { ts: number })[];
 }

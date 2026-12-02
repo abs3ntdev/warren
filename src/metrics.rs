@@ -74,10 +74,142 @@ const SHARDS: usize = 64;
 #[derive(Default)]
 struct QueryShard {
     queries: HashMap<Box<str>, u64>,
-    /// Non-cumulative bucket counts (index `BUCKETS.len()` = above the last bound).
-    buckets: [u64; BUCKETS.len() + 1],
-    sum: f64,
+    /// Non-cumulative bucket counts per [`Source`] (index `BUCKETS.len()` = above the last bound).
+    buckets: [[u64; BUCKETS.len() + 1]; Source::ALL.len()],
+    sum: [f64; Source::ALL.len()],
 }
+
+/// Where a query's answer came from, for the end-to-end latency breakdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Cache,
+    /// Local rewrite / view answer.
+    Local,
+    /// Blocklist, group or temp-rule block.
+    Blocked,
+    /// Upstream or conditional forwarder.
+    Upstream,
+    /// Dropped by ACL, answered by a plugin, or undecided.
+    Other,
+}
+
+impl Source {
+    pub const ALL: [Source; 5] = [Self::Cache, Self::Local, Self::Blocked, Self::Upstream, Self::Other];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::Local => "local",
+            Self::Blocked => "blocked",
+            Self::Upstream => "upstream",
+            Self::Other => "other",
+        }
+    }
+    pub fn of(stage: Option<crate::pipeline::Stage>) -> Self {
+        use crate::pipeline::Stage::*;
+        match stage {
+            Some(Cache) => Self::Cache,
+            Some(Rewrite) => Self::Local,
+            Some(Blocking | TempRules) => Self::Blocked,
+            Some(Upstream | Forwarder | Rebinding) => Self::Upstream,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Raw (non-cumulative) bucket counts plus sum for one source.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RawHist {
+    pub buckets: [u64; BUCKETS.len() + 1],
+    pub sum: f64,
+}
+
+impl RawHist {
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().sum()
+    }
+    fn add(&mut self, o: &RawHist) {
+        for (a, b) in self.buckets.iter_mut().zip(o.buckets.iter()) {
+            *a += b;
+        }
+        self.sum += o.sum;
+    }
+    /// `self - o` (saturating), for deltas between two cumulative snapshots.
+    pub fn delta(&self, o: &RawHist) -> RawHist {
+        let mut d = RawHist { sum: (self.sum - o.sum).max(0.0), ..Default::default() };
+        for i in 0..d.buckets.len() {
+            d.buckets[i] = self.buckets[i].saturating_sub(o.buckets[i]);
+        }
+        d
+    }
+    /// Quantile `q` (0..=1) in milliseconds, linearly interpolated within the bucket.
+    /// Observations above the last bound report the last bound. `None` when empty.
+    pub fn quantile_ms(&self, q: f64) -> Option<f64> {
+        let n = self.count();
+        if n == 0 {
+            return None;
+        }
+        let rank = (q.clamp(0.0, 1.0) * n as f64).max(1.0);
+        let mut acc = 0u64;
+        for (i, c) in self.buckets.iter().enumerate() {
+            if *c == 0 {
+                continue;
+            }
+            if (acc + c) as f64 >= rank {
+                if i >= BUCKETS.len() {
+                    return Some(BUCKETS[BUCKETS.len() - 1] * 1000.0);
+                }
+                let lo = if i == 0 { 0.0 } else { BUCKETS[i - 1] };
+                let frac = (rank - acc as f64) / *c as f64;
+                return Some((lo + (BUCKETS[i] - lo) * frac) * 1000.0);
+            }
+            acc += c;
+        }
+        Some(BUCKETS[BUCKETS.len() - 1] * 1000.0)
+    }
+    pub fn summary(&self) -> LatencySummary {
+        let count = self.count();
+        LatencySummary {
+            count,
+            mean_ms: (count > 0).then(|| self.sum * 1000.0 / count as f64),
+            p50_ms: self.quantile_ms(0.50),
+            p95_ms: self.quantile_ms(0.95),
+            p99_ms: self.quantile_ms(0.99),
+        }
+    }
+}
+
+/// Percentiles (ms, bucket-interpolated) over a set of queries.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, schemars::JsonSchema)]
+pub struct LatencySummary {
+    pub count: u64,
+    pub mean_ms: Option<f64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+}
+
+/// One sparkline point: queries answered during the `LATENCY_SAMPLE_SECS` window ending at `ts`.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct LatencyPoint {
+    /// Unix seconds (window end).
+    pub ts: u64,
+    #[serde(flatten)]
+    pub latency: LatencySummary,
+}
+
+/// End-to-end latency of every answered query (cache, local, blocked, upstream).
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct QueryLatency {
+    /// Since server start.
+    pub total: LatencySummary,
+    /// Since server start, keyed by answer source: `cache`, `local`, `blocked`, `upstream`, `other`.
+    pub by_source: BTreeMap<String, LatencySummary>,
+    /// Oldest first, one point per `LATENCY_SAMPLE_SECS` (60 s), up to `LATENCY_POINTS` (60).
+    pub series: Vec<LatencyPoint>,
+}
+
+pub const LATENCY_SAMPLE_SECS: u64 = 60;
+pub const LATENCY_POINTS: usize = 60;
 
 /// Cache-line padded so neighbouring shards don't false-share.
 #[repr(align(128))]
@@ -139,6 +271,8 @@ pub struct Metrics {
     upstream_coalesced: std::sync::atomic::AtomicU64,
     /// Client requests by transport protocol, indexed by [`Transport`].
     transports: [std::sync::atomic::AtomicU64; Transport::ALL.len()],
+    /// (last cumulative total, sparkline points). Touched only by the sampler and scrapes.
+    latency_series: Mutex<(RawHist, std::collections::VecDeque<LatencyPoint>)>,
 }
 
 /// Client-facing DNS transport.
@@ -171,6 +305,7 @@ impl Default for Metrics {
             query_shards: (0..SHARDS).map(|_| Padded::default()).collect(),
             upstream_coalesced: Default::default(),
             transports: Default::default(),
+            latency_series: Mutex::default(),
         }
     }
 }
@@ -203,6 +338,7 @@ impl Metrics {
         let qtype = if trace.qtype.is_empty() { "none" } else { trace.qtype.as_str() };
         let secs = elapsed.as_secs_f64();
         let bucket = BUCKETS.partition_point(|b| *b < secs);
+        let src = Source::of(trace.decided_by) as usize;
         KEY.with_borrow_mut(|key| {
             key.clear();
             for (i, part) in [stage, action, group, qtype].into_iter().enumerate() {
@@ -218,8 +354,8 @@ impl Metrics {
                     sh.queries.insert(key.as_str().into(), 1);
                 }
             }
-            sh.buckets[bucket] += 1;
-            sh.sum += secs;
+            sh.buckets[src][bucket] += 1;
+            sh.sum[src] += secs;
         });
     }
 
@@ -235,10 +371,12 @@ impl Metrics {
                 let key = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
                 *queries.entry(key).or_default() += n;
             }
-            for (a, b) in raw.iter_mut().zip(sh.buckets.iter()) {
-                *a += b;
+            for per in sh.buckets.iter() {
+                for (a, b) in raw.iter_mut().zip(per.iter()) {
+                    *a += b;
+                }
             }
-            sum += sh.sum;
+            sum += sh.sum.iter().sum::<f64>();
         }
         let mut h = Histogram { sum, ..Default::default() };
         let mut acc = 0;
@@ -250,6 +388,46 @@ impl Metrics {
         }
         h.count = acc;
         (queries, h)
+    }
+
+    /// Cumulative raw histograms per [`Source`] (indexed like `Source::ALL`), merged across shards.
+    pub fn latency_by_source(&self) -> [RawHist; Source::ALL.len()] {
+        let mut out = [RawHist::default(); Source::ALL.len()];
+        for sh in self.query_shards.iter() {
+            let sh = sh.0.lock().unwrap();
+            for (i, o) in out.iter_mut().enumerate() {
+                o.add(&RawHist { buckets: sh.buckets[i], sum: sh.sum[i] });
+            }
+        }
+        out
+    }
+
+    /// Append one sparkline point (delta since the previous sample). Called every
+    /// `LATENCY_SAMPLE_SECS` by the server, never on the query path.
+    pub fn sample_latency(&self, ts: u64) {
+        let mut total = RawHist::default();
+        for h in self.latency_by_source() {
+            total.add(&h);
+        }
+        let mut l = self.latency_series.lock().unwrap();
+        let d = total.delta(&l.0);
+        l.0 = total;
+        l.1.push_back(LatencyPoint { ts, latency: d.summary() });
+        while l.1.len() > LATENCY_POINTS {
+            l.1.pop_front();
+        }
+    }
+
+    /// Whole-query latency summary for `/api/v1/stats`.
+    pub fn query_latency(&self) -> QueryLatency {
+        let per = self.latency_by_source();
+        let mut total = RawHist::default();
+        let mut by_source = BTreeMap::new();
+        for (s, h) in Source::ALL.iter().zip(per.iter()) {
+            total.add(h);
+            by_source.insert(s.as_str().to_string(), h.summary());
+        }
+        QueryLatency { total: total.summary(), by_source, series: self.latency_series.lock().unwrap().1.iter().cloned().collect() }
     }
 
     pub fn upstream_ok(&self, upstream: &str, elapsed: Duration) {
@@ -388,6 +566,19 @@ impl Metrics {
         }
         head(&mut o, "warren_query_duration_seconds", "histogram", "End-to-end query latency.");
         query_latency.render(&mut o, "warren_query_duration_seconds", "");
+        head(&mut o, "warren_query_source_duration_seconds", "histogram", "End-to-end query latency by answer source (cache, local, blocked, upstream, other).");
+        for (src, raw) in Source::ALL.iter().zip(self.latency_by_source().iter()) {
+            let mut h = Histogram { sum: raw.sum, ..Default::default() };
+            let mut acc = 0;
+            for (i, n) in raw.buckets.iter().enumerate() {
+                acc += n;
+                if i < BUCKETS.len() {
+                    h.counts[i] = acc;
+                }
+            }
+            h.count = acc;
+            h.render(&mut o, "warren_query_source_duration_seconds", &format!("source=\"{}\"", src.as_str()));
+        }
 
         if let Some(r) = resolver {
             let c = r.cache().stats();
@@ -553,6 +744,59 @@ mod tests {
         assert!(out.contains("x_bucket{a=\"b\",le=\"0.005\"} 1"));
         assert!(out.contains("x_bucket{a=\"b\",le=\"5\"} 2"));
         assert!(out.contains("x_count{a=\"b\"} 2"));
+    }
+
+    #[test]
+    fn quantiles_interpolate_and_clamp() {
+        let mut h = RawHist::default();
+        assert_eq!(h.quantile_ms(0.5), None);
+        // 100 observations in (1ms, 2.5ms]
+        h.buckets[2] = 100;
+        assert!((h.quantile_ms(0.5).unwrap() - 1.75).abs() < 1e-9);
+        assert!((h.quantile_ms(1.0).unwrap() - 2.5).abs() < 1e-9);
+        // one slow outlier above the top bound clamps to 5 s
+        h.buckets[BUCKETS.len()] = 1;
+        assert_eq!(h.quantile_ms(1.0), Some(5000.0));
+        assert!(h.quantile_ms(0.99).unwrap() <= 2.5);
+        let d = h.delta(&RawHist { buckets: { let mut b = [0; BUCKETS.len() + 1]; b[2] = 40; b }, sum: 0.0 });
+        assert_eq!(d.count(), 61);
+    }
+
+    #[test]
+    fn latency_split_by_source_and_sampled() {
+        use crate::pipeline::Stage;
+        let m = Metrics::default();
+        m.query(&trace(Stage::Cache, "hit", None, "A"), Duration::from_micros(200));
+        m.query(&trace(Stage::Blocking, "block", None, "A"), Duration::from_micros(300));
+        m.query(&trace(Stage::Rewrite, "answer", None, "A"), Duration::from_micros(300));
+        m.query(&trace(Stage::Upstream, "answer", None, "A"), Duration::from_millis(20));
+        m.sample_latency(100);
+        m.query(&trace(Stage::Upstream, "answer", None, "A"), Duration::from_millis(20));
+        m.sample_latency(160);
+        let q = m.query_latency();
+        assert_eq!(q.total.count, 5);
+        for s in ["cache", "local", "blocked"] {
+            assert_eq!(q.by_source[s].count, 1, "{s}");
+            assert!(q.by_source[s].p99_ms.unwrap() <= 0.5);
+        }
+        assert_eq!(q.by_source["upstream"].count, 2);
+        assert!(q.by_source["upstream"].p50_ms.unwrap() > 10.0);
+        assert_eq!(q.series.iter().map(|p| (p.ts, p.latency.count)).collect::<Vec<_>>(), vec![(100, 4), (160, 1)]);
+        let out = m.render(None, &[], "h", 0);
+        assert!(out.contains("warren_query_source_duration_seconds_count{source=\"upstream\"} 2\n"));
+        assert!(out.contains("warren_query_source_duration_seconds_bucket{source=\"cache\",le=\"0.0005\"} 1\n"));
+        assert!(out.contains("warren_query_duration_seconds_count 5\n"));
+    }
+
+    #[test]
+    fn series_is_bounded() {
+        let m = Metrics::default();
+        for t in 0..(LATENCY_POINTS as u64 + 5) {
+            m.sample_latency(t);
+        }
+        let q = m.query_latency();
+        assert_eq!(q.series.len(), LATENCY_POINTS);
+        assert_eq!(q.series[0].ts, 5);
     }
 
     #[test]

@@ -117,6 +117,7 @@ impl Server {
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
         tasks.spawn(crate::cluster::run(server.resolver.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
+        tasks.spawn(latency_sampler(rx.clone()));
         if cfg.cache.enabled && cfg.cache.persist {
             tasks.spawn(cache_persister(server.clone(), rx.clone()));
         }
@@ -505,6 +506,22 @@ async fn list_refresher(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
             _ = tokio::time::sleep(Duration::from_secs(cfg.blocking.refresh_secs.max(60))) => {}
         }
     }
+}
+
+/// Feed the dashboard latency sparkline (`/api/v1/stats` `query_latency.series`).
+async fn latency_sampler(mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(crate::metrics::LATENCY_SAMPLE_SECS));
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tick.tick() => crate::metrics::global().sample_latency(now_unix()),
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
