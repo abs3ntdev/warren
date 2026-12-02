@@ -123,20 +123,26 @@ async fn insights_top_why_and_http_route() {
     std::fs::remove_dir_all(&d).ok();
 }
 
-/// Per-query overhead of the insights plugin: cached-hit UDP throughput with and without it.
+/// Per-query overhead of query-log plugins on the query path: in-process `handle_bytes` on
+/// cache hits (no sockets), 8 concurrent tasks, modes interleaved, median of 7.
 /// `cargo test --release --test insights overhead -- --ignored --nocapture`
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn overhead() {
-    async fn run(with_plugin: bool) -> f64 {
+    async fn run(mode: u8) -> f64 {
         let d = tmpdir("insights-perf");
         let up = fake_upstream().await;
-        let plugins = if with_plugin {
-            json!([{ "name": "insights", "path": build_plugin("insights"), "capabilities": { "kv": true },
-                     "hooks": { "log": { "batch_size": 500, "flush_ms": 200, "queue": 100000 } } }])
-        } else {
-            json!([])
-        };
+        let mut plugins = vec![];
+        if mode >= 1 {
+            plugins.push(json!({ "name": "insights", "path": build_plugin("insights"), "capabilities": { "kv": true },
+                     "hooks": { "log": { "batch_size": 1000, "flush_ms": 200, "queue": 100000 } } }));
+        }
+        if mode >= 2 {
+            // pg-querylog against a closed port: same query-path cost, batches fail in the background.
+            plugins.push(json!({ "name": "pg", "path": build_plugin("pg-querylog"), "capabilities": { "allow_net": ["127.0.0.1:9"] },
+                     "hooks": { "log": { "batch_size": 1000, "flush_ms": 200, "queue": 100000 } },
+                     "config": { "host": "127.0.0.1", "port": 9, "db": "x", "user": "x", "connect_timeout_ms": 100 } }));
+        }
         let cfg = json!({
             "server": { "listen": ["127.0.0.1:0"], "http_listen": null, "control_socket": d.join("control.sock"), "state_dir": d },
             "upstream": { "servers": [format!("udp://{up}")], "timeout_ms": 500 },
@@ -145,51 +151,55 @@ async fn overhead() {
         });
         let path = write_cfg(&d, &cfg);
         let server = Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap();
-        let dns = server.dns_addrs[0];
-        let names: Vec<String> = (0..64).map(|i| format!("h{i}.perf.test.")).collect();
-        for n in &names {
-            query_a(dns, n).await;
-        }
-        const PER: usize = 20_000;
-        let t = std::time::Instant::now();
-        let mut js = tokio::task::JoinSet::new();
-        for w in 0..16 {
-            let names = names.clone();
-            js.spawn(async move {
-                let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                s.connect(dns).await.unwrap();
-                let mut buf = vec![0u8; 1500];
-                for i in 0..PER / 16 {
+        let reqs: Arc<Vec<Vec<u8>>> = Arc::new(
+            (0..64)
+                .map(|i| {
                     let mut m = hickory_proto::op::Message::query();
                     m.metadata.recursion_desired = true;
-                    m.add_query(hickory_proto::op::Query::query(hickory_proto::rr::Name::from_ascii(&names[(i + w) % 64]).unwrap(), hickory_proto::rr::RecordType::A));
-                    s.send(&m.to_vec().unwrap()).await.unwrap();
-                    let _ = tokio::time::timeout(Duration::from_secs(1), s.recv(&mut buf)).await;
+                    m.add_query(hickory_proto::op::Query::query(hickory_proto::rr::Name::from_ascii(format!("h{i}.perf.test.")).unwrap(), hickory_proto::rr::RecordType::A));
+                    m.to_vec().unwrap()
+                })
+                .collect(),
+        );
+        let client: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for r in reqs.iter() {
+            server.resolver.handle_bytes(client, r).await.unwrap();
+        }
+        const PER: usize = 400_000;
+        const TASKS: usize = 8;
+        let t = std::time::Instant::now();
+        let mut js = tokio::task::JoinSet::new();
+        for w in 0..TASKS {
+            let (res, reqs) = (server.resolver.clone(), reqs.clone());
+            js.spawn(async move {
+                for i in 0..PER / TASKS {
+                    std::hint::black_box(res.handle_bytes(client, &reqs[(i + w) % 64]).await);
                 }
             });
         }
         while js.join_next().await.is_some() {}
         let qps = PER as f64 / t.elapsed().as_secs_f64();
-        if with_plugin {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let s = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "insights", "method": "stats", "params": null})).await.unwrap();
-            let dropped = server.render_metrics().lines().find(|l| l.starts_with("warren_plugin_log_dropped_total")).map(String::from);
-            println!("insights stats: {s} dropped: {dropped:?}");
-        }
         server.shutdown().await;
         std::fs::remove_dir_all(&d).ok();
         qps
     }
-    let mut base = vec![];
-    let mut with = vec![];
-    for _ in 0..3 {
-        base.push(run(false).await);
-        with.push(run(true).await);
+    let mut r: [Vec<f64>; 3] = Default::default();
+    for _ in 0..7 {
+        for m in 0..3u8 {
+            r[m as usize].push(run(m).await);
+        }
     }
     let med = |v: &mut Vec<f64>| {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v[v.len() / 2]
     };
-    let (b, w) = (med(&mut base), med(&mut with));
-    println!("cached UDP qps (median of 3): without insights {b:.0}, with insights {w:.0} ({:+.1}%)", (w / b - 1.0) * 100.0);
+    for (n, v) in ["off", "insights", "insights+pg"].iter().zip(r.iter()) {
+        println!("  {n:<12} {:?}", v.iter().map(|x| (*x / 1000.0).round() as u64).collect::<Vec<_>>());
+    }
+    let (b, i, p) = (med(&mut r[0]), med(&mut r[1]), med(&mut r[2]));
+    println!(
+        "query-path qps (cache hits, median of 7): no log plugins {b:.0}, insights {i:.0} ({:+.1}%), insights+pg-querylog {p:.0} ({:+.1}%)",
+        (i / b - 1.0) * 100.0,
+        (p / b - 1.0) * 100.0
+    );
 }

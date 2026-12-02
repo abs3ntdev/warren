@@ -93,7 +93,7 @@ fn shard_index() -> usize {
     IDX.with(|i| *i)
 }
 
-fn stage_name(s: crate::pipeline::Stage) -> &'static str {
+pub(crate) fn stage_name(s: crate::pipeline::Stage) -> &'static str {
     use crate::pipeline::Stage::*;
     match s {
         Acl => "acl",
