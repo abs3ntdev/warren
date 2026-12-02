@@ -206,11 +206,13 @@ struct Side {
     contexts: Vec<ViewContext>,
     /// Exact name -> suppressed rules.
     suppressed: HashMap<String, Vec<Suppressed>>,
+    /// `exact` slots that alias a covering wildcard chain (not counted as rules).
+    aliases: usize,
 }
 
 impl Default for Side {
     fn default() -> Self {
-        Self { dedupe: true, contexts: vec![(None, None)], suppressed: HashMap::new() }
+        Self { dedupe: true, contexts: vec![(None, None)], suppressed: HashMap::new(), aliases: 0 }
     }
 }
 
@@ -263,6 +265,7 @@ impl Index {
         self.exact.clear();
         self.wildcard.clear();
         side.suppressed.clear();
+        side.aliases = 0;
         for (pi, p) in self.order.iter().enumerate() {
             for r in self.rules.get(p).into_iter().flatten() {
                 let (map, key) = match r.pattern.strip_prefix("*.") {
@@ -320,8 +323,14 @@ impl Index {
                     side.suppressed.entry(name.clone()).or_default().push(Suppressed { provider: self.order[pi].clone(), rule, covered_by });
                 }
             }
-            // Fully suppressed names are absent: lookups fall through to the wildcard as usual.
-            if !entry.is_empty() {
+            if entry.is_empty() && side.suppressed.contains_key(&name) {
+                // Fully suppressed: keep the exact slot base had, now pointing at the covering
+                // wildcard chain (most specific first), so the lookup costs one hash hit as in
+                // base and reports the wildcard. `side.suppressed` is the back-pointer for explain.
+                let alias: Entry = suffixes(&name).skip(1).filter_map(|s| self.wildcard.get(s)).flatten().cloned().collect();
+                side.aliases += 1;
+                self.exact.insert(name, alias);
+            } else if !entry.is_empty() {
                 self.exact.insert(name, entry);
             }
         }
@@ -439,7 +448,7 @@ impl RewriteStore {
     pub fn detached_copy(&self) -> RewriteStore {
         let idx = self.inner.read().unwrap();
         let old = self.side.read().unwrap();
-        let mut side = Side { dedupe: old.dedupe, contexts: old.contexts.clone(), suppressed: HashMap::new() };
+        let mut side = Side { dedupe: old.dedupe, contexts: old.contexts.clone(), suppressed: HashMap::new(), aliases: 0 };
         let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), ..Default::default() };
         n.rebuild(&mut side);
         RewriteStore { inner: Arc::new(RwLock::new(n)), side: Arc::new(RwLock::new(side)) }
@@ -454,7 +463,7 @@ impl RewriteStore {
     /// Active (indexed) patterns; suppressed rules are not counted.
     pub fn len(&self) -> usize {
         let idx = self.inner.read().unwrap();
-        idx.exact.len() + idx.wildcard.len()
+        idx.exact.len() + idx.wildcard.len() - self.side.read().unwrap().aliases
     }
 
     pub fn is_empty(&self) -> bool {
@@ -704,9 +713,13 @@ mod tests {
         use std::mem::size_of;
         assert_eq!(size_of::<Index>(), size_of::<Vec<String>>() + 3 * size_of::<HashMap<String, Entry>>());
         assert_eq!(size_of::<(usize, RewriteRule)>(), size_of::<usize>() + size_of::<RewriteRule>());
-        // A fully suppressed name has no exact slot: it resolves through the wildcard.
+        // A fully suppressed name keeps its exact slot (as in base), aliased to the wildcard.
         let s = base();
         s.sink("docker").publish(vec![rule("app.asdf.cafe", Some("192.168.0.229"))]);
-        assert!(!s.inner.read().unwrap().exact.contains_key("app.asdf.cafe"));
+        let idx = s.inner.read().unwrap();
+        let slot = &idx.exact["app.asdf.cafe"];
+        assert_eq!((slot.len(), slot[0].1.pattern.as_str()), (1, "*.asdf.cafe"));
+        drop(idx);
+        assert_eq!(s.len(), 1);
     }
 }
