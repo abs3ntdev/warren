@@ -8,7 +8,17 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # Many large test binaries (wasmtime) + criterion/proptest exhaust runner disk;
+      # lld then dies with SIGBUS on mmap. Keep debug builds lean.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
     steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
