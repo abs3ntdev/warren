@@ -19,17 +19,34 @@ fn builtin() -> Map {
 
 static BUILTIN: std::sync::LazyLock<Arc<Map>> = std::sync::LazyLock::new(|| Arc::new(builtin()));
 
+#[cfg(not(test))]
 static OVERRIDE: RwLock<Option<Arc<Map>>> = RwLock::new(None);
 
+// Tests run on separate threads and every config validation resets the override, so keep it
+// per thread there to stop tests racing on it.
+#[cfg(test)]
+thread_local! {
+    static OVERRIDE: RwLock<Option<Arc<Map>>> = const { RwLock::new(None) };
+}
+
+#[cfg(not(test))]
+fn with_override<R>(f: impl FnOnce(&RwLock<Option<Arc<Map>>>) -> R) -> R {
+    f(&OVERRIDE)
+}
+#[cfg(test)]
+fn with_override<R>(f: impl FnOnce(&RwLock<Option<Arc<Map>>>) -> R) -> R {
+    OVERRIDE.with(f)
+}
+
 fn all() -> Arc<Map> {
-    OVERRIDE.read().unwrap().clone().unwrap_or_else(|| BUILTIN.clone())
+    with_override(|o| o.read().unwrap().clone()).unwrap_or_else(|| BUILTIN.clone())
 }
 
 /// Install bundles from `path` over the embedded defaults (`None` restores the defaults).
 /// Names are lowercased; domains are validated.
 pub fn set_override(path: Option<&Path>) -> Result<()> {
     let Some(p) = path else {
-        *OVERRIDE.write().unwrap() = None;
+        with_override(|o| *o.write().unwrap() = None);
         return Ok(());
     };
     let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
@@ -41,7 +58,7 @@ pub fn set_override(path: Option<&Path>) -> Result<()> {
         }
         m.insert(k.to_ascii_lowercase(), v);
     }
-    *OVERRIDE.write().unwrap() = Some(Arc::new(m));
+    with_override(|o| *o.write().unwrap() = Some(Arc::new(m)));
     Ok(())
 }
 
