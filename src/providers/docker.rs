@@ -8,6 +8,10 @@
 //! refreshes immediately on start/stop/die/health_status, reconnecting with exponential
 //! backoff; the `refresh_secs` poll stays as a fallback. Containers that currently have DNS
 //! rules raise ntfy alerts (`alert_on`: die, unhealthy, gone) with a per-container cooldown.
+//!
+//! A missing socket (e.g. a node without Docker) is not an error storm: the provider logs one
+//! warning, then retries quietly (debug) with capped exponential backoff ([`MISSING_BACKOFF_MAX`])
+//! and resumes as soon as the socket appears.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -26,6 +30,31 @@ use crate::rewrite::{RewriteProvider, RewriteRule, RewriteSink, RewriteTarget, n
 
 pub const NAME: &str = "docker";
 pub const HOST_LABEL: &str = "warren.host";
+/// First retry delay while the Docker socket does not exist.
+pub const MISSING_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// Retry delay cap while the Docker socket does not exist.
+pub const MISSING_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// Tracks a missing Docker socket: one warning per outage, capped exponential backoff.
+#[derive(Debug, Default)]
+pub struct MissingSocket {
+    /// Next delay while missing; `None` while the socket is present.
+    next: Option<Duration>,
+}
+
+impl MissingSocket {
+    /// Socket is missing. Returns (first in this outage -> warn, delay before the next try).
+    pub fn missing(&mut self) -> (bool, Duration) {
+        let first = self.next.is_none();
+        let d = self.next.unwrap_or(MISSING_BACKOFF_MIN);
+        self.next = Some((d * 2).min(MISSING_BACKOFF_MAX));
+        (first, d)
+    }
+    /// Socket is present. Returns whether it just came back.
+    pub fn present(&mut self) -> bool {
+        self.next.take().is_some()
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -166,6 +195,8 @@ pub struct DockerProvider {
     known: Mutex<Option<BTreeMap<String, String>>>,
     /// alert key -> last sent.
     sent: Mutex<HashMap<String, Instant>>,
+    /// Missing-socket state shared by the refresh loop and the events watcher.
+    missing: Mutex<MissingSocket>,
 }
 
 impl DockerProvider {
@@ -178,7 +209,29 @@ impl DockerProvider {
             alert: Arc::new(|k, t, m| crate::alerts::fire(k, t, m, crate::alerts::Priority::High)),
             known: Mutex::new(None),
             sent: Mutex::new(HashMap::new()),
+            missing: Mutex::new(MissingSocket::default()),
         }
+    }
+
+    /// `None` if the socket exists (logging recovery once), else the delay before retrying.
+    /// Warns once per outage; later retries log at debug.
+    fn check_socket(&self) -> Option<Duration> {
+        let sock = &self.cfg.socket;
+        let mut m = self.missing.lock().unwrap();
+        if sock.exists() {
+            if m.present() {
+                tracing::info!("docker socket {} appeared, provider resuming", sock.display());
+            }
+            return None;
+        }
+        let (first, d) = m.missing();
+        if first {
+            tracing::warn!("docker socket not found, provider idle; will retry ({})", sock.display());
+            self.statuses.failed(NAME, &anyhow::anyhow!("docker socket {} not found", sock.display()));
+        } else {
+            tracing::debug!("docker socket {} still missing, retrying in {d:?}", sock.display());
+        }
+        Some(d)
     }
 
     /// Replace the alert hook (tests).
@@ -245,7 +298,17 @@ impl DockerProvider {
         let filter = serde_json::json!({ "type": ["container", "network"] }).to_string();
         let path = format!("/events?filters={}", urlencode(&filter));
         let mut backoff = Duration::from_secs(1);
+        let mut missing_wait = MISSING_BACKOFF_MIN;
         loop {
+            // Socket absent: wait quietly (the refresh loop owns the warning). The stream
+            // backoff is untouched so reconnecting after the socket appears stays fast.
+            if !self.cfg.socket.exists() {
+                tracing::debug!("docker events: socket missing, retrying in {missing_wait:?}");
+                tokio::time::sleep(missing_wait).await;
+                missing_wait = (missing_wait * 2).min(MISSING_BACKOFF_MAX);
+                continue;
+            }
+            missing_wait = MISSING_BACKOFF_MIN;
             let mut got = false;
             let res = unix_stream_lines(&self.cfg.socket, &path, |l| {
                 got = true;
@@ -420,6 +483,13 @@ impl RewriteProvider for DockerProvider {
             }
             let _watcher = Abort(self.cfg.events.then(|| tokio::spawn(self.clone().watch_events())));
             loop {
+                if let Some(d) = self.check_socket() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(d) => {}
+                        _ = self.wake.notified() => {}
+                    }
+                    continue;
+                }
                 let _ = self.refresh(&sink, &mut last_map).await;
                 let poll = tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1)));
                 tokio::select! {
@@ -495,9 +565,13 @@ mod tests {
     }
 
     async fn fake_daemon() -> FakeDaemon {
+        let path = std::env::temp_dir().join(format!("warren-dev-{}-{}.sock", std::process::id(), rand_suffix()));
+        fake_daemon_at(path).await
+    }
+
+    async fn fake_daemon_at(path: std::path::PathBuf) -> FakeDaemon {
         use std::sync::atomic::Ordering;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let path = std::env::temp_dir().join(format!("warren-dev-{}-{}.sock", std::process::id(), rand_suffix()));
         let _ = std::fs::remove_file(&path);
         let l = tokio::net::UnixListener::bind(&path).unwrap();
         let containers = Arc::new(Mutex::new("[]".to_string()));
@@ -624,6 +698,53 @@ mod tests {
         assert!(alerts.lock().unwrap().is_empty());
         assert!(p.on_event(&ev("health_status: unhealthy", "web")));
         assert_eq!(*alerts.lock().unwrap(), vec!["docker:unhealthy:web"]);
+    }
+
+    #[test]
+    fn missing_socket_warns_once_and_backs_off_capped() {
+        let mut m = MissingSocket::default();
+        assert!(!m.present(), "present with no outage is not a recovery");
+        let (first, d) = m.missing();
+        assert!(first);
+        assert_eq!(d, MISSING_BACKOFF_MIN);
+        let mut delays = vec![d];
+        for _ in 0..20 {
+            let (first, d) = m.missing();
+            assert!(!first, "only the first miss of an outage warns");
+            delays.push(d);
+        }
+        assert_eq!(delays[1], Duration::from_secs(2));
+        assert!(delays.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(*delays.last().unwrap(), MISSING_BACKOFF_MAX);
+        assert!(delays.iter().all(|d| *d <= MISSING_BACKOFF_MAX));
+        // Recovery resets: the next outage warns again from the minimum delay.
+        assert!(m.present());
+        assert!(!m.present());
+        assert_eq!(m.missing(), (true, MISSING_BACKOFF_MIN));
+    }
+
+    /// No socket: the provider stays idle (status error, no rules, no fetch attempts spam),
+    /// then picks containers up once a daemon appears at the path.
+    #[tokio::test]
+    async fn missing_socket_idles_then_resumes() {
+        let path = std::env::temp_dir().join(format!("warren-missing-{}-{}.sock", std::process::id(), rand_suffix()));
+        let _ = std::fs::remove_file(&path);
+        let statuses = ProviderStatuses::default();
+        let cfg = DockerConfig { socket: path.clone(), refresh_secs: 3600, events: false, ..Default::default() };
+        let prov = Arc::new(DockerProvider::new(cfg, statuses.clone()));
+        let store = crate::rewrite::RewriteStore::default();
+        let h = store.spawn(prov.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(prov.missing.lock().unwrap().next.is_some(), "outage recorded");
+        assert!(store.lookup("web.asdf.cafe").is_none());
+
+        // Daemon appears at the configured path; the next retry (1s) resumes normal refresh.
+        let d = fake_daemon_at(path.clone()).await;
+        *d.containers.lock().unwrap() = r#"[{"Names":["/web"]}]"#.into();
+        until(|| store.lookup("web.asdf.cafe").is_some()).await;
+        assert!(prov.missing.lock().unwrap().next.is_none(), "recovery clears outage");
+        h.abort();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
