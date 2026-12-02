@@ -131,6 +131,9 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
   `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
   (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source).
+  `plugins/tailscale` (rules: tailnet devices -> `<host>.<suffix>` A/AAAA; secrets `api_key` or
+  `oauth_client_id`+`oauth_client_secret`; tag filters; tests in `tests/plugin_tailscale.rs`). There is no built-in
+  tailscale provider.
   `just plugins` builds all five into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,

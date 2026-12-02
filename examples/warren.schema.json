@@ -81,12 +81,11 @@
       }
     },
     "providers": {
-      "description": "Dynamic rewrite providers (Pangolin, Docker, Tailscale).",
+      "description": "Dynamic rewrite providers (Pangolin, Docker).",
       "$ref": "#/$defs/ProvidersConfig",
       "default": {
         "docker": null,
-        "pangolin": null,
-        "tailscale": null
+        "pangolin": null
       }
     },
     "rebinding": {
@@ -1062,17 +1061,6 @@
             }
           ],
           "default": null
-        },
-        "tailscale": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TailscaleConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
         }
       },
       "additionalProperties": false
@@ -1301,120 +1289,6 @@
         }
       },
       "additionalProperties": false
-    },
-    "TailscaleConfig": {
-      "description": "Tailscale provider: `<device>.<suffix>` -> tailnet IPs (A/AAAA).",
-      "type": "object",
-      "properties": {
-        "api_base": {
-          "description": "API base URL (source `api`).",
-          "type": "string",
-          "default": "https://api.tailscale.com"
-        },
-        "api_key_env": {
-          "description": "Env var holding an API key (source `api`). Takes precedence over OAuth. Never put secrets in config.",
-          "type": "string",
-          "default": "TS_API_KEY"
-        },
-        "cache_max_age_secs": {
-          "description": "Ignore the on-disk snapshot cache at startup when older than this many seconds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "default": null,
-          "minimum": 0
-        },
-        "enabled": {
-          "type": "boolean",
-          "default": true
-        },
-        "exclude_tags": {
-          "description": "Skip devices with any of these tags.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "ipv6": {
-          "description": "Publish IPv6 tailnet addresses (AAAA) too.",
-          "type": "boolean",
-          "default": true
-        },
-        "oauth_client_id_env": {
-          "description": "Env var holding an OAuth client id (used when `api_key_env` is unset). Needs `devices:core:read`.",
-          "type": "string",
-          "default": "TS_OAUTH_CLIENT_ID"
-        },
-        "oauth_client_secret_env": {
-          "description": "Env var holding the OAuth client secret.",
-          "type": "string",
-          "default": "TS_OAUTH_CLIENT_SECRET"
-        },
-        "refresh_secs": {
-          "type": "integer",
-          "format": "uint64",
-          "default": 60,
-          "minimum": 0
-        },
-        "socket": {
-          "description": "tailscaled LocalAPI unix socket (source `local`).",
-          "type": "string",
-          "default": "/var/run/tailscale/tailscaled.sock"
-        },
-        "source": {
-          "$ref": "#/$defs/TailscaleSource",
-          "default": "api"
-        },
-        "suffix": {
-          "description": "Names are `<MagicDNS host label or hostname>.<suffix>`.",
-          "type": "string",
-          "default": "ts.asdf.cafe"
-        },
-        "tags": {
-          "description": "Only devices with any of these tags (e.g. `tag:server`). Empty: all devices.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "tailnet": {
-          "description": "Tailnet name; `-` is the API key's default tailnet.",
-          "type": "string",
-          "default": "-"
-        },
-        "timeout_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "default": 10000,
-          "minimum": 0
-        },
-        "ttl": {
-          "type": "integer",
-          "format": "uint32",
-          "default": 60,
-          "minimum": 0
-        }
-      },
-      "additionalProperties": false
-    },
-    "TailscaleSource": {
-      "description": "Where the tailscale provider reads devices from.",
-      "oneOf": [
-        {
-          "description": "Tailscale HTTP API (`{api_base}/api/v2/tailnet/{tailnet}/devices`).",
-          "type": "string",
-          "const": "api"
-        },
-        {
-          "description": "Local tailscaled LocalAPI (`/localapi/v0/status` over `socket`).",
-          "type": "string",
-          "const": "local"
-        }
-      ]
     },
     "UpstreamConfig": {
       "type": "object",
