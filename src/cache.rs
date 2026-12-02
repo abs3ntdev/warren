@@ -18,6 +18,33 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Names and addresses in an answer that group blocking re-checks (CNAME uncloaking,
+/// answer-IP blocking). Extracted once per upstream response.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct AnswerInfo {
+    /// CNAME targets in answer order (normalized, no trailing dot).
+    pub targets: Box<[Box<str>]>,
+    /// A/AAAA addresses.
+    pub ips: Box<[std::net::IpAddr]>,
+}
+
+impl AnswerInfo {
+    pub fn from_message(m: &Message) -> Self {
+        let mut targets = Vec::new();
+        let mut ips = Vec::new();
+        for r in &m.answers {
+            match &r.data {
+                hickory_proto::rr::RData::CNAME(n) => targets.push(crate::rewrite::normalize(&n.0.to_ascii()).into_boxed_str()),
+                d => ips.extend(d.ip_addr()),
+            }
+        }
+        Self { targets: targets.into(), ips: ips.into() }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.ips.is_empty()
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     /// Decoded response, shared (not cloned) with hits for logging/plugins/explain.
@@ -27,6 +54,9 @@ struct Entry {
     wire: Arc<Wire>,
     stored_at: u64,
     ttl: u32,
+    info: Arc<AnswerInfo>,
+    /// Insert-time blocking verdict `(blocker generation, per-group blocked bits)`.
+    verdict: Option<(u64, u64)>,
 }
 
 struct Wire {
@@ -94,6 +124,8 @@ pub struct CacheHit {
     pub remaining: u32,
     stored: Arc<Message>,
     wire: Arc<Wire>,
+    pub info: Arc<AnswerInfo>,
+    pub verdict: Option<(u64, u64)>,
 }
 
 impl CacheHit {
@@ -178,6 +210,11 @@ impl Cache {
     }
 
     pub fn insert(&self, key: String, m: &Message) {
+        self.insert_with(key, m, Arc::new(AnswerInfo::from_message(m)), None);
+    }
+
+    /// Insert with a precomputed [`AnswerInfo`] and blocking verdict.
+    pub fn insert_with(&self, key: String, m: &Message, info: Arc<AnswerInfo>, verdict: Option<(u64, u64)>) {
         if !self.cfg.enabled
             || !matches!(
                 m.metadata.response_code,
@@ -197,6 +234,8 @@ impl Cache {
                 wire: Arc::new(wire),
                 stored_at: now(),
                 ttl: self.ttl_of(m),
+                info,
+                verdict,
             },
         );
     }
@@ -243,6 +282,8 @@ impl Cache {
             remaining,
             stored: e.message,
             wire: e.wire,
+            info: e.info,
+            verdict: e.verdict,
         })
     }
 
@@ -311,9 +352,12 @@ impl Cache {
                 else {
                     continue;
                 };
+                let info = Arc::new(AnswerInfo::from_message(&message));
                 self.inner.insert(
                     k,
                     Entry {
+                        info,
+                        verdict: None,
                         message: Arc::new(message),
                         wire: Arc::new(wire),
                         stored_at,

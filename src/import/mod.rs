@@ -248,6 +248,7 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
             lists,
             allow: g.allowed.iter().map(|d| crate::rewrite::normalize(d)).collect(),
             block: g.blocked.iter().map(|d| crate::rewrite::normalize(d)).collect(),
+            ..GroupConfig::new("")
         });
     }
     for (g, nets) in clients {

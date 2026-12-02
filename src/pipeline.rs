@@ -74,6 +74,8 @@ pub(crate) struct Fetched {
     msg: Message,
     label: String,
     steps: Vec<TraceStep>,
+    info: Arc<crate::cache::AnswerInfo>,
+    verdict: Option<(u64, u64)>,
 }
 type Flight = std::result::Result<Arc<Fetched>, Arc<str>>;
 
@@ -569,7 +571,8 @@ impl Resolver {
         }
 
         // 5b. Built-in blocking (local zones are never blocked).
-        if rt.cfg.blocking.enabled && !temp_allow && !local && !plugin_allow {
+        let filter = rt.cfg.blocking.enabled && !temp_allow && !local && !plugin_allow;
+        if filter {
             match self.inner.blocker.check(group.as_deref(), &name) {
                 BlockDecision::Blocked { rule, source, group } => {
                     trace.decide(Stage::Blocking, "nxdomain", Some(rule), Some(format!("{source} (group {group})")));
@@ -593,6 +596,11 @@ impl Resolver {
             if hit.freshness != Freshness::Fresh && !self.inner.sandbox {
                 self.spawn_refresh(key.clone(), route, q.clone(), dnssec, servers.clone(), local, rt.clone());
             }
+            if filter && let Some(b) = self.inner.blocker.check_answer(group.as_deref(), &hit.info, hit.verdict) {
+                trace.step(Stage::Cache, label, None, None);
+                answer_blocked(&mut trace, b);
+                return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
+            }
             trace.decide(Stage::Cache, label, None, None);
             let ans = CachedAnswer { hit, id: req.metadata.id, rd: req.metadata.recursion_desired };
             return (Outcome::Cached(Box::new(ans)), trace, pq);
@@ -608,6 +616,10 @@ impl Resolver {
                 let decided = trace.decided_by;
                 trace.steps.extend(f.steps);
                 trace.decided_by = decided;
+                if filter && let Some(b) = self.inner.blocker.check_answer(group.as_deref(), &f.info, f.verdict) {
+                    answer_blocked(&mut trace, b);
+                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
+                }
                 let up = f.msg;
                 let mut resp = response_for(req, up.metadata.response_code);
                 resp.metadata.authentic_data = up.metadata.authentic_data;
@@ -648,10 +660,13 @@ impl Resolver {
                 let name = normalize(&q.name.to_ascii());
                 let mut scratch = Trace { name: name.clone(), qtype: String::new(), client: IpAddr::from([0, 0, 0, 0]), group: None, steps: vec![], decided_by: None };
                 me.rebinding(&mut up, &name, local, &rt, &mut scratch);
+                let info = Arc::new(crate::cache::AnswerInfo::from_message(&up));
+                // Per-group verdict computed once here; cache hits then test a single bit.
+                let verdict = (!info.is_empty()).then(|| me.inner.blocker.answer_verdict(&info));
                 if !me.inner.sandbox {
-                    me.inner.cache.insert(key, &up);
+                    me.inner.cache.insert_with(key, &up, info.clone(), verdict);
                 }
-                Ok(Arc::new(Fetched { msg: up, label, steps: scratch.steps }))
+                Ok(Arc::new(Fetched { msg: up, label, steps: scratch.steps, info, verdict }))
             })
             .await;
         if joined && !self.inner.sandbox {
@@ -730,6 +745,19 @@ impl Resolver {
             Some(m) => (m.metadata.response_code.to_string(), m.answers.iter().map(|r| r.to_string()).collect()),
         };
         Ok(Explain { trace, rcode, answers })
+    }
+}
+
+/// Record a post-resolution block (decision `cname` / `ip` feeds the metric action label).
+fn answer_blocked(trace: &mut Trace, b: crate::blocking::AnswerBlock) {
+    use crate::blocking::AnswerBlock;
+    match b {
+        AnswerBlock::Cname { group, hop, target, rule, source } => {
+            trace.decide(Stage::Blocking, "cname", Some(rule), Some(format!("cname hop {hop} {target}: {source} (group {group})")));
+        }
+        AnswerBlock::Ip { group, ip, net } => {
+            trace.decide(Stage::Blocking, "ip", Some(net), Some(format!("answer {ip} (group {group})")));
+        }
     }
 }
 

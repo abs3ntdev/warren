@@ -62,6 +62,12 @@
         "clients": ["192.168.0.0/24", "0.0.0.0/0", "::/0"],
         "lists": ["hagezi-pro-plus", "hagezi-tif", "hagezi-hoster", "smart-tv"],
         "allow": ["api.enso.finance"],
+        // CNAME uncloaking (default on): every CNAME target in an upstream answer is checked
+        // against this group's rules; a blocked hop NXDOMAINs the whole answer.
+        "cname_inspection": true,
+        // Answer-IP blocking: A/AAAA answers inside these CIDRs are blocked. Lists with
+        // `"format": "ips"` (one IP/CIDR per line) referenced in `lists` add to this.
+        "block_ips": [],
       },
       {
         "name": "guests",

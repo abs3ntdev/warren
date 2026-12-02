@@ -481,11 +481,24 @@
             "type": "string"
           }
         },
+        "block_ips": {
+          "description": "Block answers whose A/AAAA addresses fall in these CIDRs (plus `ips` format lists).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "clients": {
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "cname_inspection": {
+          "description": "Check every CNAME target in upstream answers against this group's rules (CNAME\nuncloaking). A blocked hop blocks the whole answer.",
+          "type": "boolean",
+          "default": true
         },
         "enabled": {
           "type": "boolean",
@@ -694,6 +707,11 @@
           "description": "Pi-hole style regex, one per line.",
           "type": "string",
           "const": "regex"
+        },
+        {
+          "description": "IP addresses / CIDRs, one per line (`#` comments). Answers whose A/AAAA records fall\ninside are blocked for groups using the list (answer-IP blocking).",
+          "type": "string",
+          "const": "ips"
         }
       ]
     },

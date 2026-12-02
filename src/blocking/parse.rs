@@ -51,6 +51,8 @@ pub enum Format {
     Unbound,
     Clash,
     Regex,
+    /// IP addresses / CIDRs (answer-IP blocking).
+    Ips,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub struct ParseStats {
 pub struct Parsed {
     pub entries: Vec<Entry>,
     pub regexes: Vec<String>,
+    /// Networks from `ips` lists (blocked answer addresses).
+    pub ips: Vec<ipnet::IpNet>,
     pub stats: ParseStats,
 }
 
@@ -138,6 +142,10 @@ pub fn parse(text: &str, format: Format) -> Parsed {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let detected = if format == Format::Auto { detect(text) } else { format };
     let mut out = Parsed { stats: ParseStats { detected, ..Default::default() }, ..Default::default() };
+    if detected == Format::Ips {
+        parse_ips(text, &mut out);
+        return out;
+    }
     let mut ctx = Ctx { rpz_origin: None, rpz_paren: false };
     for raw in text.lines() {
         out.stats.lines += 1;
@@ -180,6 +188,25 @@ pub fn parse(text: &str, format: Format) -> Parsed {
         }
     }
     out
+}
+
+/// `ips` format: one address or CIDR per line, `#` comments; a bare address is a host route.
+fn parse_ips(text: &str, out: &mut Parsed) {
+    for raw in text.lines() {
+        out.stats.lines += 1;
+        let t = strip_hash_comment(raw).trim();
+        if t.is_empty() {
+            continue;
+        }
+        let net = t.parse::<ipnet::IpNet>().ok().or_else(|| t.parse::<IpAddr>().ok().map(ipnet::IpNet::from));
+        match net {
+            Some(n) => {
+                out.ips.push(n.trunc());
+                out.stats.entries += 1;
+            }
+            None => *out.stats.skipped.entry("invalid_ip").or_default() += 1,
+        }
+    }
 }
 
 /// Did the format reject this line (skip, or a name that fails normalization)?
@@ -344,6 +371,8 @@ fn parse_line(raw: &str, f: Format, ctx: &mut Ctx) -> Line {
             }
             Line::Regex(t.to_string())
         }
+        // Handled by `parse_ips` before line parsing.
+        Format::Ips => Line::Ignore,
     }
 }
 

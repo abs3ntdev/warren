@@ -29,10 +29,20 @@ async fn fake_upstream(answer: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
             let mut resp = Message::response(req.metadata.id, OpCode::Query);
             resp.metadata.recursion_available = true;
             let q = req.queries[0].clone();
-            let ip = if q.name.to_ascii().starts_with("private.") { "10.0.0.5" } else { answer };
+            let qn = q.name.to_ascii();
+            let ip = if qn.starts_with("private.") { "10.0.0.5" } else if qn.starts_with("badip.") { "6.6.6.6" } else { answer };
             resp.add_query(q.clone());
+            // `cloak.*`: CNAME chain whose second hop is on the blocklist.
+            let mut owner = q.name.clone();
+            if qn.starts_with("cloak.") {
+                for t in ["edge.cdn-cloak.example.", "x.tracker.example."] {
+                    let t = Name::from_ascii(t).unwrap();
+                    resp.add_answer(Record::from_rdata(owner.clone(), 120, RData::CNAME(hickory_proto::rr::rdata::CNAME(t.clone()))));
+                    owner = t;
+                }
+            }
             if q.query_type == RecordType::A {
-                resp.add_answer(Record::from_rdata(q.name.clone(), 120, RData::A(A(ip.parse().unwrap()))));
+                resp.add_answer(Record::from_rdata(owner, 120, RData::A(A(ip.parse().unwrap()))));
             }
             sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
         }
@@ -75,7 +85,8 @@ impl Harness {
   "blocking": {{
     "lists": {{ "test": {{ "path": "{dir}/blocklist.txt" }} }},
     "groups": [
-      {{ "name": "default-lan", "clients": ["127.0.0.0/8"], "lists": ["test"], "allow": ["ok.ads.example"] }},
+      {{ "name": "default-lan", "clients": ["127.0.0.0/8"], "lists": ["test"], "allow": ["ok.ads.example"], "block_ips": ["6.6.6.0/24"] }},
+      {{ "name": "nocname", "clients": ["127.0.0.50/32"], "lists": ["test"], "cname_inspection": false }},
       {{ "name": "iot", "clients": ["127.0.0.40/32"], "block": ["blocked-for-iot.example"] }},
     ],
   }},
@@ -262,4 +273,37 @@ fn example_config_validates() {
     let cfg = Config::load(&p).unwrap();
     assert!(cfg.rewrites.iter().any(|r| r.name == "*.asdf.cafe"));
     assert_eq!(cfg.blocking.groups.len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cname_uncloaking_and_answer_ips_per_group() {
+    let h = Harness::start(r#""acl": { "allow": ["127.0.0.0/8"] },"#).await;
+    // default-lan: second CNAME hop x.tracker.example is listed.
+    let r = h.query("cloak.site.example.").await;
+    assert_eq!(r.metadata.response_code, ResponseCode::NXDomain);
+    // Same upstream answer is cached once; other groups still get it.
+    let iot = h.query_from("127.0.0.40", "cloak.site.example.", RecordType::A).await.unwrap();
+    assert_eq!(iot.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(iot.answers.len(), 3);
+    let nc = h.query_from("127.0.0.50", "cloak.site.example.", RecordType::A).await.unwrap();
+    assert_eq!(nc.metadata.response_code, ResponseCode::NoError);
+    // Cache hit is still blocked for default-lan.
+    assert_eq!(h.query("cloak.site.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
+
+    // Answer-IP blocking.
+    assert_eq!(h.query("badip.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    let iot = h.query_from("127.0.0.40", "badip.example.", RecordType::A).await.unwrap();
+    assert_eq!(ips(&iot), vec!["6.6.6.6".parse::<IpAddr>().unwrap()]);
+
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "cloak.site.example", "client": "127.0.0.1"})).await.unwrap();
+    assert_eq!(v["decided_by"], "blocking");
+    let last = v["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["decision"], "cname");
+    assert_eq!(last["rule"], "tracker.example");
+    assert!(last["detail"].as_str().unwrap().contains("cname hop 2 x.tracker.example"), "{last}");
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "badip.example", "client": "127.0.0.1"})).await.unwrap();
+    assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["decision"], "ip");
+    assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["rule"], "6.6.6.0/24");
+    h.stop().await;
 }

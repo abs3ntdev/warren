@@ -313,6 +313,9 @@ pub enum ListFormat {
     Clash,
     /// Pi-hole style regex, one per line.
     Regex,
+    /// IP addresses / CIDRs, one per line (`#` comments). Answers whose A/AAAA records fall
+    /// inside are blocked for groups using the list (answer-IP blocking).
+    Ips,
 }
 
 impl From<ListFormat> for crate::blocking::parse::Format {
@@ -330,6 +333,7 @@ impl From<ListFormat> for crate::blocking::parse::Format {
             ListFormat::Unbound => F::Unbound,
             ListFormat::Clash => F::Clash,
             ListFormat::Regex => F::Regex,
+            ListFormat::Ips => F::Ips,
         }
     }
 }
@@ -350,6 +354,21 @@ pub struct GroupConfig {
     /// Domains (suffix match) always blocked for this group.
     #[serde(default)]
     pub block: Vec<String>,
+    /// Check every CNAME target in upstream answers against this group's rules (CNAME
+    /// uncloaking). A blocked hop blocks the whole answer.
+    #[serde(default = "yes")]
+    pub cname_inspection: bool,
+    /// Block answers whose A/AAAA addresses fall in these CIDRs (plus `ips` format lists).
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    pub block_ips: Vec<IpNet>,
+}
+
+impl GroupConfig {
+    /// Group with defaults (enabled, CNAME inspection on, no clients or rules).
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

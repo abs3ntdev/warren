@@ -40,6 +40,58 @@ pub enum BlockDecision {
     Pass { group: String },
 }
 
+/// Why an upstream answer was blocked after resolution (CNAME uncloaking / answer IPs).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum AnswerBlock {
+    /// CNAME hop `hop` (1 = first target) matched a block rule.
+    Cname { group: String, hop: usize, target: String, rule: String, source: String },
+    /// An A/AAAA address fell inside a blocked network.
+    Ip { group: String, ip: IpAddr, net: String },
+}
+
+/// Global rebuild counter: a cached [`crate::cache::AnswerInfo`] verdict is only trusted while
+/// the blocker that computed it is unchanged (unique across blockers, so sandboxes never match).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Sorted, merged address ranges (IPv4 mapped into IPv6 space) for answer-IP blocking.
+#[derive(Debug, Default)]
+struct IpRanges {
+    /// Inclusive (start, end, original net) sorted by start, non-overlapping.
+    r: Vec<(u128, u128, IpNet)>,
+}
+
+fn ip_u128(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v) => u128::from(v.to_ipv6_mapped()),
+        IpAddr::V6(v) => u128::from(v),
+    }
+}
+
+impl IpRanges {
+    fn new(nets: impl IntoIterator<Item = IpNet>) -> Self {
+        let mut v: Vec<(u128, u128, IpNet)> = nets.into_iter().map(|n| (ip_u128(n.network()), ip_u128(n.broadcast()), n)).collect();
+        v.sort_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
+        let mut r: Vec<(u128, u128, IpNet)> = Vec::with_capacity(v.len());
+        for x in v {
+            match r.last_mut() {
+                // CIDRs nest or are disjoint: a contained net adds nothing.
+                Some(l) if x.0 <= l.1 => l.1 = l.1.max(x.1),
+                _ => r.push(x),
+            }
+        }
+        Self { r }
+    }
+    fn is_empty(&self) -> bool {
+        self.r.is_empty()
+    }
+    fn find(&self, ip: IpAddr) -> Option<IpNet> {
+        let x = ip_u128(ip);
+        let i = self.r.partition_point(|e| e.0 <= x);
+        (i > 0 && self.r[i - 1].1 >= x).then(|| self.r[i - 1].2)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SourceKind {
     List,
@@ -67,6 +119,10 @@ struct Group {
     /// Any allow rule can apply (group `allow` or a list allow entry). Without one, the deepest
     /// block decides and the lookup stops at the first hit.
     any_allow: bool,
+    /// Check CNAME targets of upstream answers.
+    cname: bool,
+    /// Blocked answer networks (`block_ips` + the group's `ips` lists).
+    ips: IpRanges,
 }
 
 /// Per-list metadata kept across rebuilds (parse stats, regex patterns).
@@ -81,6 +137,8 @@ pub struct ListMeta {
     regexes: Vec<String>,
     #[serde(skip)]
     has_allow: bool,
+    #[serde(skip)]
+    ips: Vec<IpNet>,
 }
 
 /// Stats for one list in the current build.
@@ -94,6 +152,8 @@ pub struct ListStats {
     /// Domains only this list provides.
     pub unique: usize,
     pub regexes: usize,
+    /// Networks (`ips` format lists).
+    pub ips: usize,
     pub format: String,
     pub skipped: BTreeMap<String, u64>,
 }
@@ -136,6 +196,8 @@ struct Compiled {
     stats: Arc<BuildStats>,
     /// Normalized group rules the table was built with: (name, allow, block).
     group_rules: Arc<Vec<GroupRules>>,
+    /// Unique per rebuild (see [`GENERATION`]).
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -182,6 +244,7 @@ impl ListUpdate {
             skipped: p.stats.skipped.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             regexes: Vec::new(),
             has_allow: p.entries.iter().any(|e| e.kind == Kind::Allow),
+            ips: p.ips,
         };
         Self { name: name.into(), entries: p.entries, regexes: p.regexes, meta }
     }
@@ -289,6 +352,41 @@ impl Blocker {
         c.decide(g, key)
     }
 
+    /// Per-group verdict for a cached answer: (generation, bit `i` set = group `i` blocks it or
+    /// has index >= 64). Computed once at cache insert so hits only test one bit.
+    pub fn answer_verdict(&self, info: &crate::cache::AnswerInfo) -> (u64, u64) {
+        let c = self.cur.load();
+        let mut mask = 0u64;
+        for (i, g) in c.groups.iter().enumerate() {
+            if i >= 64 {
+                mask |= !0u64 << 63;
+                break;
+            }
+            if c.check_answer(g, info).is_some() {
+                mask |= 1 << i;
+            }
+        }
+        (c.generation, mask)
+    }
+
+    /// CNAME-chain / answer-IP decision for `group`. `verdict` is the insert-time
+    /// [`answer_verdict`](Self::answer_verdict); when still current, unblocked answers cost one bit test.
+    pub fn check_answer(&self, group: Option<&str>, info: &crate::cache::AnswerInfo, verdict: Option<(u64, u64)>) -> Option<AnswerBlock> {
+        if info.is_empty() {
+            return None;
+        }
+        let c = self.cur.load();
+        let (i, g) = group.and_then(|n| c.groups.iter().enumerate().find(|(_, g)| g.name == n))?;
+        if let Some((gen_, mask)) = verdict
+            && gen_ == c.generation
+            && i < 64
+            && mask & (1 << i) == 0
+        {
+            return None;
+        }
+        c.check_answer(g, info)
+    }
+
     /// Rebuild the compiled table. `base` = table to take list contents from (default: current).
     fn rebuild(&self, inp: &mut Inputs, updates: Vec<ListUpdate>, base: Option<Arc<Compiled>>) {
         let t0 = Instant::now();
@@ -318,6 +416,7 @@ impl Blocker {
                 if let Some(m) = inp.meta.get(&l.name) {
                     l.raw = m.raw;
                     l.regexes = m.regexes.len();
+                    l.ips = m.ips.len();
                     l.format = m.format.clone();
                     l.skipped = m.skipped.clone();
                 }
@@ -382,10 +481,13 @@ impl Blocker {
                     own: nlists + gi,
                     regex: has_regex,
                     any_allow,
+                    cname: g.cname_inspection,
+                    ips: IpRanges::new(g.block_ips.iter().copied().chain(g.lists.iter().filter_map(|l| inp.meta.get(l)).flat_map(|m| m.ips.iter().copied()))),
                 }
             })
             .collect();
-        self.cur.store(Arc::new(Compiled { groups, set, sources, regex, stats, group_rules: Arc::new(group_rules) }));
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cur.store(Arc::new(Compiled { groups, set, sources, regex, stats, group_rules: Arc::new(group_rules), generation }));
     }
 }
 
@@ -499,6 +601,27 @@ fn build_table(
 }
 
 impl Compiled {
+    fn check_answer(&self, g: &Group, info: &crate::cache::AnswerInfo) -> Option<AnswerBlock> {
+        if !g.enabled {
+            return None;
+        }
+        if g.cname {
+            for (hop, t) in info.targets.iter().enumerate() {
+                if let BlockDecision::Blocked { rule, source, .. } = self.decide(g, t.as_bytes()) {
+                    return Some(AnswerBlock::Cname { group: g.name.clone(), hop: hop + 1, target: t.to_string(), rule, source });
+                }
+            }
+        }
+        if !g.ips.is_empty() {
+            for &ip in info.ips.iter() {
+                if let Some(net) = g.ips.find(ip) {
+                    return Some(AnswerBlock::Ip { group: g.name.clone(), ip, net: net.to_string() });
+                }
+            }
+        }
+        None
+    }
+
     #[inline]
     fn decide(&self, g: &Group, key: &[u8]) -> BlockDecision {
         let own_w = g.own * SRC_BITS / 64;
@@ -783,5 +906,63 @@ mod tests {
         groups(&c, &["w"]);
         c.copy_lists_from(&b);
         assert!(matches!(c.check(Some("g"), "exact.test"), BlockDecision::Blocked { .. }));
+    }
+
+    fn info(targets: &[&str], ips: &[&str]) -> crate::cache::AnswerInfo {
+        crate::cache::AnswerInfo { targets: targets.iter().map(|t| Box::<str>::from(*t)).collect(), ips: ips.iter().map(|i| i.parse().unwrap()).collect() }
+    }
+
+    #[test]
+    fn cname_chain_and_ips() {
+        let cfg: BlockingConfig = crate::config::parse_jsonc(
+            r#"{
+              "groups": [
+                {"name": "a", "clients": ["10.0.0.0/8"], "lists": ["l", "bad-ips"], "allow": ["ok.tracker.test"], "block_ips": ["2001:db8::/32"]},
+                {"name": "off", "clients": ["10.0.0.1/32"], "lists": ["l"], "cname_inspection": false},
+              ],
+              "lists": {"l": {"path": "/dev/null"}, "bad-ips": {"path": "/dev/null", "format": "ips"}},
+            }"#,
+            "test",
+        )
+        .unwrap();
+        let b = Blocker::new(&cfg);
+        lists(&b, "l", "tracker.test", parse::Format::Domains);
+        lists(&b, "bad-ips", "# c\n203.0.113.0/24\n198.51.100.7\nnope\n", parse::Format::Ips);
+        let i = info(&["cdn.example", "x.tracker.test"], &["1.2.3.4"]);
+        assert_eq!(
+            b.check_answer(Some("a"), &i, None),
+            Some(AnswerBlock::Cname { group: "a".into(), hop: 2, target: "x.tracker.test".into(), rule: "tracker.test".into(), source: "list:l".into() })
+        );
+        assert_eq!(b.check_answer(Some("off"), &i, None), None);
+        assert_eq!(b.check_answer(None, &i, None), None);
+        // Allow list wins for a hop too.
+        assert_eq!(b.check_answer(Some("a"), &info(&["ok.tracker.test"], &[]), None), None);
+        // IPs: list (v4 CIDR + host) and group block_ips (v6).
+        assert!(matches!(b.check_answer(Some("a"), &info(&[], &["203.0.113.9"]), None), Some(AnswerBlock::Ip { ref net, .. }) if net == "203.0.113.0/24"));
+        assert!(matches!(b.check_answer(Some("a"), &info(&[], &["198.51.100.7"]), None), Some(AnswerBlock::Ip { .. })));
+        assert_eq!(b.check_answer(Some("a"), &info(&[], &["198.51.100.8"]), None), None);
+        assert!(matches!(b.check_answer(Some("a"), &info(&[], &["2001:db8::1"]), None), Some(AnswerBlock::Ip { .. })));
+        assert_eq!(b.stats().lists.iter().find(|l| l.name == "bad-ips").unwrap().ips, 2);
+
+        // Verdict: bit 0 (a) set, bit 1 (off) clear; a current verdict short-circuits.
+        let v = b.answer_verdict(&i);
+        assert_eq!(v.1, 0b01);
+        assert_eq!(b.check_answer(Some("off"), &i, Some(v)), None);
+        // A stale verdict (after a rebuild) is ignored and recomputed.
+        let stale = (v.0, 0);
+        lists(&b, "l", "tracker.test\ncdn.example", parse::Format::Domains);
+        assert!(matches!(b.check_answer(Some("a"), &i, Some(stale)), Some(AnswerBlock::Cname { hop: 1, .. })));
+    }
+
+    #[test]
+    fn ip_ranges_merge() {
+        let r = IpRanges::new(["10.0.0.0/8", "10.1.0.0/16", "11.0.0.0/8", "::/0"].iter().map(|s| s.parse().unwrap()));
+        assert_eq!(r.r.len(), 1); // ::/0 covers v4-mapped space too
+        let r = IpRanges::new(["10.0.0.0/8", "10.1.0.0/16", "192.168.1.0/24"].iter().map(|s| s.parse().unwrap()));
+        assert_eq!(r.r.len(), 2);
+        assert!(r.find("10.255.255.255".parse().unwrap()).is_some());
+        assert!(r.find("11.0.0.0".parse().unwrap()).is_none());
+        assert!(r.find("192.168.1.0".parse().unwrap()).is_some());
+        assert!(r.find("192.168.2.0".parse().unwrap()).is_none());
     }
 }
