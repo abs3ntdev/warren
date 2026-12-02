@@ -133,12 +133,24 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   The built-in pangolin provider stays until side-by-side validation is done.
 - Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
   `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
-  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source),
+  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source).
+  `plugins/tailscale` (rules: tailnet devices -> `<host>.<suffix>` A/AAAA; secrets `api_key` or
+  `oauth_client_id`+`oauth_client_secret`; tag filters; tests in `tests/plugin_tailscale.rs`). There is no built-in
+  tailscale provider.
+  `plugins/devices` (query-log + rules + control: device inventory, PTR/lease names, new-device alerts; contract in
+  PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`).
+- `host.call-plugin(name, method, params)` (hot.rs `call_plugin`): calls another plugin's `control.call` via
+  `PluginManager::callable` (name -> running instance snapshot, updated in `apply`; never take `running` from
+  inside a plugin call). Gated by `capabilities.call_plugins` (target -> methods), only when `State2.bg` (set in
+  `bg_call`, `refresh`, `fetch_blocklist`), refused when `State2.nested` (the target of a call), 1 MiB caps,
+  bounded wait on the target's bg mutex (`busy`). Metric `warren_plugin_xcalls_total{from,to,result}`.
+  Tests: `tests/xcall_plugins.rs` (hotprobe `call`/`big`/`spin_ms`/`xcall_*`).
   `plugins/insights` (query-log -> bounded per-client stats: space-saving top-k, minute/hour buckets, two-generation
   bloom for never-seen names; anomaly alerts via `host::alert` for qpm spikes and new-domain bursts with warm-up,
-  cooldown and `allow_clients`; client names TODO via `host.call-plugin("devices", "list")` once merged;
-  control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests
-  run natively with `cargo test`, e2e in `tests/insights.rs`). `just plugins` builds all six into `plugins/dist/`.
+  cooldown and `allow_clients`; client names from `devices.list` via `host.call-plugin` once per `rules.refresh`
+  (cached in memory + kv); control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests run natively with
+  `cargo test`, e2e in `tests/insights.rs`).
+  `just plugins` builds all nine (incl. `plugins/config-history`, `plugins/insights`) into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,

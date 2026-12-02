@@ -1,0 +1,173 @@
+# warren management API (`/api/v1`)
+
+Source of truth for the web UI and scripts. Implementation: `src/api/` (transport-agnostic handlers,
+unit-tested in `src/api/tests.rs`). Body shapes are also published as JSON Schema in
+[`docs/api.schema.json`](api.schema.json), generated from the Rust types and kept current by a test
+(`WARREN_UPDATE_API_SCHEMA=1 cargo test --lib api::tests::schema_lists_types` regenerates it).
+
+Served on `server.http_listen` next to `/health` and `/metrics`. **Disabled** (every route is
+`404`) until at least one token is configured.
+
+## Configuration
+
+```jsonc
+"api": {
+  "tokens": [
+    { "name": "admin",  "role": "admin", "secret": { "env": "WARREN_API_ADMIN" } },
+    { "name": "grafana",                 "secret": { "file": "grafana.token" } }   // role defaults to "read"
+  ],
+  "session_ttl_secs": 43200,          // lifetime of /auth/login session tokens
+  "cors_origins": [],                 // CORS off by default; list origins (or "*") to enable
+  "querylog_plugin": null,            // default: plugin named "querylog" or whose path/source mentions pg-querylog
+  "devices_plugin": "devices",
+  "history_plugin": "config-history",
+  "read_methods": []                  // extra "plugin:method" / "plugin:*" a read token may call
+}
+```
+
+Secrets are read from env or file (relative to the config directory), trimmed, never logged and never
+accepted inline. Changing `api` takes effect on reload.
+
+## Conventions
+
+- JSON bodies. Every response is `Cache-Control: no-store` (transport layer).
+- **Auth:** `Authorization: Bearer <token>`. A token is either a configured static token or a session token
+  from `POST /auth/login`. Comparisons are constant time (SHA-256 digests).
+- **Roles:** `read` may call every `GET`, `POST /config/diff`, `POST /auth/logout` and allowlisted plugin
+  methods. Everything else needs `admin`.
+- **Errors:** non-2xx with `{"error": {"code", "message"}}`. Codes: `unauthorized` (401), `invalid_credentials`
+  (401, login), `forbidden` (403, read token on an admin route), `not_found` (404, also: API disabled, plugin
+  not configured), `method_not_allowed` (405), `bad_request` (400, including config validation messages),
+  `conflict` (409: duplicate name, stale `hash`, list in use, invalid config on disk), `plugin_error` (502),
+  `internal` (500). `204` has no body.
+- **Times:** unix seconds, except plugin-proxied query-log results (see the pg-querylog contract).
+- **Config writes** (groups, allow, lists, rewrites, config, rollback) are serialized. Each one reads the
+  on-disk sources, edits **only the affected section** through a JSONC CST (comments and formatting elsewhere
+  survive), validates the whole config, writes atomically and hot-reloads. The reload is tagged with a source
+  (`api: group kids updated`, `api: allow x (all groups)`, ...) that appears in snapshots and in the
+  `config-reloaded` event (so the config-history plugin records it). Invalid result: `400`, nothing written.
+  Failed reload: files restored, `400`. Directory configs: the fragment that defines the section is edited.
+  A section defined in several fragments gives `400` (edit by hand).
+
+## Auth
+
+| method | path | body | response |
+|---|---|---|---|
+| POST | `/auth/login` | `{username, password}` (token name, token value) | `{token, user, role, expires_at}` |
+| POST | `/auth/logout` | none | `204` (revokes a session token) |
+| GET | `/auth/me` | none | `{user, role, expires_at \| null}` (`null` for static tokens) |
+
+## Status
+
+| method | path | response |
+|---|---|---|
+| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool}` |
+| GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, top_names: [{name, qtype, count, client}]}` |
+| GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
+| GET | `/upstreams` | `{strategy, divergence_total, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences}]}` |
+| POST | `/cache/flush` | `{flushed: true}` |
+
+## Groups
+
+`Group` = config `blocking.groups[]` (`name, clients, enabled, lists, allow, block, services,
+cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [string]` (ignored on write).
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/groups` | none | `[Group]` |
+| POST | `/groups` | `Group` | `201 Group` (`409` duplicate) |
+| PUT | `/groups/{name}` | `Group` (rename allowed) | `Group` |
+| DELETE | `/groups/{name}` | none | `204` |
+| GET | `/services` | none | `[string]` service bundle names |
+| POST | `/allow` | `{domain, group: string \| null}` | permanent allow (appends to `allow` of the group, or all groups). Returns `[Group]` |
+
+## Temporary rules
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/temp-rules` | none | `[{id, domain, action: allow\|block, group, expires_at, reason?}]` |
+| POST | `/temp-rules` | `{domain, action, ttl_secs, group?, reason?}` | `201` rule |
+| DELETE | `/temp-rules/{id}` | none | `{removed: true}` (`404` if unknown) |
+
+## Blocklists
+
+`BlockList = {name, source: config|plugin, url, path, format, entries, updated_at, error, used_by: [group]}`.
+`plugin` lists come from blocklist-source plugins and are read-only. `/lists` is an alias of `/blocklists`.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/blocklists` | none | `[BlockList]` |
+| POST | `/blocklists` | `{name, url \| path, format?, max_bytes?}` | `201 BlockList` |
+| PUT | `/blocklists/{name}` | same (rename refused while referenced) | `BlockList` |
+| DELETE | `/blocklists/{name}` | none | `204` (`409` while a group references it) |
+| POST | `/blocklists/refresh` | none | `[{name, entries \| null, error \| null}]` |
+
+## Rewrites
+
+`Rewrite = {name, answer: [ip], action: answer|upstream, ttl, source}`. `source` is `config` (editable)
+or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`), which is read-only.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/rewrites` | none | `[Rewrite]` (config first, then providers) |
+| PUT | `/rewrites` | `[Rewrite]` (entries with `source != config` are ignored) | `[Rewrite]`. Replaces `rewrites` |
+| GET | `/views` | none | `[]` (until views land) |
+
+## Config, snapshots, history
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/config` | none | `{hash, config_hash, dir, text \| null, files: {name: text}}`. `hash` = content hash of the raw files |
+| PUT | `/config` | `{text, hash}` | `ConfigDoc` (`409` stale hash, `400` invalid, `400` for directory configs) |
+| POST | `/config/apply` | `{text}` or `{files}`, `hash?`, `source?` | `ConfigDoc`. Generic validate, write and reload. `files` for directory configs |
+| POST | `/config/diff` | `{text, limit?}` | `{changed, sections: [string], answers: {checked, changed, differences}}` (answers for the top queried names) |
+| GET | `/snapshots` | none | `[{id, created_at, hash, reason}]` newest first |
+| GET | `/snapshots/{id}` | none | `{id, created_at, hash, reason, dir, text, files}` |
+| POST | `/snapshots/{id}/rollback` | none | `{rolled_back_to, config_hash}` |
+| GET | `/history?n=20` | none | config-history plugin `history`: `[{rev, id, time_ms, source, hash}]` |
+| GET | `/history/diff?from&to=HEAD` | none | plugin `diff`: `{from, to, changes: [{path, old?, new?}], text}` |
+| GET | `/history/{rev}` | none | plugin `show`: `{rev, id, time_ms, source, hash, dir, files}` |
+
+Rolling back a history revision: `GET /history/{rev}`, then `POST /config/apply {files, source: "rollback to N"}`.
+
+## Plugins
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/plugins` | none | `[PluginInfo]` (as `warren plugin list --json`) |
+| GET | `/plugins/{name}` | none | `PluginInfo` |
+| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, show, diff, name, events`, plus `api.read_methods`) |
+
+### Plugin-backed routes
+
+Thin proxies. `404 not_found` if the plugin is not configured.
+
+| method | path | plugin method |
+|---|---|---|
+| GET | `/querylog/search?since&until&client&domain&domain_match&qtype&result&group&limit&cursor` | `search` (numeric `limit, qtype, top, since, until` are converted) |
+| GET | `/querylog/stats?since&until&bucket&top&client&group` | `stats` |
+| GET | `/querylog/clients/{ip}?since&top` | `client_summary` (`client` from the path) |
+| GET | `/devices` | devices `list` |
+| PUT | `/devices/{ip}/label` | devices `label {ip, name}` (admin) |
+| DELETE | `/devices/{ip}` | devices `forget {ip}` (admin) |
+
+Result shapes: PLUGINS.md (pg-querylog "Query-history API", devices contract).
+
+## CORS
+
+Off by default (same-origin UI). With `api.cors_origins` set, matching `Origin`s get
+`Access-Control-Allow-Origin`, `-Methods: GET, POST, PUT, DELETE, OPTIONS`, `-Headers: authorization,
+content-type`, `-Max-Age: 600` and `Vary: Origin`. `OPTIONS` preflights are answered `204` without auth.
+
+## Differences from the UI draft (`ui/API.md` on `webui`)
+
+- `GET /config` adds `config_hash`, `dir` and `files`. `text` is `null` for directory configs, which are edited
+  through `POST /config/apply {files}`.
+- `POST /config/diff` returns `{changed, sections, answers}`. `answers` is the existing answer diff
+  (`{checked, changed, differences: [{name, qtype, client, count, current, candidate}]}`) instead of `sample`.
+- `/auth/login`: `username` = token name, `password` = token value. The response adds `role`.
+  `/auth/me` adds `role`.
+- `BlockList` adds `source`. `/blocklists` is canonical, with `/lists` kept as an alias.
+- `DELETE /temp-rules/{id}` returns `404` for unknown ids (instead of `{removed: false}`).
+- `/status` is canonical, with `/overview` kept as an alias. It adds `config_hash`, `providers`, `devices`, `history`.
+- Added: `/stats`, `/plugins*`, `/history*`, `POST /config/apply`, `GET /snapshots/{id}` returns `files` too.

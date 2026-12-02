@@ -30,6 +30,19 @@
         "ntfy": null
       }
     },
+    "api": {
+      "description": "Management REST API (`/api/v1`) on `server.http_listen`. Off unless tokens are set.",
+      "$ref": "#/$defs/ApiConfig",
+      "default": {
+        "cors_origins": [],
+        "devices_plugin": "devices",
+        "history_plugin": "config-history",
+        "querylog_plugin": null,
+        "read_methods": [],
+        "session_ttl_secs": 43200,
+        "tokens": []
+      }
+    },
     "blocking": {
       "$ref": "#/$defs/BlockingConfig",
       "default": {
@@ -67,6 +80,7 @@
       "description": "Peer nodes for config-drift detection.",
       "$ref": "#/$defs/ClusterConfig",
       "default": {
+        "drift_alert_minutes": 0,
         "drift_grace_checks": 3,
         "interval_secs": 60,
         "peers": []
@@ -89,12 +103,11 @@
       }
     },
     "providers": {
-      "description": "Dynamic rewrite providers (Pangolin, Docker, Tailscale).",
+      "description": "Dynamic rewrite providers (Pangolin, Docker).",
       "$ref": "#/$defs/ProvidersConfig",
       "default": {
         "docker": null,
-        "pangolin": null,
-        "tailscale": null
+        "pangolin": null
       }
     },
     "rebinding": {
@@ -233,6 +246,92 @@
         }
       },
       "additionalProperties": false
+    },
+    "ApiConfig": {
+      "description": "Management API settings.",
+      "type": "object",
+      "properties": {
+        "cors_origins": {
+          "description": "Origins allowed by CORS (`Access-Control-Allow-Origin`). Empty = CORS off (same-origin only).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "devices_plugin": {
+          "description": "Plugin serving `/devices` (default `devices`).",
+          "type": "string",
+          "default": "devices"
+        },
+        "history_plugin": {
+          "description": "Plugin serving `/history` (default `config-history`).",
+          "type": "string",
+          "default": "config-history"
+        },
+        "querylog_plugin": {
+          "description": "Plugin serving `/querylog/*` (pg-querylog). Default: the first plugin named `querylog`\nor whose path/source mentions `pg-querylog`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "read_methods": {
+          "description": "Extra `plugin:method` pairs (or `plugin:*`) a `read` token may call through\n`POST /plugins/{name}/call/{method}`. Built-in read methods are always allowed.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "session_ttl_secs": {
+          "description": "Lifetime of session tokens from `POST /api/v1/auth/login`.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 43200,
+          "minimum": 0
+        },
+        "tokens": {
+          "description": "Bearer tokens. The API is disabled while this is empty.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ApiToken"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ApiRole": {
+      "description": "`read` = GET endpoints and read-only plugin methods; `admin` = everything.",
+      "type": "string",
+      "enum": [
+        "read",
+        "admin"
+      ]
+    },
+    "ApiToken": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Shown as the user (`/auth/me`) and used as `username` for `/auth/login`.",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/ApiRole",
+          "default": "read"
+        },
+        "secret": {
+          "description": "Token value: `{ \"env\": \"VAR\" }` or `{ \"file\": \"path\" }` (relative to the config dir).",
+          "$ref": "#/$defs/SecretSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "secret"
+      ]
     },
     "BlockingConfig": {
       "type": "object",
@@ -410,6 +509,17 @@
             "type": "string"
           }
         },
+        "call_plugins": {
+          "description": "`host.call-plugin` allowlist: target plugin name -> control methods it may call\n(`[\"*\"]` = any method). Empty = no calls. Only from background hooks, never nested.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default": {}
+        },
         "dns_resolve": {
           "description": "Allow `dns.resolve` (lookups through this server's pipeline, plugins not re-entered).",
           "type": "boolean",
@@ -452,6 +562,13 @@
     "ClusterConfig": {
       "type": "object",
       "properties": {
+        "drift_alert_minutes": {
+          "description": "Also require the mismatch to have persisted this many minutes before\nalerting (0 = checks only).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
         "drift_grace_checks": {
           "description": "Consecutive mismatches before alerting.",
           "type": "integer",
@@ -1049,6 +1166,7 @@
           "default": {
             "allow_http": [],
             "allow_net": [],
+            "call_plugins": {},
             "dns_resolve": false,
             "kv": false
           }
@@ -1195,17 +1313,6 @@
           "anyOf": [
             {
               "$ref": "#/$defs/PangolinConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "tailscale": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TailscaleConfig"
             },
             {
               "type": "null"
@@ -1451,120 +1558,6 @@
         }
       },
       "additionalProperties": false
-    },
-    "TailscaleConfig": {
-      "description": "Tailscale provider: `<device>.<suffix>` -> tailnet IPs (A/AAAA).",
-      "type": "object",
-      "properties": {
-        "api_base": {
-          "description": "API base URL (source `api`).",
-          "type": "string",
-          "default": "https://api.tailscale.com"
-        },
-        "api_key_env": {
-          "description": "Env var holding an API key (source `api`). Takes precedence over OAuth. Never put secrets in config.",
-          "type": "string",
-          "default": "TS_API_KEY"
-        },
-        "cache_max_age_secs": {
-          "description": "Ignore the on-disk snapshot cache at startup when older than this many seconds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "default": null,
-          "minimum": 0
-        },
-        "enabled": {
-          "type": "boolean",
-          "default": true
-        },
-        "exclude_tags": {
-          "description": "Skip devices with any of these tags.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "ipv6": {
-          "description": "Publish IPv6 tailnet addresses (AAAA) too.",
-          "type": "boolean",
-          "default": true
-        },
-        "oauth_client_id_env": {
-          "description": "Env var holding an OAuth client id (used when `api_key_env` is unset). Needs `devices:core:read`.",
-          "type": "string",
-          "default": "TS_OAUTH_CLIENT_ID"
-        },
-        "oauth_client_secret_env": {
-          "description": "Env var holding the OAuth client secret.",
-          "type": "string",
-          "default": "TS_OAUTH_CLIENT_SECRET"
-        },
-        "refresh_secs": {
-          "type": "integer",
-          "format": "uint64",
-          "default": 60,
-          "minimum": 0
-        },
-        "socket": {
-          "description": "tailscaled LocalAPI unix socket (source `local`).",
-          "type": "string",
-          "default": "/var/run/tailscale/tailscaled.sock"
-        },
-        "source": {
-          "$ref": "#/$defs/TailscaleSource",
-          "default": "api"
-        },
-        "suffix": {
-          "description": "Names are `<MagicDNS host label or hostname>.<suffix>`.",
-          "type": "string",
-          "default": "ts.asdf.cafe"
-        },
-        "tags": {
-          "description": "Only devices with any of these tags (e.g. `tag:server`). Empty: all devices.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "tailnet": {
-          "description": "Tailnet name; `-` is the API key's default tailnet.",
-          "type": "string",
-          "default": "-"
-        },
-        "timeout_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "default": 10000,
-          "minimum": 0
-        },
-        "ttl": {
-          "type": "integer",
-          "format": "uint32",
-          "default": 60,
-          "minimum": 0
-        }
-      },
-      "additionalProperties": false
-    },
-    "TailscaleSource": {
-      "description": "Where the tailscale provider reads devices from.",
-      "oneOf": [
-        {
-          "description": "Tailscale HTTP API (`{api_base}/api/v2/tailnet/{tailnet}/devices`).",
-          "type": "string",
-          "const": "api"
-        },
-        {
-          "description": "Local tailscaled LocalAPI (`/localapi/v0/status` over `socket`).",
-          "type": "string",
-          "const": "local"
-        }
-      ]
     },
     "TlsConfig": {
       "description": "`server.tls`: encrypted listeners and their certificate source.",

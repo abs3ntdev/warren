@@ -25,6 +25,7 @@ package warren
 //go:generate wit-bindgen-go generate --world plugin --out gen --package-root github.com/abs3ntdev/warren/sdk/go/gen ./wit
 
 import (
+	"encoding/json"
 	"errors"
 
 	"go.bytecodealliance.org/cm"
@@ -384,3 +385,27 @@ func Secret(name string) (string, bool) {
 
 // Counter adds n to warren_plugin_<name>_total{plugin=...}.
 func Counter(name string, n uint64) { host.Counter(name, cm.List[[2]string]{}, n) }
+
+// CallPlugin calls another running plugin's control method (host.call-plugin). The caller
+// needs `capabilities.call_plugins` and must be in a background hook (Refresh, LogBatch,
+// OnEvent, Control, FetchBlocklist). params and the result are JSON text, max 1 MiB each.
+func CallPlugin(plugin, method, params string) (string, error) {
+	r := host.CallPlugin(plugin, method, params)
+	if e := r.Err(); e != nil {
+		return "", errors.New(*e)
+	}
+	return *r.OK(), nil
+}
+
+// CallJSON is CallPlugin with JSON encoding of params and decoding of the result into out.
+func CallJSON(plugin, method string, params any, out any) error {
+	p, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	s, err := CallPlugin(plugin, method, string(p))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal([]byte(s), out)
+}

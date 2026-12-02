@@ -1,0 +1,1058 @@
+//! Management REST API (`/api/v1`), transport-agnostic.
+//!
+//! [`handle`] maps an [`ApiRequest`] (method, path, query, body, `Authorization` header) to an
+//! [`ApiResponse`] (status + JSON). Every route is a plain async fn over [`AppState`] and a
+//! typed request, returning typed JSON, so handlers are unit-testable without HTTP. The hyper
+//! glue (in `server.rs`) only converts to and from these types and adds CORS headers from
+//! [`cors_headers`].
+//!
+//! Contract: `docs/API.md`; machine-readable shapes: [`schema_json`] (`docs/api.schema.json`).
+
+pub mod auth;
+pub mod edit;
+pub mod http;
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hickory_proto::rr::RecordType;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{ApiConfig, ApiRole, Config, GroupConfig, ListConfig};
+use crate::server::Server;
+use crate::temp_rules::TempAction;
+use auth::{Auth, Principal};
+
+pub const PREFIX: &str = "/api/v1";
+
+// ---------------------------------------------------------------------------
+// Transport types
+
+#[derive(Debug, Clone, Default)]
+pub struct ApiRequest {
+    pub method: String,
+    /// Path including [`PREFIX`].
+    pub path: String,
+    /// Raw query string (without `?`).
+    pub query: String,
+    pub body: Vec<u8>,
+    pub authorization: Option<String>,
+}
+
+impl ApiRequest {
+    pub fn new(method: &str, path_and_query: &str) -> Self {
+        let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+        Self { method: method.into(), path: path.into(), query: query.into(), ..Default::default() }
+    }
+    pub fn json(mut self, v: Value) -> Self {
+        self.body = v.to_string().into_bytes();
+        self
+    }
+    pub fn bearer(mut self, t: &str) -> Self {
+        self.authorization = Some(format!("Bearer {t}"));
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiResponse {
+    pub status: u16,
+    /// `None` = no body (204).
+    pub body: Option<Value>,
+}
+
+/// Error body: `{"error": {"code", "message"}}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into() }
+    }
+    pub fn bad_request(m: impl Into<String>) -> Self {
+        Self::new(400, "bad_request", m)
+    }
+    pub fn not_found(m: impl Into<String>) -> Self {
+        Self::new(404, "not_found", m)
+    }
+    pub fn conflict(m: impl Into<String>) -> Self {
+        Self::new(409, "conflict", m)
+    }
+    pub fn internal(e: anyhow::Error) -> Self {
+        Self::new(500, "internal", format!("{e:#}"))
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::internal(e)
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// `200` with a typed body.
+fn ok<T: Serialize>(v: T) -> ApiResult<ApiResponse> {
+    Ok(ApiResponse { status: 200, body: Some(serde_json::to_value(v).map_err(|e| ApiError::internal(e.into()))?) })
+}
+fn created<T: Serialize>(v: T) -> ApiResult<ApiResponse> {
+    ok(v).map(|r| ApiResponse { status: 201, ..r })
+}
+fn no_content() -> ApiResult<ApiResponse> {
+    Ok(ApiResponse { status: 204, body: None })
+}
+
+// ---------------------------------------------------------------------------
+// State
+
+pub struct AppState {
+    pub server: Arc<Server>,
+    /// Rebuilt when `api` config changes.
+    auth: Mutex<(ApiConfig, Arc<Auth>)>,
+    /// Serializes config writes (read-modify-write of the config files).
+    write_lock: tokio::sync::Mutex<()>,
+}
+
+impl AppState {
+    pub fn new(server: Arc<Server>) -> Arc<Self> {
+        let api = server.resolver.config().api;
+        let auth = Arc::new(Auth::new(&api, &crate::plugins::base_dir(server.config_path.as_deref())));
+        Arc::new(Self { server, auth: Mutex::new((api, auth)), write_lock: Default::default() })
+    }
+
+    fn cfg(&self) -> Config {
+        self.server.resolver.config()
+    }
+
+    pub fn auth(&self) -> Arc<Auth> {
+        let api = self.cfg().api;
+        let mut g = self.auth.lock().unwrap();
+        if g.0 != api {
+            *g = (api.clone(), Arc::new(Auth::new(&api, &crate::plugins::base_dir(self.server.config_path.as_deref()))));
+        }
+        g.1.clone()
+    }
+
+    /// API enabled = at least one usable token.
+    pub fn enabled(&self) -> bool {
+        !self.auth().is_empty()
+    }
+}
+
+/// Headers every API response carries (transport adds them).
+pub const RESPONSE_HEADERS: &[(&str, &str)] = &[("cache-control", "no-store"), ("content-type", "application/json")];
+
+/// `OPTIONS` preflight: `204` with CORS headers (if the origin is allowed), no auth.
+pub fn is_preflight(method: &str) -> bool {
+    method.eq_ignore_ascii_case("OPTIONS")
+}
+
+/// CORS response headers for `origin`, if it is listed in `api.cors_origins` (off by default).
+pub fn cors_headers(state: &AppState, origin: Option<&str>) -> Vec<(&'static str, String)> {
+    let Some(o) = origin else { return vec![] };
+    if !state.cfg().api.cors_origins.iter().any(|a| a == o || a == "*") {
+        return vec![];
+    }
+    vec![
+        ("access-control-allow-origin", o.to_string()),
+        ("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS".into()),
+        ("access-control-allow-headers", "authorization, content-type".into()),
+        ("access-control-max-age", "600".into()),
+        ("vary", "Origin".into()),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Request / response types
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoginReq {
+    /// Token name (`api.tokens[].name`).
+    pub username: String,
+    /// The token value.
+    pub password: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LoginResp {
+    pub token: String,
+    pub user: String,
+    pub role: ApiRole,
+    /// Unix seconds.
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Status {
+    pub version: String,
+    pub node: String,
+    pub uptime_secs: u64,
+    pub vrrp_state: Option<String>,
+    pub dns_listen: Vec<String>,
+    pub http_listen: Option<String>,
+    /// Cluster-comparable hash of the running config.
+    pub config_hash: String,
+    #[schemars(with = "Value")]
+    pub cache: crate::cache::CacheStats,
+    pub rewrites: usize,
+    #[schemars(with = "Vec<Value>")]
+    pub lists: Vec<crate::blocking::ListStatus>,
+    pub temp_rules: usize,
+    #[schemars(with = "BTreeMap<String, Value>")]
+    pub providers: BTreeMap<String, crate::providers::ProviderStatus>,
+    pub plugins: usize,
+    /// A query-log plugin is configured (`/querylog/*` available).
+    pub querylog: bool,
+    pub devices: bool,
+    pub history: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct StatsQuery {
+    /// Number of top queried names (default 20, max 1000).
+    pub top: Option<usize>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Stats {
+    #[schemars(with = "Value")]
+    pub cache: crate::cache::CacheStats,
+    /// Compiled blocklist table.
+    #[schemars(with = "Value")]
+    pub blocklist: crate::blocking::BuildStats,
+    pub upstream_coalesced: u64,
+    #[schemars(with = "Vec<Value>")]
+    pub top_names: Vec<crate::snapshot::TopEntry>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExplainQuery {
+    pub name: String,
+    /// Default `A`.
+    pub qtype: Option<String>,
+    /// Default `127.0.0.1`.
+    pub client: Option<String>,
+}
+
+/// `blocking.groups[]` plus read-only `active_schedules` (ignored on write).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Group {
+    #[serde(flatten)]
+    pub config: GroupConfig,
+    #[serde(default, skip_deserializing)]
+    pub active_schedules: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowReq {
+    pub domain: String,
+    /// `null` = every group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TempRuleReq {
+    pub domain: String,
+    #[schemars(with = "String")]
+    pub action: TempAction,
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Removed {
+    pub removed: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BlockList {
+    pub name: String,
+    /// `config` (editable) or `plugin` (from a blocklist-source plugin, read-only).
+    pub source: String,
+    pub url: Option<String>,
+    pub path: Option<String>,
+    pub format: Option<String>,
+    pub entries: usize,
+    /// Unix seconds of the last successful fetch.
+    pub updated_at: Option<u64>,
+    /// Set when the last fetch failed (the previous copy stays in use).
+    pub error: Option<String>,
+    pub used_by: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListReq {
+    pub name: String,
+    #[serde(flatten)]
+    pub list: ListConfig,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RefreshResult {
+    pub name: String,
+    pub entries: Option<usize>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct Rewrite {
+    pub name: String,
+    #[serde(default)]
+    pub answer: Vec<IpAddr>,
+    /// `answer` (default) or `upstream`.
+    #[serde(default = "answer_action")]
+    pub action: String,
+    #[serde(default)]
+    pub ttl: Option<u32>,
+    /// `config` (editable) or the provider name (read-only). Ignored on write.
+    #[serde(default = "config_source")]
+    pub source: String,
+}
+fn answer_action() -> String {
+    "answer".into()
+}
+fn config_source() -> String {
+    "config".into()
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigDoc {
+    /// Content hash of the raw config files; pass back as `hash` on writes (409 if stale).
+    pub hash: String,
+    /// Cluster-comparable hash of the parsed config.
+    pub config_hash: String,
+    /// The config path is a directory of fragments.
+    pub dir: bool,
+    /// Single-file config text (`null` for directories; see `files`).
+    pub text: Option<String>,
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigPut {
+    pub text: String,
+    /// `hash` from `GET /config`.
+    pub hash: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigApply {
+    /// File name -> text. For a single-file config, one entry (name ignored). Or use `text`.
+    #[serde(default)]
+    pub files: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optimistic concurrency: refuse (409) unless the current `hash` matches.
+    #[serde(default)]
+    pub hash: Option<String>,
+    /// Recorded change source (default `api`).
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigDiffReq {
+    pub text: String,
+    /// Top queried names to compare (default 200).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Rollback {
+    pub rolled_back_to: String,
+    pub config_hash: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct HistoryQuery {
+    pub n: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Access {
+    Public,
+    Read,
+    Admin,
+    /// Read if the plugin method is allowlisted, else admin.
+    PluginCall,
+}
+
+fn query_map(q: &str) -> BTreeMap<String, String> {
+    form_urlencoded::parse(q.as_bytes()).into_owned().collect()
+}
+
+fn from_query<T: DeserializeOwned>(q: &str) -> ApiResult<T> {
+    let m: serde_json::Map<String, Value> = query_map(q)
+        .into_iter()
+        .map(|(k, v)| {
+            let v = v.parse::<u64>().map(Value::from).unwrap_or(Value::String(v));
+            (k, v)
+        })
+        .collect();
+    serde_json::from_value(Value::Object(m)).map_err(|e| ApiError::bad_request(format!("query: {e}")))
+}
+
+fn from_body<T: DeserializeOwned>(b: &[u8]) -> ApiResult<T> {
+    let b = if b.is_empty() { b"null".as_slice() } else { b };
+    serde_json::from_slice(b).map_err(|e| ApiError::bad_request(format!("body: {e}")))
+}
+
+fn seg(s: &str) -> String {
+    percent_decode(s)
+}
+
+fn percent_decode(s: &str) -> String {
+    form_urlencoded::parse(format!("x={}", s.replace('+', "%2B")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+/// Dispatch one request. Never panics on bad input; errors become JSON error bodies.
+pub async fn handle(state: &AppState, req: ApiRequest) -> ApiResponse {
+    match route(state, &req).await {
+        Ok(r) => r,
+        Err(e) => ApiResponse { status: e.status, body: Some(json!({"error": {"code": e.code, "message": e.message}})) },
+    }
+}
+
+async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
+    let Some(rest) = req.path.strip_prefix(PREFIX) else { return Err(ApiError::not_found("not an API path")) };
+    let parts: Vec<String> = rest.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(seg).collect();
+    let p: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let m = req.method.to_ascii_uppercase();
+    let access = match (m.as_str(), p.as_slice()) {
+        ("POST", ["auth", "login"]) => Access::Public,
+        ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
+        ("GET", _) | ("POST", ["auth", "logout"]) | ("POST", ["config", "diff"]) => Access::Read,
+        _ => Access::Admin,
+    };
+    let auth = state.auth();
+    if auth.is_empty() {
+        return Err(ApiError::new(404, "not_found", "management API disabled (no api.tokens configured)"));
+    }
+    let who = match access {
+        Access::Public => None,
+        _ => Some(auth.check(req.authorization.as_deref()).ok_or_else(|| ApiError::new(401, "unauthorized", "missing or invalid bearer token"))?),
+    };
+    let need_admin = match access {
+        Access::Admin => true,
+        Access::PluginCall => !read_allowed(&state.cfg().api, p[1], p[3]),
+        _ => false,
+    };
+    if need_admin && who.as_ref().is_some_and(|w| w.role != ApiRole::Admin) {
+        return Err(ApiError::new(403, "forbidden", "admin token required"));
+    }
+    let b = &req.body;
+    let q = &req.query;
+    match (m.as_str(), p.as_slice()) {
+        ("POST", ["auth", "login"]) => login(state, from_body(b)?).await,
+        ("POST", ["auth", "logout"]) => {
+            auth.logout(req.authorization.as_deref());
+            no_content()
+        }
+        ("GET", ["auth", "me"]) => ok(who),
+        ("GET", ["status"]) | ("GET", ["overview"]) => ok(status(state).await),
+        ("GET", ["stats"]) => ok(stats(state, from_query(q)?)),
+        ("GET", ["explain"]) => explain(state, from_query(q)?).await,
+        ("GET", ["upstreams"]) => ok(upstreams(state)),
+        ("POST", ["cache", "flush"]) => {
+            state.server.resolver.cache().clear();
+            ok(json!({"flushed": true}))
+        }
+        ("GET", ["groups"]) => ok(groups(state)),
+        ("POST", ["groups"]) => group_create(state, from_body(b)?).await,
+        ("PUT", ["groups", name]) => group_put(state, name, from_body(b)?).await,
+        ("DELETE", ["groups", name]) => group_delete(state, name).await,
+        ("GET", ["services"]) => ok(crate::blocking::services::names()),
+        ("POST", ["allow"]) => allow(state, from_body(b)?).await,
+        ("GET", ["temp-rules"]) => ok(state.server.resolver.temp_rules().list()),
+        ("POST", ["temp-rules"]) => temp_add(state, from_body(b)?),
+        ("DELETE", ["temp-rules", id]) => temp_remove(state, id),
+        ("GET", ["blocklists"]) | ("GET", ["lists"]) => ok(blocklists(state)),
+        ("POST", ["blocklists"]) | ("POST", ["lists"]) => list_upsert(state, None, from_body(b)?).await,
+        ("POST", ["blocklists", "refresh"]) | ("POST", ["lists", "refresh"]) => ok(refresh(state).await),
+        ("PUT", ["blocklists", name]) | ("PUT", ["lists", name]) => list_upsert(state, Some(name), from_body(b)?).await,
+        ("DELETE", ["blocklists", name]) | ("DELETE", ["lists", name]) => list_delete(state, name).await,
+        ("GET", ["rewrites"]) => ok(rewrites(state)),
+        ("PUT", ["rewrites"]) => rewrites_put(state, from_body(b)?).await,
+        ("GET", ["views"]) => ok(Vec::<Value>::new()),
+        ("GET", ["config"]) => ok(config_doc(state)?),
+        ("PUT", ["config"]) => config_put(state, from_body(b)?).await,
+        ("POST", ["config", "apply"]) => config_apply(state, from_body(b)?).await,
+        ("POST", ["config", "diff"]) => config_diff(state, from_body(b)?).await,
+        ("GET", ["snapshots"]) => ok(state.server.snapshots().list()?),
+        ("GET", ["snapshots", id]) => snapshot_get(state, id),
+        ("POST", ["snapshots", id, "rollback"]) => snapshot_rollback(state, id).await,
+        ("GET", ["history"]) => {
+            let h: HistoryQuery = from_query(q)?;
+            plugin_proxy(state, &state.cfg().api.history_plugin, "history", json!({"n": h.n.unwrap_or(20)})).await
+        }
+        ("GET", ["history", "diff"]) => {
+            let m = query_map(q);
+            plugin_proxy(state, &state.cfg().api.history_plugin, "diff", json!({"from": m.get("from"), "to": m.get("to").map(String::as_str).unwrap_or("HEAD")})).await
+        }
+        ("GET", ["history", rev]) => plugin_proxy(state, &state.cfg().api.history_plugin, "show", json!({"rev": rev})).await,
+        ("GET", ["plugins"]) => ok(plugins(state).await),
+        ("GET", ["plugins", name]) => {
+            let info = plugins(state).await.into_iter().find(|i| i.get("name").and_then(Value::as_str) == Some(*name));
+            info.map(ok).unwrap_or_else(|| Err(ApiError::not_found(format!("no plugin named {name}"))))
+        }
+        ("POST", ["plugins", name, "call", method]) => {
+            let params: Value = from_body(b)?;
+            plugin_proxy(state, name, method, params).await
+        }
+        ("GET", ["querylog", "search"]) => querylog(state, "search", q, None).await,
+        ("GET", ["querylog", "stats"]) => querylog(state, "stats", q, None).await,
+        ("GET", ["querylog", "clients", ip]) => querylog(state, "client_summary", q, Some(ip)).await,
+        ("GET", ["devices"]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "list", Value::Null).await,
+        ("PUT", ["devices", ip, "label"]) => {
+            let v: Value = from_body(b)?;
+            plugin_proxy(state, &state.cfg().api.devices_plugin, "label", json!({"ip": ip, "name": v.get("name")})).await
+        }
+        ("DELETE", ["devices", ip]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "forget", json!({"ip": ip})).await,
+        _ => Err(ApiError::new(if known_path(&p) { 405 } else { 404 }, if known_path(&p) { "method_not_allowed" } else { "not_found" }, format!("{m} {}", req.path))),
+    }
+}
+
+fn known_path(p: &[&str]) -> bool {
+    matches!(
+        p.first().copied(),
+        Some("auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices")
+    )
+}
+
+/// Plugin methods a `read` token may call (besides `api.read_methods`).
+const READ_METHODS: &[(&str, &str)] = &[
+    ("*", "list"),
+    ("*", "stats"),
+    ("*", "status"),
+    ("*", "search"),
+    ("*", "count"),
+    ("*", "client_summary"),
+    ("*", "history"),
+    ("*", "show"),
+    ("*", "diff"),
+    ("*", "name"),
+    ("*", "events"),
+];
+
+pub fn read_allowed(api: &ApiConfig, plugin: &str, method: &str) -> bool {
+    READ_METHODS.iter().any(|(p, m)| (*p == "*" || *p == plugin) && *m == method)
+        || api.read_methods.iter().any(|e| e.split_once(':').is_some_and(|(p, m)| p == plugin && (m == "*" || m == method)))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+pub async fn login(state: &AppState, r: LoginReq) -> ApiResult<ApiResponse> {
+    let (token, p) = state.auth().login(&r.username, &r.password).ok_or_else(|| ApiError::new(401, "invalid_credentials", "invalid username or token"))?;
+    ok(LoginResp { token, user: p.user, role: p.role, expires_at: p.expires_at.unwrap_or(0) })
+}
+
+fn querylog_plugin(cfg: &Config) -> Option<String> {
+    if let Some(n) = &cfg.api.querylog_plugin {
+        return Some(n.clone());
+    }
+    cfg.plugins
+        .iter()
+        .filter(|p| p.enabled)
+        .find(|p| {
+            p.name == "querylog"
+                || p.path.as_ref().is_some_and(|x| x.to_string_lossy().contains("pg-querylog") || x.to_string_lossy().contains("pg_querylog"))
+                || p.source.as_ref().is_some_and(|s| s.contains("pg-querylog"))
+        })
+        .map(|p| p.name.clone())
+}
+
+fn has_plugin(cfg: &Config, name: &str) -> bool {
+    cfg.plugins.iter().any(|p| p.enabled && p.name == name)
+}
+
+pub async fn status(state: &AppState) -> Status {
+    let s = &state.server;
+    let r = &s.resolver;
+    let cfg = r.config();
+    Status {
+        version: env!("CARGO_PKG_VERSION").into(),
+        node: crate::alerts::hostname(),
+        uptime_secs: s.started.elapsed().as_secs(),
+        vrrp_state: crate::metrics::global().current_vrrp_state(),
+        dns_listen: s.dns_addrs.iter().map(|a| a.to_string()).collect(),
+        http_listen: s.http_addr.map(|a| a.to_string()),
+        config_hash: crate::cluster::config_hash(&cfg),
+        cache: r.cache().stats(),
+        rewrites: r.rewrites().len(),
+        lists: r.blocker().list_status(),
+        temp_rules: r.temp_rules().list().len(),
+        providers: s.providers.snapshot(),
+        plugins: cfg.plugins.len(),
+        querylog: querylog_plugin(&cfg).is_some(),
+        devices: has_plugin(&cfg, &cfg.api.devices_plugin),
+        history: has_plugin(&cfg, &cfg.api.history_plugin),
+    }
+}
+
+pub fn stats(state: &AppState, q: StatsQuery) -> Stats {
+    let r = &state.server.resolver;
+    Stats {
+        cache: r.cache().stats(),
+        blocklist: (*r.blocker().stats()).clone(),
+        upstream_coalesced: crate::metrics::global().upstream_coalesced_total(),
+        top_names: r.top_names().top(q.top.unwrap_or(20).min(1000)),
+    }
+}
+
+pub async fn explain(state: &AppState, q: ExplainQuery) -> ApiResult<ApiResponse> {
+    let qtype: RecordType = q.qtype.as_deref().unwrap_or("A").to_uppercase().parse().map_err(|e| ApiError::bad_request(format!("bad qtype: {e}")))?;
+    let client: IpAddr = q.client.as_deref().unwrap_or("127.0.0.1").parse().map_err(|_| ApiError::bad_request("bad client ip"))?;
+    ok(state.server.resolver.explain(&q.name, qtype, client).await.map_err(|e| ApiError::bad_request(format!("{e:#}")))?)
+}
+
+pub fn upstreams(state: &AppState) -> Value {
+    let cfg = state.cfg();
+    let labels: Vec<String> = cfg.upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
+    let b = crate::upstream::score::board();
+    json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "upstreams": b.rows(&labels)})
+}
+
+fn active_schedules(g: &GroupConfig) -> Vec<String> {
+    let now = jiff::Timestamp::now();
+    g.schedules.iter().filter(|s| crate::blocking::schedule::Window::new(s).is_ok_and(|w| w.active_at(now))).map(|s| s.name.clone()).collect()
+}
+
+pub fn groups(state: &AppState) -> Vec<Group> {
+    state.cfg().blocking.groups.into_iter().map(|g| Group { active_schedules: active_schedules(&g), config: g }).collect()
+}
+
+/// Read config files, apply `f` to produce new files, validate, write, reload with `source`.
+/// If the reload fails, the previous files are restored.
+async fn modify(state: &AppState, expect_hash: Option<&str>, source: &str, f: impl FnOnce(&Config, &BTreeMap<String, String>, bool) -> ApiResult<BTreeMap<String, String>>) -> ApiResult<Config> {
+    let _g = state.write_lock.lock().await;
+    let path = state.server.config_path.clone().ok_or_else(|| ApiError::new(409, "conflict", "server started without a config path"))?;
+    let (dir, old) = edit::read_sources(&path)?;
+    if let Some(h) = expect_hash
+        && h != files_hash(&old)
+    {
+        return Err(ApiError::conflict("config changed since it was read (stale hash)"));
+    }
+    let cur = edit::validate(&old).map_err(|e| ApiError::new(409, "conflict", format!("config on disk is invalid, fix it first: {e:#}")))?;
+    let new = f(&cur, &old, dir)?;
+    edit::validate(&new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    if new == old {
+        return Ok(state.cfg());
+    }
+    edit::write_sources(&path, dir, &new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    if let Err(e) = state.server.reload_with_reason(source).await {
+        let _ = edit::write_sources(&path, dir, &old);
+        let _ = state.server.reload_with_reason("api: revert failed change").await;
+        return Err(ApiError::bad_request(format!("reload failed, change reverted: {e:#}")));
+    }
+    Ok(state.cfg())
+}
+
+/// Content hash of raw config files (16 hex chars of SHA-256).
+pub fn files_hash(files: &BTreeMap<String, String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (n, t) in files {
+        h.update(n.as_bytes());
+        h.update([0]);
+        h.update(t.as_bytes());
+        h.update([0]);
+    }
+    h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn set_groups(files: &BTreeMap<String, String>, groups: &[GroupConfig]) -> ApiResult<BTreeMap<String, String>> {
+    edit::set_section(files, &["blocking"], "groups", &serde_json::to_value(groups).unwrap()).map_err(|e| ApiError::bad_request(format!("{e:#}")))
+}
+
+fn group_out(cfg: &Config, name: &str) -> ApiResult<Group> {
+    let g = cfg.blocking.groups.iter().find(|g| g.name == name).cloned().ok_or_else(|| ApiError::not_found(format!("no group {name}")))?;
+    Ok(Group { active_schedules: active_schedules(&g), config: g })
+}
+
+pub async fn group_create(state: &AppState, g: Group) -> ApiResult<ApiResponse> {
+    let name = g.config.name.clone();
+    let cfg = modify(state, None, &format!("api: group {name} created"), |cur, files, _| {
+        if cur.blocking.groups.iter().any(|x| x.name == name) {
+            return Err(ApiError::conflict(format!("group {name} exists")));
+        }
+        let mut gs = cur.blocking.groups.clone();
+        gs.push(g.config);
+        set_groups(files, &gs)
+    })
+    .await?;
+    created(group_out(&cfg, &name)?)
+}
+
+pub async fn group_put(state: &AppState, name: &str, g: Group) -> ApiResult<ApiResponse> {
+    let new_name = g.config.name.clone();
+    let cfg = modify(state, None, &format!("api: group {name} updated"), |cur, files, _| {
+        let mut gs = cur.blocking.groups.clone();
+        let i = gs.iter().position(|x| x.name == name).ok_or_else(|| ApiError::not_found(format!("no group {name}")))?;
+        if new_name != name && gs.iter().any(|x| x.name == new_name) {
+            return Err(ApiError::conflict(format!("group {new_name} exists")));
+        }
+        gs[i] = g.config;
+        set_groups(files, &gs)
+    })
+    .await?;
+    ok(group_out(&cfg, &new_name)?)
+}
+
+pub async fn group_delete(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
+    modify(state, None, &format!("api: group {name} deleted"), |cur, files, _| {
+        let mut gs = cur.blocking.groups.clone();
+        let n = gs.len();
+        gs.retain(|x| x.name != name);
+        if gs.len() == n {
+            return Err(ApiError::not_found(format!("no group {name}")));
+        }
+        set_groups(files, &gs)
+    })
+    .await?;
+    no_content()
+}
+
+pub async fn allow(state: &AppState, r: AllowReq) -> ApiResult<ApiResponse> {
+    let d = crate::rewrite::normalize(r.domain.trim());
+    if d.is_empty() || d.contains(['/', ' ']) {
+        return Err(ApiError::bad_request("bad domain"));
+    }
+    let label = r.group.clone().unwrap_or_else(|| "all groups".into());
+    modify(state, None, &format!("api: allow {d} ({label})"), |cur, files, _| {
+        let mut gs = cur.blocking.groups.clone();
+        let mut hit = false;
+        for g in gs.iter_mut().filter(|g| r.group.as_ref().is_none_or(|n| &g.name == n)) {
+            hit = true;
+            if !g.allow.contains(&d) {
+                g.allow.push(d.clone());
+            }
+        }
+        if !hit {
+            return Err(ApiError::not_found(format!("no group {}", r.group.as_deref().unwrap_or("(none configured)"))));
+        }
+        set_groups(files, &gs)
+    })
+    .await?;
+    ok(groups(state))
+}
+
+pub fn temp_add(state: &AppState, r: TempRuleReq) -> ApiResult<ApiResponse> {
+    if let Some(g) = &r.group
+        && !state.cfg().blocking.groups.iter().any(|x| &x.name == g)
+    {
+        return Err(ApiError::bad_request(format!("unknown group {g}")));
+    }
+    if r.ttl_secs == 0 || r.domain.trim().is_empty() {
+        return Err(ApiError::bad_request("domain and ttl_secs > 0 are required"));
+    }
+    created(state.server.resolver.temp_rules().add_with_reason(&r.domain, r.action, r.group, Duration::from_secs(r.ttl_secs), r.reason))
+}
+
+pub fn temp_remove(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
+    let id: u64 = id.parse().map_err(|_| ApiError::bad_request("bad id"))?;
+    if !state.server.resolver.temp_rules().remove(id) {
+        return Err(ApiError::not_found(format!("no temporary rule {id}")));
+    }
+    ok(Removed { removed: true })
+}
+
+pub fn blocklists(state: &AppState) -> Vec<BlockList> {
+    let cfg = state.cfg();
+    let status: BTreeMap<String, usize> = state.server.resolver.blocker().list_status().into_iter().map(|l| (l.name, l.entries)).collect();
+    let used_by = |n: &str| -> Vec<String> {
+        cfg.blocking.groups.iter().filter(|g| g.lists.iter().chain(g.schedules.iter().flat_map(|s| s.lists.iter())).any(|l| l == n)).map(|g| g.name.clone()).collect()
+    };
+    let meta = |n: &str| {
+        let m = crate::metrics::global().list_meta(n);
+        let err = (!m.last_ok && m.failures > 0).then(|| format!("last fetch failed ({} failure(s)); previous copy in use", m.failures));
+        (m.last_success, err)
+    };
+    let mut out: Vec<BlockList> = cfg
+        .blocking
+        .lists
+        .iter()
+        .map(|(n, l)| {
+            let (updated_at, error) = meta(n);
+            BlockList {
+                name: n.clone(),
+                source: "config".into(),
+                url: l.url.clone(),
+                path: l.path.as_ref().map(|p| p.display().to_string()),
+                format: serde_json::to_value(l.format).ok().and_then(|v| v.as_str().map(String::from)),
+                entries: status.get(n).copied().unwrap_or(0),
+                updated_at,
+                error,
+                used_by: used_by(n),
+            }
+        })
+        .collect();
+    for (n, e) in &status {
+        if !cfg.blocking.lists.contains_key(n) {
+            let (updated_at, error) = meta(n);
+            out.push(BlockList { name: n.clone(), source: "plugin".into(), url: None, path: None, format: None, entries: *e, updated_at, error, used_by: used_by(n) });
+        }
+    }
+    out
+}
+
+fn set_lists(files: &BTreeMap<String, String>, lists: &BTreeMap<String, ListConfig>) -> ApiResult<BTreeMap<String, String>> {
+    edit::set_section(files, &["blocking"], "lists", &serde_json::to_value(lists).unwrap()).map_err(|e| ApiError::bad_request(format!("{e:#}")))
+}
+
+pub async fn list_upsert(state: &AppState, name: Option<&str>, r: ListReq) -> ApiResult<ApiResponse> {
+    let create = name.is_none();
+    let old_name = name.unwrap_or(&r.name).to_string();
+    let new_name = r.name.clone();
+    if new_name.is_empty() || (r.list.url.is_none() == r.list.path.is_none()) {
+        return Err(ApiError::bad_request("name and exactly one of url / path are required"));
+    }
+    modify(state, None, &format!("api: list {new_name} {}", if create { "created" } else { "updated" }), |cur, files, _| {
+        let mut ls = cur.blocking.lists.clone();
+        if create && ls.contains_key(&new_name) {
+            return Err(ApiError::conflict(format!("list {new_name} exists")));
+        }
+        if !create && ls.remove(&old_name).is_none() {
+            return Err(ApiError::not_found(format!("no list {old_name}")));
+        }
+        if !create && new_name != old_name && (ls.contains_key(&new_name) || used(cur, &old_name)) {
+            return Err(ApiError::conflict(format!("cannot rename {old_name}: target exists or groups reference it")));
+        }
+        ls.insert(new_name.clone(), r.list);
+        set_lists(files, &ls)
+    })
+    .await?;
+    let l = blocklists(state).into_iter().find(|l| l.name == new_name).ok_or_else(|| ApiError::internal(anyhow::anyhow!("list vanished")))?;
+    if create { created(l) } else { ok(l) }
+}
+
+fn used(cfg: &Config, list: &str) -> bool {
+    cfg.blocking.groups.iter().any(|g| g.lists.iter().chain(g.schedules.iter().flat_map(|s| s.lists.iter())).any(|l| l == list))
+}
+
+pub async fn list_delete(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
+    modify(state, None, &format!("api: list {name} deleted"), |cur, files, _| {
+        if used(cur, name) {
+            return Err(ApiError::conflict(format!("list {name} is used by a group")));
+        }
+        let mut ls = cur.blocking.lists.clone();
+        ls.remove(name).ok_or_else(|| ApiError::not_found(format!("no list {name}")))?;
+        set_lists(files, &ls)
+    })
+    .await?;
+    no_content()
+}
+
+pub async fn refresh(state: &AppState) -> Vec<RefreshResult> {
+    let cfg = state.cfg();
+    crate::blocking::refresh_all(state.server.resolver.blocker(), &cfg.blocking, &cfg.server.state_dir)
+        .await
+        .into_iter()
+        .map(|(name, r)| match r {
+            Ok(n) => RefreshResult { name, entries: Some(n), error: None },
+            Err(e) => RefreshResult { name, entries: None, error: Some(format!("{e:#}")) },
+        })
+        .collect()
+}
+
+pub fn rewrites(state: &AppState) -> Vec<Rewrite> {
+    let cfg = state.cfg();
+    let mut out: Vec<Rewrite> = cfg
+        .rewrites
+        .iter()
+        .map(|r| Rewrite {
+            name: r.name.clone(),
+            answer: r.answer.as_ref().map(|a| a.to_vec()).unwrap_or_default(),
+            action: if r.action == Some(crate::config::RewriteAction::Upstream) { "upstream".into() } else { "answer".into() },
+            ttl: r.ttl,
+            source: "config".into(),
+        })
+        .collect();
+    for (provider, rule) in state.server.resolver.rewrites().all() {
+        if provider == "static" {
+            continue;
+        }
+        let (answer, action, ttl) = match rule.target {
+            crate::rewrite::RewriteTarget::Answer { ips, ttl } => (ips, "answer", Some(ttl)),
+            crate::rewrite::RewriteTarget::Upstream => (vec![], "upstream", None),
+        };
+        out.push(Rewrite { name: rule.pattern, answer, action: action.into(), ttl, source: provider });
+    }
+    out
+}
+
+pub async fn rewrites_put(state: &AppState, rs: Vec<Rewrite>) -> ApiResult<ApiResponse> {
+    let mut v = vec![];
+    for r in rs.into_iter().filter(|r| r.source == "config") {
+        let mut o = serde_json::Map::new();
+        o.insert("name".into(), json!(r.name));
+        match r.action.as_str() {
+            "answer" => {
+                if r.answer.is_empty() {
+                    return Err(ApiError::bad_request(format!("rewrite {}: answer is empty", r.name)));
+                }
+                o.insert("answer".into(), if r.answer.len() == 1 { json!(r.answer[0]) } else { json!(r.answer) });
+            }
+            "upstream" => {
+                o.insert("action".into(), json!("upstream"));
+            }
+            a => return Err(ApiError::bad_request(format!("rewrite {}: bad action {a}", r.name))),
+        }
+        if let Some(t) = r.ttl {
+            o.insert("ttl".into(), json!(t));
+        }
+        v.push(Value::Object(o));
+    }
+    modify(state, None, "api: rewrites updated", |_, files, _| edit::set_section(files, &[], "rewrites", &Value::Array(v)).map_err(|e| ApiError::bad_request(format!("{e:#}")))).await?;
+    ok(rewrites(state))
+}
+
+pub fn config_doc(state: &AppState) -> ApiResult<ConfigDoc> {
+    let path = state.server.config_path.as_ref().ok_or_else(|| ApiError::not_found("server started without a config path"))?;
+    let (dir, files) = edit::read_sources(path)?;
+    Ok(ConfigDoc { hash: files_hash(&files), config_hash: crate::cluster::config_hash(&state.cfg()), dir, text: (!dir).then(|| files.values().next().cloned()).flatten(), files })
+}
+
+pub async fn config_put(state: &AppState, r: ConfigPut) -> ApiResult<ApiResponse> {
+    modify(state, Some(&r.hash), "api: config edited", |_, files, dir| {
+        if dir {
+            return Err(ApiError::bad_request("directory config: use POST /config/apply with `files`"));
+        }
+        Ok(files.keys().map(|n| (n.clone(), r.text.clone())).collect())
+    })
+    .await?;
+    ok(config_doc(state)?)
+}
+
+pub async fn config_apply(state: &AppState, r: ConfigApply) -> ApiResult<ApiResponse> {
+    let source = r.source.clone().unwrap_or_else(|| "api".into());
+    modify(state, r.hash.as_deref(), &source, |_, files, dir| match (r.files, r.text) {
+        (Some(f), None) if dir => {
+            for n in f.keys() {
+                edit::check_name(n).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            }
+            if f.is_empty() {
+                return Err(ApiError::bad_request("files is empty"));
+            }
+            Ok(f)
+        }
+        (Some(f), None) if f.len() == 1 => Ok(files.keys().map(|n| (n.clone(), f.values().next().unwrap().clone())).collect()),
+        (None, Some(t)) if !dir => Ok(files.keys().map(|n| (n.clone(), t.clone())).collect()),
+        _ => Err(ApiError::bad_request(if dir { "directory config: pass `files`" } else { "single-file config: pass `text` (or one entry in `files`)" })),
+    })
+    .await?;
+    ok(config_doc(state)?)
+}
+
+pub async fn config_diff(state: &AppState, r: ConfigDiffReq) -> ApiResult<ApiResponse> {
+    let cand = Config::from_jsonc(&r.text, "candidate").map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let cur = serde_json::to_value(state.cfg()).unwrap_or_default();
+    let new = serde_json::to_value(&cand).unwrap_or_default();
+    let sections: Vec<String> = cur.as_object().into_iter().flat_map(|o| o.keys()).chain(new.as_object().into_iter().flat_map(|o| o.keys())).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|k| cur.get(k.as_str()) != new.get(k.as_str())).cloned().collect();
+    let answers = crate::snapshot::diff(&state.server.resolver, &cand, r.limit.unwrap_or(200)).await?;
+    ok(json!({"changed": !sections.is_empty(), "sections": sections, "answers": answers}))
+}
+
+pub fn snapshot_get(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
+    let s = state.server.snapshots().get(id).map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    ok(json!({"id": s.meta.id, "created_at": s.meta.created_at, "hash": s.meta.hash, "reason": s.meta.reason, "dir": s.dir,
+              "text": (!s.dir).then(|| s.files.values().next().cloned()).flatten(), "files": s.files}))
+}
+
+pub async fn snapshot_rollback(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
+    let snap = state.server.snapshots().get(id).map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let files = snap.files.clone();
+    let dir = snap.dir;
+    modify(state, None, &format!("rollback to {id}"), |_, cur, cur_dir| {
+        if dir != cur_dir {
+            return Err(ApiError::conflict("snapshot layout (file vs directory) differs from the current config path"));
+        }
+        Ok(if dir { files } else { cur.keys().map(|n| (n.clone(), files.values().next().cloned().unwrap_or_default())).collect() })
+    })
+    .await?;
+    ok(Rollback { rolled_back_to: id.into(), config_hash: crate::cluster::config_hash(&state.cfg()) })
+}
+
+pub async fn plugins(state: &AppState) -> Vec<Value> {
+    state.server.plugins.info().await.into_iter().filter_map(|i| serde_json::to_value(i).ok()).collect()
+}
+
+/// `control.call` on a plugin; result passed through verbatim.
+pub async fn plugin_proxy(state: &AppState, name: &str, method: &str, params: Value) -> ApiResult<ApiResponse> {
+    if !state.cfg().plugins.iter().any(|p| p.name == name) {
+        return Err(ApiError::not_found(format!("plugin {name} is not configured")));
+    }
+    let out = state.server.plugins.call(name, method, &params.to_string()).await.map_err(|e| ApiError::new(502, "plugin_error", format!("{e:#}")))?;
+    let v: Value = serde_json::from_str(&out).map_err(|_| ApiError::new(502, "plugin_error", format!("plugin {name} returned invalid JSON")))?;
+    ok(v)
+}
+
+const NUMERIC: &[&str] = &["limit", "qtype", "top", "since", "until"];
+
+pub async fn querylog(state: &AppState, method: &str, q: &str, client: Option<&str>) -> ApiResult<ApiResponse> {
+    let name = querylog_plugin(&state.cfg()).ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;
+    let mut params: serde_json::Map<String, Value> = query_map(q)
+        .into_iter()
+        .map(|(k, v)| {
+            let v = if NUMERIC.contains(&k.as_str()) { v.parse::<i64>().map(Value::from).unwrap_or(Value::String(v)) } else { Value::String(v) };
+            (k, v)
+        })
+        .collect();
+    if let Some(c) = client {
+        params.insert("client".into(), json!(c));
+    }
+    plugin_proxy(state, &name, method, Value::Object(params)).await
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+
+/// JSON Schemas of request/response bodies (draft 2020-12), keyed by type name.
+pub fn schema_json() -> String {
+    let mut g = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+    let mut types = serde_json::Map::new();
+    macro_rules! add {
+        ($($t:ty),*) => {$(
+            let s = g.subschema_for::<$t>();
+            types.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
+        )*};
+    }
+    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery);
+    let defs = g.take_definitions(true);
+    let mut s = serde_json::to_string_pretty(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "warren management API /api/v1 bodies",
+        "types": types,
+        "$defs": defs,
+    }))
+    .unwrap();
+    s.push('\n');
+    s
+}
+
+#[cfg(test)]
+mod tests;

@@ -87,6 +87,12 @@ interface host {
   /// Send an ntfy alert through the server's `alerts` config (rate limited per title).
   alert: func(title: string, body: string, priority: priority);
   node: func() -> node-info;
+  /// Call another running plugin's `control.call(method, params)` (JSON text in/out).
+  /// Allowed only for targets and methods listed in `capabilities.call_plugins`, only from
+  /// background hooks (rules, query-log, events, control, blocklist-source), never nested
+  /// (a plugin called this way cannot call further), params and result capped at 1 MiB.
+  /// Runs in the target's sandbox under the target's limits.
+  call-plugin: func(name: string, method: string, params: string) -> result<string, string>;
 }
 
 /// Persistent per-plugin key/value store shared by all instances of the plugin

@@ -123,6 +123,7 @@ struct State {
     plugin_calls: BTreeMap<(String, String, String), u64>,
     /// (plugin, reason) -> events: queue_full, batch_failed, events_lagged.
     plugin_dropped: BTreeMap<(String, &'static str), u64>,
+    plugin_xcalls: BTreeMap<(String, String, String), u64>,
     /// (plugin, hook) -> latency
     plugin_latency: BTreeMap<(String, String), Histogram>,
     /// (plugin, hook) -> calls skipped by filters
@@ -341,6 +342,12 @@ impl Metrics {
     }
 
     /// Hot hook not entered because the plugin's filters did not match.
+    /// `host.call-plugin` from `from` to `to` (`result`: ok, error, busy, not_running,
+    /// denied, hot, nested, too_large).
+    pub fn plugin_xcall(&self, from: &str, to: &str, result: &str) {
+        *self.state.lock().unwrap().plugin_xcalls.entry((from.into(), to.into(), result.into())).or_default() += 1;
+    }
+
     pub fn plugin_skip(&self, plugin: &str, hook: &str) {
         let mut s = self.state.lock().unwrap();
         match s.plugin_skips.get_mut(&(plugin.to_string(), hook.to_string())) {
@@ -507,6 +514,10 @@ impl Metrics {
         for ((p, h, r), n) in &s.plugin_calls {
             let _ = writeln!(o, "warren_plugin_calls_total{{plugin=\"{}\",hook=\"{}\",result=\"{}\"}} {n}", esc(p), esc(h), esc(r));
         }
+        head(&mut o, "warren_plugin_xcalls_total", "counter", "host.call-plugin calls between plugins by result.");
+        for ((f, t, r), n) in &s.plugin_xcalls {
+            let _ = writeln!(o, "warren_plugin_xcalls_total{{from=\"{}\",to=\"{}\",result=\"{}\"}} {n}", esc(f), esc(t), esc(r));
+        }
         head(&mut o, "warren_plugin_log_dropped_total", "counter", "Query-log / event deliveries dropped (queue_full, batch_failed, events_lagged).");
         for ((p, r), n) in &s.plugin_dropped {
             let _ = writeln!(o, "warren_plugin_log_dropped_total{{plugin=\"{}\",reason=\"{r}\"}} {n}", esc(p));
@@ -606,6 +617,7 @@ mod tests {
         m.alert(true);
         m.plugin_call("pl", "h", "ok", Duration::from_millis(1));
         m.plugin_log_dropped("pl");
+        m.plugin_xcall("pl", "p2", "ok");
         m.plugin_skip("pl", "h");
         m.plugin_breaker_trip("pl");
         crate::upstream::score::board().record_ok("u", Duration::from_millis(1));

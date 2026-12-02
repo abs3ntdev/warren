@@ -107,7 +107,8 @@ Config as implemented (all fields `deny_unknown_fields`):
     "allow_http": ["pangolin-api.asdf.cafe"],          // wasi:http hosts (host = any port, host:port = exact)
     "allow_net": ["192.168.0.10:443", "192.168.0.11:443"], // wasi:sockets destinations
     "kv": true,
-    "dns_resolve": false
+    "dns_resolve": false,
+    "call_plugins": { "devices": ["name", "list"] }    // host.call-plugin allowlist (target -> methods, "*" = any)
   },
   "secrets": { "api_key": { "file": "pangolin.key" } }, // or { "env": "PANGOLIN_API_KEY" }
   "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null,
@@ -151,6 +152,8 @@ ACL -> `request.filter` -> temp rules -> rewrites (static + providers + `rules.r
 - `dns.resolve(name, qtype)`: query through the server's own pipeline (cache + upstreams), with recursion guard.
 - `clock`, `random`, `alert(title, body, priority)` via the configured ntfy.
 - `node()`: node name, VRRP state (MASTER/BACKUP), config hash.
+- `call-plugin(name, method, params) -> result<string, string>`: call another running plugin's
+  `control.call`. See [Plugin-to-plugin calls](#plugin-to-plugin-calls).
 
 No filesystem, no env, no process spawning.
 
@@ -161,7 +164,7 @@ No filesystem, no env, no process spawning.
 - Health in `/health` per plugin + per hook; metrics for calls, latency, errors, timeouts, fuel.
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
-- Reference plugins in-repo: `pangolin` (rules), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks).
+- Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `config-history` (events + control: config versions, diff, rollback, GitHub backup).
 
 ## Authoring guide
 
@@ -273,8 +276,31 @@ applies; repeated failures open the circuit breaker (`events.on` gets `plugin-br
 
 Everything is denied unless configured: `capabilities.allow_http` (wasi:http hosts), `allow_net` (wasi:sockets
 `ip:port` destinations; plugins cannot resolve names, so configure IPs or let the host resolve `host:port` at load),
-`kv`, `dns_resolve`. Secrets come from `secrets` (`file` or `env`) via `host::secret(name)`; never put them in `config`.
+`kv`, `dns_resolve`, `call_plugins`. Secrets come from `secrets` (`file` or `env`) via `host::secret(name)`; never put them in `config`.
 No filesystem, no environment variables, no process spawning.
+
+### Plugin-to-plugin calls
+
+`host.call-plugin(name, method, params)` runs the target plugin's `control.call(method, params)` and
+returns its result (JSON text both ways). Rules:
+
+- **Allowlist:** the caller lists each target and its methods in `capabilities.call_plugins`
+  (`{"devices": ["name"]}`, `["*"]` = any method). Anything else fails with
+  `call-plugin <name>.<method> not allowed`. A plugin cannot list itself.
+- **Background hooks only:** `rules`, `query-log`, `events`, `control`, `blocklist-source`. From a hot hook
+  (`request.*`, `response.post`) and `init` the call fails immediately, so a query never waits on another
+  plugin.
+- **Depth 1:** code running because another plugin called it cannot call further (`depth 1` error),
+  so A -> B -> A cannot deadlock.
+- **Limits:** params and result are capped at 1 MiB each. The target runs in its own sandbox
+  (memory, fuel, `bg_timeout_ms`) on its background instance. If that instance stays busy longer than
+  the target's `bg_timeout_ms`, the call fails with `busy`. Errors are prefixed with the target name
+  (`devices: timed out after ...`). A target that is not running fails at once.
+- **Metrics:** `warren_plugin_xcalls_total{from,to,result}` (`ok`, `error`, `busy`, `not_running`,
+  `denied`, `hot`, `nested`, `too_large`), plus the target's own `warren_plugin_calls_total{hook="control.call"}`.
+
+SDKs: Rust `host::call_plugin(name, method, &params)` and `call_json::<T>(name, method, &params)`;
+Go `warren.CallPlugin(name, method, params)` and `warren.CallJSON(name, method, params, &out)`.
 
 ### Testing locally
 
@@ -311,7 +337,7 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 ```jsonc
 {
   "name": "querylog",
-  "source": "ghcr.io/abs3ntdev/warren-plugin-pg-querylog:0.2.0", "sha256": "<from warren plugin pull>",
+  "source": "ghcr.io/abs3ntdev/warren-plugin-pg-querylog:0.3.0", "sha256": "<from warren plugin pull>",
   "capabilities": { "allow_net": ["192.168.0.20:5432"] },
   "secrets": { "password": { "file": "pg.password" } },
   "hooks": { "log": { "batch_size": 500, "flush_ms": 2000 }, "rules": { "interval_secs": 3600 } }, // rules = retention tick
@@ -320,5 +346,119 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 ```
 
 Table (created when `create_table`, default true): `ts timestamptz, client inet, qname text, qtype int, rcode int,
-answer text[], decision text, rule text, client_group text, latency_us int`, indexed on `ts` and `(qname, ts)`.
-Control methods: `stats`, `count`, `prune`. Plain TCP only (no TLS): keep Postgres on a trusted network.
+answer text[], decision text, rule text, client_group text, latency_us int` plus (schema v2) `id bigint identity,
+stage text, action text, result text, upstream text`. On connect the plugin runs an idempotent migration: missing v2
+columns are added with `ADD COLUMN IF NOT EXISTS` and v0.2 rows are backfilled from `decision`/`rule`, so existing
+tables keep working and old rows are searchable. Indexes: `ts`, `(qname, ts)`, `(ts DESC, id DESC)`, `(client, ts DESC)`,
+`(result, ts DESC)`, `qname text_pattern_ops`, and a `pg_trgm` GIN index on `qname` when the extension can be created
+(skipped otherwise). Retention (`retention_days`, on each `rules` tick or `prune`) applies to all rows.
+Writes and the read API use bind parameters (extended protocol); user input is never spliced into SQL.
+Plain TCP only (no TLS): keep Postgres on a trusted network.
+
+#### Query-history API (stable contract)
+
+`warren plugin call <name> <method> '<json>'` (control `plugins.call`). Params are JSON objects (unknown keys are
+rejected); omitted keys mean "no filter". Times in params are Unix epoch **milliseconds** or RFC 3339 strings; times in
+results are RFC 3339 UTC strings (`ts`, `first_seen`, `last_seen`) or epoch ms (`series[].t`).
+
+`result` classification (derived from the query-log `decision` = `stage:action`):
+`cached` (stage `cache`), `blocked` (`blocking`, `temp_rules`, `acl`, or `plugin:nxdomain|refused|drop`),
+`rewrite` (`rewrite`, `plugin:answer`), `error` (`*:servfail`, rcode SERVFAIL, or dropped), otherwise `allowed`.
+
+| method | params | result |
+|---|---|---|
+| `search` | `since`, `until` (half-open `[since, until)`), `client` (IP), `domain`, `domain_match` (`substring` default, or `suffix`; a `*.`/`.` prefix on `domain` also means suffix = that domain and its subdomains), `qtype` (number), `result`, `group`, `limit` (default 100, clamped to 1..1000), `cursor` | `{rows: [{ts, client, name, qtype, rcode, stage, action, group, upstream, duration_us, answer: [string], result, rule}], next_cursor: string\|null}` newest first |
+| `stats` | `since` (default now-24h), `until`, `bucket` (`1m`, `5m` default, `1h`), `top` (default 10, max 100), `client`, `group` | `{bucket, bucket_secs, totals: {total, blocked, cached, error, rewrite}, series: [{t, total, blocked, cached, error, rewrite}], top_domains, top_clients, top_blocked: [{key, count}], inserted, failed, pruned, connected, last_error}` (empty buckets are omitted) |
+| `client_summary` | `client` (required IP), `since` (default now-24h), `top` | `{client, total, blocked, cached, error, rewrite, distinct_domains, first_seen, last_seen, avg_duration_us, groups, qtypes, top_domains, top_blocked: [{key, count}]}` |
+| `status` | none | `{inserted, failed, pruned, connected, last_error}` (no database access) |
+| `count` / `prune` | none | `{rows}` / `{deleted}` |
+
+Pagination is keyset on `(ts, id)`: pass `next_cursor` back as `cursor` with the same filters until it is `null`.
+Cursors are opaque strings. `upstream` is set for upstream-answered rows (the upstream label from the decision `rule`);
+`rcode`, `group` and `upstream` may be `null`. `stats` called without params also returns the counters when the
+database is unreachable (`{error, inserted, ...}`), as in v0.2.
+
+### devices
+
+Device inventory (feature #10). Passive discovery from `query-log`, names from PTR lookups
+(`dns.resolve`, at most `ptr_per_refresh` per tick, re-checked after `ptr_ttl_secs`) and optional
+DHCP lease sources, state in `kv`, `host.alert` for never-seen clients.
+
+```jsonc
+{
+  "name": "devices",
+  "path": "/usr/share/warren/plugins/devices.wasm",
+  "hooks": { "rules": { "interval_secs": 60 }, "log": { "batch_size": 500, "flush_ms": 2000 } }, // rules = leases + PTR tick
+  "capabilities": { "kv": true, "dns_resolve": true, "allow_http": ["192.168.0.1"] },           // kv is required
+  "secrets": { "router_user": { "env": "ROUTER_USER" }, "router_pass": { "file": "router.pass" } },
+  "config": {
+    "learning_secs": 86400,                       // no alerts for a day after the first start
+    "alert_ignore": ["100.64.0.0/10"],            // tracked, never alerted
+    "ignore": ["127.0.0.0/8"],                    // not tracked
+    "leases": [
+      // format: dnsmasq (leases file text), json (array; "path" + "fields" map dotted keys), openwrt (ubus luci-rpc)
+      { "name": "router", "url": "http://192.168.0.1/ubus", "format": "openwrt",
+        "username_secret": "router_user", "password_secret": "router_pass" }
+      // { "name": "pihole", "url": "http://...", "format": "json", "bearer_secret": "tok",
+      //   "path": "data.leases", "fields": { "ip": "ip", "mac": "hwaddr", "hostname": "name" } }
+    ]
+  }
+}
+```
+
+Name precedence: manual `label` > DHCP lease > PTR. Lease auth: `bearer_secret`, or
+`username_secret` + `password_secret` (HTTP basic for dnsmasq/json, ubus session login for
+openwrt). Secret values never appear in logs or errors.
+
+**Contract for other plugins and agents.** kv is private to each plugin. Other plugins call the
+control methods through `host.call-plugin` (allowlist it in the caller's config). Agents use
+`plugins.call {name: "devices", method, params}` or `warren plugin call devices <method> [json]`:
+
+```jsonc
+// caller (e.g. insights) config: only name + list, never label/forget
+"capabilities": { "call_plugins": { "devices": ["name", "list"] } }
+```
+
+```rust
+// in a background hook (log_batch / refresh / control); cache results, e.g. in kv with a TTL,
+// or bulk-load with "list" once per refresh instead of one call per event.
+#[derive(serde::Deserialize)]
+struct Named { name: Option<String> }
+let n: Named = call_json("devices", "name", &serde_json::json!({ "ip": client }))?;
+```
+
+
+| method | params | result |
+|---|---|---|
+| `list` | none | `[{ip, mac, name, source, first_seen, last_seen, queries}]`, newest `last_seen` first. Lease-only devices have `queries: 0` and null times. |
+| `name` | `{"ip": "192.168.0.5"}` | `{ip, name, source, mac}` (`name` null when unknown) |
+| `label` | `{"ip", "name"}` | sets a manual name; empty/missing `name` clears it |
+| `forget` | `{"ip"}` | `{ip, forgotten}`; removes activity, lease, PTR and label |
+
+`source` is `label`, `lease:<source name>` or `ptr`. Times are unix seconds. IPs are canonical
+(`::ffff:a.b.c.d` becomes `a.b.c.d`). kv layout (for debugging; read it via the file, not other
+plugins): `dev:<ip>` `{first_seen,last_seen,queries}`, `lease:<ip>` `{name,mac,source}`,
+`ptr:<ip>` `{name,checked}`, `label:<ip>` text, `meta:started` unix seconds. Metrics:
+`warren_plugin_devices`, `warren_plugin_devices_new_total`, `warren_plugin_leases{source}`,
+`warren_plugin_ptr_lookups_total`.
+
+### config-history
+
+Versions every config change (start, `reload`, `warren config apply`, rollbacks) in the plugin's kv, from the
+`config-reloaded` event (detail JSON `{source, hash, dir, files, config}`: raw files with comments plus the parsed
+config). Optional off-box backup: each new version is committed to a GitHub repo via the contents API.
+
+```jsonc
+{
+  "name": "config-history",                       // the CLI looks for this name (override: WARREN_HISTORY_PLUGIN)
+  "path": "/usr/share/warren/plugins/config-history.wasm",
+  "capabilities": { "kv": true, "allow_http": ["api.github.com"] },   // allow_http only for github
+  "secrets": { "github_token": { "env": "WARREN_GITHUB_TOKEN" } },    // never logged
+  "config": { "keep": 200, "github": { "repo": "me/dns-config", "branch": "main", "path": "warren" } }
+}
+```
+
+CLI: `warren history [-n 20]`, `warren diff <rev> [<rev2>]` (semantic diff of the parsed config, rules matched by
+`name`, plus a line diff of the raw files), `warren rollback <rev>` (plugin `show` + core `config.apply`: validate,
+write, reload; recorded as `rollback to N`). Revisions: `HEAD`, `HEAD~N`, a revision number, or an id/config-hash
+prefix. Control methods: `history {n}`, `show {rev}`, `diff {from, to}`.

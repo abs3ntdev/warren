@@ -1,0 +1,10 @@
+[profile.default]
+# Kill hung tests after 5 minutes.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Safety net for timing-sensitive end-to-end tests (real sockets, wasm plugins,
+# docker). A retry that passes is reported as FLAKY in the summary, so flakes stay
+# visible instead of silently hidden. Unit tests in the lib get no retries.
+[[profile.default.overrides]]
+filter = "kind(test)"
+retries = 1

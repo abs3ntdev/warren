@@ -1,0 +1,894 @@
+{
+  "$defs": {
+    "AllowReq": {
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "group": {
+          "default": null,
+          "description": "`null` = every group.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "domain"
+      ],
+      "type": "object"
+    },
+    "ApiRole": {
+      "description": "`read` = GET endpoints and read-only plugin methods; `admin` = everything.",
+      "enum": [
+        "read",
+        "admin"
+      ],
+      "type": "string"
+    },
+    "BlockList": {
+      "properties": {
+        "entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Set when the last fetch failed (the previous copy stays in use).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "`config` (editable) or `plugin` (from a blocklist-source plugin, read-only).",
+          "type": "string"
+        },
+        "updated_at": {
+          "description": "Unix seconds of the last successful fetch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used_by": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "source",
+        "entries",
+        "used_by"
+      ],
+      "type": "object"
+    },
+    "ConfigApply": {
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null,
+          "description": "File name -> text. For a single-file config, one entry (name ignored). Or use `text`.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "hash": {
+          "default": null,
+          "description": "Optimistic concurrency: refuse (409) unless the current `hash` matches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "default": null,
+          "description": "Recorded change source (default `api`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ConfigDiffReq": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": null,
+          "description": "Top queried names to compare (default 200).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ConfigDoc": {
+      "properties": {
+        "config_hash": {
+          "description": "Cluster-comparable hash of the parsed config.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "The config path is a directory of fragments.",
+          "type": "boolean"
+        },
+        "files": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "hash": {
+          "description": "Content hash of the raw config files; pass back as `hash` on writes (409 if stale).",
+          "type": "string"
+        },
+        "text": {
+          "description": "Single-file config text (`null` for directories; see `files`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "hash",
+        "config_hash",
+        "dir",
+        "files"
+      ],
+      "type": "object"
+    },
+    "ConfigPut": {
+      "additionalProperties": false,
+      "properties": {
+        "hash": {
+          "description": "`hash` from `GET /config`.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "hash"
+      ],
+      "type": "object"
+    },
+    "ExplainQuery": {
+      "properties": {
+        "client": {
+          "description": "Default `127.0.0.1`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "qtype": {
+          "description": "Default `A`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Group": {
+      "description": "`blocking.groups[]` plus read-only `active_schedules` (ignored on write).",
+      "properties": {
+        "allow": {
+          "default": [],
+          "description": "Domains (suffix match) never blocked for this group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block": {
+          "default": [],
+          "description": "Domains (suffix match) always blocked for this group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block_ips": {
+          "default": [],
+          "description": "Block answers whose A/AAAA addresses fall in these CIDRs (plus `ips` format lists).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "clients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cname_inspection": {
+          "default": true,
+          "description": "Check every CNAME target in upstream answers against this group's rules (CNAME\nuncloaking). A blocked hop blocks the whole answer.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "lists": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schedules": {
+          "default": [],
+          "description": "Time windows that add blocking while active.",
+          "items": {
+            "$ref": "#/$defs/ScheduleConfig"
+          },
+          "type": "array"
+        },
+        "services": {
+          "default": [],
+          "description": "Built-in service bundles always blocked for this group (`youtube`, `tiktok`, ...;\nsee `src/blocking/services.jsonc`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "clients"
+      ],
+      "type": "object"
+    },
+    "HistoryQuery": {
+      "properties": {
+        "n": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ListFormat": {
+      "description": "Blocklist format.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Detect from the first lines.",
+          "type": "string"
+        },
+        {
+          "const": "domains",
+          "description": "One domain per line (suffix match; `*.d` also suffix).",
+          "type": "string"
+        },
+        {
+          "const": "wildcard",
+          "description": "Hagezi wildcard: `*.d` = subdomains and apex, plain `d` = exact.",
+          "type": "string"
+        },
+        {
+          "const": "hosts",
+          "description": "`0.0.0.0 domain` hosts file (suffix match).",
+          "type": "string"
+        },
+        {
+          "const": "hosts_exact",
+          "description": "Hosts file with exact matching.",
+          "type": "string"
+        },
+        {
+          "const": "adblock",
+          "description": "Adblock `||d^`, `@@||d^` allow.",
+          "type": "string"
+        },
+        {
+          "const": "dnsmasq",
+          "description": "dnsmasq `local=/d/`, `address=/d/..`, `server=/d/`.",
+          "type": "string"
+        },
+        {
+          "const": "rpz",
+          "description": "RPZ zone (`CNAME .` block, `rpz-passthru.` allow).",
+          "type": "string"
+        },
+        {
+          "const": "unbound",
+          "description": "Unbound `local-zone:`.",
+          "type": "string"
+        },
+        {
+          "const": "clash",
+          "description": "Clash / Surge rule sets.",
+          "type": "string"
+        },
+        {
+          "const": "regex",
+          "description": "Pi-hole style regex, one per line.",
+          "type": "string"
+        },
+        {
+          "const": "ips",
+          "description": "IP addresses / CIDRs, one per line (`#` comments). Answers whose A/AAAA records fall\ninside are blocked for groups using the list (answer-IP blocking).",
+          "type": "string"
+        }
+      ]
+    },
+    "ListReq": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ListFormat",
+          "description": "List format (default `auto`: detected from content)."
+        },
+        "max_bytes": {
+          "description": "Maximum (decompressed) list size in bytes; larger lists are rejected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "default": null,
+          "description": "Local file path alternative to `url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "default": null,
+          "description": "HTTP(S) URL of a domain list (gzip / zstd / xz bodies are decompressed).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "LoginReq": {
+      "additionalProperties": false,
+      "properties": {
+        "password": {
+          "description": "The token value.",
+          "type": "string"
+        },
+        "username": {
+          "description": "Token name (`api.tokens[].name`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "username",
+        "password"
+      ],
+      "type": "object"
+    },
+    "LoginResp": {
+      "properties": {
+        "expires_at": {
+          "description": "Unix seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "$ref": "#/$defs/ApiRole"
+        },
+        "token": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "token",
+        "user",
+        "role",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "Principal": {
+      "description": "Authenticated caller.",
+      "properties": {
+        "expires_at": {
+          "description": "Unix seconds; `None` for static tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/ApiRole"
+        },
+        "user": {
+          "description": "Token name from `api.tokens[].name`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "user",
+        "role"
+      ],
+      "type": "object"
+    },
+    "RefreshResult": {
+      "properties": {
+        "entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Removed": {
+      "properties": {
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "type": "object"
+    },
+    "Rewrite": {
+      "properties": {
+        "action": {
+          "default": "answer",
+          "description": "`answer` (default) or `upstream`.",
+          "type": "string"
+        },
+        "answer": {
+          "default": [],
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "default": "config",
+          "description": "`config` (editable) or the provider name (read-only). Ignored on write.",
+          "type": "string"
+        },
+        "ttl": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Rollback": {
+      "properties": {
+        "config_hash": {
+          "type": "string"
+        },
+        "rolled_back_to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rolled_back_to",
+        "config_hash"
+      ],
+      "type": "object"
+    },
+    "ScheduleConfig": {
+      "additionalProperties": false,
+      "description": "A recurring time window that adds blocking to its group while active.",
+      "properties": {
+        "block": {
+          "default": [],
+          "description": "Extra domains (suffix match) blocked while active.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block_all": {
+          "default": false,
+          "description": "Block every name (except the group's `allow`) while active.",
+          "type": "boolean"
+        },
+        "days": {
+          "default": [],
+          "description": "Days the window starts on (`mon`..`sun`). Empty = every day. An overnight window\n(`end` <= `start`) started on a listed day continues into the next morning.",
+          "items": {
+            "$ref": "#/$defs/Weekday"
+          },
+          "type": "array"
+        },
+        "end": {
+          "description": "Local end time `HH:MM` (exclusive). Equal to `start` = all day.",
+          "type": "string"
+        },
+        "lists": {
+          "default": [],
+          "description": "Extra lists (names from `blocking.lists`) applied while active.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "services": {
+          "default": [],
+          "description": "Built-in service bundles blocked while active.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "start": {
+          "description": "Local start time `HH:MM`.",
+          "type": "string"
+        },
+        "tz": {
+          "default": null,
+          "description": "IANA time zone, e.g. `America/Los_Angeles`. Default: system local zone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "Stats": {
+      "properties": {
+        "blocklist": {
+          "description": "Compiled blocklist table."
+        },
+        "cache": true,
+        "top_names": {
+          "items": true,
+          "type": "array"
+        },
+        "upstream_coalesced": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cache",
+        "blocklist",
+        "upstream_coalesced",
+        "top_names"
+      ],
+      "type": "object"
+    },
+    "StatsQuery": {
+      "properties": {
+        "top": {
+          "description": "Number of top queried names (default 20, max 1000).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Status": {
+      "properties": {
+        "cache": true,
+        "config_hash": {
+          "description": "Cluster-comparable hash of the running config.",
+          "type": "string"
+        },
+        "devices": {
+          "type": "boolean"
+        },
+        "dns_listen": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "history": {
+          "type": "boolean"
+        },
+        "http_listen": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lists": {
+          "items": true,
+          "type": "array"
+        },
+        "node": {
+          "type": "string"
+        },
+        "plugins": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "providers": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "querylog": {
+          "description": "A query-log plugin is configured (`/querylog/*` available).",
+          "type": "boolean"
+        },
+        "rewrites": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temp_rules": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uptime_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "type": "string"
+        },
+        "vrrp_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "node",
+        "uptime_secs",
+        "dns_listen",
+        "config_hash",
+        "cache",
+        "rewrites",
+        "lists",
+        "temp_rules",
+        "providers",
+        "plugins",
+        "querylog",
+        "devices",
+        "history"
+      ],
+      "type": "object"
+    },
+    "TempRuleReq": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "group": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "domain",
+        "action",
+        "ttl_secs"
+      ],
+      "type": "object"
+    },
+    "Weekday": {
+      "enum": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri",
+        "sat",
+        "sun"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "warren management API /api/v1 bodies",
+  "types": {
+    "AllowReq": {
+      "$ref": "#/$defs/AllowReq"
+    },
+    "BlockList": {
+      "$ref": "#/$defs/BlockList"
+    },
+    "ConfigApply": {
+      "$ref": "#/$defs/ConfigApply"
+    },
+    "ConfigDiffReq": {
+      "$ref": "#/$defs/ConfigDiffReq"
+    },
+    "ConfigDoc": {
+      "$ref": "#/$defs/ConfigDoc"
+    },
+    "ConfigPut": {
+      "$ref": "#/$defs/ConfigPut"
+    },
+    "ExplainQuery": {
+      "$ref": "#/$defs/ExplainQuery"
+    },
+    "Group": {
+      "$ref": "#/$defs/Group"
+    },
+    "HistoryQuery": {
+      "$ref": "#/$defs/HistoryQuery"
+    },
+    "ListReq": {
+      "$ref": "#/$defs/ListReq"
+    },
+    "LoginReq": {
+      "$ref": "#/$defs/LoginReq"
+    },
+    "LoginResp": {
+      "$ref": "#/$defs/LoginResp"
+    },
+    "Principal": {
+      "$ref": "#/$defs/Principal"
+    },
+    "RefreshResult": {
+      "$ref": "#/$defs/RefreshResult"
+    },
+    "Removed": {
+      "$ref": "#/$defs/Removed"
+    },
+    "Rewrite": {
+      "$ref": "#/$defs/Rewrite"
+    },
+    "Rollback": {
+      "$ref": "#/$defs/Rollback"
+    },
+    "Stats": {
+      "$ref": "#/$defs/Stats"
+    },
+    "StatsQuery": {
+      "$ref": "#/$defs/StatsQuery"
+    },
+    "Status": {
+      "$ref": "#/$defs/Status"
+    },
+    "TempRuleReq": {
+      "$ref": "#/$defs/TempRuleReq"
+    }
+  }
+}

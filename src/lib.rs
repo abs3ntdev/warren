@@ -1,6 +1,7 @@
 //! warren: split-horizon DNS server with per-group blocking and traceable decisions.
 
 pub mod alerts;
+pub mod api;
 pub mod blocking;
 pub mod cache;
 pub mod cli;

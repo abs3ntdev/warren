@@ -31,3 +31,7 @@ func wasmimport_Alert(title0 *uint8, title1 uint32, body0 *uint8, body1 uint32, 
 //go:wasmimport warren:plugin/host@0.2.0 node
 //go:noescape
 func wasmimport_Node(result *NodeInfo)
+
+//go:wasmimport warren:plugin/host@0.2.0 call-plugin
+//go:noescape
+func wasmimport_CallPlugin(name0 *uint8, name1 uint32, method0 *uint8, method1 uint32, params0 *uint8, params1 uint32, result *cm.Result[string, string, string])

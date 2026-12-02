@@ -190,6 +190,12 @@ async fn cache_and_conditional_forwarder_and_rebinding() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn any_queries_and_acl_are_dropped() {
     let h = Harness::start(r#""acl": { "allow": ["127.0.0.1/32"] },"#).await;
+    // Readiness: poll until an allowed query is answered, so a drop below means
+    // "dropped by policy" and not "server not yet serving / slow runner".
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while h.query_from("127.0.0.1", "app.asdf.cafe.", RecordType::A).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "server never answered allowed query");
+    }
     assert!(h.query_from("127.0.0.1", "example.com.", RecordType::ANY).await.is_none());
     assert!(h.query_from("127.0.0.2", "example.com.", RecordType::A).await.is_none());
     h.stop().await;

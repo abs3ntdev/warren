@@ -456,6 +456,7 @@ pub async fn load_any(
     base_dir: &Path,
     state_dir: &Path,
     services: Option<Arc<dyn super::hot::HostServices>>,
+    caller: Option<Arc<dyn super::hot::PluginCaller>>,
 ) -> Result<Loaded> {
     let path = cfg.module_path(base_dir, state_dir);
     if let (Some(src), Some(sha)) = (&cfg.source, &cfg.sha256)
@@ -474,7 +475,7 @@ pub async fn load_any(
     let sha2 = sha.clone();
     let component = tokio::task::spawn_blocking(move || load_component(&bytes, &sha2, &cache_dir)).await??;
     if super::hot::is_v2(&component) {
-        return Ok(Loaded::V2(Box::new(super::hot::load(cfg, &component, sha, base_dir, state_dir, services).await?)));
+        return Ok(Loaded::V2(Box::new(super::hot::load(cfg, &component, sha, base_dir, state_dir, services, caller).await?)));
     }
     Ok(Loaded::V1(Box::new(load_v1(cfg, component, sha, path, base_dir, state_dir).await?)))
 }

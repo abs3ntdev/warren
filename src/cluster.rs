@@ -3,11 +3,11 @@
 //! Every node exposes `config_hash` on `GET /health`. With `[cluster] peers`
 //! set, a background task periodically fetches each peer's `/health` and
 //! compares hashes. A mismatch that persists for `drift_grace_checks`
-//! consecutive checks (so a node mid-`git pull` does not page) raises a
-//! `config drift` alert. Config content syncs via git (`deploy/sync.sh`).
+//! consecutive checks (so a node mid-`git pull` does not page), and for at least
+//! `drift_alert_minutes`, raises a `config drift` alert. Config content syncs via git (`deploy/sync.sh`).
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
@@ -24,11 +24,14 @@ pub struct ClusterConfig {
     pub interval_secs: u64,
     /// Consecutive mismatches before alerting.
     pub drift_grace_checks: u32,
+    /// Also require the mismatch to have persisted this many minutes before
+    /// alerting (0 = checks only).
+    pub drift_alert_minutes: u64,
 }
 
 impl Default for ClusterConfig {
     fn default() -> Self {
-        Self { peers: vec![], interval_secs: 60, drift_grace_checks: 3 }
+        Self { peers: vec![], interval_secs: 60, drift_grace_checks: 3, drift_alert_minutes: 0 }
     }
 }
 
@@ -65,6 +68,8 @@ pub enum PeerState {
 #[derive(Default)]
 pub struct DriftTracker {
     drift: HashMap<String, u32>,
+    /// When the current drift streak started, and whether it was alerted.
+    since: HashMap<String, (Instant, bool)>,
     down: HashMap<String, u32>,
 }
 
@@ -80,19 +85,35 @@ pub enum Event {
 impl DriftTracker {
     /// Feed one observation; returns the alert-worthy transition (if any).
     pub fn observe(&mut self, peer: &str, ours: &str, theirs: Result<&str, &str>, grace: u32) -> (PeerState, Event) {
+        self.observe_at(peer, ours, theirs, grace, Duration::ZERO, Instant::now())
+    }
+
+    /// Like [`observe`](Self::observe), but drift alerts only once the mismatch has
+    /// lasted `grace` checks *and* `min_age` of wall time.
+    pub fn observe_at(&mut self, peer: &str, ours: &str, theirs: Result<&str, &str>, grace: u32, min_age: Duration, now: Instant) -> (PeerState, Event) {
         let grace = grace.max(1);
         match theirs {
             Ok(h) => {
                 let was_down = self.down.remove(peer).is_some_and(|n| n >= grace);
                 if h == ours {
-                    let was_drift = self.drift.remove(peer).is_some_and(|n| n >= grace);
+                    self.drift.remove(peer);
+                    let was_drift = self.since.remove(peer).is_some_and(|(_, alerted)| alerted);
                     let ev = if was_drift { Event::DriftResolved } else if was_down { Event::PeerUp } else { Event::None };
                     (PeerState::InSync, ev)
                 } else {
                     let n = self.drift.entry(peer.to_string()).or_default();
                     *n += 1;
-                    let ev = if *n == grace { Event::DriftDetected } else if was_down { Event::PeerUp } else { Event::None };
-                    (PeerState::Drift { theirs: h.to_string(), streak: *n }, ev)
+                    let n = *n;
+                    let (start, alerted) = self.since.entry(peer.to_string()).or_insert((now, false));
+                    let ev = if !*alerted && n >= grace && now.duration_since(*start) >= min_age {
+                        *alerted = true;
+                        Event::DriftDetected
+                    } else if was_down {
+                        Event::PeerUp
+                    } else {
+                        Event::None
+                    };
+                    (PeerState::Drift { theirs: h.to_string(), streak: n }, ev)
                 }
             }
             Err(e) => {
@@ -120,14 +141,15 @@ pub async fn check_once(client: &reqwest::Client, tracker: &mut DriftTracker, cf
     for peer in &cfg.cluster.peers {
         let r = fetch_peer_hash(client, peer).await.map_err(|e| format!("{e:#}"));
         let theirs = r.as_deref().map_err(|e| e.as_str());
-        let (state, ev) = tracker.observe(peer, &ours, theirs, cfg.cluster.drift_grace_checks);
+        let min_age = Duration::from_secs(cfg.cluster.drift_alert_minutes * 60);
+        let (state, ev) = tracker.observe_at(peer, &ours, theirs, cfg.cluster.drift_grace_checks, min_age, Instant::now());
         crate::metrics::global().peer_status(peer, !matches!(state, PeerState::Unreachable { .. }), state == PeerState::InSync);
         let dkey = format!("drift:{peer}");
         let pkey = format!("peer:{peer}");
         match (&ev, &state) {
             (Event::DriftDetected, PeerState::Drift { theirs, .. }) => {
                 tracing::warn!(peer, ours, theirs, "config drift");
-                fire(&dkey, "Config drift", format!("{peer} has config {theirs}, this node has {ours}. Check deploy/sync.sh on both nodes."), Priority::High);
+                fire(&dkey, "Config drift", format!("{peer} has config {theirs}, this node has {ours}. Compare `warren history` (config-history plugin) on both nodes."), Priority::High);
             }
             (Event::DriftResolved, _) => {
                 resolved(&dkey);
@@ -183,6 +205,23 @@ mod tests {
         assert_eq!(t.observe("p", "a", Ok("a"), 2).1, Event::None);
         assert_eq!(t.observe("p", "a", Err("refused"), 1).1, Event::PeerDown);
         assert_eq!(t.observe("p", "a", Ok("a"), 1).1, Event::PeerUp);
+    }
+
+    #[test]
+    fn drift_alerts_only_after_min_age() {
+        let mut t = DriftTracker::default();
+        let t0 = Instant::now();
+        let m = Duration::from_secs(600);
+        let at = |s| t0 + Duration::from_secs(s);
+        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(0)).1, Event::None);
+        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(300)).1, Event::None);
+        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(600)).1, Event::DriftDetected);
+        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(900)).1, Event::None, "no repeat");
+        assert_eq!(t.observe_at("p", "a", Ok("a"), 1, m, at(960)).1, Event::DriftResolved);
+        // Short drift resets the clock and never alerts or resolves.
+        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(1000)).1, Event::None);
+        assert_eq!(t.observe_at("p", "a", Ok("a"), 1, m, at(1100)).1, Event::None);
+        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(1200)).1, Event::None);
     }
 
     #[tokio::test]

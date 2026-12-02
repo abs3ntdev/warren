@@ -156,6 +156,7 @@ impl Server {
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;
         *server.tasks.lock().await = tasks;
+        server.config_changed(&cfg, "start");
         server.snapshot(&cfg, "start");
         Ok(server)
     }
@@ -177,11 +178,7 @@ impl Server {
         self.plugins.apply(&cfg.plugins).await;
         crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
-        crate::plugins::bg::emit(
-            crate::plugins::hot::ex::events::EventKind::ConfigReloaded,
-            crate::cluster::config_hash(&self.resolver.config()),
-            reason.to_string(),
-        );
+        self.config_changed(&cfg, reason);
         self.snapshot(&cfg, reason);
         Ok(())
     }
@@ -189,6 +186,38 @@ impl Server {
     /// Snapshot store for the active config's state dir.
     pub fn snapshots(&self) -> crate::snapshot::SnapshotStore {
         crate::snapshot::SnapshotStore::new(&self.resolver.config().server.state_dir)
+    }
+
+    /// Emit `config-reloaded` (also on start). `subject` = config hash, `detail` = JSON
+    /// `{source, hash, dir, files, config}`: the raw source files (comments kept) and the
+    /// parsed config, so plugins (e.g. `config-history`) can version every change.
+    fn config_changed(&self, cfg: &Config, source: &str) {
+        let hash = crate::cluster::config_hash(cfg);
+        let (dir, files) = self
+            .config_path
+            .as_ref()
+            .and_then(|p| crate::snapshot::read_sources(p).ok())
+            .unwrap_or_default();
+        let detail = serde_json::json!({
+            "source": source, "hash": hash, "dir": dir, "files": files,
+            "config": serde_json::to_value(cfg).unwrap_or_default(),
+        });
+        crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ConfigReloaded, hash, detail.to_string());
+    }
+
+    /// Validate `files` as a config, write them to the config path (directory mode removes
+    /// config files not in `files`), reload, and tag the change with `source`.
+    pub async fn apply_config(&self, dir: bool, files: std::collections::BTreeMap<String, String>, source: &str) -> Result<String> {
+        let path = self.config_path.as_ref().context("server started without a config path")?;
+        let snap = crate::snapshot::Snapshot {
+            meta: crate::snapshot::SnapshotMeta { id: "apply".into(), created_at: 0, hash: String::new(), reason: source.into() },
+            dir,
+            files,
+        };
+        snap.config().context("config does not validate")?;
+        snap.restore(path)?;
+        self.reload_with_reason(source).await?;
+        Ok(crate::cluster::config_hash(&self.resolver.config()))
     }
 
     fn snapshot(&self, cfg: &Config, reason: &str) {
@@ -337,6 +366,7 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
 }
 
 async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<bool>) {
+    let api = crate::api::AppState::new(server.clone());
     let handler: HttpHandler = Arc::new(move |path: &str, query: Option<&str>| {
         if let Some(rest) = path.strip_prefix("/plugins/") {
             let (server, rest, query) = (server.clone(), rest.to_string(), query.map(String::from));
@@ -368,7 +398,7 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
         };
         Box::pin(std::future::ready(r))
     });
-    serve_http_with(l, handler, stop).await
+    serve_http_with(l, handler, Some(api), stop).await
 }
 
 /// `GET /plugins/<name>/<method>?k=v&...` -> plugin `control.call(method, {"k": "v", ...})`.
@@ -420,7 +450,7 @@ type HttpResponse = (http::StatusCode, &'static str, String);
 type HttpHandler = Arc<dyn Fn(&str, Option<&str>) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + Send>> + Send + Sync>;
 
 /// HTTP/1.1 server (hyper) for the health/metrics endpoints.
-async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::Receiver<bool>) {
+async fn serve_http_with(l: TcpListener, handler: HttpHandler, api: Option<Arc<crate::api::AppState>>, mut stop: watch::Receiver<bool>) {
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper_util::rt::{TokioIo, TokioTimer};
@@ -430,17 +460,21 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, mut stop: watch::
             r = l.accept() => {
                 let Ok((s, _)) = r else { continue };
                 let handler = handler.clone();
+                let api = api.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let fut = handler(req.uri().path(), req.uri().query());
+                        let api = api.clone().filter(|_| req.uri().path().starts_with(crate::api::PREFIX));
+                        let fixed = api.is_none().then(|| handler(req.uri().path(), req.uri().query()));
                         async move {
-                            let (status, ctype, body) = fut.await;
-                            let resp = hyper::Response::builder()
+                            if let Some(api) = api {
+                                return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req).await);
+                            }
+                            let (status, ctype, body) = fixed.expect("set when not api").await;
+                            Ok(hyper::Response::builder()
                                 .status(status)
                                 .header(http::header::CONTENT_TYPE, ctype)
                                 .body(Full::new(Bytes::from(body)))
-                                .expect("valid response");
-                            Ok::<_, std::convert::Infallible>(resp)
+                                .expect("valid response"))
                         }
                     });
                     let conn = hyper::server::conn::http1::Builder::new()
@@ -574,7 +608,7 @@ mod tests {
                 "{\"error\":\"not found\"}".into(),
             ),
         })));
-        tokio::spawn(serve_http_with(l, handler, rx));
+        tokio::spawn(serve_http_with(l, handler, None, rx));
         (addr, tx)
     }
 

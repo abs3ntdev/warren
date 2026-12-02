@@ -36,7 +36,7 @@ pub struct Config {
     pub forwarders: Vec<ForwarderConfig>,
     #[serde(default)]
     pub blocking: BlockingConfig,
-    /// Dynamic rewrite providers (Pangolin, Docker, Tailscale).
+    /// Dynamic rewrite providers (Pangolin, Docker).
     #[serde(default)]
     pub providers: ProvidersConfig,
     /// ntfy alerting.
@@ -49,6 +49,65 @@ pub struct Config {
     /// rewrites and built-in providers: `static` > `pangolin` > `docker` > `plugin:<name>`.
     #[serde(default)]
     pub plugins: Vec<crate::plugins::PluginConfig>,
+    /// Management REST API (`/api/v1`) on `server.http_listen`. Off unless tokens are set.
+    #[serde(default)]
+    pub api: ApiConfig,
+}
+
+/// Management API settings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApiConfig {
+    /// Bearer tokens. The API is disabled while this is empty.
+    pub tokens: Vec<ApiToken>,
+    /// Lifetime of session tokens from `POST /api/v1/auth/login`.
+    pub session_ttl_secs: u64,
+    /// Origins allowed by CORS (`Access-Control-Allow-Origin`). Empty = CORS off (same-origin only).
+    pub cors_origins: Vec<String>,
+    /// Plugin serving `/querylog/*` (pg-querylog). Default: the first plugin named `querylog`
+    /// or whose path/source mentions `pg-querylog`.
+    pub querylog_plugin: Option<String>,
+    /// Plugin serving `/devices` (default `devices`).
+    pub devices_plugin: String,
+    /// Plugin serving `/history` (default `config-history`).
+    pub history_plugin: String,
+    /// Extra `plugin:method` pairs (or `plugin:*`) a `read` token may call through
+    /// `POST /plugins/{name}/call/{method}`. Built-in read methods are always allowed.
+    pub read_methods: Vec<String>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            tokens: vec![],
+            session_ttl_secs: 12 * 3600,
+            cors_origins: vec![],
+            querylog_plugin: None,
+            devices_plugin: "devices".into(),
+            history_plugin: "config-history".into(),
+            read_methods: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApiToken {
+    /// Shown as the user (`/auth/me`) and used as `username` for `/auth/login`.
+    pub name: String,
+    #[serde(default)]
+    pub role: ApiRole,
+    /// Token value: `{ "env": "VAR" }` or `{ "file": "path" }` (relative to the config dir).
+    pub secret: crate::plugins::config::SecretSource,
+}
+
+/// `read` = GET endpoints and read-only plugin methods; `admin` = everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiRole {
+    #[default]
+    Read,
+    Admin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -490,7 +549,6 @@ impl GroupConfig {
 pub struct ProvidersConfig {
     pub pangolin: Option<PangolinConfig>,
     pub docker: Option<DockerConfig>,
-    pub tailscale: Option<TailscaleConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -588,72 +646,6 @@ impl Default for DockerConfig {
             events: true,
             alert_on: vec![DockerAlert::Die, DockerAlert::Unhealthy],
             alert_cooldown_secs: 900,
-        }
-    }
-}
-
-/// Where the tailscale provider reads devices from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum TailscaleSource {
-    /// Tailscale HTTP API (`{api_base}/api/v2/tailnet/{tailnet}/devices`).
-    Api,
-    /// Local tailscaled LocalAPI (`/localapi/v0/status` over `socket`).
-    Local,
-}
-
-/// Tailscale provider: `<device>.<suffix>` -> tailnet IPs (A/AAAA).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
-pub struct TailscaleConfig {
-    pub enabled: bool,
-    pub source: TailscaleSource,
-    /// API base URL (source `api`).
-    pub api_base: String,
-    /// Tailnet name; `-` is the API key's default tailnet.
-    pub tailnet: String,
-    /// Env var holding an API key (source `api`). Takes precedence over OAuth. Never put secrets in config.
-    pub api_key_env: String,
-    /// Env var holding an OAuth client id (used when `api_key_env` is unset). Needs `devices:core:read`.
-    pub oauth_client_id_env: String,
-    /// Env var holding the OAuth client secret.
-    pub oauth_client_secret_env: String,
-    /// tailscaled LocalAPI unix socket (source `local`).
-    pub socket: PathBuf,
-    /// Names are `<MagicDNS host label or hostname>.<suffix>`.
-    pub suffix: String,
-    /// Only devices with any of these tags (e.g. `tag:server`). Empty: all devices.
-    pub tags: Vec<String>,
-    /// Skip devices with any of these tags.
-    pub exclude_tags: Vec<String>,
-    /// Publish IPv6 tailnet addresses (AAAA) too.
-    pub ipv6: bool,
-    pub ttl: u32,
-    pub refresh_secs: u64,
-    pub timeout_ms: u64,
-    /// Ignore the on-disk snapshot cache at startup when older than this many seconds.
-    pub cache_max_age_secs: Option<u64>,
-}
-
-impl Default for TailscaleConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            source: TailscaleSource::Api,
-            api_base: "https://api.tailscale.com".into(),
-            tailnet: "-".into(),
-            api_key_env: "TS_API_KEY".into(),
-            oauth_client_id_env: "TS_OAUTH_CLIENT_ID".into(),
-            oauth_client_secret_env: "TS_OAUTH_CLIENT_SECRET".into(),
-            socket: "/var/run/tailscale/tailscaled.sock".into(),
-            suffix: "ts.asdf.cafe".into(),
-            tags: vec![],
-            exclude_tags: vec![],
-            ipv6: true,
-            ttl: 60,
-            refresh_secs: 60,
-            timeout_ms: 10_000,
-            cache_max_age_secs: None,
         }
     }
 }
@@ -782,6 +774,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        for t in &self.api.tokens {
+            if t.secret.file.is_some() == t.secret.env.is_some() {
+                bail!("api token {}: set exactly one of `secret.file` or `secret.env`", t.name);
+            }
+            if t.name.is_empty() || !names.insert(&t.name) {
+                bail!("api token names must be non-empty and unique ({:?})", t.name);
+            }
+        }
         for r in &self.rewrites {
             let action = r.action.unwrap_or(RewriteAction::Answer);
             if action == RewriteAction::Answer && r.answer.is_none() {
@@ -842,14 +843,6 @@ impl Config {
             && d.answer.is_empty()
         {
             bail!("providers.docker: `answer` must not be empty");
-        }
-        if let Some(t) = self.providers.tailscale.as_ref().filter(|t| t.enabled) {
-            if t.source == TailscaleSource::Api && !t.api_base.starts_with("http://") && !t.api_base.starts_with("https://") {
-                bail!("providers.tailscale: api_base must be an http(s) URL");
-            }
-            if crate::rewrite::normalize(&t.suffix).is_empty() {
-                bail!("providers.tailscale: `suffix` must not be empty");
-            }
         }
         if let Some(t) = &self.server.tls {
             t.validate().context("server.tls")?;

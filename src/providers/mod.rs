@@ -1,13 +1,12 @@
-//! Dynamic rewrite providers (phase 2): Pangolin, Docker and Tailscale.
+//! Dynamic rewrite providers (phase 2): Pangolin and Docker.
 //!
-//! Precedence on exact ties is registration order: `static` > `pangolin` > `docker` > `tailscale` >
+//! Precedence on exact ties is registration order: `static` > `pangolin` > `docker` >
 //! `plugin:<name>` (WASM plugins, see [`crate::plugins`]).
 //! More specific patterns still win regardless of provider (exact > wildcard).
 
 pub mod cache;
 pub mod docker;
 pub mod pangolin;
-pub mod tailscale;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -100,13 +99,6 @@ pub fn start(cfg: &ProvidersConfig, state_dir: &Path, store: &RewriteStore, stat
         let sink = store.sink(docker::NAME);
         statuses.register(docker::NAME);
         let prov = docker::DockerProvider::new(d.clone(), statuses.clone()).with_cache(state_dir);
-        prov.load_cache(&sink);
-        handles.push(store.spawn(Arc::new(prov)));
-    }
-    if let Some(t) = cfg.tailscale.as_ref().filter(|t| t.enabled) {
-        let sink = store.sink(tailscale::NAME);
-        statuses.register(tailscale::NAME);
-        let prov = tailscale::TailscaleProvider::new(t.clone(), statuses.clone()).with_cache(state_dir);
         prov.load_cache(&sink);
         handles.push(store.spawn(Arc::new(prov)));
     }

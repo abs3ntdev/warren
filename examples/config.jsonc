@@ -168,17 +168,46 @@
       "alert_on": ["die", "unhealthy"],
       "alert_cooldown_secs": 900,
     },
-    // Tailnet devices -> <host>.ts.asdf.cafe (A/AAAA to 100.x / fd7a: IPs).
-    // source "api": key in env TS_API_KEY, or OAuth client in TS_OAUTH_CLIENT_ID/_SECRET.
-    // source "local": read tailscaled's LocalAPI socket instead (no credentials).
-    // "tailscale": {
-    //   "source": "api",
-    //   "suffix": "ts.asdf.cafe",
-    //   "tags": ["tag:server"],      // empty = all devices
-    //   "exclude_tags": ["tag:ephemeral"],
-    //   // "socket": "/var/run/tailscale/tailscaled.sock",
-    // },
   },
+  // --- WASM plugins (see PLUGINS.md). Bundled in the image under /usr/share/warren/plugins/. ---
+  // "plugins": [
+  //   // Tailnet devices -> <host>.ts.asdf.cafe (A/AAAA to 100.x / fd7a: IPs).
+  //   {
+  //     "name": "tailscale",
+  //     "path": "/usr/share/warren/plugins/tailscale.wasm",
+  //     "hooks": { "rules": { "interval_secs": 60 } },
+  //     "capabilities": { "allow_http": ["api.tailscale.com"] },
+  //     // API key, or OAuth client credentials (scope devices:core:read). Never in config.
+  //     "secrets": { "api_key": { "env": "TS_API_KEY" } },
+  //     // "secrets": { "oauth_client_id": { "env": "TS_OAUTH_CLIENT_ID" },
+  //     //              "oauth_client_secret": { "env": "TS_OAUTH_CLIENT_SECRET" } },
+  //     "config": {
+  //       "tailnet": "-",
+  //       "suffix": "ts.asdf.cafe",
+  //       "include_tags": ["tag:server"], // empty = all devices
+  //       "exclude_tags": ["tag:ephemeral"],
+  //       "aaaa": true,
+  //       "ttl": 60,
+  //     },
+  //   },
+  //   // Device inventory: clients seen in queries, PTR/DHCP names, ntfy on new devices.
+  //   // `warren plugin call devices list` / `name {"ip":..}` / `label {"ip":..,"name":..}` / `forget`.
+  //   {
+  //     "name": "devices",
+  //     "path": "/usr/share/warren/plugins/devices.wasm",
+  //     "hooks": { "rules": { "interval_secs": 60 }, "log": { "batch_size": 500, "flush_ms": 2000 } },
+  //     "capabilities": { "kv": true, "dns_resolve": true, "allow_http": ["192.168.0.1"] },
+  //     "secrets": { "router_user": { "env": "ROUTER_USER" }, "router_pass": { "file": "router.pass" } },
+  //     "config": {
+  //       "learning_secs": 86400,
+  //       "alert_ignore": ["100.64.0.0/10"],
+  //       "leases": [
+  //         { "name": "router", "url": "http://192.168.0.1/ubus", "format": "openwrt",
+  //           "username_secret": "router_user", "password_secret": "router_pass" },
+  //       ],
+  //     },
+  //   },
+  // ],
   // --- Alerts (ntfy). Token lives in a file, never in git. ---
   // "alerts": {
   //   "ntfy": {
@@ -196,6 +225,7 @@
   //   "peers": ["http://dietpi:8053"], // on DietPi: ["http://tower:8053"]
   //   "interval_secs": 60,
   //   "drift_grace_checks": 3,
+  //   "drift_alert_minutes": 10,   // also require the mismatch to last this long before alerting
   // },
 
   // --- Query insights (plugin; `just plugins` builds plugins/dist/insights.wasm). ---

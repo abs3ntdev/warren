@@ -103,6 +103,9 @@ impl HotSet {
 }
 
 pub struct PluginManager {
+    /// Name -> running v0.2 instance, for `host.call-plugin` (kept in sync with `running`
+    /// so callers never take the `running` lock from inside a plugin call).
+    callable: Arc<std::sync::RwLock<BTreeMap<String, Arc<runtime::Loaded>>>>,
     store: RewriteStore,
     statuses: ProviderStatuses,
     state_dir: PathBuf,
@@ -127,6 +130,7 @@ pub fn base_dir(config_path: Option<&Path>) -> PathBuf {
 impl PluginManager {
     pub fn new(store: RewriteStore, statuses: ProviderStatuses, state_dir: PathBuf, base_dir: PathBuf, hot: HotSet) -> Self {
         Self {
+            callable: Default::default(),
             hot,
             services: Default::default(),
             store,
@@ -171,14 +175,23 @@ impl PluginManager {
         // Stop removed / disabled plugins and withdraw their rules.
         let gone: Vec<String> = running.keys().filter(|n| !wanted.contains_key(n.as_str())).cloned().collect();
         for n in gone {
-            if let Some(r) = running.remove(&n)
-                && r.instance.v2().is_some_and(|h| h.exports.blocklist)
-            {
-                let list = r.instance.cfg().blocklist_name();
-                if let Some(s) = self.list_sink.lock().unwrap().clone() {
-                    s.set_plugin_list(&list, &blocklist::ListData::default());
+            if let Some(mut r) = running.remove(&n) {
+                // Abort and wait: a task mid-poll on another worker could otherwise write its
+                // status (e.g. blocklist `failed`) after we remove it below, leaving a stale entry.
+                let tasks: Vec<_> = r.task.take().into_iter().chain(std::mem::take(&mut r.bg)).collect();
+                for t in &tasks {
+                    t.abort();
                 }
-                self.statuses.remove(&blocklist::status_name(&list));
+                for t in tasks {
+                    let _ = t.await;
+                }
+                if r.instance.v2().is_some_and(|h| h.exports.blocklist) {
+                    let list = r.instance.cfg().blocklist_name();
+                    if let Some(s) = self.list_sink.lock().unwrap().clone() {
+                        s.set_plugin_list(&list, &blocklist::ListData::default());
+                    }
+                    self.statuses.remove(&blocklist::status_name(&list));
+                }
             }
             self.store.sink(&provider_name(&n)).publish(vec![]);
             self.statuses.remove(&provider_name(&n));
@@ -221,7 +234,8 @@ impl PluginManager {
                 }
             }
             let services = self.services.lock().unwrap().clone();
-            match runtime::load_any(cfg, &self.base_dir, &self.state_dir, services).await {
+            let caller: Arc<dyn hot::PluginCaller> = Arc::new(Caller(Arc::downgrade(&self.callable)));
+            match runtime::load_any(cfg, &self.base_dir, &self.state_dir, services, Some(caller)).await {
                 Ok(inst) => {
                     let inst = Arc::new(inst);
                     tracing::info!(plugin = %name, sha256 = %inst.sha256(), api = inst.api(), "plugin loaded");
@@ -278,6 +292,7 @@ impl PluginManager {
         let hot: Vec<_> = order.iter().filter_map(|n| running.get(*n)).filter(|r| r.instance.hot().is_some()).map(|r| r.instance.clone()).collect();
         self.hot.set(hot);
         self.hot.logs.set(order.iter().filter_map(|n| running.get(*n)?.log.clone()).collect());
+        *self.callable.write().unwrap() = running.iter().filter(|(_, r)| r.instance.v2().is_some()).map(|(n, r)| (n.clone(), r.instance.clone())).collect();
     }
 
     /// `control.call` on a running plugin.
@@ -329,6 +344,7 @@ impl PluginManager {
     pub async fn shutdown(&self) {
         self.hot.set(vec![]);
         self.hot.logs.set(vec![]);
+        self.callable.write().unwrap().clear();
         self.running.lock().await.clear();
     }
 }
@@ -348,7 +364,7 @@ pub async fn verify(path: &Path, plugin_config: Option<&str>, sha256: Option<&st
     }))?;
     cfg.validate()?;
     let tmp = std::env::temp_dir().join(format!("warren-verify-{}", std::process::id()));
-    let r = runtime::load_any(&cfg, Path::new("."), &tmp, None).await;
+    let r = runtime::load_any(&cfg, Path::new("."), &tmp, None, None).await;
     let _ = std::fs::remove_dir_all(&tmp);
     let inst = r?;
     Ok(serde_json::json!({
@@ -397,5 +413,23 @@ async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: Snapsho
             }
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// `host.call-plugin` dispatcher over the manager's snapshot of running plugins.
+struct Caller(std::sync::Weak<std::sync::RwLock<BTreeMap<String, Arc<runtime::Loaded>>>>);
+
+impl hot::PluginCaller for Caller {
+    fn call(&self, target: String, method: String, params: String) -> futures::future::BoxFuture<'static, Result<String, hot::XCallError>> {
+        use hot::XCallError as E;
+        let inst = self.0.upgrade().and_then(|m| m.read().unwrap().get(&target).cloned());
+        Box::pin(async move {
+            let inst = inst.ok_or_else(|| E::NotRunning(format!("plugin {target} is not running")))?;
+            let h = inst.v2().ok_or_else(|| E::NotRunning(format!("plugin {target} uses API 0.1 (no control hook)")))?;
+            h.control_as(&method, &params, true).await.map_err(|e| {
+                let msg = format!("{target}: {e:#}");
+                if msg.starts_with(&format!("{target}: {}", hot::BUSY)) { E::Busy(msg) } else { E::Failed(msg) }
+            })
+        })
     }
 }
