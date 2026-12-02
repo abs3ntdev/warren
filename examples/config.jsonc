@@ -37,6 +37,9 @@
     "prefetch_secs": 10,
     "persist": true,
     "persist_interval_secs": 300,
+    // Predictive prefetch: learn hour-of-week popularity (top max_names) and refresh names
+    // expected now or in the next hour before they expire. Off by default.
+    // "predictive": { "enabled": true, "max_names": 5000, "max_qps": 20, "lead_secs": 300, "min_count": 3 },
   },
   "rebinding": {
     "enabled": true,

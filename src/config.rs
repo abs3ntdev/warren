@@ -167,6 +167,32 @@ pub struct CacheConfig {
     /// Persist cache to `state_dir/cache.bin` periodically and on shutdown.
     pub persist: bool,
     pub persist_interval_secs: u64,
+    /// Predictive prefetch: learn hour-of-week popularity and refresh names before they
+    /// are expected (or before expiry when likely re-queried soon). Off by default.
+    pub predictive: PredictiveConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PredictiveConfig {
+    pub enabled: bool,
+    /// Names tracked (top by query count; memory ~400 B per name, up to 2x while pruning).
+    pub max_names: usize,
+    /// Maximum predictive upstream refreshes per second.
+    pub max_qps: u32,
+    /// Seconds between prediction passes.
+    pub interval_secs: u64,
+    /// Refresh when the cached entry would expire within this many seconds (or is missing)
+    /// and the name is expected in the current or next hour-of-week.
+    pub lead_secs: u64,
+    /// Minimum historical queries in the current/next hour-of-week slot to qualify.
+    pub min_count: u16,
+}
+
+impl Default for PredictiveConfig {
+    fn default() -> Self {
+        Self { enabled: false, max_names: 5000, max_qps: 20, interval_secs: 60, lead_secs: 300, min_count: 3 }
+    }
 }
 
 impl Default for CacheConfig {
@@ -182,6 +208,7 @@ impl Default for CacheConfig {
             prefetch_secs: 10,
             persist: true,
             persist_interval_secs: 300,
+            predictive: PredictiveConfig::default(),
         }
     }
 }
