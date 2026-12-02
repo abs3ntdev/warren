@@ -1,5 +1,23 @@
 {
   "$defs": {
+    "AclInfo": {
+      "properties": {
+        "allow": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "drop_any": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "allow",
+        "drop_any"
+      ],
+      "type": "object"
+    },
     "AllowReq": {
       "additionalProperties": false,
       "properties": {
@@ -88,6 +106,47 @@
         "source",
         "entries",
         "used_by"
+      ],
+      "type": "object"
+    },
+    "CacheInfo": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "entries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hits": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_entries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "misses": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_hits": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "max_entries",
+        "entries",
+        "hits",
+        "stale_hits",
+        "misses"
       ],
       "type": "object"
     },
@@ -352,6 +411,26 @@
       ],
       "type": "object"
     },
+    "ClusterInfo": {
+      "properties": {
+        "interval_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peers": {
+          "items": {
+            "$ref": "#/$defs/PeerInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "interval_secs",
+        "peers"
+      ],
+      "type": "object"
+    },
     "ConfigApply": {
       "additionalProperties": false,
       "properties": {
@@ -467,6 +546,27 @@
       ],
       "type": "object"
     },
+    "Decision": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stage": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "action",
+        "count"
+      ],
+      "type": "object"
+    },
     "ExplainQuery": {
       "properties": {
         "client": {
@@ -489,6 +589,24 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "ForwarderInfo": {
+      "properties": {
+        "servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "zone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone",
+        "servers"
       ],
       "type": "object"
     },
@@ -564,6 +682,77 @@
       "required": [
         "name",
         "clients"
+      ],
+      "type": "object"
+    },
+    "GroupInfo": {
+      "properties": {
+        "active_schedules": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allow": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "block": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "block_ips": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "clients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cname_inspection": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "lists": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schedules": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "services": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "enabled",
+        "clients",
+        "lists",
+        "allow",
+        "block",
+        "services",
+        "cname_inspection",
+        "block_ips",
+        "schedules",
+        "active_schedules"
       ],
       "type": "object"
     },
@@ -683,6 +872,29 @@
       ],
       "type": "object"
     },
+    "Listener": {
+      "properties": {
+        "addr": {
+          "type": "string"
+        },
+        "proto": {
+          "description": "`udp`, `tcp`, `dot`, `doh` or `doq`.",
+          "type": "string"
+        },
+        "queries": {
+          "description": "Requests received over this transport (all addresses of the transport).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "proto",
+        "addr",
+        "queries"
+      ],
+      "type": "object"
+    },
     "LiveList": {
       "properties": {
         "entries": {
@@ -791,6 +1003,68 @@
       },
       "required": [
         "catalog_ids"
+      ],
+      "type": "object"
+    },
+    "PeerInfo": {
+      "properties": {
+        "in_sync": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reachable": {
+          "description": "`None` until the first drift check ran.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "PluginNode": {
+      "properties": {
+        "breaker": {
+          "description": "Circuit breaker of hot hooks, if any."
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "exports": {
+          "description": "Hooks the running module exports (`rules.refresh`, `query-log.batch`, ...).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "load_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "description": "Rewrite provider key (`plugin:<name>`).",
+          "type": "string"
+        },
+        "status": true
+      },
+      "required": [
+        "name",
+        "enabled",
+        "provider",
+        "exports"
       ],
       "type": "object"
     },
@@ -1046,6 +1320,10 @@
     "Status": {
       "properties": {
         "cache": true,
+        "cluster": {
+          "$ref": "#/$defs/ClusterInfo",
+          "description": "`cluster.peers` with the last drift-check result per peer."
+        },
         "config_hash": {
           "description": "Cluster-comparable hash of the running config.",
           "type": "string"
@@ -1127,7 +1405,8 @@
         "plugins",
         "querylog",
         "devices",
-        "history"
+        "history",
+        "cluster"
       ],
       "type": "object"
     },
@@ -1189,6 +1468,166 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "Topology": {
+      "properties": {
+        "acl": {
+          "$ref": "#/$defs/AclInfo"
+        },
+        "blocklists": {
+          "items": {
+            "$ref": "#/$defs/BlockList"
+          },
+          "type": "array"
+        },
+        "cache": {
+          "$ref": "#/$defs/CacheInfo"
+        },
+        "cluster": {
+          "$ref": "#/$defs/ClusterInfo"
+        },
+        "config_hash": {
+          "type": "string"
+        },
+        "decisions": {
+          "description": "Cumulative served queries by deciding stage and action. Rates = delta between polls.",
+          "items": {
+            "$ref": "#/$defs/Decision"
+          },
+          "type": "array"
+        },
+        "devices_plugin": {
+          "description": "Plugin backing `/devices`, if configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forwarders": {
+          "items": {
+            "$ref": "#/$defs/ForwarderInfo"
+          },
+          "type": "array"
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/GroupInfo"
+          },
+          "type": "array"
+        },
+        "listeners": {
+          "description": "Client-facing listeners with cumulative request counts per transport.",
+          "items": {
+            "$ref": "#/$defs/Listener"
+          },
+          "type": "array"
+        },
+        "node": {
+          "type": "string"
+        },
+        "plugins": {
+          "items": {
+            "$ref": "#/$defs/PluginNode"
+          },
+          "type": "array"
+        },
+        "providers": {
+          "additionalProperties": true,
+          "description": "Provider health (same as `/status.providers`).",
+          "type": "object"
+        },
+        "querylog_plugin": {
+          "description": "Plugin backing `/querylog/*`, if configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rewrites": {
+          "additionalProperties": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Rewrite rules per source (`config`, `docker`, `plugin:<name>`, ...).",
+          "type": "object"
+        },
+        "temp_rules": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream": {
+          "description": "Same body as `GET /upstreams`."
+        },
+        "uptime_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "type": "string"
+        },
+        "views": {
+          "items": {
+            "$ref": "#/$defs/ViewInfo"
+          },
+          "type": "array"
+        },
+        "vrrp_state": {
+          "description": "keepalived state reported via `warren notify-state` (`MASTER`, `BACKUP`, ...), if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "node",
+        "version",
+        "uptime_secs",
+        "config_hash",
+        "listeners",
+        "acl",
+        "views",
+        "groups",
+        "temp_rules",
+        "forwarders",
+        "rewrites",
+        "providers",
+        "blocklists",
+        "cache",
+        "upstream",
+        "plugins",
+        "decisions",
+        "cluster"
+      ],
+      "type": "object"
+    },
+    "ViewInfo": {
+      "properties": {
+        "clients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "providers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "clients",
+        "providers"
       ],
       "type": "object"
     },
@@ -1285,6 +1724,9 @@
     },
     "TestQuery": {
       "$ref": "#/$defs/TestQuery"
+    },
+    "topology::Topology": {
+      "$ref": "#/$defs/Topology"
     }
   }
 }
