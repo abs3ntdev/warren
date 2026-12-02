@@ -170,6 +170,53 @@
       },
       "additionalProperties": false
     },
+    "AcmeConfig": {
+      "type": "object",
+      "properties": {
+        "cloudflare": {
+          "$ref": "#/$defs/CloudflareConfig"
+        },
+        "directory_url": {
+          "description": "ACME directory. Default: Let's Encrypt production. Staging:\n`https://acme-staging-v02.api.letsencrypt.org/directory`.",
+          "type": "string",
+          "default": "https://acme-v02.api.letsencrypt.org/directory"
+        },
+        "domains": {
+          "description": "Certificate names (SANs), e.g. `[\"dns.example.com\"]`. Wildcards (`*.example.com`) work with DNS-01.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "email": {
+          "description": "Account contact email (optional).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "propagation_secs": {
+          "description": "Seconds to wait after creating the TXT records before asking the CA to validate.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 20,
+          "minimum": 0
+        },
+        "renew_before_days": {
+          "description": "Renew when the certificate expires within this many days.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "domains",
+        "cloudflare"
+      ]
+    },
     "AlertsConfig": {
       "type": "object",
       "properties": {
@@ -375,6 +422,32 @@
         }
       },
       "additionalProperties": false
+    },
+    "CloudflareConfig": {
+      "type": "object",
+      "properties": {
+        "api_token_env": {
+          "description": "Name of the environment variable holding a Cloudflare API token with `Zone.DNS:Edit`.\nThe token itself never goes in the config and is never logged.",
+          "type": "string"
+        },
+        "api_url": {
+          "description": "API base URL (override for testing).",
+          "type": "string",
+          "default": "https://api.cloudflare.com/client/v4"
+        },
+        "zone_id": {
+          "description": "Zone ID. If omitted it is looked up by walking the domain's parent names.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "api_token_env"
+      ]
     },
     "ClusterConfig": {
       "type": "object",
@@ -1364,6 +1437,17 @@
           "description": "Directory for persisted cache and downloaded lists.",
           "type": "string",
           "default": "/var/lib/warren"
+        },
+        "tls": {
+          "description": "Encrypted client-facing DNS: DoT, DoH (RFC 8484), DoQ (RFC 9250). Off when absent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -1481,6 +1565,78 @@
           "const": "local"
         }
       ]
+    },
+    "TlsConfig": {
+      "description": "`server.tls`: encrypted listeners and their certificate source.",
+      "type": "object",
+      "properties": {
+        "acl": {
+          "description": "Extra per-listener ACL for the encrypted listeners. Clients outside these networks are\ndropped before the pipeline (which still applies the global `acl.allow`). Empty = global ACL only.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "acme": {
+          "description": "Obtain and renew the certificate via ACME DNS-01 with Cloudflare. Exclusive with `cert_file`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AcmeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cert_file": {
+          "description": "PEM certificate chain. Polled every 10 s, swapped in on change. Exclusive with `acme`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "doh_listen": {
+          "description": "DNS-over-HTTPS listen addresses (HTTP/1.1 and HTTP/2 over TLS), e.g. `[\"0.0.0.0:443\"]`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "doh_path": {
+          "description": "DoH request path (GET `?dns=` and POST `application/dns-message`).",
+          "type": "string",
+          "default": "/dns-query"
+        },
+        "doq_listen": {
+          "description": "DNS-over-QUIC listen addresses (UDP), e.g. `[\"0.0.0.0:853\"]`. Optional.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "dot_listen": {
+          "description": "DNS-over-TLS listen addresses, e.g. `[\"0.0.0.0:853\"]`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "key_file": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1). Required with `cert_file`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
     },
     "UpstreamConfig": {
       "type": "object",

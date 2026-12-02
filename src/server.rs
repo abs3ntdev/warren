@@ -22,6 +22,8 @@ pub struct Server {
     pub started: Instant,
     pub dns_addrs: Vec<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
+    /// Bound DoT / DoH / DoQ listeners (empty without `server.tls`).
+    pub tls_addrs: crate::tls_listen::Bound,
     /// Dynamic rewrite provider health (Pangolin, Docker).
     pub providers: crate::providers::ProviderStatuses,
     /// WASM plugins (rule providers), hot reloaded with the config.
@@ -70,6 +72,11 @@ impl Server {
             tasks.spawn(serve_tcp(tcp, resolver.clone(), rx.clone()));
         }
 
+        let tls_addrs = match &cfg.server.tls {
+            Some(t) => crate::tls_listen::start(t, resolver.clone(), &cfg.server.state_dir, &mut tasks, rx.clone()).await?.0,
+            None => Default::default(),
+        };
+
         let http_addr = match cfg.server.http_listen {
             Some(a) => {
                 let l = TcpListener::bind(a)
@@ -89,6 +96,7 @@ impl Server {
             started: Instant::now(),
             dns_addrs,
             http_addr: http_addr.as_ref().map(|(_, a)| *a),
+            tls_addrs,
             providers: providers.clone(),
             plugins: crate::plugins::PluginManager::new(
                 resolver.rewrites().clone(),
@@ -267,6 +275,7 @@ async fn serve_udp(sock: Arc<UdpSocket>, resolver: Resolver, mut stop: watch::Re
             _ = stop.changed() => return,
             r = sock.recv_from(&mut buf) => {
                 let Ok((n, peer)) = r else { continue };
+                crate::metrics::global().transport(crate::metrics::Transport::Udp);
                 let data = buf[..n].to_vec();
                 let sock = sock.clone();
                 let resolver = resolver.clone();
@@ -313,6 +322,7 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                         if s.read_exact(&mut buf).await.is_err() {
                             return;
                         }
+                        crate::metrics::global().transport(crate::metrics::Transport::Tcp);
                         let Some(resp) = resolver.handle_bytes(peer.ip(), &buf).await else { return };
                         let mut out = (resp.len() as u16).to_be_bytes().to_vec();
                         out.extend_from_slice(&resp);

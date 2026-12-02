@@ -34,17 +34,22 @@ zstd = "0.14"
 liblzma = "0.4.9"
 regex = "1"
 arc-swap = "1.9.5"
-hyper = { version = "1.13", features = ["server", "client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1.13", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http2"] }
 humantime = "2"
 quick_cache = "0.7"
 jiff = "1"
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+base64 = "0.22"
+x509-parser = "0.18"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+bytes = "1"
 
 [dev-dependencies]
 criterion = "0.8"
 fst = "0.4"
 proptest = "1"
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", features = ["x509-parser"] }
 
 [[bench]]
 name = "blocking"
