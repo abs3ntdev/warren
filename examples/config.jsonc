@@ -89,6 +89,8 @@
     "refresh_secs": 86400,
     // Optional: JSONC `{"service": ["domain", ...]}` replacing/adding built-in service bundles.
     // "services_file": "/etc/warren/services.jsonc",
+    // Extra/replacement blocklist catalog entries for the UI (same shape as src/blocking/catalog.jsonc).
+    // "catalog_file": "/etc/warren/catalog.jsonc",
     "lists": {
       "hagezi-pro-plus": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt" },
       "hagezi-tif": { "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif-onlydomains.txt" },

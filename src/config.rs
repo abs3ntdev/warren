@@ -385,6 +385,10 @@ pub struct BlockingConfig {
     /// built-in ones (`youtube`, `tiktok`, ...) by name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services_file: Option<PathBuf>,
+    /// Optional JSONC file (same shape as the built-in blocklist catalog) whose providers and
+    /// lists replace or add to the curated catalog by `id`. UI/API only; never used for lookups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_file: Option<PathBuf>,
 }
 
 impl Default for BlockingConfig {
@@ -396,6 +400,7 @@ impl Default for BlockingConfig {
             lists: BTreeMap::new(),
             groups: Vec::new(),
             services_file: None,
+            catalog_file: None,
         }
     }
 }
@@ -853,6 +858,7 @@ impl Config {
         let plugin_lists: Vec<String> = self.plugins.iter().filter(|p| p.enabled && p.hooks.blocklist.is_some()).map(|p| p.blocklist_name()).collect();
         // Installed process-wide so validation and the blocker see the same bundles.
         crate::blocking::services::set_override(self.blocking.services_file.as_deref()).context("blocking.services_file")?;
+        crate::blocking::catalog::set_override(self.blocking.catalog_file.as_deref()).context("blocking.catalog_file")?;
         for g in &self.blocking.groups {
             let sched_lists = g.schedules.iter().flat_map(|s| s.lists.iter());
             for l in g.lists.iter().chain(sched_lists) {

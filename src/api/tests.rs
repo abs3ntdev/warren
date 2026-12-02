@@ -293,3 +293,74 @@ fn schema_lists_types() {
     let committed = std::fs::read_to_string(path).unwrap_or_default();
     assert_eq!(committed, schema_json(), "regenerate: WARREN_UPDATE_API_SCHEMA=1 cargo test --lib api::tests::schema_lists_types");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_get_apply_overlap_test_domain() {
+    let (d, s) = setup("catalog").await;
+    let path = d.join("warren.jsonc");
+    let (st, v) = call(&s, "GET", "/blocklists/catalog", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["providers"][0]["id"], "hagezi");
+    assert_eq!(v["unmatched"], json!(["local"]));
+    assert!(v["bytes_per_entry"].as_f64().unwrap() > 0.0, "{}", v["bytes_per_entry"]);
+    let hash = v["hash"].as_str().unwrap().to_string();
+    let pro = v["lists"].as_array().unwrap().iter().find(|l| l["id"] == "hagezi-pro").unwrap();
+    assert_eq!((pro["enabled"].clone(), pro["live"].clone(), pro["recommended"].clone()), (json!(false), Value::Null, json!(true)));
+
+    // read token cannot apply; unknown ids are rejected
+    assert_eq!(call(&s, "POST", "/blocklists/catalog/apply", Some(READER), Some(json!({"enable": ["hagezi-pro"]}))).await.0, 403);
+    assert_eq!(call(&s, "POST", "/blocklists/catalog/apply", Some(ADMIN), Some(json!({"enable": ["nope"]}))).await.0, 400);
+
+    // Enable two lists (no fetch: tests never touch the network), comments survive.
+    let body = json!({"enable": ["hagezi-pro-plus", "hagezi-tif"], "hash": hash, "refresh": false});
+    let (st, v) = call(&s, "POST", "/blocklists/catalog/apply", Some(ADMIN), Some(body.clone())).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["enabled"], json!([["hagezi-pro-plus", "hagezi-pro-plus"], ["hagezi-tif", "hagezi-tif"]]));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("// warren test config") && text.contains("// static rewrites"), "{text}");
+    assert!(text.contains("wildcard/pro.plus-onlydomains.txt"), "{text}");
+    let cfg = s.server.resolver.config();
+    assert_eq!(cfg.blocking.groups[0].lists, vec!["local", "hagezi-pro-plus", "hagezi-tif"]);
+    let l = v["catalog"]["lists"].as_array().unwrap();
+    let get = |id: &str| l.iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(get("hagezi-pro-plus")["enabled"], true);
+    assert_eq!(get("hagezi-pro-plus")["live"]["used_by"], json!(["lan"]));
+
+    // Same (now stale) hash -> 409, nothing written.
+    let before = std::fs::read_to_string(&path).unwrap();
+    let (st, v) = call(&s, "POST", "/blocklists/catalog/apply", Some(ADMIN), Some(body)).await;
+    assert_eq!((st, code(&v)), (409, "conflict"), "{v}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // Hand-added mirror URL is recognized; disable removes list + group refs.
+    let (st, _) = call(&s, "POST", "/blocklists", Some(ADMIN), Some(json!({"name": "tv", "url": "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/refs/heads/master/SmartTV.txt"}))).await;
+    assert_eq!(st, 201);
+    let (_, v) = call(&s, "GET", "/blocklists/catalog", Some(READER), None).await;
+    let tv = v["lists"].as_array().unwrap().iter().find(|l| l["id"] == "perflyst-smarttv").unwrap().clone();
+    assert_eq!((tv["enabled"].clone(), tv["live"]["name"].clone()), (json!(true), json!("tv")));
+    let (st, v) = call(&s, "POST", "/blocklists/catalog/apply", Some(ADMIN), Some(json!({"disable": ["hagezi-tif", "perflyst-smarttv"], "groups": ["lan"]}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["disabled"], json!([["hagezi-tif", "hagezi-tif"], ["perflyst-smarttv", "tv"]]));
+    let cfg = s.server.resolver.config();
+    assert!(!cfg.blocking.lists.contains_key("hagezi-tif") && !cfg.blocking.lists.contains_key("tv"));
+    assert_eq!(cfg.blocking.groups[0].lists, vec!["local", "hagezi-pro-plus"]);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("// static rewrites"));
+    assert_eq!(call(&s, "POST", "/blocklists/catalog/apply", Some(ADMIN), Some(json!({"enable": ["hagezi-pro"], "groups": ["nope"]}))).await.0, 400);
+
+    // Overlap + test-a-domain over the local list (tracker.example) and group block (ads.example).
+    let (st, v) = call(&s, "GET", "/blocklists/overlap", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    let local = v["lists"].as_array().unwrap().iter().find(|l| l["name"] == "local").unwrap().clone();
+    assert_eq!((local["entries"].clone(), local["unique"].clone()), (json!(1), json!(1)));
+    assert_eq!(v["catalog_ids"]["hagezi-pro-plus"], "hagezi-pro-plus");
+    let (st, v) = call(&s, "GET", "/blocklists/test?name=a.tracker.example", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["matches"][0]["source"], "local");
+    assert_eq!(v["matches"][0]["rule"], "tracker.example");
+    assert_eq!(v["explain"]["decided_by"], "blocking");
+    let (_, v) = call(&s, "GET", "/blocklists/test?name=ads.example", Some(READER), None).await;
+    assert_eq!((v["matches"][0]["kind"].clone(), v["matches"][0]["source"].clone()), (json!("group"), json!("lan")));
+    assert_eq!(call(&s, "GET", "/blocklists/test?name=not%20a%20domain", Some(READER), None).await.0, 400);
+    s.server.shutdown().await;
+    std::fs::remove_dir_all(d).ok();
+}

@@ -91,6 +91,267 @@
       ],
       "type": "object"
     },
+    "CatalogApplied": {
+      "properties": {
+        "catalog": {
+          "$ref": "#/$defs/CatalogResp"
+        },
+        "disabled": {
+          "description": "(catalog id, config list name) removed.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "description": "(catalog id, config list name) added.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "enabled",
+        "disabled",
+        "catalog"
+      ],
+      "type": "object"
+    },
+    "CatalogApply": {
+      "additionalProperties": false,
+      "properties": {
+        "disable": {
+          "default": [],
+          "description": "Catalog ids to remove (list + every group/schedule reference).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enable": {
+          "default": [],
+          "description": "Catalog ids to add (already-enabled ids are skipped).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "groups": {
+          "default": null,
+          "description": "Groups that get enabled lists (default: every group).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "hash": {
+          "default": null,
+          "description": "`hash` from `GET /blocklists/catalog`; 409 if the config changed since.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refresh": {
+          "default": null,
+          "description": "Fetch newly enabled lists right away (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CatalogList": {
+      "properties": {
+        "caveat": {
+          "description": "Support caveat shown in the UI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "entries": {
+          "description": "Approximate entry count published by the provider (for estimates only).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exclusive": {
+          "description": "Lists sharing a value are alternatives (pick one).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ListFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit list format for the config (`auto` when absent)."
+        },
+        "group": {
+          "description": "Section inside the provider (e.g. `Multi tiers`, `Security`).",
+          "type": "string"
+        },
+        "homepage": {
+          "description": "Defaults to the provider's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "includes": {
+          "default": [],
+          "description": "Ids fully contained in this list: selecting both is redundant.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "license": {
+          "description": "Defaults to the provider's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveList"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Live state when enabled (`null` otherwise)."
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "recommended": {
+          "default": false,
+          "type": "boolean"
+        },
+        "url": {
+          "description": "URL of the variant warren parses best (added to the config on enable).",
+          "type": "string"
+        },
+        "urls": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Other published formats (`wildcard`, `adblock`, ...), also recognized as enabled.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "provider",
+        "group",
+        "description",
+        "entries",
+        "url",
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "CatalogResp": {
+      "properties": {
+        "bytes_per_entry": {
+          "description": "Table bytes (slots + arena + masks) per stored domain in the current build (0 if empty).",
+          "format": "double",
+          "type": "number"
+        },
+        "hash": {
+          "description": "Raw config hash (pass back as `hash` on apply; 409 when stale). `null` without a config path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lists": {
+          "items": {
+            "$ref": "#/$defs/CatalogList"
+          },
+          "type": "array"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/Provider"
+          },
+          "type": "array"
+        },
+        "unmatched": {
+          "description": "Configured lists that match no catalog entry.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "updated",
+        "providers",
+        "lists",
+        "unmatched",
+        "bytes_per_entry"
+      ],
+      "type": "object"
+    },
     "ConfigApply": {
       "additionalProperties": false,
       "properties": {
@@ -422,6 +683,57 @@
       ],
       "type": "object"
     },
+    "LiveList": {
+      "properties": {
+        "entries": {
+          "description": "Distinct domains in the current table.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Config list name (may differ from the catalog id).",
+          "type": "string"
+        },
+        "unique": {
+          "description": "Domains only this list provides.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "used_by": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "url",
+        "entries",
+        "unique",
+        "used_by"
+      ],
+      "type": "object"
+    },
     "LoginReq": {
       "additionalProperties": false,
       "properties": {
@@ -466,6 +778,22 @@
       ],
       "type": "object"
     },
+    "OverlapResp": {
+      "additionalProperties": true,
+      "properties": {
+        "catalog_ids": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "List name -> catalog id (for catalog lists).",
+          "type": "object"
+        }
+      },
+      "required": [
+        "catalog_ids"
+      ],
+      "type": "object"
+    },
     "Principal": {
       "description": "Authenticated caller.",
       "properties": {
@@ -489,6 +817,34 @@
       "required": [
         "user",
         "role"
+      ],
+      "type": "object"
+    },
+    "Provider": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "homepage": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "homepage",
+        "license"
       ],
       "type": "object"
     },
@@ -811,6 +1167,31 @@
       ],
       "type": "object"
     },
+    "TestQuery": {
+      "properties": {
+        "client": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "qtype": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "Weekday": {
       "enum": [
         "mon",
@@ -832,6 +1213,15 @@
     },
     "BlockList": {
       "$ref": "#/$defs/BlockList"
+    },
+    "CatalogApplied": {
+      "$ref": "#/$defs/CatalogApplied"
+    },
+    "CatalogApply": {
+      "$ref": "#/$defs/CatalogApply"
+    },
+    "CatalogResp": {
+      "$ref": "#/$defs/CatalogResp"
     },
     "ConfigApply": {
       "$ref": "#/$defs/ConfigApply"
@@ -863,6 +1253,9 @@
     "LoginResp": {
       "$ref": "#/$defs/LoginResp"
     },
+    "OverlapResp": {
+      "$ref": "#/$defs/OverlapResp"
+    },
     "Principal": {
       "$ref": "#/$defs/Principal"
     },
@@ -889,6 +1282,9 @@
     },
     "TempRuleReq": {
       "$ref": "#/$defs/TempRuleReq"
+    },
+    "TestQuery": {
+      "$ref": "#/$defs/TestQuery"
     }
   }
 }
