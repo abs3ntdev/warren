@@ -37,7 +37,7 @@ pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         world: "full",
         path: "wit/v0.2",
-        imports: { "warren:plugin/dns.resolve": async | trappable, default: trappable },
+        imports: { "warren:plugin/dns.resolve": async | trappable, "warren:plugin/host.call-plugin": async | trappable, default: trappable },
         exports: { default: async },
     });
 }
@@ -58,6 +58,8 @@ pub const LOG: &str = "log.batch";
 pub const BLOCKLIST: &str = "blocklist.fetch";
 pub const EVENTS: &str = "events.on";
 pub const CONTROL: &str = "control.call";
+/// Error prefix when a call-plugin target's background instance stayed busy.
+pub const BUSY: &str = "busy";
 
 /// Hooks a component exports (detected from the component's exports).
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -102,6 +104,39 @@ pub trait HostServices: Send + Sync {
     fn node(&self) -> host::NodeInfo;
 }
 
+/// Max size of `host.call-plugin` params and result.
+pub const XCALL_MAX_BYTES: usize = 1 << 20;
+
+/// Host-side dispatcher for `host.call-plugin` (implemented by the plugin manager over a
+/// snapshot of running plugins).
+pub trait PluginCaller: Send + Sync {
+    /// Call `target`'s `control.call(method, params)` as a nested (non-reentrant) call.
+    fn call(&self, target: String, method: String, params: String) -> futures::future::BoxFuture<'static, Result<String, XCallError>>;
+}
+
+/// Why a `host.call-plugin` failed (also the `result` label of `warren_plugin_xcalls_total`).
+#[derive(Debug)]
+pub enum XCallError {
+    NotRunning(String),
+    Busy(String),
+    Failed(String),
+}
+
+impl XCallError {
+    fn label(&self) -> &'static str {
+        match self {
+            XCallError::NotRunning(_) => "not_running",
+            XCallError::Busy(_) => "busy",
+            XCallError::Failed(_) => "error",
+        }
+    }
+    fn message(self) -> String {
+        match self {
+            XCallError::NotRunning(m) | XCallError::Busy(m) | XCallError::Failed(m) => m,
+        }
+    }
+}
+
 /// Store state for v0.2 instances.
 pub(crate) struct State2 {
     wasi: WasiCtx,
@@ -112,6 +147,14 @@ pub(crate) struct State2 {
     env: Arc<PluginEnv>,
     services: Option<Arc<dyn HostServices>>,
     dns_allowed: bool,
+    /// `host.call-plugin` dispatcher and allowlist.
+    caller: Option<Arc<dyn PluginCaller>>,
+    call_plugins: Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    /// Set for the duration of a background hook call (rules, log, events, control,
+    /// blocklist); hot hooks and init run with `bg = false`.
+    bg: bool,
+    /// The current call is itself a `host.call-plugin` target (no further calls).
+    nested: bool,
 }
 
 impl WasiView for State2 {
@@ -164,6 +207,42 @@ impl host::Host for State2 {
         tracing::info!(target: "warren::plugin", plugin = %self.env.name, "alert: {title}");
         crate::alerts::fire(format!("plugin:{}:{title}", self.env.name), format!("[{}] {title}", self.env.name), body, prio);
         Ok(())
+    }
+    async fn call_plugin(&mut self, name: String, method: String, params: String) -> wasmtime::Result<Result<String, String>> {
+        let from = self.env.name.clone();
+        let deny = |label: &str, msg: String| {
+            crate::metrics::global().plugin_xcall(&from, &name, label);
+            Ok(Err(msg))
+        };
+        if !self.bg {
+            return deny("hot", "call-plugin is only available in background hooks (rules, query-log, events, control, blocklist-source)".into());
+        }
+        if self.nested {
+            return deny("nested", format!("call-plugin is not available inside a call from another plugin (depth 1); {from} was called by another plugin"));
+        }
+        let allowed = self.call_plugins.get(&name).is_some_and(|m| m.iter().any(|x| x == "*" || *x == method));
+        if !allowed {
+            return deny("denied", format!("call-plugin {name}.{method} not allowed (capabilities.call_plugins)"));
+        }
+        if params.len() > XCALL_MAX_BYTES {
+            return deny("too_large", format!("call-plugin params exceed {XCALL_MAX_BYTES} bytes"));
+        }
+        let Some(caller) = self.caller.clone() else { return deny("not_running", "call-plugin unavailable".into()) };
+        let r = caller.call(name.clone(), method, params).await;
+        let r = match r {
+            Ok(v) if v.len() > XCALL_MAX_BYTES => Err(XCallError::Failed(format!("call-plugin result from {name} exceeds {XCALL_MAX_BYTES} bytes"))),
+            r => r,
+        };
+        match r {
+            Ok(v) => {
+                crate::metrics::global().plugin_xcall(&from, &name, "ok");
+                Ok(Ok(v))
+            }
+            Err(e) => {
+                crate::metrics::global().plugin_xcall(&from, &name, e.label());
+                Ok(Err(e.message()))
+            }
+        }
     }
     fn node(&mut self) -> wasmtime::Result<host::NodeInfo> {
         Ok(match &self.services {
@@ -305,6 +384,8 @@ pub struct HotPlugin {
     allow_http: Arc<Vec<String>>,
     allow_net: Arc<Vec<SocketAddr>>,
     services: Option<Arc<dyn HostServices>>,
+    caller: Option<Arc<dyn PluginCaller>>,
+    call_plugins: Arc<std::collections::BTreeMap<String, Vec<String>>>,
     idle: Mutex<Vec<Live>>,
     /// Instance for background hooks (log, events, control), created on first use and
     /// discarded after a trap. Calls are serialized.
@@ -365,6 +446,10 @@ impl HotPlugin {
             env: self.env.clone(),
             services: self.services.clone(),
             dns_allowed: self.cfg.capabilities.dns_resolve,
+            caller: self.caller.clone(),
+            call_plugins: self.call_plugins.clone(),
+            bg: false,
+            nested: false,
         };
         let mut store = Store::new(engine(), state);
         store.limiter(|s| &mut s.limits);
@@ -584,14 +669,28 @@ impl HotPlugin {
     async fn bg_call<'q, T: Send>(
         &self,
         hook: &'static str,
+        xcall: bool,
         f: impl for<'a> FnOnce(&'a Guests, &'a mut Store<State2>, std::marker::PhantomData<&'a &'q ()>) -> futures::future::BoxFuture<'a, wasmtime::Result<T>> + Send + 'q,
     ) -> Result<T> {
         let t0 = Instant::now();
-        let mut slot = self.bg.lock().await;
+        let mut slot = if xcall {
+            // Bounded wait: two plugins calling each other from busy bg hooks must not deadlock.
+            match tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), self.bg.lock()).await {
+                Ok(g) => g,
+                Err(_) => {
+                    crate::metrics::global().plugin_call(&self.cfg.name, hook, "busy", t0.elapsed());
+                    return Err(anyhow!("{BUSY}: plugin {} background instance busy for {} ms", self.cfg.name, self.cfg.limits.bg_timeout_ms));
+                }
+            }
+        } else {
+            self.bg.lock().await
+        };
         if slot.is_none() {
             *slot = Some(self.spawn_live().await?.0);
         }
         let live = slot.as_mut().expect("bg instance");
+        live.store.data_mut().bg = true;
+        live.store.data_mut().nested = xcall;
         live.store.set_epoch_deadline(self.bg_ticks());
         if let Some(f) = self.cfg.limits.fuel {
             let _ = live.store.set_fuel(f);
@@ -617,20 +716,26 @@ impl HotPlugin {
     }
 
     pub async fn log_batch(&self, events: &[ex::query_log::QueryEvent]) -> Result<()> {
-        self.bg_call(LOG, |g, s, _| Box::pin(async move { g.log.as_ref().expect("export checked").call_batch(s, events).await }))
+        self.bg_call(LOG, false, |g, s, _| Box::pin(async move { g.log.as_ref().expect("export checked").call_batch(s, events).await }))
             .await?
             .map_err(|e| anyhow!("{e}"))
     }
 
     pub async fn on_event(&self, e: &ex::events::Event) -> Result<()> {
-        self.bg_call(EVENTS, |g, s, _| Box::pin(async move { g.events.as_ref().expect("export checked").call_on(s, e).await })).await
+        self.bg_call(EVENTS, false, |g, s, _| Box::pin(async move { g.events.as_ref().expect("export checked").call_on(s, e).await })).await
     }
 
     pub async fn control(&self, method: &str, params: &str) -> Result<String> {
+        self.control_as(method, params, false).await
+    }
+
+    /// `control.call`; `xcall` = invoked through `host.call-plugin` (no further calls,
+    /// bounded wait for the background instance).
+    pub async fn control_as(&self, method: &str, params: &str, xcall: bool) -> Result<String> {
         if !self.exports.control {
             bail!("plugin {} does not export control", self.cfg.name);
         }
-        self.bg_call(CONTROL, |g, s, _| Box::pin(async move { g.control.as_ref().expect("export checked").call_call(s, method, params).await }))
+        self.bg_call(CONTROL, xcall, |g, s, _| Box::pin(async move { g.control.as_ref().expect("export checked").call_call(s, method, params).await }))
             .await?
             .map_err(|e| anyhow!("{e}"))
     }
@@ -639,6 +744,7 @@ impl HotPlugin {
     pub async fn fetch_blocklist(&self) -> Result<ex::blocklist_source::ListData> {
         let (Live { mut store, g }, _) = self.spawn_live().await?;
         let bl = g.blocklist.as_ref().context("plugin does not export blocklist-source")?;
+        store.data_mut().bg = true;
         store.set_epoch_deadline(self.bg_ticks());
         let fut = bl.call_fetch(&mut store);
         let r = tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await;
@@ -657,6 +763,7 @@ impl HotPlugin {
     pub async fn refresh(&self) -> Result<Vec<RewriteRule>> {
         let (Live { mut store, g }, _) = self.spawn_live().await?;
         let rules = g.rules.as_ref().context("plugin does not export rules")?;
+        store.data_mut().bg = true;
         store.set_epoch_deadline(self.bg_ticks());
         let fut = rules.call_refresh(&mut store);
         let r = tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), fut).await;
@@ -711,6 +818,10 @@ fn placeholder_state(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> S
         env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
         services: None,
         dns_allowed: false,
+        caller: None,
+        call_plugins: Default::default(),
+        bg: false,
+        nested: false,
     }
 }
 
@@ -760,6 +871,7 @@ pub async fn load(
     base_dir: &Path,
     state_dir: &Path,
     services: Option<Arc<dyn HostServices>>,
+    caller: Option<Arc<dyn PluginCaller>>,
 ) -> Result<HotPlugin> {
     let exported = |iface: &str| component.get_export_index(None, format!("warren:plugin/{iface}@0.2.0").as_str()).is_some();
     let pre = linker()?.instantiate_pre(component).map_err(|e| anyhow!("linking plugin: {e:#}"))?;
@@ -814,6 +926,8 @@ pub async fn load(
         allow_http: Arc::new(cfg.capabilities.allow_http.clone()),
         allow_net: Arc::new(resolve_allow_net(&cfg.capabilities.allow_net).await?),
         services,
+        caller,
+        call_plugins: Arc::new(cfg.capabilities.call_plugins.clone()),
         idle: Mutex::new(vec![]),
         bg: tokio::sync::Mutex::new(None),
         failures: Default::default(),

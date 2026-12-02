@@ -245,6 +245,21 @@ pub fn parse_config<T: serde::de::DeserializeOwned>(config: &str) -> Result<T, S
     serde_json::from_str(config).map_err(|e| format!("config: {e}"))
 }
 
+/// `host::call_plugin` with JSON in/out: call another plugin's control method.
+/// Needs `capabilities.call_plugins` in the caller's config and only works from background
+/// hooks (`refresh`, `log_batch`, `on_event`, `control`, `fetch_blocklist`).
+///
+/// ```ignore
+/// #[derive(serde::Deserialize)]
+/// struct Name { name: Option<String> }
+/// let n: Name = call_json("devices", "name", &serde_json::json!({"ip": "192.168.0.5"}))?;
+/// ```
+pub fn call_json<T: serde::de::DeserializeOwned>(plugin: &str, method: &str, params: &impl serde::Serialize) -> Result<T, String> {
+    let p = serde_json::to_string(params).map_err(|e| format!("call-plugin params: {e}"))?;
+    let out = host::call_plugin(plugin, method, &p)?;
+    serde_json::from_str(&out).map_err(|e| format!("call-plugin {plugin}.{method} result: {e}"))
+}
+
 /// `host::log` shorthands.
 pub mod log {
     use super::host::{Level, log};
@@ -265,6 +280,6 @@ pub mod log {
 pub mod prelude {
     pub use crate::{
         Answer, BlockAction, EntryKind, ListData, ListEntry, MatchKind, RawList, DnsRecord, Event, EventKind, FilterAction, Filters, Hook, Plugin, Query, QueryEvent, ResolveAction, Response, Rule,
-        Target, dns, host, in_zone, kv, norm, parse_config,
+        Target, call_json, dns, host, in_zone, kv, norm, parse_config,
     };
 }

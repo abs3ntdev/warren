@@ -74,6 +74,7 @@ TYPE warren_alerts_total counter
 warren_alerts_total{result}
 TYPE warren_plugin_calls_total counter
 warren_plugin_calls_total{plugin,hook,result}
+TYPE warren_plugin_xcalls_total counter
 TYPE warren_plugin_log_dropped_total counter
 warren_plugin_log_dropped_total{plugin,reason}
 TYPE warren_plugin_call_duration_seconds histogram

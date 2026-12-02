@@ -141,6 +141,16 @@ pub struct CapabilitiesConfig {
     pub allow_net: Vec<String>,
     /// Allow `dns.resolve` (lookups through this server's pipeline, plugins not re-entered).
     pub dns_resolve: bool,
+    /// `host.call-plugin` allowlist: target plugin name -> control methods it may call
+    /// (`["*"]` = any method). Empty = no calls. Only from background hooks, never nested.
+    pub call_plugins: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl CapabilitiesConfig {
+    /// Whether `host.call-plugin(target, method)` is allowed.
+    pub fn may_call(&self, target: &str, method: &str) -> bool {
+        self.call_plugins.get(target).is_some_and(|m| m.iter().any(|x| x == "*" || x == method))
+    }
 }
 
 /// Where a secret comes from: exactly one of `file` or `env`.
@@ -233,6 +243,14 @@ impl PluginConfig {
         }
         if l.instances > 64 {
             bail!("plugin {n}: limits.instances must be <= 64");
+        }
+        for (t, methods) in &self.capabilities.call_plugins {
+            if t == n {
+                bail!("plugin {n}: capabilities.call_plugins must not name the plugin itself");
+            }
+            if methods.is_empty() || methods.iter().any(|m| m.is_empty()) {
+                bail!("plugin {n}: capabilities.call_plugins.{t} must list methods (or \"*\")");
+            }
         }
         for a in &self.capabilities.allow_net {
             match a.rsplit_once(':') {

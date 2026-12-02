@@ -195,3 +195,24 @@ func Node() (result NodeInfo) {
 	wasmimport_Node(&result)
 	return
 }
+
+// CallPlugin represents the imported function "call-plugin".
+//
+// Call another running plugin's `control.call(method, params)` (JSON text in/out).
+// Allowed only for targets and methods listed in `capabilities.call_plugins`, only
+// from
+// background hooks (rules, query-log, events, control, blocklist-source), never nested
+// (a plugin called this way cannot call further), params and result capped at 1 MiB.
+// Runs in the target's sandbox under the target's limits.
+//
+//	call-plugin: func(name: string, method: string, params: string) -> result<string,
+//	string>
+//
+//go:nosplit
+func CallPlugin(name string, method string, params string) (result cm.Result[string, string, string]) {
+	name0, name1 := cm.LowerString(name)
+	method0, method1 := cm.LowerString(method)
+	params0, params1 := cm.LowerString(params)
+	wasmimport_CallPlugin((*uint8)(name0), (uint32)(name1), (*uint8)(method0), (uint32)(method1), (*uint8)(params0), (uint32)(params1), &result)
+	return
+}

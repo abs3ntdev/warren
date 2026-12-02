@@ -10,11 +10,15 @@
 //!   "spin": ["<name>"],                              // infinite loop in resolve
 //!   "connect": "127.0.0.1:9",                       // TCP connect in rules.refresh
 //!   "log_fail": true,                               // query-log.batch returns an error
-//!   "log_sleep_ms": 50 }                            // query-log.batch sleeps (backpressure)
+//!   "log_sleep_ms": 50,                             // query-log.batch sleeps (backpressure)
+//!   "xcall_resolve": { "<name>": ["target", "method"] }, // host.call-plugin from a hot hook
+//!   "xcall_refresh": ["target", "method", "params"] }    // host.call-plugin in rules.refresh
 //! ```
 //! query-log / events are recorded in memory of the bg instance; `control.call` methods:
 //! `log` (names seen + batch sizes), `events` (kind:subject list), `echo` (returns params),
-//! `fail` (returns an error).
+//! `fail` (returns an error), `call` (`{target, method, params}` -> host.call-plugin result
+//! as `{ok}` / `{err}`), `refresh_xcall` (last `xcall_refresh` outcome), `big` (`{bytes}` ->
+//! a string that long), `spin_ms` (`{ms}` busy loop, then "done").
 use std::cell::RefCell;
 
 wit_bindgen::generate!({ world: "full", path: "../../../wit/v0.2", generate_all });
@@ -27,6 +31,7 @@ thread_local! {
     static LOG: RefCell<(Vec<String>, Vec<usize>)> = const { RefCell::new((vec![], vec![])) };
     static EVENTS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
     static CFG: RefCell<serde_json::Value> = const { RefCell::new(serde_json::Value::Null) };
+    static XREFRESH: RefCell<serde_json::Value> = const { RefCell::new(serde_json::Value::Null) };
 }
 
 fn cfg() -> serde_json::Value {
@@ -59,12 +64,27 @@ impl lifecycle::Guest for P {
 impl rules::Guest for P {
     fn refresh() -> Result<Vec<Rule>, String> {
         let c = cfg();
+        if let Some(a) = c["xcall_refresh"].as_array() {
+            let s = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let out = xcall(&s(0), &s(1), &s(2));
+            // Rules run in a fresh instance: persist through kv when available, else log.
+            host::log(host::Level::Info, &format!("xcall_refresh {out}"));
+            let _ = warren::plugin::kv::set("xcall_refresh", &out.to_string());
+            XREFRESH.with(|x| *x.borrow_mut() = out);
+        }
         if let Some(addr) = c["connect"].as_str() {
             let node = host::node();
             host::log(host::Level::Info, &format!("node {} vrrp {:?}", node.name, node.vrrp_state));
             return connect(addr).map(|_| vec![]);
         }
         Ok(vec![])
+    }
+}
+
+fn xcall(target: &str, method: &str, params: &str) -> serde_json::Value {
+    match host::call_plugin(target, method, params) {
+        Ok(v) => serde_json::json!({ "ok": v }),
+        Err(e) => serde_json::json!({ "err": e }),
     }
 }
 
@@ -98,6 +118,12 @@ impl request_resolve::Guest for P {
             loop {
                 x = std::hint::black_box(x.wrapping_add(1));
             }
+        }
+        if let Some(a) = c["xcall_resolve"][&q.name].as_array() {
+            let s = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let out = xcall(&s(0), &s(1), "{}");
+            let txt = out["err"].as_str().map(|e| format!("err:{e}")).unwrap_or_else(|| format!("ok:{}", out["ok"].as_str().unwrap_or("")));
+            return R::Answer(Response { rcode: 0, answers: vec![DnsRecord { name: String::new(), rtype: 16, ttl: 1, data: txt }] });
         }
         if let Some(ip) = c["resolve"][&q.name].as_str() {
             return R::Answer(Response { rcode: 0, answers: vec![a("", ip)] });
@@ -197,6 +223,27 @@ impl control::Guest for P {
         match method.as_str() {
             "echo" => Ok(params),
             "fail" => Err("asked to fail".into()),
+            "call" => {
+                let p: serde_json::Value = serde_json::from_str(&params).map_err(|e| e.to_string())?;
+                let inner = match &p["params"] {
+                    serde_json::Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                Ok(xcall(p["target"].as_str().unwrap_or(""), p["method"].as_str().unwrap_or(""), &inner).to_string())
+            }
+            "refresh_xcall" => Ok(warren::plugin::kv::get("xcall_refresh").unwrap_or_else(|| XREFRESH.with(|x| x.borrow().to_string()))),
+            "big" => {
+                let p: serde_json::Value = serde_json::from_str(&params).map_err(|e| e.to_string())?;
+                Ok(serde_json::Value::String("x".repeat(p["bytes"].as_u64().unwrap_or(0) as usize)).to_string())
+            }
+            "spin_ms" => {
+                let p: serde_json::Value = serde_json::from_str(&params).map_err(|e| e.to_string())?;
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(p["ms"].as_u64().unwrap_or(0));
+                while std::time::Instant::now() < until {
+                    std::hint::black_box(0u64);
+                }
+                Ok("\"done\"".into())
+            }
             "log" => Ok(LOG.with(|l| serde_json::json!({ "lines": l.borrow().0, "batches": l.borrow().1 })).to_string()),
             "events" => Ok(EVENTS.with(|v| serde_json::json!(*v.borrow())).to_string()),
             m => Err(format!("unknown method {m}")),

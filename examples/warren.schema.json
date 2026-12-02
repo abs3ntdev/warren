@@ -342,6 +342,17 @@
             "type": "string"
           }
         },
+        "call_plugins": {
+          "description": "`host.call-plugin` allowlist: target plugin name -> control methods it may call\n(`[\"*\"]` = any method). Empty = no calls. Only from background hooks, never nested.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default": {}
+        },
         "dns_resolve": {
           "description": "Allow `dns.resolve` (lookups through this server's pipeline, plugins not re-entered).",
           "type": "boolean",
@@ -955,6 +966,7 @@
           "default": {
             "allow_http": [],
             "allow_net": [],
+            "call_plugins": {},
             "dns_resolve": false,
             "kv": false
           }

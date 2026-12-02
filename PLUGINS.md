@@ -107,7 +107,8 @@ Config as implemented (all fields `deny_unknown_fields`):
     "allow_http": ["pangolin-api.asdf.cafe"],          // wasi:http hosts (host = any port, host:port = exact)
     "allow_net": ["192.168.0.10:443", "192.168.0.11:443"], // wasi:sockets destinations
     "kv": true,
-    "dns_resolve": false
+    "dns_resolve": false,
+    "call_plugins": { "devices": ["name", "list"] }    // host.call-plugin allowlist (target -> methods, "*" = any)
   },
   "secrets": { "api_key": { "file": "pangolin.key" } }, // or { "env": "PANGOLIN_API_KEY" }
   "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null,
@@ -151,6 +152,8 @@ ACL -> `request.filter` -> temp rules -> rewrites (static + providers + `rules.r
 - `dns.resolve(name, qtype)`: query through the server's own pipeline (cache + upstreams), with recursion guard.
 - `clock`, `random`, `alert(title, body, priority)` via the configured ntfy.
 - `node()`: node name, VRRP state (MASTER/BACKUP), config hash.
+- `call-plugin(name, method, params) -> result<string, string>`: call another running plugin's
+  `control.call`. See [Plugin-to-plugin calls](#plugin-to-plugin-calls).
 
 No filesystem, no env, no process spawning.
 
@@ -273,8 +276,31 @@ applies; repeated failures open the circuit breaker (`events.on` gets `plugin-br
 
 Everything is denied unless configured: `capabilities.allow_http` (wasi:http hosts), `allow_net` (wasi:sockets
 `ip:port` destinations; plugins cannot resolve names, so configure IPs or let the host resolve `host:port` at load),
-`kv`, `dns_resolve`. Secrets come from `secrets` (`file` or `env`) via `host::secret(name)`; never put them in `config`.
+`kv`, `dns_resolve`, `call_plugins`. Secrets come from `secrets` (`file` or `env`) via `host::secret(name)`; never put them in `config`.
 No filesystem, no environment variables, no process spawning.
+
+### Plugin-to-plugin calls
+
+`host.call-plugin(name, method, params)` runs the target plugin's `control.call(method, params)` and
+returns its result (JSON text both ways). Rules:
+
+- **Allowlist:** the caller lists each target and its methods in `capabilities.call_plugins`
+  (`{"devices": ["name"]}`, `["*"]` = any method). Anything else fails with
+  `call-plugin <name>.<method> not allowed`. A plugin cannot list itself.
+- **Background hooks only:** `rules`, `query-log`, `events`, `control`, `blocklist-source`. From a hot hook
+  (`request.*`, `response.post`) and `init` the call fails immediately, so a query never waits on another
+  plugin.
+- **Depth 1:** code running because another plugin called it cannot call further (`depth 1` error),
+  so A -> B -> A cannot deadlock.
+- **Limits:** params and result are capped at 1 MiB each. The target runs in its own sandbox
+  (memory, fuel, `bg_timeout_ms`) on its background instance. If that instance stays busy longer than
+  the target's `bg_timeout_ms`, the call fails with `busy`. Errors are prefixed with the target name
+  (`devices: timed out after ...`). A target that is not running fails at once.
+- **Metrics:** `warren_plugin_xcalls_total{from,to,result}` (`ok`, `error`, `busy`, `not_running`,
+  `denied`, `hot`, `nested`, `too_large`), plus the target's own `warren_plugin_calls_total{hook="control.call"}`.
+
+SDKs: Rust `host::call_plugin(name, method, &params)` and `call_json::<T>(name, method, &params)`;
+Go `warren.CallPlugin(name, method, params)` and `warren.CallJSON(name, method, params, &out)`.
 
 ### Testing locally
 
@@ -355,9 +381,23 @@ Name precedence: manual `label` > DHCP lease > PTR. Lease auth: `bearer_secret`,
 `username_secret` + `password_secret` (HTTP basic for dnsmasq/json, ubus session login for
 openwrt). Secret values never appear in logs or errors.
 
-**Contract for other plugins and agents.** There is no plugin-to-plugin call: kv is private to
-each plugin (`state_dir/plugins/<name>/kv.json`). Consumers use the control socket
-(`plugins.call {name: "devices", method, params}` or `warren plugin call devices <method> [json]`):
+**Contract for other plugins and agents.** kv is private to each plugin. Other plugins call the
+control methods through `host.call-plugin` (allowlist it in the caller's config). Agents use
+`plugins.call {name: "devices", method, params}` or `warren plugin call devices <method> [json]`:
+
+```jsonc
+// caller (e.g. insights) config: only name + list, never label/forget
+"capabilities": { "call_plugins": { "devices": ["name", "list"] } }
+```
+
+```rust
+// in a background hook (log_batch / refresh / control); cache results, e.g. in kv with a TTL,
+// or bulk-load with "list" once per refresh instead of one call per event.
+#[derive(serde::Deserialize)]
+struct Named { name: Option<String> }
+let n: Named = call_json("devices", "name", &serde_json::json!({ "ip": client }))?;
+```
+
 
 | method | params | result |
 |---|---|---|

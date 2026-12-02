@@ -136,6 +136,12 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   tailscale provider.
   `plugins/devices` (query-log + rules + control: device inventory, PTR/lease names, new-device alerts; contract in
   PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`).
+- `host.call-plugin(name, method, params)` (hot.rs `call_plugin`): calls another plugin's `control.call` via
+  `PluginManager::callable` (name -> running instance snapshot, updated in `apply`; never take `running` from
+  inside a plugin call). Gated by `capabilities.call_plugins` (target -> methods), only when `State2.bg` (set in
+  `bg_call`, `refresh`, `fetch_blocklist`), refused when `State2.nested` (the target of a call), 1 MiB caps,
+  bounded wait on the target's bg mutex (`busy`). Metric `warren_plugin_xcalls_total{from,to,result}`.
+  Tests: `tests/xcall_plugins.rs` (hotprobe `call`/`big`/`spin_ms`/`xcall_*`).
   `just plugins` builds all seven into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
