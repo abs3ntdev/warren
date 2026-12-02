@@ -27,6 +27,7 @@ import type {
 	Status,
 	StatsParams,
 	StatsResponse,
+	CoreStats,
 	TempRule,
 	Upstreams,
 	View
@@ -123,6 +124,7 @@ export const api = {
 	// status
 	status: () => request<Status>('GET', '/status'),
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
+	coreStats: (top = 20) => request<CoreStats>('GET', '/stats', { query: { top } }),
 	flushCache: () => request<{ flushed: boolean }>('POST', '/cache/flush'),
 
 	// query history (query-log plugin)

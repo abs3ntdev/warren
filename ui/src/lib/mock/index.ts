@@ -520,6 +520,9 @@ function upstreamRows(): UpstreamRow[] {
 	});
 }
 
+// `localStorage['warren.mock.querylog'] = '0'` simulates a server without pg-querylog.
+const querylogOn = () => typeof localStorage === 'undefined' || localStorage.getItem('warren.mock.querylog') !== '0';
+
 // ---------------------------------------------------------------- router
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -569,11 +572,31 @@ export async function handle(req: Request): Promise<Response> {
 					config_hash: cfgHash,
 					providers: { pangolin: { ok: true }, docker: { ok: true }, tailscale: { ok: true } },
 					plugins: 3,
-					querylog: true,
+					querylog: querylogOn(),
 					devices: true,
 					history: true
 				});
 			}
+			case path === '/stats': {
+				const n = Math.min(Math.max(Number(p.get('top') ?? 20), 1), 100);
+				const st = rows.filter((r) => r.tsMs > now() - 86400_000);
+				const m = new Map<string, { name: string; qtype: string; count: number; client: string | null }>();
+				for (const r of st) {
+					const k = `${r.name}|${r.qtype}|${r.client}`;
+					const e = m.get(k) ?? { name: r.name, qtype: String(r.qtype), count: 0, client: r.client };
+					e.count++;
+					m.set(k, e);
+				}
+				const hits = st.filter((r) => r.result === 'cached').length * 9;
+				return json({
+					cache: { entries: 18_442, hits, stale_hits: Math.floor(hits * 0.05), misses: st.filter((r) => r.result === 'allowed').length * 9 },
+					blocklist: { raw_total: 1_105_319, unique: 1_043_878, pruned: 34, stored: 1_043_844 },
+					upstream_coalesced: 17,
+					top_names: [...m.values()].sort((a, b) => b.count - a.count).slice(0, n)
+				});
+			}
+			case path.startsWith('/querylog/') && !querylogOn():
+				return err(404, 'not_found', 'no query-log plugin configured');
 			case path === '/upstreams':
 				return json({ strategy: 'fastest_n', divergence_total: 10, upstreams: upstreamRows() });
 			case path === '/cache/flush':

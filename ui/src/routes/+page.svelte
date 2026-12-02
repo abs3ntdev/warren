@@ -2,7 +2,7 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
-	import type { Bucket, Status, StatsResponse, Upstreams } from '#lib/types.ts';
+	import type { Bucket, CoreStats, Status, StatsResponse, Upstreams } from '#lib/types.ts';
 	import Chart from '#lib/components/Chart.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import TopList from '#lib/components/TopList.svelte';
@@ -18,18 +18,28 @@
 	let stats = $state<StatsResponse | null>(null);
 	let overview = $state<Status | null>(null);
 	let ups = $state<Upstreams | null>(null);
+	let core = $state<CoreStats | null>(null);
 	let error = $state('');
+	let loaded = $state(false);
 
+	// Each source loads independently: core endpoints (/status, /stats, /upstreams) always work,
+	// query history (/querylog/stats) only when a query-log plugin is configured.
 	async function load() {
-		try {
-			const [s, o, u] = await Promise.all([api.stats({ since: Date.now() - range.ms, bucket: range.bucket }), api.status(), api.upstreams()]);
-			stats = s;
-			overview = o;
-			ups = u;
-			error = '';
-		} catch (e) {
-			error = errText(e);
-		}
+		const [o, c, u] = await Promise.allSettled([api.status(), api.coreStats(10), api.upstreams()]);
+		if (o.status === 'fulfilled') overview = o.value;
+		if (c.status === 'fulfilled') core = c.value;
+		if (u.status === 'fulfilled') ups = u.value;
+		const failed = [o, c, u].find((x) => x.status === 'rejected');
+		error = failed ? errText((failed as PromiseRejectedResult).reason) : '';
+		if (overview?.querylog) {
+			try {
+				stats = await api.stats({ since: Date.now() - range.ms, bucket: range.bucket });
+			} catch (e) {
+				stats = null;
+				error ||= errText(e);
+			}
+		} else stats = null;
+		loaded = true;
 	}
 
 	$effect(() => {
@@ -40,8 +50,18 @@
 	});
 
 	const t = $derived(stats?.totals);
+	const noLog = $derived(loaded && overview != null && !overview.querylog);
+	// Core fallbacks (counters since process start)
+	const c = $derived(core?.cache ?? overview?.cache);
+	const lookups = $derived(c ? c.hits + c.stale_hits + c.misses : null);
+	const upFailures = $derived(ups ? ups.upstreams.reduce((a, u) => a + u.failures, 0) : null);
+	const upQueries = $derived(ups ? ups.upstreams.reduce((a, u) => a + u.queries, 0) : 0);
+	const blockedDomains = $derived(core?.blocklist.unique ?? overview?.lists.reduce((a, l) => a + l.entries, 0) ?? null);
+	const coreTop = $derived(
+		core ? [...core.top_names.reduce((m, r) => m.set(r.name, (m.get(r.name) ?? 0) + r.count), new Map<string, number>())].sort((a, b) => b[1] - a[1]).map(([key, count]) => ({ key, count })) : []
+	);
 	const qps = $derived(stats && stats.series.length ? stats.series.slice(-3).reduce((a, p) => a + p.total, 0) / (Math.min(3, stats.series.length) * stats.bucket_secs) : 0);
-	const cacheHit = $derived(overview ? fmtPct(overview.cache.hits + overview.cache.stale_hits, overview.cache.hits + overview.cache.stale_hits + overview.cache.misses) : '–');
+	const cacheHit = $derived(c ? fmtPct(c.hits + c.stale_hits, c.hits + c.stale_hits + c.misses) : '–');
 	const avgLatency = $derived.by(() => {
 		const rows = ups?.upstreams.filter((u) => u.latency_ms != null) ?? [];
 		const q = rows.reduce((a, r) => a + r.queries, 0);
@@ -64,18 +84,31 @@
 {#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
 
 <div class="grid grid-cols-2 gap-3 lg:grid-cols-5">
-	<Stat label="Queries" value={t ? fmtCompact(t.total) : '–'} sub={`${qps.toFixed(2)} qps now`} />
-	<Stat label="Blocked" value={t ? fmtPct(t.blocked, t.total) : '–'} sub={t ? `${fmtInt(t.blocked)} queries` : ''} tone="text-block" />
-	<Stat label="Cache hit" value={cacheHit} sub={overview ? `${fmtCompact(overview.cache.entries)} entries` : ''} tone="text-cache" />
+	{#if t}
+		<Stat label="Queries" value={fmtCompact(t.total)} sub={`${qps.toFixed(2)} qps now`} />
+		<Stat label="Blocked" value={fmtPct(t.blocked, t.total)} sub={`${fmtInt(t.blocked)} queries`} tone="text-block" />
+	{:else}
+		<Stat label="Queries" value={lookups == null ? '–' : fmtCompact(lookups)} sub={overview ? `cache lookups · up ${fmtUptime(overview.uptime_secs)}` : ''} />
+		<Stat label="Blocked" value={blockedDomains == null ? '–' : fmtCompact(blockedDomains)} sub="domains on blocklists" tone="text-block" />
+	{/if}
+	<Stat label="Cache hit" value={cacheHit} sub={c ? `${fmtCompact(c.entries)} entries` : ''} tone="text-cache" />
 	<Stat label="Upstream latency" value={avgLatency == null ? '–' : `${avgLatency.toFixed(1)} ms`} sub="query-weighted avg" />
-	<Stat label="Errors" value={t ? fmtInt(t.error) : '–'} sub={t ? `${fmtPct(t.error, t.total, 2)} SERVFAIL/dropped` : ''} tone={t && t.error ? 'text-warn' : 'text-fg'} />
+	{#if t}
+		<Stat label="Errors" value={fmtInt(t.error)} sub={`${fmtPct(t.error, t.total, 2)} SERVFAIL/dropped`} tone={t.error ? 'text-warn' : 'text-fg'} />
+	{:else}
+		<Stat label="Errors" value={upFailures == null ? '–' : fmtInt(upFailures)} sub={ups ? `${fmtPct(upFailures ?? 0, upQueries, 2)} upstream failures` : ''} tone={upFailures ? 'text-warn' : 'text-fg'} />
+	{/if}
 </div>
 
 <div class="card mt-4">
 	<div class="mb-2 flex items-center justify-between">
 		<h3 class="label">Queries per {stats?.bucket ?? range.bucket}</h3>
 	</div>
-	{#if stats}
+	{#if noLog}
+		<p data-testid="querylog-hint" class="flex h-[120px] items-center justify-center text-sm text-muted">
+			Query history needs a query-log plugin. Enable <code class="mx-1 font-mono text-xs">pg-querylog</code> for history charts and top lists.
+		</p>
+	{:else if stats}
 		<Chart
 			x={stats.series.map((p) => p.t)}
 			ys={[allowed, stats.series.map((p) => p.cached), stats.series.map((p) => p.blocked), stats.series.map((p) => p.rewrite + p.error)]}
@@ -91,11 +124,21 @@
 	{/if}
 </div>
 
+{#if noLog}
+<div class="mt-4 grid gap-4 lg:grid-cols-3">
+	<TopList title="Top names (since start)" items={coreTop} href={(k) => `/querylog?domain=${encodeURIComponent(k)}`} />
+	<div class="card text-sm text-muted lg:col-span-2">
+		<h3 class="label mb-3">Top blocked · Top clients</h3>
+		Enable <code class="font-mono text-xs">pg-querylog</code> for history.
+	</div>
+</div>
+{:else}
 <div class="mt-4 grid gap-4 lg:grid-cols-3">
 	<TopList title="Top domains" items={stats?.top_domains ?? []} href={(k) => `/querylog?domain=${encodeURIComponent(k)}`} />
 	<TopList title="Top blocked" items={stats?.top_blocked ?? []} color="bg-block" href={(k) => `/querylog?domain=${encodeURIComponent(k)}&result=blocked`} />
 	<TopList title="Top clients" items={stats?.top_clients ?? []} color="bg-cache" label={clientLabel} href={(k) => `/devices/${encodeURIComponent(k)}`} />
 </div>
+{/if}
 
 <div class="card mt-4 overflow-x-auto p-0">
 	<div class="flex items-center justify-between px-4 pt-4 pb-2">
@@ -109,8 +152,8 @@
 				<tr>
 					<td class="font-mono text-xs">{u.upstream}</td>
 					<td><span class="chip {u.state === 'closed' ? 'bg-accent/15 text-accent' : u.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected' : 'probing'}</span></td>
-					<td class="text-right tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms} ms`}</td>
-					<td class="text-right tabular-nums">{(u.error_rate * 100).toFixed(1)}%</td>
+					<td class="text-right tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms.toFixed(1)} ms`}</td>
+					<td class="text-right tabular-nums">{fmtInt(u.failures)} <span class="text-muted">({(u.error_rate * 100).toFixed(1)}%)</span></td>
 					<td class="text-right tabular-nums">{fmtInt(u.queries)}</td>
 				</tr>
 			{/each}

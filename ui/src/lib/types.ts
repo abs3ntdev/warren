@@ -324,3 +324,11 @@ export interface HistoryDiff {
 	changes: { path: string; old?: unknown; new?: unknown }[];
 	text: string;
 }
+
+/** Core `/stats` (no plugin needed). Counters are since process start. */
+export interface CoreStats {
+	cache: { entries: number; hits: number; stale_hits: number; misses: number };
+	blocklist: { raw_total: number; unique: number; pruned: number; stored: number; [k: string]: unknown };
+	upstream_coalesced: number;
+	top_names: { name: string; qtype: string; count: number; client: string | null }[];
+}
