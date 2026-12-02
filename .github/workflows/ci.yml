@@ -5,7 +5,29 @@ on:
     tags: ["v*"]
   pull_request:
 
+# Cancel superseded PR runs; never cancel main/tag runs (they publish images).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: shellcheck deploy/sync.sh deploy/keepalived/*.sh
+
   test:
     runs-on: ubuntu-latest
     env:
@@ -19,10 +41,9 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
         with:
@@ -35,27 +56,29 @@ jobs:
             plugins/blocklist-http
             tests/plugins/misbehave
             tests/plugins/hotprobe
+      # mold: much faster linking of the many large wasmtime test binaries.
+      - uses: rui314/setup-mold@v1
       - uses: acifani/setup-tinygo@v2
         with:
           tinygo-version: "0.44.0"
       # TinyGo's wasip2 target shells out to wasm-tools for component embed/new.
       - uses: taiki-e/install-action@v2
         with:
-          tool: wasm-tools@1.263.0
+          tool: wasm-tools@1.263.0,cargo-nextest
       - run: |
           cd sdk/go/examples/blocklist
           tinygo build -target=wasip2 -no-debug --wit-package ../../wit --wit-world plugin -o "$RUNNER_TEMP/go-blocklist.wasm" .
-      - run: cargo clippy --all-targets -- -D warnings
       # pg_querylog test uses docker (available on ubuntu runners); go_sdk test uses the TinyGo build above.
-      - run: cargo test
+      - run: cargo nextest run --no-fail-fast
         env:
           WARREN_TEST_GO_PLUGIN: ${{ runner.temp }}/go-blocklist.wasm
-      - run: shellcheck deploy/sync.sh deploy/keepalived/*.sh
+      # nextest does not run doctests.
+      - run: cargo test --doc
 
   plugins:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2
@@ -74,7 +97,7 @@ jobs:
             cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_${p//-/_}.wasm plugins/dist/$p.wasm
           done
           sha256sum plugins/dist/*.wasm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: warren-plugins
           path: plugins/dist/*.wasm
@@ -82,15 +105,15 @@ jobs:
   # Each plugin as an OCI artifact: ghcr.io/<owner>/warren-plugin-<name>:<crate version>
   # (+ :latest on main). Pull with `warren plugin pull <ref> --sha256 <layer digest>`.
   plugins-oci:
-    needs: [test, plugins]
+    needs: [test, clippy, plugins]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           name: warren-plugins
           path: plugins/dist
@@ -108,14 +131,20 @@ jobs:
             cd - >/dev/null
           done
 
+  # Runs in parallel with test/clippy; image gates on all of them.
+  # Release profile is fat LTO + codegen-units=1 (best runtime/size) for pushes
+  # (main/tags, which publish). PRs only need "does it build" so use thin LTO +
+  # 16 CGUs, which is much faster to compile.
   build:
-    needs: test
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'thin' || 'fat' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
     strategy:
       matrix:
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -123,31 +152,33 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - uses: mlugg/setup-zig@v2
-      - run: cargo install --locked cargo-zigbuild
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
       - run: cargo zigbuild --release --locked --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: warren-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/warren
 
   image:
-    needs: [build, plugins]
+    needs: [test, clippy, build, plugins]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           name: warren-x86_64-unknown-linux-musl
           path: bin/amd64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: warren-aarch64-unknown-linux-musl
           path: bin/arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: warren-plugins
           path: plugins/dist
