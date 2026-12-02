@@ -111,7 +111,7 @@ pub struct SnapshotStore {
 }
 
 /// Raw `*.jsonc` / `*.json` sources for a config path.
-fn read_sources(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
+pub fn read_sources(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
     let mut files = BTreeMap::new();
     if path.is_dir() {
         for e in std::fs::read_dir(path)? {

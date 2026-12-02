@@ -15,6 +15,7 @@ pub fn build_plugin(name: &str) -> PathBuf {
         "misbehave" => ("tests/plugins/misbehave", "warren_plugin_misbehave.wasm"),
         "pg-querylog" => ("plugins/pg-querylog", "warren_plugin_pg_querylog.wasm"),
         "blocklist-http" => ("plugins/blocklist-http", "warren_plugin_blocklist_http.wasm"),
+        "config-history" => ("plugins/config-history", "warren_plugin_config_history.wasm"),
         "hotprobe" => ("tests/plugins/hotprobe", "warren_plugin_hotprobe.wasm"),
         _ => panic!("unknown plugin {name}"),
     };

@@ -59,6 +59,7 @@
       "description": "Peer nodes for config-drift detection.",
       "$ref": "#/$defs/ClusterConfig",
       "default": {
+        "drift_alert_minutes": 0,
         "drift_grace_checks": 3,
         "interval_secs": 60,
         "peers": []
@@ -353,6 +354,13 @@
     "ClusterConfig": {
       "type": "object",
       "properties": {
+        "drift_alert_minutes": {
+          "description": "Also require the mismatch to have persisted this many minutes before\nalerting (0 = checks only).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
         "drift_grace_checks": {
           "description": "Consecutive mismatches before alerting.",
           "type": "integer",

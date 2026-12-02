@@ -1,6 +1,6 @@
 //! Unix-socket control API: newline-delimited JSON-RPC 2.0.
 //!
-//! Methods: `ping`, `stats`, `reload`, `explain {name, qtype?, client?}`,
+//! Methods: `ping`, `stats`, `reload {reason?}`, `config.apply {files, dir?, source?}`, `explain {name, qtype?, client?}`,
 //! `cache.flush`, `cache.save`, `lists.refresh`, `blocklist.stats`, `rewrites.lookup {name}`,
 //! `temp.add {domain, action, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`,
 //! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`,
@@ -100,8 +100,21 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             "temp_rules": r.temp_rules().list().len(),
         }),
         "reload" => {
-            server.reload().await?;
+            server.reload_with_reason(param(&p, "reason").unwrap_or("reload")).await?;
             json!({"reloaded": true})
+        }
+        "config.apply" => {
+            let files: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(p.get("files").cloned().context("missing files {name: text}")?).context("files must map names to text")?;
+            anyhow::ensure!(!files.is_empty(), "files is empty");
+            for n in files.keys() {
+                anyhow::ensure!(!n.contains(['/', '\\']) && !n.starts_with('.') && crate::config::CONFIG_EXTENSIONS.iter().any(|e| n.ends_with(&format!(".{e}"))), "bad config file name {n:?}");
+            }
+            let path = server.config_path.as_ref().context("server started without a config path")?;
+            // Default: match the config path's shape.
+            let dir = p.get("dir").and_then(Value::as_bool).unwrap_or_else(|| path.is_dir());
+            let source = param(&p, "source").unwrap_or("apply");
+            json!({"applied": true, "config_hash": server.apply_config(dir, files, source).await?})
         }
         "explain" => {
             let name = param(&p, "name").context("missing name")?;

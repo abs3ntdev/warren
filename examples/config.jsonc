@@ -167,5 +167,6 @@
   //   "peers": ["http://dietpi:8053"], // on DietPi: ["http://tower:8053"]
   //   "interval_secs": 60,
   //   "drift_grace_checks": 3,
+  //   "drift_alert_minutes": 10,   // also require the mismatch to last this long before alerting
   // },
 }

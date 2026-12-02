@@ -322,3 +322,24 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 Table (created when `create_table`, default true): `ts timestamptz, client inet, qname text, qtype int, rcode int,
 answer text[], decision text, rule text, client_group text, latency_us int`, indexed on `ts` and `(qname, ts)`.
 Control methods: `stats`, `count`, `prune`. Plain TCP only (no TLS): keep Postgres on a trusted network.
+
+### config-history
+
+Versions every config change (start, `reload`, `warren config apply`, rollbacks) in the plugin's kv, from the
+`config-reloaded` event (detail JSON `{source, hash, dir, files, config}`: raw files with comments plus the parsed
+config). Optional off-box backup: each new version is committed to a GitHub repo via the contents API.
+
+```jsonc
+{
+  "name": "config-history",                       // the CLI looks for this name (override: WARREN_HISTORY_PLUGIN)
+  "path": "/usr/share/warren/plugins/config-history.wasm",
+  "capabilities": { "kv": true, "allow_http": ["api.github.com"] },   // allow_http only for github
+  "secrets": { "github_token": { "env": "WARREN_GITHUB_TOKEN" } },    // never logged
+  "config": { "keep": 200, "github": { "repo": "me/dns-config", "branch": "main", "path": "warren" } }
+}
+```
+
+CLI: `warren history [-n 20]`, `warren diff <rev> [<rev2>]` (semantic diff of the parsed config, rules matched by
+`name`, plus a line diff of the raw files), `warren rollback <rev>` (plugin `show` + core `config.apply`: validate,
+write, reload; recorded as `rollback to N`). Revisions: `HEAD`, `HEAD~N`, a revision number, or an id/config-hash
+prefix. Control methods: `history {n}`, `show {rev}`, `diff {from, to}`.
