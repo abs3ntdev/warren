@@ -41,6 +41,8 @@ TYPE warren_upstream_connections_opened_total counter
 warren_upstream_connections_opened_total{upstream}
 TYPE warren_upstream_connections_reused_total counter
 warren_upstream_connections_reused_total{upstream}
+TYPE warren_client_requests_total counter
+warren_client_requests_total{protocol}
 TYPE warren_upstream_coalesced_total counter
 warren_upstream_coalesced_total{}
 TYPE warren_upstream_duration_seconds histogram

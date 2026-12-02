@@ -121,6 +121,9 @@ pub struct ServerConfig {
     pub http_listen: Option<SocketAddr>,
     /// Directory for persisted cache and downloaded lists.
     pub state_dir: PathBuf,
+    /// Encrypted client-facing DNS: DoT, DoH (RFC 8484), DoQ (RFC 9250). Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls_listen::TlsConfig>,
 }
 
 impl Default for ServerConfig {
@@ -130,6 +133,7 @@ impl Default for ServerConfig {
             control_socket: "/var/lib/warren/control.sock".into(),
             http_listen: Some("127.0.0.1:8053".parse().unwrap()),
             state_dir: "/var/lib/warren".into(),
+            tls: None,
         }
     }
 }
@@ -839,6 +843,9 @@ impl Config {
             && d.answer.is_empty()
         {
             bail!("providers.docker: `answer` must not be empty");
+        }
+        if let Some(t) = &self.server.tls {
+            t.validate().context("server.tls")?;
         }
         let mut seen = std::collections::HashSet::new();
         for p in &self.plugins {

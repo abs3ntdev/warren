@@ -1,0 +1,232 @@
+//! Query insights plugin: per-client rolling stats (top domains, top blocked, query rate,
+//! new-domain rate) in bounded memory from `query-log.batch`, ntfy anomaly alerts via
+//! `host::alert`, and queries over `control.call`.
+//!
+//! Control methods (`warren plugin call insights <method> [json]`, `warren top`, and
+//! `GET /plugins/insights/<method>?k=v` on the HTTP listener):
+//! - `top {client?, blocked?, since?: "1h", limit?: 10}`: busiest clients (or one) with top lists.
+//! - `summary {since?, limit?}`: network totals + merged top lists + per-client rows (Grafana).
+//! - `client {client, since?}`: one client's report.
+//! - `stats`: plugin counters.
+//!
+//! Client names come from the `devices` plugin: each `rules.refresh` calls `devices.list` once via
+//! `host.call-plugin` (needs `capabilities.call_plugins: {"devices": ["list"]}`) and stores
+//! `ip -> name` in kv `names`. `refresh` runs in a fresh instance, so kv is the hand-off: the
+//! long-lived instance reads `names` only when it needs them (control calls, alerts), never per
+//! event. This plugin does no name resolution of its own.
+
+// Host-target builds only unit-test `stats`; the plugin glue is wasm-only.
+#![cfg_attr(not(target_family = "wasm"), allow(dead_code, unused_imports))]
+
+mod stats;
+pub use stats::*;
+
+use std::cell::RefCell;
+use std::net::IpAddr;
+
+use serde::Deserialize;
+use warren_plugin_sdk::prelude::*;
+
+const SCHEMA: &str = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_clients": { "type": "integer", "minimum": 1, "default": 1024, "description": "Clients tracked at once (least recently seen evicted). ~5 KiB each." },
+    "alerts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "rate_factor": { "type": "number", "minimum": 1, "default": 10, "description": "Alert when last-minute queries exceed this multiple of the previous hour's per-minute mean." },
+        "rate_min_queries": { "type": "integer", "minimum": 1, "default": 300, "description": "...and at least this many queries in that minute." },
+        "new_domains_per_minute": { "type": "integer", "minimum": 0, "default": 50, "description": "Never-seen names in one minute that alert (IoT phoning home). 0 disables." },
+        "warmup_secs": { "type": "integer", "minimum": 0, "default": 3600, "description": "No alerts until a client has been seen this long." },
+        "cooldown_secs": { "type": "integer", "minimum": 0, "default": 3600, "description": "Per client and kind." },
+        "allow_clients": { "type": "array", "items": { "type": "string" }, "description": "IPs / CIDRs never alerted on." }
+      }
+    }
+  }
+}"#;
+
+fn d_max() -> usize {
+    1024
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Cfg {
+    #[serde(default = "d_max")]
+    max_clients: usize,
+    #[serde(default)]
+    alerts: AlertCfg,
+}
+
+#[derive(Deserialize)]
+struct Device {
+    ip: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+struct St {
+    stats: Stats,
+    alerts_sent: u64,
+}
+
+thread_local! {
+    static ST: RefCell<Option<St>> = const { RefCell::new(None) };
+}
+
+fn with<T>(f: impl FnOnce(&mut St) -> T) -> Result<T, String> {
+    ST.with(|s| s.borrow_mut().as_mut().map(f).ok_or_else(|| "not initialized".to_string()))
+}
+
+/// `blocking:*` and temp-rule blocks count as blocked.
+pub fn is_blocked(decision: &str) -> bool {
+    decision.starts_with("blocking:") || decision == "temp_rules:nxdomain"
+}
+
+fn param<'a>(p: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+    p.get(k).filter(|v| !v.is_null())
+}
+
+/// Accept numbers or strings (HTTP query parameters arrive as strings).
+fn num(p: &serde_json::Value, k: &str) -> Option<u64> {
+    param(p, k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+fn since(p: &serde_json::Value) -> Result<u64, String> {
+    match param(p, "since") {
+        None => Ok(60),
+        Some(v) => v.as_u64().or_else(|| v.as_str().and_then(parse_since)).ok_or_else(|| format!("bad since {v} (e.g. 30m, 1h, 24h)")),
+    }
+}
+
+fn client(p: &serde_json::Value) -> Result<Option<IpAddr>, String> {
+    param(p, "client").and_then(|v| v.as_str()).map(|s| s.parse().map_err(|_| format!("bad client ip {s}"))).transpose()
+}
+
+/// Client names last stored by `refresh` (kv `names`).
+fn load_names() -> std::collections::HashMap<IpAddr, String> {
+    let m: std::collections::BTreeMap<String, String> = kv::get("names").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    m.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect()
+}
+
+fn alert(a: &Anomaly, names: &std::collections::HashMap<IpAddr, String>) {
+    let who = |c: &str| match c.parse().ok().and_then(|ip: IpAddr| names.get(&ip)) {
+        Some(n) => format!("{n} ({c})"),
+        None => c.to_string(),
+    };
+    let (title, body) = match a {
+        Anomaly::RateSpike { client, last_minute, baseline_per_min } => (
+            format!("Query spike from {}", who(client)),
+            format!("{last_minute} queries in the last minute vs {baseline_per_min}/min over the previous hour.\nwarren top --client {client}"),
+        ),
+        Anomaly::NewDomains { client, count, examples } => (
+            format!("New domains from {}", who(client)),
+            format!("{count} never-seen names in one minute, e.g. {}.\nwarren top --client {client}", examples.join(", ")),
+        ),
+    };
+    warren_plugin_sdk::log::warn(format!("{title}: {body}"));
+    host::alert(&title, &body, host::Priority::Default);
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+struct P;
+
+impl Plugin for P {
+    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::Rules, Hook::Control];
+
+    fn config_schema() -> String {
+        SCHEMA.into()
+    }
+
+    fn init(config: String) -> Result<Filters, String> {
+        let cfg: Cfg = parse_config(&config)?;
+        let stats = Stats::new(cfg.max_clients, cfg.alerts);
+        ST.with(|s| *s.borrow_mut() = Some(St { stats, alerts_sent: 0 }));
+        Ok(Filters::default())
+    }
+
+    fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
+        let (found, clients) = with(|st| {
+            let mut found = vec![];
+            for e in &events {
+                // Dropped queries (ACL, malformed) have no rcode: not client activity.
+                if e.rcode.is_none() || e.name.is_empty() {
+                    continue;
+                }
+                let Ok(ip) = e.client.parse::<IpAddr>() else { continue };
+                found.extend(st.stats.record(ip, &e.name, is_blocked(&e.decision), e.timestamp_ms));
+            }
+            st.alerts_sent += found.len() as u64;
+            (found, st.stats.len())
+        })?;
+        host::gauge("clients", &[], clients as f64);
+        let names = if found.is_empty() { Default::default() } else { load_names() };
+        for a in &found {
+            alert(a, &names);
+        }
+        Ok(())
+    }
+
+    /// Timer (fresh instance): store client names from one `devices.list` call in kv.
+    fn refresh() -> Result<Vec<Rule>, String> {
+        match warren_plugin_sdk::call_json::<Vec<Device>>("devices", "list", &serde_json::Value::Null) {
+            Ok(list) => {
+                let names: std::collections::BTreeMap<String, String> =
+                    list.into_iter().filter_map(|d| Some((d.ip.parse::<IpAddr>().ok()?.to_string(), d.name?))).collect();
+                kv::set("names", &serde_json::to_string(&names).unwrap_or_default())?;
+                kv::delete("names_error")?;
+            }
+            // No devices plugin / not allowed: keep the last names.
+            Err(e) => kv::set("names_error", &e)?,
+        }
+        Ok(vec![])
+    }
+
+    fn control(method: String, params: String) -> Result<String, String> {
+        let p: serde_json::Value = serde_json::from_str(&params).unwrap_or(serde_json::Value::Null);
+        let limit = num(&p, "limit").unwrap_or(10) as usize;
+        let names = load_names();
+        let v = match method.as_str() {
+            "top" => {
+                let (since, client) = (since(&p)?, client(&p)?);
+                let blocked = param(&p, "blocked").is_some_and(|v| v.as_bool().unwrap_or(v.as_str() == Some("true")));
+                with(|st| {
+                    st.stats.names = names;
+                    let mut rows = st.stats.report(client, since, limit);
+                    if blocked {
+                        rows.retain(|r| r.blocked > 0);
+                        rows.sort_by_key(|r| std::cmp::Reverse(r.blocked));
+                    }
+                    rows.truncate(if client.is_some() { 1 } else { limit.max(1) });
+                    serde_json::json!({ "since_minutes": since, "blocked_only": blocked, "clients": rows })
+                })?
+            }
+            "summary" => {
+                let since = since(&p)?;
+                with(|st| {
+                    st.stats.names = names;
+                    st.stats.summary(since, limit)
+                })?
+            }
+            "client" => {
+                let c = client(&p)?.ok_or("missing client")?;
+                let since = since(&p)?;
+                with(|st| {
+                    st.stats.names = names;
+                    serde_json::to_value(st.stats.report(Some(c), since, limit.max(20)).first()).unwrap_or_default()
+                })?
+            }
+            "stats" => with(|st| serde_json::json!({ "clients": st.stats.len(), "events": st.stats.events, "alerts": st.alerts_sent, "names": names.len(), "names_error": kv::get("names_error") }))?,
+            m => return Err(format!("unknown method {m} (top, summary, client, stats)")),
+        };
+        Ok(v.to_string())
+    }
+}
+
+// Host-target builds (`cargo test` of the pure stats module) skip the component exports.
+#[cfg(target_family = "wasm")]
+warren_plugin_sdk::export!(P);

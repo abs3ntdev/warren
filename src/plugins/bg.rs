@@ -8,7 +8,7 @@
 //! Server events go through a global broadcast channel; each plugin exporting `events`
 //! has a task that forwards them (lagging receivers drop and count, never block).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,13 +18,256 @@ use super::hot::ex::events::{Event, EventKind};
 use super::hot::ex::query_log::QueryEvent;
 use super::hot::HotPlugin;
 
+/// Runtime for background plugin work (query-log dispatch and batches), so WASM batch
+/// processing never occupies the workers that serve DNS. Two threads, built on first use.
+pub(crate) fn bg_runtime() -> &'static tokio::runtime::Handle {
+    static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("warren-plugin-bg")
+            .enable_all()
+            .build()
+            .expect("plugin bg runtime")
+    });
+    RT.handle()
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// Senders for every plugin exporting `query-log` (swapped on reload).
-#[derive(Clone, Default)]
-pub struct LogSinks(Arc<std::sync::RwLock<Arc<Vec<LogSink>>>>);
+///
+/// Query path: one relaxed atomic load when no plugin exports `query-log`. Otherwise a
+/// fixed-size [`LogRecord`] (name, rule, group in inline buffers, up to 8 answer IPs; no heap
+/// allocation, no `String`s, no tokio wakeup) is pushed onto this thread's lock-free ring
+/// (`ArrayQueue`, never contended by other query threads). A full ring drops the record
+/// (counted per plugin as `queue_full`). One global low-priority drain thread empties all rings
+/// every 5 ms, builds each `QueryEvent` once and hands it to the plugins' batching tasks.
+#[derive(Clone)]
+pub struct LogSinks(Arc<LogShared>);
+
+impl Default for LogSinks {
+    fn default() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Self(Arc::new(LogShared { id: NEXT.fetch_add(1, Ordering::Relaxed), active: Default::default(), sinks: Default::default() }))
+    }
+}
+
+struct LogShared {
+    id: u32,
+    active: std::sync::atomic::AtomicBool,
+    sinks: arc_swap::ArcSwap<Vec<LogSink>>,
+}
+
+/// Fixed-capacity inline UTF-8 string (truncated on a char boundary).
+#[derive(Clone, Copy)]
+pub struct Inline<const N: usize> {
+    len: u16,
+    buf: [u8; N],
+}
+
+impl<const N: usize> Inline<N> {
+    #[inline]
+    pub fn new(s: &str) -> Self {
+        let mut n = s.len().min(N);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        let mut buf = [0u8; N];
+        buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+        Self { len: n as u16, buf }
+    }
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// What the query path copies: plain fixed-size data, no heap.
+#[derive(Clone, Copy)]
+pub struct LogRecord {
+    sink: u32,
+    pub timestamp_ms: u64,
+    pub latency_us: u32,
+    pub qtype: u16,
+    /// RCODE, `None` when dropped.
+    pub rcode: Option<u16>,
+    pub client: std::net::IpAddr,
+    pub stage: Option<crate::pipeline::Stage>,
+    pub name: Inline<255>,
+    pub decision: Inline<24>,
+    pub rule: Option<Inline<96>>,
+    pub group: Option<Inline<48>>,
+    pub answers_n: u8,
+    pub answers: [std::net::IpAddr; 8],
+}
+
+impl LogRecord {
+    /// Build from the pipeline result (answers: first 8 A/AAAA addresses).
+    #[inline]
+    pub fn new(trace: &crate::pipeline::Trace, out: &crate::pipeline::Outcome, qtype: u16, latency_us: u32) -> Self {
+        let decided = trace.decided_by.and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d));
+        let mut answers = [std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED); 8];
+        let mut answers_n = 0u8;
+        let rcode = out.view().map(|m| {
+            for a in m.answers.iter().filter_map(|r| r.data.ip_addr()).take(8) {
+                answers[answers_n as usize] = a;
+                answers_n += 1;
+            }
+            u16::from(m.metadata.response_code)
+        });
+        Self {
+            sink: 0,
+            timestamp_ms: now_ms(),
+            latency_us,
+            qtype,
+            rcode,
+            client: trace.client,
+            stage: trace.decided_by,
+            name: Inline::new(&trace.name),
+            decision: Inline::new(decided.map(|s| s.decision.as_str()).unwrap_or("none")),
+            rule: decided.and_then(|s| s.rule.as_deref()).map(Inline::new),
+            group: trace.group.as_deref().map(Inline::new),
+            answers_n,
+            answers,
+        }
+    }
+}
+
+/// Per-thread ring capacity (records are ~470 bytes: ~470 KiB per query thread).
+const RING: usize = 1024;
+
+struct Ring {
+    q: crossbeam_queue::ArrayQueue<LogRecord>,
+}
+
+fn rings() -> &'static Mutex<Vec<Arc<Ring>>> {
+    static R: LazyLock<Mutex<Vec<Arc<Ring>>>> = LazyLock::new(Default::default);
+    &R
+}
+
+/// Live `LogSinks` by id, for routing drained records (several servers can share a process in tests).
+fn registry() -> &'static Mutex<std::collections::HashMap<u32, std::sync::Weak<LogShared>>> {
+    static R: LazyLock<Mutex<std::collections::HashMap<u32, std::sync::Weak<LogShared>>>> = LazyLock::new(Default::default);
+    &R
+}
+
+thread_local! {
+    static MY_RING: Arc<Ring> = {
+        let r = Arc::new(Ring { q: crossbeam_queue::ArrayQueue::new(RING) });
+        rings().lock().unwrap().push(r.clone());
+        r
+    };
+}
+
+impl LogSinks {
+    /// True when at least one plugin exports `query-log` (one relaxed load).
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.0.active.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking, allocation-free hand-off. `make` runs only when a log plugin is loaded.
+    #[inline]
+    pub fn send(&self, make: impl FnOnce() -> LogRecord) {
+        if !self.is_active() {
+            return;
+        }
+        let mut r = make();
+        r.sink = self.0.id;
+        // On a full ring the rejected record comes back in `Err`; it is plain data, just drop it.
+        let full = MY_RING.with(|ring| ring.q.push(r).is_err());
+        if full {
+            for s in self.0.sinks.load().iter() {
+                s.dropped.fetch_add(1, Ordering::Relaxed);
+                crate::metrics::global().plugin_log_dropped(&s.plugin);
+            }
+        }
+    }
+
+    pub(crate) fn set(&self, v: Vec<LogSink>) {
+        let active = !v.is_empty();
+        self.0.sinks.store(Arc::new(v));
+        if active {
+            registry().lock().unwrap().insert(self.0.id, Arc::downgrade(&self.0));
+            start_drainer();
+        }
+        self.0.active.store(active, Ordering::Relaxed);
+    }
+}
+
+impl Drop for LogShared {
+    fn drop(&mut self) {
+        if let Ok(mut r) = registry().lock() {
+            r.remove(&self.id);
+        }
+    }
+}
+
+fn start_drainer() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new().name("warren-log-drain".into()).spawn(drain_loop).expect("spawn log drain thread");
+    });
+}
+
+/// Drain every ring every 5 ms; never touches the query threads' runtime.
+fn drain_loop() {
+    // Lowest scheduling priority so draining never competes with query threads.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn nice(inc: i32) -> i32;
+        }
+        nice(19);
+    }
+    let mut sinks: std::collections::HashMap<u32, Arc<Vec<LogSink>>> = Default::default();
+    loop {
+        std::thread::sleep(Duration::from_millis(5));
+        sinks.clear();
+        for (id, w) in registry().lock().unwrap().iter() {
+            if let Some(sh) = w.upgrade() {
+                sinks.insert(*id, sh.sinks.load_full());
+            }
+        }
+        let all: Vec<Arc<Ring>> = {
+            let mut r = rings().lock().unwrap();
+            // Threads that exited leave an empty ring with only our reference.
+            r.retain(|x| Arc::strong_count(x) > 1 || !x.q.is_empty());
+            r.clone()
+        };
+        for ring in &all {
+            // Bounded per pass so one busy ring cannot starve the others.
+            for _ in 0..RING {
+                let Some(rec) = ring.q.pop() else { break };
+                let Some(targets) = sinks.get(&rec.sink).filter(|t| !t.is_empty()) else { continue };
+                let ev = to_event(&rec);
+                for s in targets.iter() {
+                    if s.tx.try_send(ev.clone()).is_err() {
+                        s.dropped.fetch_add(1, Ordering::Relaxed);
+                        crate::metrics::global().plugin_log_dropped(&s.plugin);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn to_event(r: &LogRecord) -> QueryEvent {
+    let stage = r.stage.map(crate::pipeline::Stage::as_str).unwrap_or("none");
+    QueryEvent {
+        timestamp_ms: r.timestamp_ms,
+        client: r.client.to_string(),
+        name: r.name.as_str().to_string(),
+        qtype: r.qtype,
+        rcode: r.rcode,
+        answers: r.answers[..r.answers_n as usize].iter().map(|a| a.to_string()).collect(),
+        decision: format!("{stage}:{}", r.decision.as_str()),
+        rule: r.rule.map(|x| x.as_str().to_string()),
+        group: r.group.map(|x| x.as_str().to_string()),
+        latency_us: r.latency_us,
+    }
+}
 
 #[derive(Clone)]
 pub struct LogSink {
@@ -33,38 +276,11 @@ pub struct LogSink {
     dropped: Arc<AtomicU64>,
 }
 
-impl LogSinks {
-    pub fn is_empty(&self) -> bool {
-        self.0.read().unwrap().is_empty()
-    }
-
-    /// Non-blocking fan-out. `make` is only called when at least one sink exists.
-    pub fn send(&self, make: impl FnOnce() -> QueryEvent) {
-        let sinks = self.0.read().unwrap().clone();
-        if sinks.is_empty() {
-            return;
-        }
-        let ev = make();
-        for s in sinks.iter() {
-            if s.tx.try_send(ev.clone()).is_err() {
-                s.dropped.fetch_add(1, Ordering::Relaxed);
-                crate::metrics::global().plugin_log_dropped(&s.plugin);
-            }
-        }
-    }
-
-    pub(crate) fn set(&self, v: Vec<LogSink>) {
-        *self.0.write().unwrap() = Arc::new(v);
-    }
-}
-
-/// Start the batching task for one plugin. The task ends when the sender is dropped
-/// (plugin removed / replaced) or the returned handle is aborted.
 pub(crate) fn start_log(p: Arc<crate::plugins::runtime::Loaded>, hot: &HotPlugin) -> (LogSink, tokio::task::JoinHandle<()>) {
     let cfg = hot.cfg.hooks.log.clone();
     let (tx, mut rx) = mpsc::channel::<QueryEvent>(cfg.queue);
     let sink = LogSink { plugin: hot.cfg.name.clone(), tx, dropped: Default::default() };
-    let task = tokio::spawn(async move {
+    let task = bg_runtime().spawn(async move {
         let Some(hot) = p.v2() else { return };
         let mut buf: Vec<QueryEvent> = Vec::with_capacity(cfg.batch_size);
         let flush = Duration::from_millis(cfg.flush_ms);

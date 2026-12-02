@@ -34,6 +34,13 @@ pub enum Stage {
     Plugin,
 }
 
+impl Stage {
+    /// Snake-case name (same as the serde form).
+    pub fn as_str(self) -> &'static str {
+        crate::metrics::stage_name(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceStep {
     pub stage: Stage,
@@ -119,7 +126,7 @@ impl Outcome {
     }
 
     /// Response code and answer records without copying for cache hits (TTLs not clamped).
-    fn view(&self) -> Option<&Message> {
+    pub fn view(&self) -> Option<&Message> {
         match self {
             Outcome::Drop => None,
             Outcome::Respond(m) => Some(m),
@@ -373,8 +380,13 @@ impl Resolver {
         let (out, trace) = self.handle(client, &req).await;
         let elapsed = t0.elapsed();
         crate::metrics::global().query(&trace, elapsed);
-        self.inner.hot.logs.send(|| query_event(&req, &out, &trace, elapsed));
-        out.to_wire()
+        let wire = out.to_wire();
+        // Fixed-size copy, no allocation; formatting happens on the drain thread.
+        self.inner.hot.logs.send(|| {
+            let qtype = req.queries.first().map(|q| u16::from(q.query_type())).unwrap_or(0);
+            crate::plugins::bg::LogRecord::new(&trace, &out, qtype, elapsed.as_micros().min(u32::MAX as u128) as u32)
+        });
+        wire
     }
 
     /// Run the full pipeline for one request.
@@ -1004,27 +1016,6 @@ pub struct Explain {
 }
 
 
-/// `query-log` record for one handled request.
-fn query_event(req: &Message, out: &Outcome, trace: &Trace, elapsed: std::time::Duration) -> crate::plugins::hot::ex::query_log::QueryEvent {
-    let decided = trace.decided_by.and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d));
-    let stage = trace.decided_by.and_then(|s| serde_json::to_value(s).ok()).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "none".into());
-    let (rcode, answers) = match out.view() {
-        None => (None, vec![]),
-        Some(m) => (Some(u16::from(m.metadata.response_code)), m.answers.iter().map(|r| r.data.to_string()).collect()),
-    };
-    crate::plugins::hot::ex::query_log::QueryEvent {
-        timestamp_ms: crate::plugins::bg::now_ms(),
-        client: trace.client.to_string(),
-        name: trace.name.clone(),
-        qtype: req.queries.first().map(|q| u16::from(q.query_type())).unwrap_or(0),
-        rcode,
-        answers,
-        decision: format!("{stage}:{}", decided.map(|s| s.decision.as_str()).unwrap_or("none")),
-        rule: decided.and_then(|s| s.rule.clone()),
-        group: trace.group.clone(),
-        latency_us: elapsed.as_micros().min(u32::MAX as u128) as u32,
-    }
-}
 
 #[cfg(test)]
 mod tests {

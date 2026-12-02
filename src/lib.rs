@@ -18,4 +18,5 @@ pub mod server;
 pub mod singleflight;
 pub mod snapshot;
 pub mod temp_rules;
+pub mod tls_listen;
 pub mod upstream;

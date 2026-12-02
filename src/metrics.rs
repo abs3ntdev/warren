@@ -93,7 +93,7 @@ fn shard_index() -> usize {
     IDX.with(|i| *i)
 }
 
-fn stage_name(s: crate::pipeline::Stage) -> &'static str {
+pub(crate) fn stage_name(s: crate::pipeline::Stage) -> &'static str {
     use crate::pipeline::Stage::*;
     match s {
         Acl => "acl",
@@ -137,6 +137,31 @@ pub struct Metrics {
     query_shards: Box<[Padded]>,
     /// Lock-free: bumped on the cache-miss path for every waiter that joined an in-flight fetch.
     upstream_coalesced: std::sync::atomic::AtomicU64,
+    /// Client requests by transport protocol, indexed by [`Transport`].
+    transports: [std::sync::atomic::AtomicU64; Transport::ALL.len()],
+}
+
+/// Client-facing DNS transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    Tcp,
+    Dot,
+    Doh,
+    Doq,
+}
+
+impl Transport {
+    pub const ALL: [Transport; 5] = [Self::Udp, Self::Tcp, Self::Dot, Self::Doh, Self::Doq];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Dot => "dot",
+            Self::Doh => "doh",
+            Self::Doq => "doq",
+        }
+    }
 }
 
 impl Default for Metrics {
@@ -145,6 +170,7 @@ impl Default for Metrics {
             state: Mutex::default(),
             query_shards: (0..SHARDS).map(|_| Padded::default()).collect(),
             upstream_coalesced: Default::default(),
+            transports: Default::default(),
         }
     }
 }
@@ -237,6 +263,15 @@ impl Metrics {
 
     pub fn upstream_coalesced_total(&self) -> u64 {
         self.upstream_coalesced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One client request received over `p` (lock-free).
+    pub fn transport(&self, p: Transport) {
+        self.transports[p as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn transport_total(&self, p: Transport) -> u64 {
+        self.transports[p as usize].load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A new TCP/TLS connection to an upstream was established.
@@ -423,6 +458,10 @@ impl Metrics {
         head(&mut o, "warren_upstream_connections_reused_total", "counter", "Upstream queries answered over a pooled, already-open TCP/TLS connection.");
         for (u, n) in &s.upstream_conns_reused {
             let _ = writeln!(o, "warren_upstream_connections_reused_total{{upstream=\"{}\"}} {n}", esc(u));
+        }
+        head(&mut o, "warren_client_requests_total", "counter", "Client DNS requests by transport protocol (udp, tcp, dot, doh, doq).");
+        for p in Transport::ALL {
+            let _ = writeln!(o, "warren_client_requests_total{{protocol=\"{}\"}} {}", p.as_str(), self.transport_total(p));
         }
         head(&mut o, "warren_upstream_coalesced_total", "counter", "Cache misses/refreshes that joined an in-flight upstream query instead of sending a new one.");
         let _ = writeln!(o, "warren_upstream_coalesced_total {}", self.upstream_coalesced_total());

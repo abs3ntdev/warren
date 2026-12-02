@@ -28,6 +28,8 @@ and passes when docker is unavailable).
 | `warren -c <cfg> validate [path] [--json]` | Parse + validate config (file, or directory of `*.jsonc` / `*.json`). Errors are `file:line:col: message`. |
 | `warren schema [-o path]` | Print / write the config JSON Schema (draft 2020-12, descriptions from doc comments). |
 | `warren explain <name> [--client IP] [-t TYPE] [--json]` | Run the pipeline for `name` as `client` and print each stage's decision. |
+| `warren why <name> [--client IP] [-t TYPE] [--json]` | `explain` plus a one-line verdict and, for blocks, a suggestion like `warren allow <name> --for 1h --group G`. |
+| `warren top [--client IP] [--blocked] [--since 1h] [--limit 10] [--plugin insights]` | Busiest clients with top / top-blocked domains, qpm and new-domain rate. Sugar for `plugin call insights top` (needs the `insights` plugin). |
 | `warren reload` | Ask the running server to reload config. |
 | `warren stats` | Cache/list/rewrite stats (JSON). |
 | `warren blocklist stats [--json]` | Compiled blocklist table: raw / unique / pruned / stored, per-list unique contribution and skipped lines by reason, table / arena / mask bytes, build ms. |
@@ -53,7 +55,7 @@ Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `relo
 echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/warren/control.sock
 ```
 
-HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`) and `GET /metrics` (Prometheus).
+HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`), `GET /metrics` (Prometheus) and `GET /plugins/<name>/<method>?k=v` (generic: plugin `control.call(method, {"k": "v"})`, JSON; 404 unknown plugin, 400 plugin error), e.g. `/plugins/insights/summary?since=1h` for a Grafana JSON/Infinity datasource.
 Control method `vrrp.state {state}` backs `notify-state`.
 
 ## Pipeline (src/pipeline.rs)
@@ -77,6 +79,7 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 - `src/cache.rs`: cache, persistence to `state_dir/cache.bin` (periodic + on shutdown, loaded at startup).
 - `src/upstream.rs`: UDP (TCP fallback on TC), TCP, DoT, racing.
 - `src/server.rs`: listeners, `/health`, background list refresh and cache persistence.
+- `src/tls_listen.rs`: `server.tls` encrypted client listeners: DoT (`dot_listen`), DoH (`doh_listen` + `doh_path`, GET/POST, HTTP/1.1 + h2 via hyper-util auto, `Cache-Control: max-age=<min ttl>`, ACL drop -> 403) and DoQ (`doq_listen`, quinn, ALPN `doq`, one query per stream). Client IP for ACL/groups is the real peer. Optional `tls.acl` filters before the handshake. Certs in a shared `CertStore` (ArcSwap resolver): `cert_file`/`key_file` polled every 10 s, or `acme` (`tls_listen/acme.rs`, instant-acme DNS-01 via Cloudflare, token read from the env var named in `cloudflare.api_token_env`, files in `state_dir/acme/` 0600, renew `renew_before_days` (30) before expiry, failure -> ntfy `acme:renew` with backoff). Metric `warren_client_requests_total{protocol=udp|tcp|dot|doh|doq}`. Tests: `tests/encrypted.rs` (self-signed round trips), `tls_listen::acme::tests` (mock ACME CA + mock Cloudflare; `WARREN_ACME_TEST_DOMAIN` + `WARREN_ACME_TEST_CF_TOKEN` runs a real LE staging issuance).
 - `src/control.rs`: control socket server + client. `src/cli.rs`: clap CLI.
 - `examples/config.jsonc`: mirrors the production Technitium setup. `examples/warren.schema.json` is generated: after changing any config struct or doc comment run `cargo run -- schema -o examples/warren.schema.json` (`tests/ops.rs::schema_file_is_up_to_date` enforces it).
 
@@ -142,7 +145,12 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   `bg_call`, `refresh`, `fetch_blocklist`), refused when `State2.nested` (the target of a call), 1 MiB caps,
   bounded wait on the target's bg mutex (`busy`). Metric `warren_plugin_xcalls_total{from,to,result}`.
   Tests: `tests/xcall_plugins.rs` (hotprobe `call`/`big`/`spin_ms`/`xcall_*`).
-  `just plugins` builds all eight (incl. `plugins/config-history`) into `plugins/dist/`.
+  `plugins/insights` (query-log -> bounded per-client stats: space-saving top-k, minute/hour buckets, two-generation
+  bloom for never-seen names; anomaly alerts via `host::alert` for qpm spikes and new-domain bursts with warm-up,
+  cooldown and `allow_clients`; client names from `devices.list` via `host.call-plugin` once per `rules.refresh`
+  (refresh runs in a fresh instance, so it hands names over in kv `names`); control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests run natively with
+  `cargo test`, e2e in `tests/insights.rs`).
+  `just plugins` builds all nine (incl. `plugins/config-history`, `plugins/insights`) into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
