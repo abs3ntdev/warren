@@ -134,7 +134,9 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   `plugins/tailscale` (rules: tailnet devices -> `<host>.<suffix>` A/AAAA; secrets `api_key` or
   `oauth_client_id`+`oauth_client_secret`; tag filters; tests in `tests/plugin_tailscale.rs`). There is no built-in
   tailscale provider.
-  `just plugins` builds all five into `plugins/dist/`.
+  `plugins/devices` (query-log + rules + control: device inventory, PTR/lease names, new-device alerts; contract in
+  PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`).
+  `just plugins` builds all seven into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
