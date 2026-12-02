@@ -131,6 +131,8 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
   `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
   (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source).
+  `plugins/devices` (query-log + rules + control: device inventory, PTR/lease names, new-device alerts; contract in
+  PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`).
   `just plugins` builds all five into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,

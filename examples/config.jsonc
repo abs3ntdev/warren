@@ -150,6 +150,26 @@
     //   // "socket": "/var/run/tailscale/tailscaled.sock",
     // },
   },
+  // --- WASM plugins (see PLUGINS.md). Bundled in the image under /usr/share/warren/plugins/. ---
+  // "plugins": [
+  //   // Device inventory: clients seen in queries, PTR/DHCP names, ntfy on new devices.
+  //   // `warren plugin call devices list` / `name {"ip":..}` / `label {"ip":..,"name":..}` / `forget`.
+  //   {
+  //     "name": "devices",
+  //     "path": "/usr/share/warren/plugins/devices.wasm",
+  //     "hooks": { "rules": { "interval_secs": 60 }, "log": { "batch_size": 500, "flush_ms": 2000 } },
+  //     "capabilities": { "kv": true, "dns_resolve": true, "allow_http": ["192.168.0.1"] },
+  //     "secrets": { "router_user": { "env": "ROUTER_USER" }, "router_pass": { "file": "router.pass" } },
+  //     "config": {
+  //       "learning_secs": 86400,
+  //       "alert_ignore": ["100.64.0.0/10"],
+  //       "leases": [
+  //         { "name": "router", "url": "http://192.168.0.1/ubus", "format": "openwrt",
+  //           "username_secret": "router_user", "password_secret": "router_pass" },
+  //       ],
+  //     },
+  //   },
+  // ],
   // --- Alerts (ntfy). Token lives in a file, never in git. ---
   // "alerts": {
   //   "ntfy": {

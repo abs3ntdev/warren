@@ -161,7 +161,7 @@ No filesystem, no env, no process spawning.
 - Health in `/health` per plugin + per hook; metrics for calls, latency, errors, timeouts, fuel.
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
-- Reference plugins in-repo: `pangolin` (rules), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks).
+- Reference plugins in-repo: `pangolin` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks).
 
 ## Authoring guide
 
@@ -322,3 +322,53 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 Table (created when `create_table`, default true): `ts timestamptz, client inet, qname text, qtype int, rcode int,
 answer text[], decision text, rule text, client_group text, latency_us int`, indexed on `ts` and `(qname, ts)`.
 Control methods: `stats`, `count`, `prune`. Plain TCP only (no TLS): keep Postgres on a trusted network.
+
+### devices
+
+Device inventory (feature #10). Passive discovery from `query-log`, names from PTR lookups
+(`dns.resolve`, at most `ptr_per_refresh` per tick, re-checked after `ptr_ttl_secs`) and optional
+DHCP lease sources, state in `kv`, `host.alert` for never-seen clients.
+
+```jsonc
+{
+  "name": "devices",
+  "path": "/usr/share/warren/plugins/devices.wasm",
+  "hooks": { "rules": { "interval_secs": 60 }, "log": { "batch_size": 500, "flush_ms": 2000 } }, // rules = leases + PTR tick
+  "capabilities": { "kv": true, "dns_resolve": true, "allow_http": ["192.168.0.1"] },           // kv is required
+  "secrets": { "router_user": { "env": "ROUTER_USER" }, "router_pass": { "file": "router.pass" } },
+  "config": {
+    "learning_secs": 86400,                       // no alerts for a day after the first start
+    "alert_ignore": ["100.64.0.0/10"],            // tracked, never alerted
+    "ignore": ["127.0.0.0/8"],                    // not tracked
+    "leases": [
+      // format: dnsmasq (leases file text), json (array; "path" + "fields" map dotted keys), openwrt (ubus luci-rpc)
+      { "name": "router", "url": "http://192.168.0.1/ubus", "format": "openwrt",
+        "username_secret": "router_user", "password_secret": "router_pass" }
+      // { "name": "pihole", "url": "http://...", "format": "json", "bearer_secret": "tok",
+      //   "path": "data.leases", "fields": { "ip": "ip", "mac": "hwaddr", "hostname": "name" } }
+    ]
+  }
+}
+```
+
+Name precedence: manual `label` > DHCP lease > PTR. Lease auth: `bearer_secret`, or
+`username_secret` + `password_secret` (HTTP basic for dnsmasq/json, ubus session login for
+openwrt). Secret values never appear in logs or errors.
+
+**Contract for other plugins and agents.** There is no plugin-to-plugin call: kv is private to
+each plugin (`state_dir/plugins/<name>/kv.json`). Consumers use the control socket
+(`plugins.call {name: "devices", method, params}` or `warren plugin call devices <method> [json]`):
+
+| method | params | result |
+|---|---|---|
+| `list` | none | `[{ip, mac, name, source, first_seen, last_seen, queries}]`, newest `last_seen` first. Lease-only devices have `queries: 0` and null times. |
+| `name` | `{"ip": "192.168.0.5"}` | `{ip, name, source, mac}` (`name` null when unknown) |
+| `label` | `{"ip", "name"}` | sets a manual name; empty/missing `name` clears it |
+| `forget` | `{"ip"}` | `{ip, forgotten}`; removes activity, lease, PTR and label |
+
+`source` is `label`, `lease:<source name>` or `ptr`. Times are unix seconds. IPs are canonical
+(`::ffff:a.b.c.d` becomes `a.b.c.d`). kv layout (for debugging; read it via the file, not other
+plugins): `dev:<ip>` `{first_seen,last_seen,queries}`, `lease:<ip>` `{name,mac,source}`,
+`ptr:<ip>` `{name,checked}`, `label:<ip>` text, `meta:started` unix seconds. Metrics:
+`warren_plugin_devices`, `warren_plugin_devices_new_total`, `warren_plugin_leases{source}`,
+`warren_plugin_ptr_lookups_total`.

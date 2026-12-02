@@ -17,7 +17,7 @@ RUN case "$TARGETARCH" in \
  && cargo zigbuild --release --locked --target "$T" \
  && cp "target/$T/release/warren" /warren \
  && mkdir -p /plugins \
- && for p in pangolin rebinding failover-a pg-querylog blocklist-http; do \
+ && for p in pangolin rebinding failover-a pg-querylog blocklist-http devices; do \
       (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2) \
       && cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_$(echo $p | tr - _).wasm /plugins/$p.wasm || exit 1; \
     done
