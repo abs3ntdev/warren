@@ -208,6 +208,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - OCI (`oci.rs`): `pull(ref, pin, state_dir)` anonymous bearer flow, picks the wasm layer, verifies digest + pin,
   stores `state_dir/plugins/store/<sha>.wasm`. `PluginConfig` has `path` xor `source` (source requires `sha256`);
   use `cfg.module_path(base_dir, state_dir)`, not `cfg.path`. CLI: `plugin verify|pull|call` (cli.rs), `plugins::verify`.
+- Web UI plugin management (`src/api/plugins.rs`, UI `/plugins`): inspect (OCI pull, offline `runtime::inspect`, nothing enabled), upload, install / edit / upgrade (pinned entry via the CST editor, `hooks.allow` masks exports in `hot::probe_exports`), diff, enable, remove. Config `api.plugin_registries|plugin_max_mb|plugin_pull_timeout_secs`. Tests: `tests/plugin_ui_api.rs` (fake registry over HTTP), `ui/e2e/plugins.spec.ts`.
 - SDKs: `sdk/rust` (wit symlink -> `wit/v0.2`; `export!` macro wires every interface to the `Plugin` trait) and
   `sdk/go` (generated `gen/` via `just go-bindings`, which copies `wit/v0.2` into `sdk/go/wit/deps`; world
   `warren:go-sdk/plugin` = wasi:cli imports + `full`). After changing `wit/v0.2`, rerun `just go-bindings`.

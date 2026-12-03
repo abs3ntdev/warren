@@ -676,6 +676,11 @@ export async function handle(req: Request): Promise<Response> {
 		const { catalogMock } = await import('./catalog');
 		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });
 	}
+	if (path === '/plugins' || path.startsWith('/plugins/')) {
+		const { pluginsMock } = await import('./plugins');
+		const bumpHash = () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0'));
+		return pluginsMock({ json, err, hash: () => cfgHash, bumpHash }, m, path, p, req);
+	}
 	if (path === '/rules/stale' || path === '/rules/stale/remove') {
 		if (!querylogOn()) return err(404, 'not_found', 'no query-log plugin configured: rule hits come from the query history');
 		const { staleMock } = await import('./stale');

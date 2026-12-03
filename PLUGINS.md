@@ -167,12 +167,56 @@ No filesystem, no env, no process spawning.
 
 ## Operations (agent friendly)
 
-- `warren plugin list|info <name>|pull <oci>|verify|call <name> <method> [json]`
+- `warren plugin list|info <name>|pull <oci>|verify|call <name> <method> [json]`; web UI: [Managing plugins from the web UI](#managing-plugins-from-the-web-ui)
 - Hot reload of a plugin on config reload or file change; failed init keeps the previous instance.
 - Health in `/health` per plugin + per hook; metrics for calls, latency, errors, timeouts, fuel.
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
 - Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `config-history` (events + control: config versions, diff, rollback, GitHub backup), `insights` (log + rules + control: query analytics, uses `devices` names via call-plugin).
+
+## Managing plugins from the web UI
+
+The **Plugins** page (`/plugins`, API in `docs/API.md` "Plugins") lists every configured plugin with
+its state (`ok`, `stale`, `error`, `breaker open`, `disabled`), hooks, running and pinned sha256,
+source (path or OCI ref), memory / fuel limits, last error, per-hook call counters (calls, errors,
+filtered, average latency since start) and, with `cluster.peers`, whether each peer runs the same
+module (from the drift checker's last `/health`; no extra requests). Without peers it says so.
+
+The detail drawer shows the effective permissions in plain words ("can reach https://192.168.0.1
+(pinned certificate)", "can read secret unifi_key (file secrets/unifi.key)", "own storage (kv)",
+"can call plugin devices.list", "runs response.post on every query for zones X (DNS hot path)"),
+the config (secret *values* never leave the server: only names and their file / env source), the
+module (exports, `hooks.allow`, filters, kv size) and a method console (admin: any method; read
+role: the allowlisted read methods only).
+
+**Install** (admin):
+
+1. Paste an OCI ref. `POST /plugins/inspect` pulls it into `state_dir/plugins/store/<sha256>.wasm`
+   (registry must be in `api.plugin_registries`, default `["ghcr.io"]`; size `api.plugin_max_mb`,
+   time `api.plugin_pull_timeout_secs`), verifies the digest and compiles + inspects it offline with
+   nothing granted (no network, secrets, kv; `init` is not run). Nothing is configured or enabled.
+   Offline: upload the `.wasm` instead (`POST /plugins/upload`, same caps, stored by sha256, the
+   entry uses `path`).
+2. Review: tick the hooks to run (`hooks.allow`; nothing is pre-ticked, hot-path hooks show a
+   warning) and grant capabilities explicitly (HTTP hosts, `allow_net` with a warning for wildcard
+   hosts, kv, `dns.resolve`, plugin calls). Secrets are references only (file path relative to the
+   config dir, or an env var): the browser never sees or sends secret values. Set the name (must be
+   unique), plugin config JSON (validated against the plugin's schema) and limits.
+3. Install writes a pinned `plugins[]` entry through the comment-preserving config editor, guarded
+   by the config `hash` (`409` if the config changed meanwhile), then reloads. The server re-checks
+   the store file's digest against the pin first; a mismatch is refused.
+
+`hooks.allow` is a config field: exports not listed are masked at load, so a disallowed hot hook is
+never in the hot set (zero per-query cost). Hand-written entries without it keep the old behaviour
+(every export runs).
+
+**Manage**: enable / disable sets `enabled` (a disabled plugin is not loaded at all; enabling
+re-verifies the pinned digest), *Edit permissions* reopens the review screen on the pinned module,
+*Upgrade* pulls a new ref and shows the permission diff and new sha256 before saving, *Remove*
+deletes the entry after typing the name (the store module stays; optionally also delete
+`state_dir/plugins/<name>/`, i.e. kv, caches, spool). Every change is a normal config edit + reload,
+so snapshots, config-history (with a source like `api: plugin x upgraded to sha256 ...`), rollback
+and peer sync apply. All writes need the admin role.
 
 ## Authoring guide
 

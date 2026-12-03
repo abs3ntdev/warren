@@ -882,3 +882,84 @@ async fn stale_rules_handlers() {
     assert_eq!((st, code(&v)), (404, "not_found"), "{v}");
     s.server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_management_validation() {
+    let (d, s) = setup("plugmgmt").await;
+    // Admin only.
+    let (st, v) = call(&s, "POST", "/plugins/inspect", Some(READER), Some(json!({"source": "ghcr.io/a/b:1"}))).await;
+    assert_eq!((st, code(&v)), (403, "forbidden"));
+    // Registry allowlist (default ghcr.io only), checked before any network.
+    let (st, v) = call(&s, "POST", "/plugins/inspect", Some(ADMIN), Some(json!({"source": "docker.io/a/b:1"}))).await;
+    assert_eq!((st, code(&v)), (403, "registry_not_allowed"), "{v}");
+    let (st, _) = call(&s, "POST", "/plugins/inspect", Some(ADMIN), Some(json!({"source": "ghcr.io/a/b:1", "sha256": "xyz"}))).await;
+    assert_eq!(st, 400);
+    // Upload must be wasm.
+    let mut r = ApiRequest::new("POST", &format!("{PREFIX}/plugins/upload")).bearer(ADMIN);
+    r.body = b"not wasm".to_vec();
+    assert_eq!(handle(&s, r).await.status, 400);
+    // Garbage module: inspect fails, nothing is stored.
+    let mut r = ApiRequest::new("POST", &format!("{PREFIX}/plugins/upload")).bearer(ADMIN);
+    r.body = b"\0asm\x01\0\0\0garbage".to_vec();
+    let resp = handle(&s, r).await;
+    assert_eq!(resp.status, 422, "{:?}", resp.body);
+    assert!(!d.join("plugins/store").exists() || std::fs::read_dir(d.join("plugins/store")).unwrap().next().is_none());
+
+    let sha = "a".repeat(64);
+    let entry = json!({"name": "x", "source": "ghcr.io/a/b:1", "sha256": sha, "hooks": {"allow": []}});
+    // hooks.allow is mandatory.
+    let (st, v) = call(&s, "POST", "/plugins", Some(ADMIN), Some(json!({"plugin": {"name": "x", "source": "ghcr.io/a/b:1", "sha256": sha}}))).await;
+    assert_eq!(st, 400, "{v}");
+    // Source from a registry outside the allowlist.
+    let (st, v) = call(&s, "POST", "/plugins", Some(ADMIN), Some(json!({"plugin": {"name": "x", "source": "quay.io/a/b:1", "sha256": sha, "hooks": {"allow": []}}}))).await;
+    assert_eq!((st, code(&v)), (403, "registry_not_allowed"));
+    // Module not in the store.
+    let (st, v) = call(&s, "POST", "/plugins", Some(ADMIN), Some(json!({"plugin": entry}))).await;
+    assert_eq!(st, 409, "{v}");
+    // Store file whose digest does not match the pin: never installed.
+    std::fs::create_dir_all(d.join("plugins/store")).unwrap();
+    std::fs::write(d.join("plugins/store").join(format!("{sha}.wasm")), b"\0asm tampered").unwrap();
+    let (st, v) = call(&s, "POST", "/plugins", Some(ADMIN), Some(json!({"plugin": entry}))).await;
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("digest mismatch"), "{v}");
+    // Unknown plugin for edit / enable / remove; data delete of a configured name refused.
+    assert_eq!(call(&s, "POST", "/plugins/nope/enabled", Some(ADMIN), Some(json!({"enabled": false}))).await.0, 404);
+    assert_eq!(call(&s, "DELETE", "/plugins/nope", Some(ADMIN), None).await.0, 404);
+    assert_eq!(call(&s, "DELETE", "/plugins/..%2Fetc/data", Some(ADMIN), None).await.0, 400);
+    assert_eq!(call(&s, "GET", "/plugins/store", Some(READER), None).await.0, 200);
+    // Config untouched by all of the above.
+    assert!(!std::fs::read_to_string(d.join("warren.jsonc")).unwrap().contains("\"plugins\""));
+    s.server.shutdown().await;
+}
+
+#[test]
+fn plugin_permissions_and_diff() {
+    use crate::plugins::config::PluginConfig;
+    let p = |v: Value| -> PluginConfig { serde_json::from_value(v).unwrap() };
+    let old = p(json!({"name": "devices", "path": "d.wasm", "capabilities": {"allow_http": ["192.168.0.1"], "tls_pins": {"192.168.0.1": "ab"}, "kv": true, "call_plugins": {"insights": ["top"]}}, "secrets": {"unifi_key": {"file": "secrets/unifi.key"}}}));
+    let ex: Vec<String> = ["rules.refresh", "response.post", "control.call"].iter().map(|s| s.to_string()).collect();
+    let perms = plugins::permissions(&old, Some(&ex), &["example.com".into()]);
+    let t: Vec<&str> = perms.iter().map(|p| p.text.as_str()).collect();
+    assert!(t.contains(&"can reach https://192.168.0.1 and http://192.168.0.1 (pinned certificate)"), "{t:?}");
+    assert!(t.contains(&"can read secret unifi_key (file secrets/unifi.key)"));
+    assert!(t.contains(&"own storage (kv)"));
+    assert!(t.contains(&"can call plugin insights.top"));
+    assert!(perms.iter().any(|p| p.level == "warn" && p.text == "runs response.post on every query for zones example.com (DNS hot path)"));
+    // hooks.allow restricts the hook lines; wildcard sockets and calls warn.
+    let mut new = old.clone();
+    new.hooks.allow = Some(vec!["rules.refresh".into()]);
+    new.capabilities.allow_net = vec!["0.0.0.0:5432".into()];
+    new.capabilities.call_plugins.insert("devices2".into(), vec!["*".into()]);
+    new.sha256 = Some("b".repeat(64));
+    let d = plugins::plugin_diff(&old, Some(&ex), &new, &ex, &[]);
+    assert!(d.removed.iter().any(|p| p.text.contains("response.post")), "{d:?}");
+    assert!(d.added.iter().any(|p| p.level == "warn" && p.text.contains("0.0.0.0:5432")));
+    assert!(d.added.iter().any(|p| p.level == "warn" && p.text == "can call any method of plugin devices2"));
+    assert_eq!(d.sha256_after.as_deref(), Some("b".repeat(64).as_str()));
+    assert!(d.changed.contains(&"capabilities".to_string()) && d.changed.contains(&"hooks".to_string()) && d.changed.contains(&"sha256".to_string()));
+    let mut api = crate::config::ApiConfig::default();
+    assert!(plugins::check_registry(&api, "ghcr.io/a/b:1").is_ok());
+    assert!(plugins::check_registry(&api, "localhost:5000/a/b:1").is_err());
+    api.plugin_registries.push("localhost:5000".into());
+    assert!(plugins::check_registry(&api, "oci://localhost:5000/a/b:1").is_ok());
+}

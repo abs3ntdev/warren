@@ -43,7 +43,10 @@ Served on `server.http_listen` next to `/health` and `/metrics`. **Disabled** (e
   "devices_plugin": "devices",
   "history_plugin": "config-history",
   "read_methods": [],                 // extra "plugin:method" / "plugin:*" a read token may call
-  "advertise_addresses": []           // plain DNS IPs shown on "Connect a device" (e.g. keepalived VIPs); default: non-wildcard server.listen IPs
+  "advertise_addresses": [],         // plain DNS IPs shown on "Connect a device" (e.g. keepalived VIPs); default: non-wildcard server.listen IPs
+  "plugin_registries": ["ghcr.io"],  // registries the web UI may install plugins from
+  "plugin_max_mb": 32,                // max module size for UI pulls / uploads
+  "plugin_pull_timeout_secs": 60
 }
 ```
 
@@ -448,6 +451,27 @@ encrypted connection was seen.
 | GET | `/plugins` | none | `[PluginInfo]` (as `warren plugin list --json`) |
 | GET | `/plugins/{name}` | none | `PluginInfo` |
 | POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, show, diff, name, events, trends, upstreams, new_domains, anomalies`, plus `api.read_methods`) |
+| GET | `/plugins/store` | none | `[{sha256, size, used_by}]`: modules in `state_dir/plugins/store/` |
+| POST | `/plugins/inspect` | `InspectReq {source, sha256?}` | `Inspected`. Admin. Pulls an OCI ref (registry in `api.plugin_registries`, else `403 registry_not_allowed`; `api.plugin_max_mb`, `api.plugin_pull_timeout_secs`; `502 pull_failed`) into the store, verifies the digest, compiles and inspects it offline (no capabilities, `init` not run; `422 invalid_plugin`). Nothing is configured or enabled |
+| POST | `/plugins/upload` | raw `.wasm` bytes | `201 Inspected` (`source: null`, `path` = store file). Admin. Body capped by `api.plugin_max_mb` (`413`) |
+| POST | `/plugins` | `PluginWrite {plugin, hash?}` | `201` plugin row. Admin. Install: `plugin` is a full `plugins[]` entry with `sha256` and an explicit `hooks.allow`; the module must be in the store (or at `path`) with that digest (`409` otherwise), `source` registry allowlisted, hooks exported, config valid for the plugin's schema, name unique (`409`) |
+| PUT | `/plugins/{name}` | `PluginWrite` | plugin row. Admin. Edit / upgrade (same checks; renaming is refused) |
+| POST | `/plugins/{name}/diff` | `PluginWrite` | `PluginDiff {sha256_before, sha256_after, source_before, source_after, added, removed, changed}` (permission lines + changed entry keys). Nothing written |
+| POST | `/plugins/{name}/enabled` | `EnableReq {enabled, hash?}` | plugin row. Admin. Enabling re-verifies the pinned digest of the module file (`409` on mismatch) |
+| DELETE | `/plugins/{name}?hash&delete_data=1` | none | `{removed, data_removed}`. Admin. The store module is kept; `delete_data` also removes `state_dir/plugins/<name>/` |
+| DELETE | `/plugins/{name}/data` | none | `{name, data_removed}`. Admin. Data of a plugin that is no longer configured |
+
+Plugin rows (`GET /plugins`, `/plugins/{name}`) are `warren plugin info` plus: `state` (`ok`,
+`degraded`, `error`, `breaker_open`, `disabled`), `last_error`, `pinned_sha256`, `digest_ok`,
+`config_path`, `hooks_allow`, `config`, `secrets` (`{name: {file, env}}`: sources only, never values),
+`permissions` (`[Permission {level: info|warn, kind, text}]`, e.g. "can reach https://192.168.0.1",
+"runs response.post on every query for zones x (DNS hot path)"), `calls` (`[PluginCallStats {hook,
+calls, errors, filtered, avg_ms}]` since start), `read_methods`, `peers` (`[PeerPlugin {peer,
+reachable, running, sha256, same_module}]` from the drift checker, empty without `cluster.peers`),
+`kv_bytes` and `entry` (the minimal config entry). All writes go through the comment-preserving
+editor with the usual `hash` / `409` flow and reload (snapshots, config-history, peer sync).
+Config: `api.plugin_registries` (default `["ghcr.io"]`), `api.plugin_max_mb` (32),
+`api.plugin_pull_timeout_secs` (60). UI walkthrough: PLUGINS.md "Managing plugins from the web UI".
 
 ### Plugin-backed routes
 
