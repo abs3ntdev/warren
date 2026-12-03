@@ -18,6 +18,7 @@ pub mod http;
 pub mod onboarding;
 pub mod impact;
 pub mod topology;
+pub mod oidc;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -49,6 +50,12 @@ pub struct ApiRequest {
     pub query: String,
     pub body: Vec<u8>,
     pub authorization: Option<String>,
+    /// Client address (the TCP peer, or the `X-Forwarded-For` entry added by a trusted proxy).
+    pub client_ip: Option<IpAddr>,
+    /// Raw `Cookie` header (only the OIDC endpoints read it).
+    pub cookie: Option<String>,
+    /// `Origin` header.
+    pub origin: Option<String>,
 }
 
 impl ApiRequest {
@@ -73,6 +80,8 @@ pub struct ApiResponse {
     pub body: Option<Value>,
     /// Non-JSON body (e.g. `.mobileconfig`); takes precedence over `body`.
     pub raw: Option<RawBody>,
+    /// Extra headers (`Location`, `Set-Cookie`, `Retry-After`).
+    pub headers: Vec<(&'static str, String)>,
 }
 
 /// Binary/non-JSON response body with its own content type.
@@ -86,7 +95,7 @@ pub struct RawBody {
 
 impl ApiResponse {
     pub fn raw(r: RawBody) -> Self {
-        Self { status: 200, body: None, raw: Some(r) }
+        Self { status: 200, body: None, raw: Some(r), headers: vec![] }
     }
 }
 
@@ -96,11 +105,13 @@ pub struct ApiError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// `Retry-After` seconds (429).
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into() }
+        Self { status, code, message: message.into(), retry_after: None }
     }
     pub fn bad_request(m: impl Into<String>) -> Self {
         Self::new(400, "bad_request", m)
@@ -126,13 +137,13 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 /// `200` with a typed body.
 fn ok<T: Serialize>(v: T) -> ApiResult<ApiResponse> {
-    Ok(ApiResponse { status: 200, body: Some(serde_json::to_value(v).map_err(|e| ApiError::internal(e.into()))?), raw: None })
+    Ok(ApiResponse { status: 200, body: Some(serde_json::to_value(v).map_err(|e| ApiError::internal(e.into()))?), raw: None, headers: vec![] })
 }
 fn created<T: Serialize>(v: T) -> ApiResult<ApiResponse> {
     ok(v).map(|r| ApiResponse { status: 201, ..r })
 }
 fn no_content() -> ApiResult<ApiResponse> {
-    Ok(ApiResponse { status: 204, body: None, raw: None })
+    Ok(ApiResponse { status: 204, body: None, raw: None, headers: vec![] })
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +173,11 @@ impl AppState {
             *g = (api.clone(), Arc::new(Auth::new(&api, &crate::plugins::base_dir(self.server.config_path.as_deref()))));
         }
         g.1.clone()
+    }
+
+    /// `api.trusted_proxies` of the current config.
+    pub fn trusted_proxies(&self) -> Vec<ipnet::IpNet> {
+        self.cfg().api.trusted_proxies
     }
 
     /// API enabled = at least one usable token.
@@ -199,19 +215,21 @@ pub fn cors_headers(state: &AppState, origin: Option<&str>) -> Vec<(&'static str
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoginReq {
-    /// Token name (`api.tokens[].name`).
+    /// `api.users[].name` (or, for compatibility, a token name `api.tokens[].name`).
     pub username: String,
-    /// The token value.
+    /// The user's password (or the token value).
     pub password: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LoginResp {
+    /// Session bearer token (`ws1.` prefix, signed, stateless).
     pub token: String,
     pub user: String,
     pub role: ApiRole,
     /// Unix seconds.
     pub expires_at: u64,
+    pub method: auth::AuthMethod,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -499,7 +517,13 @@ fn percent_decode(s: &str) -> String {
 pub async fn handle(state: &AppState, req: ApiRequest) -> ApiResponse {
     match route(state, &req).await {
         Ok(r) => r,
-        Err(e) => ApiResponse { status: e.status, body: Some(json!({"error": {"code": e.code, "message": e.message}})), raw: None },
+        Err(e) => {
+            let headers = match e.retry_after {
+                Some(s) => vec![("retry-after", s.to_string())],
+                None => vec![],
+            };
+            ApiResponse { status: e.status, body: Some(json!({"error": {"code": e.code, "message": e.message}})), raw: None, headers }
+        }
     }
 }
 
@@ -509,7 +533,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
     let p: Vec<&str> = parts.iter().map(String::as_str).collect();
     let m = req.method.to_ascii_uppercase();
     let access = match (m.as_str(), p.as_slice()) {
-        ("POST", ["auth", "login"]) => Access::Public,
+        ("POST", ["auth", "login"]) | ("GET", ["auth", "config"]) | ("GET", ["auth", "oidc", "start" | "callback"]) | ("POST", ["auth", "oidc", "session"]) => Access::Public,
         // The random, short-lived token is the credential (a phone scanning a QR code has no bearer token).
         ("GET", ["onboarding", "apple", "download", _]) => Access::Public,
         ("GET", ["onboarding", "apple", "profile"]) => Access::Admin,
@@ -519,7 +543,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
     };
     let auth = state.auth();
     if auth.is_empty() {
-        return Err(ApiError::new(404, "not_found", "management API disabled (no api.tokens configured)"));
+        return Err(ApiError::new(404, "not_found", "management API disabled (no api.tokens, api.users or api.oidc configured)"));
     }
     let who = match access {
         Access::Public => None,
@@ -536,9 +560,15 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
     let b = &req.body;
     let q = &req.query;
     match (m.as_str(), p.as_slice()) {
-        ("POST", ["auth", "login"]) => login(state, from_body(b)?).await,
+        ("POST", ["auth", "login"]) => login(state, req.client_ip, from_body(b)?).await,
+        ("GET", ["auth", "config"]) => ok(auth_config(&auth)),
+        ("GET", ["auth", "oidc", "start"]) => Ok(oidc_start(&auth).await),
+        ("GET", ["auth", "oidc", "callback"]) => Ok(oidc_callback(&auth, req).await),
+        ("POST", ["auth", "oidc", "session"]) => oidc_session(&auth, req),
         ("POST", ["auth", "logout"]) => {
-            auth.logout(req.authorization.as_deref());
+            if auth.logout(req.authorization.as_deref()) && !q.contains("from_peer=1") {
+                logout_peers(state, req.authorization.clone());
+            }
             no_content()
         }
         ("GET", ["auth", "me"]) => ok(who),
@@ -670,9 +700,153 @@ pub fn read_allowed(api: &ApiConfig, plugin: &str, method: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Handlers
 
-pub async fn login(state: &AppState, r: LoginReq) -> ApiResult<ApiResponse> {
-    let (token, p) = state.auth().login(&r.username, &r.password).ok_or_else(|| ApiError::new(401, "invalid_credentials", "invalid username or token"))?;
-    ok(LoginResp { token, user: p.user, role: p.role, expires_at: p.expires_at.unwrap_or(0) })
+/// `POST /auth/login`: local user (argon2id) or legacy token exchange, rate limited per
+/// (client IP, username).
+pub async fn login(state: &AppState, ip: Option<IpAddr>, r: LoginReq) -> ApiResult<ApiResponse> {
+    use auth::LoginLimiter;
+    let auth = state.auth();
+    let lim = LoginLimiter::global();
+    let locked = |d: Duration| {
+        let s = d.as_secs().max(1);
+        ApiError { retry_after: Some(s), ..ApiError::new(429, "too_many_attempts", format!("too many failed logins, try again in {s} s")) }
+    };
+    if r.username.len() > 256 || r.password.len() > 1024 {
+        return Err(ApiError::bad_request("username or password too long"));
+    }
+    lim.check(ip, &r.username, std::time::Instant::now()).map_err(locked)?;
+    // At most 4 argon2 verifications (19 MiB each) at a time, whatever the user names.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = SLOTS.acquire().await.map_err(|e| ApiError::internal(e.into()))?;
+    let a = auth.clone();
+    let (u, pw) = (r.username.clone(), r.password);
+    let res = tokio::task::spawn_blocking(move || a.verify_login(&u, &pw)).await.map_err(|e| ApiError::internal(e.into()))?;
+    let Some((role, method)) = res else {
+        if let Some(d) = lim.fail(ip, &r.username, auth.max_failures, auth.lockout, std::time::Instant::now()) {
+            tracing::warn!("api login: {:?} locked out for {} s from {ip:?}", r.username, d.as_secs());
+        }
+        return Err(ApiError::new(401, "invalid_credentials", "invalid username or password"));
+    };
+    lim.success(ip, &r.username);
+    let (token, p) = auth.issue(&r.username, role, method);
+    ok(LoginResp { token, user: p.user, role: p.role, expires_at: p.expires_at.unwrap_or(0), method })
+}
+
+/// Login options for the UI (public).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AuthConfig {
+    /// Username + password login is available (`api.users` or `api.tokens`).
+    pub password: bool,
+    /// OIDC is configured: show the button (`GET /auth/oidc/start`).
+    pub oidc: Option<OidcInfo>,
+    /// Sessions are signed with `api.session_secret` (valid on every node sharing it).
+    pub shared_sessions: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OidcInfo {
+    /// Button label, e.g. `Pocket ID`.
+    pub name: String,
+    /// Path to navigate to (relative to the site root).
+    pub start: String,
+}
+
+fn auth_config(auth: &Auth) -> AuthConfig {
+    AuthConfig {
+        password: auth.has_users(),
+        oidc: auth.oidc.as_ref().map(|o| OidcInfo { name: o.display_name(), start: format!("{PREFIX}/auth/oidc/start") }),
+        shared_sessions: auth.keys().shared,
+    }
+}
+
+fn redirect(to: &str, cookies: Vec<String>) -> ApiResponse {
+    let mut headers = vec![("location", to.to_string())];
+    headers.extend(cookies.into_iter().map(|c| ("set-cookie", c)));
+    ApiResponse { status: 302, body: None, raw: None, headers }
+}
+
+fn ui_error(code: &str) -> String {
+    format!("/?oidc_error={}", form_urlencoded::byte_serialize(code.as_bytes()).collect::<String>())
+}
+
+/// `GET /auth/oidc/start`: 302 to the provider with state/nonce/PKCE in a signed cookie.
+async fn oidc_start(auth: &Auth) -> ApiResponse {
+    let Some(o) = auth.oidc.clone() else { return redirect(&ui_error("not_configured"), vec![]) };
+    match o.start().await {
+        Ok((url, flow)) => {
+            let c = auth.keys().seal(true, &serde_json::to_vec(&flow).expect("flow serializes"));
+            redirect(&url, vec![oidc::set_cookie(oidc::FLOW_COOKIE, &c, 600, o.secure_cookies())])
+        }
+        Err(e) => {
+            tracing::warn!("oidc start: {}: {}", e.code, e.detail);
+            redirect(&ui_error(e.code), vec![])
+        }
+    }
+}
+
+/// `GET /auth/oidc/callback`: validate, mint a session, hand it to the SPA via a short-lived
+/// HttpOnly cookie, 302 to `/`.
+async fn oidc_callback(auth: &Auth, req: &ApiRequest) -> ApiResponse {
+    let Some(o) = auth.oidc.clone() else { return redirect(&ui_error("not_configured"), vec![]) };
+    let secure = o.secure_cookies();
+    let clear = oidc::set_cookie(oidc::FLOW_COOKIE, "", 0, secure);
+    let q = query_map(&req.query);
+    if let Some(e) = q.get("error") {
+        tracing::warn!("oidc callback: provider error {e}: {}", q.get("error_description").map(String::as_str).unwrap_or(""));
+        return redirect(&ui_error(if e == "access_denied" { "access_denied" } else { "provider_error" }), vec![clear]);
+    }
+    let flow = oidc::cookie(req.cookie.as_deref(), oidc::FLOW_COOKIE).and_then(|c| auth.keys().open(true, c)).and_then(|b| serde_json::from_slice::<oidc::Flow>(&b).ok());
+    let (Some(flow), Some(code), Some(st)) = (flow, q.get("code"), q.get("state")) else {
+        return redirect(&ui_error("state_mismatch"), vec![clear]);
+    };
+    match o.finish(flow, code, st).await {
+        Ok((user, role)) => {
+            let (token, _) = auth.issue(&user, role, auth::AuthMethod::Oidc);
+            let hand = auth.keys().seal(true, &serde_json::to_vec(&json!({"t": token, "exp": auth::now_unix() + oidc::HANDOFF_TTL})).expect("json"));
+            redirect("/?oidc=ok", vec![clear, oidc::set_cookie(oidc::HANDOFF_COOKIE, &hand, oidc::HANDOFF_TTL, secure)])
+        }
+        Err(e) => {
+            tracing::warn!("oidc callback: {}: {}", e.code, e.detail);
+            redirect(&ui_error(e.code), vec![clear])
+        }
+    }
+}
+
+/// `POST /auth/oidc/session`: return (once) the session minted by the callback.
+fn oidc_session(auth: &Auth, req: &ApiRequest) -> ApiResult<ApiResponse> {
+    let o = auth.oidc.clone().ok_or_else(|| ApiError::not_found("oidc not configured"))?;
+    // CSRF: the cookie is SameSite=Lax (not sent on cross-site POSTs) and the Origin, when
+    // present, must be the UI's.
+    if let (Some(origin), Some(ui)) = (req.origin.as_deref(), o.ui_origin())
+        && origin != ui
+    {
+        return Err(ApiError::new(403, "forbidden", "cross-origin request"));
+    }
+    let clear = oidc::set_cookie(oidc::HANDOFF_COOKIE, "", 0, o.secure_cookies());
+    let v: Option<Value> = oidc::cookie(req.cookie.as_deref(), oidc::HANDOFF_COOKIE).and_then(|c| auth.keys().open(true, c)).and_then(|b| serde_json::from_slice(&b).ok());
+    let tok = v.filter(|v| v["exp"].as_u64().is_some_and(|e| e > auth::now_unix())).and_then(|v| v["t"].as_str().map(String::from));
+    let p = tok.as_deref().and_then(|t| auth.check(Some(&format!("Bearer {t}"))));
+    let (Some(token), Some(p)) = (tok, p) else {
+        return Err(ApiError::new(401, "unauthorized", "no pending OIDC login"));
+    };
+    let mut r = ok(LoginResp { token, user: p.user, role: p.role, expires_at: p.expires_at.unwrap_or(0), method: p.method })?;
+    r.headers.push(("set-cookie", clear));
+    Ok(r)
+}
+
+/// Revoke a session on the peers too (best effort, background), so logout through the VIP
+/// holds on either node.
+fn logout_peers(state: &AppState, authz: Option<String>) {
+    let peers = state.cfg().cluster.peers;
+    let Some(a) = authz.filter(|_| !peers.is_empty()) else { return };
+    tokio::spawn(async move {
+        let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap_or_default();
+        for p in peers {
+            let url = format!("{}{PREFIX}/auth/logout?from_peer=1", p.trim_end_matches('/'));
+            if let Err(e) = c.post(&url).header("authorization", &a).send().await {
+                tracing::debug!("logout on peer {p}: {e}");
+            }
+        }
+    });
 }
 
 pub(crate) fn querylog_plugin(cfg: &Config) -> Option<String> {
@@ -1271,6 +1445,7 @@ async fn sync_receive(state: &AppState, p: crate::config_sync::Payload) -> ApiRe
             status: 409,
             body: Some(json!({"error": {"code": "sync_conflict", "theirs": ours, "message": format!("receiver changed since the last common version; not overwritten (receiver {ours}, sender {theirs})")}})),
             raw: None,
+            headers: vec![],
         }),
         Err(e) => Err(sync_err(e)),
     }
@@ -1291,7 +1466,7 @@ pub fn schema_json() -> String {
             types.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
         )*};
     }
-    add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, UpstreamFailures, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, SyncPushReq, SyncPullReq, SyncModeReq, topology::Topology);
+    add!(LoginReq, LoginResp, AuthConfig, OidcInfo, Principal, Status, StatsQuery, Stats, UpstreamFailures, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, SyncPushReq, SyncPullReq, SyncModeReq, topology::Topology);
     use catalog::{CatalogApplied, CatalogApply, CatalogResp, OverlapResp, TestQuery};
     add!(CatalogResp, CatalogApply, CatalogApplied, OverlapResp, TestQuery);
     use impact::{ImpactReq, Job as ImpactJob};

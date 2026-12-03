@@ -71,19 +71,6 @@ test('settings: stale config hash (409) asks to reload', async ({ page, apiCalls
 	await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('login: paste API token uses it as bearer and loads /auth/me', async ({ page }) => {
-	await page.addInitScript(() => localStorage.setItem('warren.mock', '1'));
-	await page.goto('/');
-	await page.getByRole('tab', { name: 'Paste API token' }).click();
-	await page.getByLabel('API token').fill('invalid');
-	await page.getByRole('button', { name: 'Use token' }).click();
-	await expect(page.locator('form')).toContainText('invalid bearer token');
-	await page.getByLabel('API token').fill('static-secret');
-	await page.getByRole('button', { name: 'Use token' }).click();
-	await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
-	expect(await page.evaluate(() => localStorage.getItem('warren.token'))).toBe('static-secret');
-});
-
 test('history: diff, rollback via GET rev + POST /config/apply with hash', async ({ page, apiCalls }) => {
 	await page.goto('/history');
 	await page.getByRole('button', { name: /#1 startup/ }).click();

@@ -91,6 +91,12 @@
 			<div class="absolute inset-x-3 bottom-3 space-y-2 text-xs text-muted">
 				{#if mockEnabled()}<div class="rounded-md bg-warn/15 px-2 py-1 text-warn">demo data (mock API)</div>{/if}
 				{#if syncLabel}<a href="/settings" class="flex items-center gap-2 hover:text-fg" data-testid="sync-indicator"><span class="h-2 w-2 rounded-full {syncLabel.c}"></span>{syncLabel.t}</a>{/if}
+				{#if app.user}
+					<div class="flex items-center gap-2 text-fg" data-testid="whoami" title={app.method === 'token' ? 'static API token' : app.method === 'oidc' ? 'signed in via SSO' : 'signed in'}>
+						<span class="truncate font-medium">{app.user}</span>
+						<span class="rounded px-1.5 py-0.5 text-[10px] uppercase {app.role === 'admin' ? 'bg-accent/15 text-accent' : 'bg-panel2 text-muted'}">{app.role}</span>
+					</div>
+				{/if}
 				<div class="flex items-center justify-between">
 					<button class="hover:text-fg" onclick={toggleTheme}>{dark ? '☀ light' : '☾ dark'}</button>
 					<button class="hover:text-fg" onclick={() => app.logout()}>sign out</button>

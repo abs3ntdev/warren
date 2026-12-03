@@ -94,7 +94,8 @@ async fn auth_roles_and_sessions() {
     let (st, v) = call(&s, "POST", "/auth/login", None, Some(json!({"username": "root", "password": ADMIN}))).await;
     assert_eq!(st, 200);
     let sess = v["token"].as_str().unwrap().to_string();
-    assert_eq!(sess.len(), 64);
+    assert!(sess.starts_with("ws1."), "{sess}");
+    assert_eq!(v["method"], "exchange");
     assert!(v["expires_at"].as_u64().unwrap() > 0);
     let (_, me) = call(&s, "GET", "/auth/me", Some(&sess), None).await;
     assert_eq!((me["user"].as_str(), me["role"].as_str()), (Some("root"), Some("admin")));
@@ -103,6 +104,75 @@ async fn auth_roles_and_sessions() {
     // unknown routes
     assert_eq!(code(&call(&s, "GET", "/nope", Some(READER), None).await.1), "not_found");
     assert_eq!(call(&s, "PATCH", "/groups", Some(ADMIN), None).await.0, 405);
+    s.server.shutdown().await;
+    std::fs::remove_dir_all(d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_users_login_and_lockout() {
+    let (d, s) = setup("users").await;
+    // Add users through the comment-preserving editor (same path as `warren user add`).
+    let path = d.join("warren.jsonc");
+    let (dir, files) = edit::read_sources(&path).unwrap();
+    let h = auth::hash_password("s3cret-pass").unwrap();
+    let out = edit::append_element(&files, &["api"], "users", &json!({"name": "ann", "role": "admin", "password_hash": h})).unwrap();
+    let out = edit::append_element(&out, &["api"], "users", &json!({"name": "rita", "password_hash": auth::hash_password("reader-pass").unwrap()})).unwrap();
+    edit::write_sources(&path, dir, &out).unwrap();
+    s.server.reload().await.unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("this comment must survive"));
+
+    let login = |u: &str, p: &str, ip: &str| {
+        let mut r = ApiRequest::new("POST", &format!("{PREFIX}/auth/login")).json(json!({"username": u, "password": p}));
+        r.client_ip = Some(ip.parse().unwrap());
+        r
+    };
+    let r = handle(&s, login("ann", "s3cret-pass", "10.9.0.1")).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let b = r.body.unwrap();
+    assert_eq!((b["role"].as_str(), b["method"].as_str()), (Some("admin"), Some("password")));
+    let tok = b["token"].as_str().unwrap().to_string();
+    let (_, me) = call(&s, "GET", "/auth/me", Some(&tok), None).await;
+    assert_eq!((me["user"].as_str(), me["method"].as_str()), (Some("ann"), Some("password")));
+    assert_eq!(call(&s, "POST", "/cache/flush", Some(&tok), None).await.0, 200);
+    // Read user.
+    let b = handle(&s, login("rita", "reader-pass", "10.9.0.1")).await.body.unwrap();
+    assert_eq!(call(&s, "POST", "/cache/flush", b["token"].as_str(), None).await.0, 403);
+    // Static tokens unchanged.
+    assert_eq!(call(&s, "POST", "/cache/flush", Some(ADMIN), None).await.0, 200);
+    let (_, me) = call(&s, "GET", "/auth/me", Some(ADMIN), None).await;
+    assert_eq!((me["method"].as_str(), me["expires_at"].as_u64()), (Some("token"), None));
+
+    // Lockout per (IP, user): 5 failures, then 429 with Retry-After even for the right password.
+    for i in 0..5 {
+        let r = handle(&s, login("ann", "wrong", "10.9.0.2")).await;
+        assert_eq!(r.status, 401, "attempt {i}");
+    }
+    let r = handle(&s, login("ann", "s3cret-pass", "10.9.0.2")).await;
+    assert_eq!(r.status, 429);
+    assert_eq!(r.body.as_ref().unwrap()["error"]["code"], "too_many_attempts");
+    assert!(r.headers.iter().any(|(k, v)| *k == "retry-after" && v.parse::<u64>().unwrap() >= 29), "{:?}", r.headers);
+    // Other IP, same user: fine. Same IP, other user: fine.
+    assert_eq!(handle(&s, login("ann", "s3cret-pass", "10.9.0.3")).await.status, 200);
+    assert_eq!(handle(&s, login("rita", "reader-pass", "10.9.0.2")).await.status, 200);
+
+    // Password change invalidates the session; removal too.
+    let (dir, files) = edit::read_sources(&path).unwrap();
+    let sel = [edit::Sel::Key("api"), edit::Sel::Key("users"), edit::Sel::Named("name", "ann")];
+    let (out, _) = edit::set_element_field(&files, &sel, "password_hash", &json!(auth::hash_password("new-pass-123").unwrap())).unwrap();
+    edit::write_sources(&path, dir, &out).unwrap();
+    s.server.reload().await.unwrap();
+    assert_eq!(call(&s, "GET", "/auth/me", Some(&tok), None).await.0, 401);
+    assert_eq!(handle(&s, login("ann", "new-pass-123", "10.9.0.1")).await.status, 200);
+
+    // Public login options.
+    let (st, v) = call(&s, "GET", "/auth/config", None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!((v["password"].as_bool(), v["oidc"].is_null(), v["shared_sessions"].as_bool()), (Some(true), true, Some(false)));
+    // OIDC routes without config: redirect back to the UI with an error.
+    let r = handle(&s, ApiRequest::new("GET", &format!("{PREFIX}/auth/oidc/start"))).await;
+    assert_eq!(r.status, 302);
+    assert!(r.headers.contains(&("location", "/?oidc_error=not_configured".into())), "{:?}", r.headers);
+    assert_eq!(call(&s, "POST", "/auth/oidc/session", None, None).await.0, 404);
     s.server.shutdown().await;
     std::fs::remove_dir_all(d).ok();
 }

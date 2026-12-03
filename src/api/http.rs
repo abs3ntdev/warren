@@ -8,7 +8,7 @@ use super::{ApiRequest, AppState, RESPONSE_HEADERS, cors_headers, handle, is_pre
 
 const MAX_BODY: usize = 4 << 20;
 
-pub async fn serve(state: &AppState, req: Request<Incoming>) -> Response<Full<Bytes>> {
+pub async fn serve(state: &AppState, req: Request<Incoming>, peer: Option<std::net::IpAddr>) -> Response<Full<Bytes>> {
     let hdr = |n: http::header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
     let cors = cors_headers(state, hdr(http::header::ORIGIN).as_deref());
     let mut b = Response::builder();
@@ -23,6 +23,9 @@ pub async fn serve(state: &AppState, req: Request<Incoming>) -> Response<Full<By
         path: req.uri().path().to_string(),
         query: req.uri().query().unwrap_or("").to_string(),
         authorization: hdr(http::header::AUTHORIZATION),
+        client_ip: client_ip(state, peer, hdr(http::header::HeaderName::from_static("x-forwarded-for")).as_deref()),
+        cookie: hdr(http::header::COOKIE),
+        origin: hdr(http::header::ORIGIN),
         body: vec![],
     };
     let resp = match Limited::new(req.into_body(), MAX_BODY).collect().await {
@@ -30,8 +33,11 @@ pub async fn serve(state: &AppState, req: Request<Incoming>) -> Response<Full<By
             r.body = c.to_bytes().to_vec();
             handle(state, r).await
         }
-        Err(_) => super::ApiResponse { status: 413, body: Some(serde_json::json!({"error": {"code": "payload_too_large", "message": "request body over 4 MiB"}})), raw: None },
+        Err(_) => super::ApiResponse { status: 413, body: Some(serde_json::json!({"error": {"code": "payload_too_large", "message": "request body over 4 MiB"}})), raw: None, headers: vec![] },
     };
+    for (k, v) in &resp.headers {
+        b = b.header(*k, v);
+    }
     if let Some(raw) = resp.raw {
         b = b.header("cache-control", "no-store").header("content-type", raw.content_type);
         if let Some(f) = &raw.filename {
@@ -44,4 +50,16 @@ pub async fn serve(state: &AppState, req: Request<Incoming>) -> Response<Full<By
     }
     let body = resp.body.map(|v| Bytes::from(v.to_string())).unwrap_or_default();
     b.status(resp.status).body(Full::new(body)).expect("valid response")
+}
+
+/// The TCP peer, or for a peer in `api.trusted_proxies` the last `X-Forwarded-For` entry.
+fn client_ip(state: &AppState, peer: Option<std::net::IpAddr>, xff: Option<&str>) -> Option<std::net::IpAddr> {
+    let p = peer?;
+    let trusted = state.trusted_proxies();
+    if trusted.iter().any(|n| n.contains(&p))
+        && let Some(ip) = xff.and_then(|x| x.rsplit(',').next()).and_then(|s| s.trim().parse().ok())
+    {
+        return Some(ip);
+    }
+    Some(p)
 }

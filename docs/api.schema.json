@@ -93,6 +93,60 @@
         }
       ]
     },
+    "AuthConfig": {
+      "description": "Login options for the UI (public).",
+      "properties": {
+        "oidc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OidcInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "OIDC is configured: show the button (`GET /auth/oidc/start`)."
+        },
+        "password": {
+          "description": "Username + password login is available (`api.users` or `api.tokens`).",
+          "type": "boolean"
+        },
+        "shared_sessions": {
+          "description": "Sessions are signed with `api.session_secret` (valid on every node sharing it).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "password",
+        "shared_sessions"
+      ],
+      "type": "object"
+    },
+    "AuthMethod": {
+      "description": "How the caller authenticated.",
+      "oneOf": [
+        {
+          "const": "token",
+          "description": "A static `api.tokens` bearer.",
+          "type": "string"
+        },
+        {
+          "const": "password",
+          "description": "Session from a local user's password.",
+          "type": "string"
+        },
+        {
+          "const": "exchange",
+          "description": "Session from the legacy token-name + token-value login.",
+          "type": "string"
+        },
+        {
+          "const": "oidc",
+          "description": "Session from the OIDC callback.",
+          "type": "string"
+        }
+      ]
+    },
     "BlockList": {
       "properties": {
         "entries": {
@@ -1973,11 +2027,11 @@
       "additionalProperties": false,
       "properties": {
         "password": {
-          "description": "The token value.",
+          "description": "The user's password (or the token value).",
           "type": "string"
         },
         "username": {
-          "description": "Token name (`api.tokens[].name`).",
+          "description": "`api.users[].name` (or, for compatibility, a token name `api.tokens[].name`).",
           "type": "string"
         }
       },
@@ -1995,10 +2049,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "method": {
+          "$ref": "#/$defs/AuthMethod"
+        },
         "role": {
           "$ref": "#/$defs/ApiRole"
         },
         "token": {
+          "description": "Session bearer token (`ws1.` prefix, signed, stateless).",
           "type": "string"
         },
         "user": {
@@ -2009,7 +2067,25 @@
         "token",
         "user",
         "role",
-        "expires_at"
+        "expires_at",
+        "method"
+      ],
+      "type": "object"
+    },
+    "OidcInfo": {
+      "properties": {
+        "name": {
+          "description": "Button label, e.g. `Pocket ID`.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Path to navigate to (relative to the site root).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "start"
       ],
       "type": "object"
     },
@@ -2310,17 +2386,21 @@
             "null"
           ]
         },
+        "method": {
+          "$ref": "#/$defs/AuthMethod"
+        },
         "role": {
           "$ref": "#/$defs/ApiRole"
         },
         "user": {
-          "description": "Token name from `api.tokens[].name`.",
+          "description": "User name (`api.users[].name`, OIDC user name) or token name (`api.tokens[].name`).",
           "type": "string"
         }
       },
       "required": [
         "user",
-        "role"
+        "role",
+        "method"
       ],
       "type": "object"
     },
@@ -4037,6 +4117,9 @@
     "AppleProfileReq": {
       "$ref": "#/$defs/AppleProfileReq"
     },
+    "AuthConfig": {
+      "$ref": "#/$defs/AuthConfig"
+    },
     "BlockList": {
       "$ref": "#/$defs/BlockList"
     },
@@ -4111,6 +4194,9 @@
     },
     "LoginResp": {
       "$ref": "#/$defs/LoginResp"
+    },
+    "OidcInfo": {
+      "$ref": "#/$defs/OidcInfo"
     },
     "OverlapResp": {
       "$ref": "#/$defs/OverlapResp"

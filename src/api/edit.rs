@@ -207,8 +207,60 @@ pub fn remove_element(files: &BTreeMap<String, String>, path: &[Sel]) -> Result<
     bail!("not found in the config files: {path:?}")
 }
 
+/// Append `value` to the array `parent.key` (created if missing) in the fragment that already
+/// defines it (first one, sorted), else the one defining `parent`, else the first file.
+pub fn append_element(files: &BTreeMap<String, String>, parent: &[&str], key: &str, value: &Value) -> Result<BTreeMap<String, String>> {
+    let parsed = |t: &str| CstRootNode::parse(t, &parse_options()).ok();
+    let target = files
+        .iter()
+        .find(|(_, t)| has_key(t, parent, key))
+        .or_else(|| files.iter().find(|(_, t)| parsed(t).and_then(|r| object_at(&r, parent, false)).is_some()))
+        .or_else(|| files.iter().next())
+        .map(|(n, _)| n.clone())
+        .context("no config files")?;
+    let root = CstRootNode::parse(&files[&target], &parse_options()).map_err(|e| anyhow::anyhow!("{target}: {e}"))?;
+    let obj = object_at(&root, parent, true).context("config root is not an object")?;
+    obj.array_value_or_set(key).append(to_input(value));
+    let mut out = files.clone();
+    out.insert(target, root.to_string());
+    Ok(out)
+}
+
+/// Set `field` of the object element at `path` (last step `Named`), keeping comments.
+pub fn set_element_field(files: &BTreeMap<String, String>, path: &[Sel], field: &str, value: &Value) -> Result<(BTreeMap<String, String>, String)> {
+    for (name, text) in files {
+        let root = CstRootNode::parse(text, &parse_options()).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        if let Some(el) = element_at(&root, path) {
+            let o = el.as_object().context("element is not an object")?;
+            match o.get(field) {
+                Some(p) => p.set_value(to_input(value)),
+                None => {
+                    o.append(field, to_input(value));
+                }
+            }
+            let mut out = files.clone();
+            out.insert(name.clone(), root.to_string());
+            return Ok((out, name.clone()));
+        }
+    }
+    bail!("not found in the config files: {path:?}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn append_and_set_field_keep_comments() {
+        let f = BTreeMap::from([("w.jsonc".to_string(), "// top\n{\n  \"api\": { \"tokens\": [] } // api\n}\n".to_string())]);
+        let out = append_element(&f, &["api"], "users", &json!({"name": "a", "role": "admin", "password_hash": "$argon2id$x"})).unwrap();
+        let out = append_element(&out, &["api"], "users", &json!({"name": "b", "password_hash": "$argon2id$y"})).unwrap();
+        let (out, _) = set_element_field(&out, &[Sel::Key("api"), Sel::Key("users"), Sel::Named("name", "a")], "password_hash", &json!("$argon2id$z")).unwrap();
+        let t = &out["w.jsonc"];
+        assert!(t.starts_with("// top\n") && t.contains("// api"), "{t}");
+        let c = validate(&out).unwrap();
+        assert_eq!(c.api.users.iter().map(|u| (u.name.as_str(), u.password_hash.as_str())).collect::<Vec<_>>(), [("a", "$argon2id$z"), ("b", "$argon2id$y")]);
+        assert!(set_element_field(&out, &[Sel::Key("api"), Sel::Key("users"), Sel::Named("name", "zz")], "role", &json!("read")).is_err());
+    }
+
     use super::*;
     use serde_json::json;
 
