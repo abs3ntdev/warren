@@ -19,6 +19,14 @@ use crate::pipeline::{Resolver, Trace};
 const BUCKETS: [f64; 13] = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
 
 #[derive(Default, Clone)]
+struct SpoolMetric {
+    events: u64,
+    bytes: u64,
+    spooled: u64,
+    replayed: u64,
+}
+
+#[derive(Default, Clone)]
 struct Histogram {
     counts: [u64; BUCKETS.len()],
     sum: f64,
@@ -256,6 +264,8 @@ struct State {
     /// (plugin, reason) -> events: queue_full, batch_failed, events_lagged.
     plugin_dropped: BTreeMap<(String, &'static str), u64>,
     plugin_xcalls: BTreeMap<(String, String, String), u64>,
+    /// plugin -> query-log spool counters.
+    plugin_spool: BTreeMap<String, SpoolMetric>,
     /// (plugin, hook) -> latency
     plugin_latency: BTreeMap<(String, String), Histogram>,
     /// (plugin, hook) -> calls skipped by filters
@@ -545,6 +555,23 @@ impl Metrics {
     pub fn plugin_log_failed(&self, plugin: &str, n: u64) {
         *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "batch_failed")).or_default() += n;
     }
+    /// Oldest spooled query-log events dropped because the spool hit its size cap.
+    pub fn plugin_log_spool_dropped(&self, plugin: &str, n: u64) {
+        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "spool_full")).or_default() += n;
+    }
+    pub fn plugin_log_spooled(&self, plugin: &str, n: u64) {
+        self.state.lock().unwrap().plugin_spool.entry(plugin.into()).or_default().spooled += n;
+    }
+    pub fn plugin_log_replayed(&self, plugin: &str, n: u64) {
+        self.state.lock().unwrap().plugin_spool.entry(plugin.into()).or_default().replayed += n;
+    }
+    /// Current spool depth (events, bytes).
+    pub fn plugin_spool(&self, plugin: &str, events: u64, bytes: u64) {
+        let mut s = self.state.lock().unwrap();
+        let e = s.plugin_spool.entry(plugin.into()).or_default();
+        e.events = events;
+        e.bytes = bytes;
+    }
     pub fn plugin_events_dropped(&self, plugin: &str, n: u64) {
         *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "events_lagged")).or_default() += n;
     }
@@ -763,6 +790,22 @@ impl Metrics {
         for ((p, r), n) in &s.plugin_dropped {
             let _ = writeln!(o, "warren_plugin_log_dropped_total{{plugin=\"{}\",reason=\"{r}\"}} {n}", esc(p));
         }
+        head(&mut o, "warren_plugin_log_spool_events", "gauge", "Query-log events spooled on disk waiting for replay (hooks.log.spool_max_mb).");
+        for (p, m) in &s.plugin_spool {
+            let _ = writeln!(o, "warren_plugin_log_spool_events{{plugin=\"{}\"}} {}", esc(p), m.events);
+        }
+        head(&mut o, "warren_plugin_log_spool_bytes", "gauge", "Size of the on-disk query-log spool.");
+        for (p, m) in &s.plugin_spool {
+            let _ = writeln!(o, "warren_plugin_log_spool_bytes{{plugin=\"{}\"}} {}", esc(p), m.bytes);
+        }
+        head(&mut o, "warren_plugin_log_spooled_total", "counter", "Query-log events written to the spool after a failed batch.");
+        for (p, m) in &s.plugin_spool {
+            let _ = writeln!(o, "warren_plugin_log_spooled_total{{plugin=\"{}\"}} {}", esc(p), m.spooled);
+        }
+        head(&mut o, "warren_plugin_log_replayed_total", "counter", "Spooled query-log events delivered after the plugin recovered.");
+        for (p, m) in &s.plugin_spool {
+            let _ = writeln!(o, "warren_plugin_log_replayed_total{{plugin=\"{}\"}} {}", esc(p), m.replayed);
+        }
         head(&mut o, "warren_plugin_call_duration_seconds", "histogram", "Plugin hook call latency.");
         for ((p, h), hist) in &s.plugin_latency {
             hist.render(&mut o, "warren_plugin_call_duration_seconds", &format!("plugin=\"{}\",hook=\"{}\"", esc(p), esc(h)));
@@ -920,6 +963,7 @@ mod tests {
         m.alert(true);
         m.plugin_call("pl", "h", "ok", Duration::from_millis(1));
         m.plugin_log_dropped("pl");
+        m.plugin_spool("pl", 1, 2);
         m.plugin_xcall("pl", "p2", "ok");
         m.plugin_skip("pl", "h");
         m.plugin_breaker_trip("pl");

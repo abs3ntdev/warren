@@ -48,7 +48,13 @@ reference plugin `plugins/pangolin`.
   bounded per-plugin queue (`hooks.log.queue`, default 10000); a full queue drops the event
   (`warren_plugin_log_dropped_total{reason="queue_full"}`). A task per plugin sends batches of up to
   `hooks.log.batch_size` (500) at least every `hooks.log.flush_ms` (1000). Failed batches are dropped and counted
-  (`reason="batch_failed"`). Events carry timestamp, client, name, qtype, rcode, answers, `decision`
+  (`reason="batch_failed"`), unless `hooks.log.spool_max_mb` > 0: then they are appended to
+  `state_dir/plugins/<name>/log-spool.jsonl` and replayed oldest first (before any new batch, and every
+  `hooks.log.spool_retry_secs`, default 30, while idle) once the plugin accepts batches again. Over the cap the
+  oldest spooled events are dropped (`reason="spool_full"`). Spool depth is in `/status` `log_spool.<plugin>`
+  (`events`, `bytes`, `spooled`, `replayed`, `dropped`, `oldest_ms`, `last_error`) and metrics
+  `warren_plugin_log_spool_events` / `_bytes`, `warren_plugin_log_spooled_total`, `warren_plugin_log_replayed_total`.
+  Recommended for pg-querylog (`"spool_max_mb": 64`). Events carry timestamp, client, name, qtype, rcode, answers, `decision`
   (`<stage>:<verdict>`, e.g. `upstream:noerror`, `blocking:nxdomain`, `plugin:answer`), rule, group and latency.
 - [x] `events.on(event)`: `vrrp-state` (`warren notify-state`), `list-update-failed`, `upstream-failed` (at most one
   per upstream per 10 s), `config-reloaded`, `plugin-breaker-open`, `provider-failed` (provider leaves `ok`).
@@ -103,7 +109,7 @@ Config as implemented (all fields `deny_unknown_fields`):
   // or "source": "ghcr.io/abs3ntdev/warren-plugin-failover-a:0.2.0" (exactly one of path/source)
   "sha256": "...",                                     // optional for path, required for source
   "hooks": { "rules": { "interval_secs": 10 },         // background timer (v0.1 requires it)
-             "log": { "batch_size": 500, "flush_ms": 1000, "queue": 10000 } }, // query-log batching
+             "log": { "batch_size": 500, "flush_ms": 1000, "queue": 10000, "spool_max_mb": 0, "spool_retry_secs": 30 } }, // query-log batching (+ on-disk spool when > 0)
   "capabilities": {
     "allow_http": ["pangolin-api.asdf.cafe"],          // wasi:http hosts (host = any port, host:port = exact)
     "allow_net": ["192.168.0.10:443", "192.168.0.11:443"], // wasi:sockets destinations

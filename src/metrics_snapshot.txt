@@ -108,6 +108,14 @@ warren_plugin_calls_total{plugin,hook,result}
 TYPE warren_plugin_xcalls_total counter
 TYPE warren_plugin_log_dropped_total counter
 warren_plugin_log_dropped_total{plugin,reason}
+TYPE warren_plugin_log_spool_events gauge
+warren_plugin_log_spool_events{plugin}
+TYPE warren_plugin_log_spool_bytes gauge
+warren_plugin_log_spool_bytes{plugin}
+TYPE warren_plugin_log_spooled_total counter
+warren_plugin_log_spooled_total{plugin}
+TYPE warren_plugin_log_replayed_total counter
+warren_plugin_log_replayed_total{plugin}
 TYPE warren_plugin_call_duration_seconds histogram
 warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.0005"}
 warren_plugin_call_duration_seconds_bucket{plugin,hook,le="0.001"}

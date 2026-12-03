@@ -110,11 +110,17 @@ pub struct LogHook {
     /// Bounded queue between the query path and the plugin. Full = drop (counted in
     /// `warren_plugin_log_dropped_total`); queries never wait.
     pub queue: usize,
+    /// On-disk spool for batches the plugin rejects (e.g. its database is down), in MiB at
+    /// `state_dir/plugins/<name>/log-spool.jsonl`. Replayed oldest first once the plugin accepts
+    /// batches again; over the cap the oldest events are dropped (`spool_full`). 0 = off.
+    pub spool_max_mb: u64,
+    /// Seconds between replay attempts while the spool is non-empty and no new events arrive.
+    pub spool_retry_secs: u64,
 }
 
 impl Default for LogHook {
     fn default() -> Self {
-        Self { batch_size: 500, flush_ms: 1000, queue: 10_000 }
+        Self { batch_size: 500, flush_ms: 1000, queue: 10_000, spool_max_mb: 0, spool_retry_secs: 30 }
     }
 }
 

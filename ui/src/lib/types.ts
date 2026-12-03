@@ -160,6 +160,19 @@ export interface Status {
 	history: boolean;
 	/** Configured peers + last drift check (newer servers). */
 	cluster?: { interval_secs: number; peers: { url: string; reachable: boolean | null; in_sync: boolean | null }[] };
+	/** Query-log spools (`hooks.log.spool_max_mb`) by plugin. */
+	log_spool?: Record<string, LogSpool>;
+}
+
+export interface LogSpool {
+	events: number;
+	bytes: number;
+	max_bytes: number;
+	spooled: number;
+	replayed: number;
+	dropped: number;
+	oldest_ms: number | null;
+	last_error: string | null;
 }
 
 export type BreakerState = 'closed' | 'open' | 'half_open';

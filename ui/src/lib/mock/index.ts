@@ -708,7 +708,12 @@ export async function handle(req: Request): Promise<Response> {
 					devices: true,
 					history: true,
 					cluster: { interval_secs: 60, peers: [{ url: 'http://tower.lan:8053', reachable: true, in_sync: true }, { url: 'http://dietpi.lan:8053', reachable: true, in_sync: false }] },
-					pause: pauseFor(clientsCtx, null, null)
+					pause: pauseFor(clientsCtx, null, null),
+					// `warren.mock.spool=1`: the query-log plugin's database is down and events are spooling.
+					log_spool:
+						typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.spool') === '1'
+							? { 'pg-querylog': { events: 18_240, bytes: 3_400_000, max_bytes: 67_108_864, spooled: 18_240, replayed: 0, dropped: 0, oldest_ms: now() - 600_000, last_error: 'connect 192.168.0.229:5434: connection refused' } }
+							: {}
 				});
 			}
 			case path === '/ratelimit':

@@ -50,3 +50,14 @@ test('docker bridge gateway client is attributed', async ({ page, apiCalls }) =>
 	await expect(page.getByLabel('docker gateway')).toContainText('radarr, sonarr');
 	expect(apiCalls.some((c) => c.path === '/clients/attribution')).toBe(true);
 });
+
+test('dashboard shows the query-log spool while the database is down', async ({ page, apiCalls: _ }) => {
+	await page.goto('/');
+	await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+	await expect(page.getByTestId('log-spool')).toHaveCount(0);
+	await page.evaluate(() => localStorage.setItem('warren.mock.spool', '1'));
+	await page.reload();
+	await expect(page.getByTestId('log-spool')).toContainText('pg-querylog');
+	await expect(page.getByTestId('log-spool')).toContainText('18,240 events');
+	await expect(page.getByTestId('log-spool')).toContainText('connection refused');
+});

@@ -263,6 +263,8 @@ pub struct Status {
     pub cluster: topology::ClusterInfo,
     /// Global blocking pause (`null` = blocking active).
     pub pause: Option<clients::Pause>,
+    /// Query-log spools (`hooks.log.spool_max_mb`) per plugin: pending events, totals, last error.
+    pub log_spool: BTreeMap<String, crate::plugins::spool::SpoolStatus>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
@@ -902,6 +904,7 @@ pub async fn status(state: &AppState) -> Status {
         history: has_plugin(&cfg, &cfg.api.history_plugin),
         cluster: topology::cluster_info(&cfg),
         pause: clients::global_pause(state),
+        log_spool: crate::plugins::spool::statuses(),
     }
 }
 

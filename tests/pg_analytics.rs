@@ -26,14 +26,26 @@ impl Drop for Pg {
 }
 
 fn docker_pg() -> Option<Pg> {
+    docker_pg_with(false)
+}
+
+/// `restartable`: no `--rm` and a fixed host port, so `docker stop` / `docker start` keep both.
+fn docker_pg_with(restartable: bool) -> Option<Pg> {
     let ok = std::process::Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]).output().is_ok_and(|o| o.status.success());
     if !ok {
         eprintln!("SKIPPED pg_analytics: docker is not available");
         return None;
     }
-    let name = format!("warren-pgana-{}", std::process::id());
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = format!("warren-pgana-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let publish = if restartable {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("127.0.0.1:{p}:5432")
+    } else {
+        "127.0.0.1::5432".to_string()
+    };
     let out = std::process::Command::new("docker")
-        .args(["run", "-d", "--rm", "--name", &name, "-e", "POSTGRES_PASSWORD=pw", "-e", "POSTGRES_USER=warren", "-e", "POSTGRES_DB=dns", "-p", "127.0.0.1::5432", "postgres:18-alpine"])
+        .args(["run", "-d", if restartable { "--restart=no" } else { "--rm" }, "--name", &name, "-e", "POSTGRES_PASSWORD=pw", "-e", "POSTGRES_USER=warren", "-e", "POSTGRES_DB=dns", "-p", &publish, "postgres:18-alpine"])
         .output()
         .unwrap();
     assert!(out.status.success(), "docker run postgres: {}", String::from_utf8_lossy(&out.stderr));
@@ -215,4 +227,103 @@ async fn pg_querylog_rollups_trends_upstreams_new_domains() {
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// `hooks.log.spool_max_mb`: with the database unreachable mid-run, failed batches go to the
+/// on-disk spool (shown in `/status` and metrics) and are replayed in order on reconnect.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_querylog_spools_while_db_down_and_replays() {
+    let Some(pg) = docker_pg_with(true) else { return };
+    let ready = |pg: &Pg| std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().is_ok_and(|r| r.status.success());
+    for i in 0..120 {
+        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        if r.status.success() {
+            break;
+        }
+        assert!(i < 119, "postgres did not become ready");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let d = tmpdir("pg-spool");
+    std::fs::write(d.join("pgpass"), "pw\n").unwrap();
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let cfg = json!({
+        "server": { "listen": ["127.0.0.1:0"], "http_listen": null, "control_socket": d.join("control.sock"), "state_dir": d },
+        "upstream": { "servers": [format!("udp://{up}")], "timeout_ms": 300 },
+        "cache": { "enabled": false },
+        "rebinding": { "enabled": false },
+        "plugins": [{
+            "name": "pglog", "path": build_plugin("pg-querylog"),
+            "capabilities": { "allow_net": [format!("127.0.0.1:{}", pg.port)] },
+            "secrets": { "password": { "file": d.join("pgpass") } },
+            "hooks": { "log": { "batch_size": 20, "flush_ms": 100, "spool_max_mb": 1, "spool_retry_secs": 1 }, "rules": { "interval_secs": 3600 } },
+            "limits": { "bg_timeout_ms": 5000 },
+            "config": { "host": "127.0.0.1", "port": pg.port, "db": "dns", "user": "warren", "table": "qlog", "connect_timeout_ms": 500 },
+        }],
+    });
+    let server = start(&d, &cfg).await;
+    let dns = server.dns_addrs[0];
+    // Tolerant: the table only exists after the first batch.
+    let count = |pg: &Pg| {
+        let o = std::process::Command::new("docker").args(["exec", &pg.name, "psql", "-U", "warren", "-d", "dns", "-tAc", "SELECT count(*) FROM qlog WHERE qname LIKE 'spool%'"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().unwrap_or(0)
+    };
+    for i in 0..5 {
+        query_rcode(dns, &format!("spool-before{i}.test")).await.unwrap();
+    }
+    for _ in 0..200 {
+        if count(&pg) >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count(&pg), 5);
+
+    // Database goes away mid-run (stopped: connects are refused).
+    assert!(std::process::Command::new("docker").args(["stop", "-t", "5", &pg.name]).status().unwrap().success());
+    for i in 0..30 {
+        query_rcode(dns, &format!("spool-down{i}.test")).await.unwrap();
+    }
+    let spool = d.join("plugins/pglog/log-spool.jsonl");
+    let mut st = Value::Null;
+    for _ in 0..200 {
+        st = serde_json::to_value(warren::plugins::spool::statuses().get("pglog").cloned()).unwrap();
+        if st["events"].as_u64().unwrap_or(0) >= 30 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(st["events"], 30, "{st}");
+    assert!(st["last_error"].is_string(), "{st}");
+    assert!(spool.exists());
+    let m = warren::metrics::global().render(None, &[], "h", 0);
+    assert!(m.contains("warren_plugin_log_spool_events{plugin=\"pglog\"} 30"), "{m}");
+
+    // Back up: spool replays (oldest first), then new events follow.
+    assert!(std::process::Command::new("docker").args(["start", &pg.name]).status().unwrap().success());
+    for i in 0..120 {
+        if ready(&pg) {
+            break;
+        }
+        assert!(i < 119, "postgres did not come back");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    for i in 0..3 {
+        query_rcode(dns, &format!("spool-after{i}.test")).await.unwrap();
+    }
+    for _ in 0..300 {
+        if count(&pg) >= 38 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(count(&pg), 38, "all rows, none lost or duplicated");
+    let st = serde_json::to_value(warren::plugins::spool::statuses()["pglog"].clone()).unwrap();
+    assert_eq!(st["events"], 0, "{st}");
+    assert!(st["replayed"].as_u64().unwrap() >= 30, "{st}");
+    assert!(!spool.exists());
+    // Order preserved: every "down" row is older than every "after" row.
+    let ok = psql(&pg, "SELECT (SELECT max(ts) FROM qlog WHERE qname LIKE 'spool-down%') <= (SELECT min(ts) FROM qlog WHERE qname LIKE 'spool-after%')");
+    assert_eq!(ok, "t");
+    server.shutdown().await;
 }

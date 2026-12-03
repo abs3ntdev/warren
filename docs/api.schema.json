@@ -2992,6 +2992,68 @@
       ],
       "type": "string"
     },
+    "SpoolStatus": {
+      "description": "Spool state shown in `/status` (`log_spool.<plugin>`).",
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dropped": {
+          "description": "Oldest events dropped because the spool was full.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "events": {
+          "description": "Events waiting for replay.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "oldest_ms": {
+          "description": "Unix ms of the oldest pending event.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "replayed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "spooled": {
+          "description": "Totals since start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "bytes",
+        "max_bytes",
+        "spooled",
+        "replayed",
+        "dropped"
+      ],
+      "type": "object"
+    },
     "StaleQuery": {
       "additionalProperties": false,
       "properties": {
@@ -3275,6 +3337,13 @@
           "items": true,
           "type": "array"
         },
+        "log_spool": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SpoolStatus"
+          },
+          "description": "Query-log spools (`hooks.log.spool_max_mb`) per plugin: pending events, totals, last error.",
+          "type": "object"
+        },
         "node": {
           "type": "string"
         },
@@ -3359,7 +3428,8 @@
         "querylog",
         "devices",
         "history",
-        "cluster"
+        "cluster",
+        "log_spool"
       ],
       "type": "object"
     },

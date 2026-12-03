@@ -264,7 +264,7 @@
   //     "path": "/usr/share/warren/plugins/pg-querylog.wasm",
   //     "capabilities": { "allow_net": ["postgresql18:5432"] },
   //     "secrets": { "password": { "file": "pg.password" } },
-  //     "hooks": { "log": { "batch_size": 500, "flush_ms": 2000 }, "rules": { "interval_secs": 3600 } },
+  //     "hooks": { "log": { "batch_size": 500, "flush_ms": 2000, "spool_max_mb": 64 }, "rules": { "interval_secs": 3600 } },
   //     "config": { "host": "postgresql18", "port": 5432, "db": "dns", "user": "warren", "retention_days": 30 },
   //   },
   // ],

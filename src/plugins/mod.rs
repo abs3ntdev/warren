@@ -18,6 +18,7 @@ pub mod hot;
 pub mod net;
 pub mod oci;
 pub mod runtime;
+pub mod spool;
 pub(crate) mod tls_pin;
 
 use std::collections::BTreeMap;
@@ -284,7 +285,7 @@ impl PluginManager {
                     let mut log = None;
                     if let Some(h) = inst.v2() {
                         if h.exports.log || h.exports.log_ext {
-                            let (s, t) = bg::start_log(inst.clone(), h);
+                            let (s, t) = bg::start_log(inst.clone(), h, &self.state_dir);
                             log = Some(s);
                             bgt.push(t);
                         }

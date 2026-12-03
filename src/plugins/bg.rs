@@ -360,32 +360,76 @@ pub struct LogSink {
     dropped: Arc<AtomicU64>,
 }
 
-pub(crate) fn start_log(p: Arc<crate::plugins::runtime::Loaded>, hot: &HotPlugin) -> (LogSink, tokio::task::JoinHandle<()>) {
+pub(crate) fn start_log(p: Arc<crate::plugins::runtime::Loaded>, hot: &HotPlugin, state_dir: &std::path::Path) -> (LogSink, tokio::task::JoinHandle<()>) {
     let cfg = hot.cfg.hooks.log.clone();
     let (tx, mut rx) = mpsc::channel::<(QueryEvent, u32)>(cfg.queue);
     let sink = LogSink { plugin: hot.cfg.name.clone(), tx, dropped: Default::default() };
+    let mut spool = (cfg.spool_max_mb > 0).then(|| {
+        super::spool::Spool::open(&hot.cfg.name, state_dir.join("plugins").join(&hot.cfg.name).join("log-spool.jsonl"), cfg.spool_max_mb << 20)
+    });
     let task = bg_runtime().spawn(async move {
         let Some(hot) = p.v2() else { return };
         let mut buf: Vec<(QueryEvent, u32)> = Vec::with_capacity(cfg.batch_size);
         let flush = Duration::from_millis(cfg.flush_ms);
+        let retry = Duration::from_secs(cfg.spool_retry_secs.max(1));
         loop {
-            // Wait for the first event, then gather until batch_size or flush interval.
-            match rx.recv().await {
-                Some(e) => buf.push(e),
+            // Wait for the first event, then gather until batch_size or flush interval. With a
+            // pending spool, wake every `spool_retry_secs` to retry the replay even when idle.
+            let pending = spool.as_ref().is_some_and(|s| !s.is_empty());
+            let first = if pending {
+                match tokio::time::timeout(retry, rx.recv()).await {
+                    Ok(e) => e.map(Some),
+                    Err(_) => Some(None),
+                }
+            } else {
+                rx.recv().await.map(Some)
+            };
+            match first {
+                Some(Some(e)) => buf.push(e),
+                Some(None) => {}
                 None => return,
             }
-            let deadline = tokio::time::Instant::now() + flush;
-            while buf.len() < cfg.batch_size {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(e)) => buf.push(e),
-                    Ok(None) | Err(_) => break,
+            if !buf.is_empty() {
+                let deadline = tokio::time::Instant::now() + flush;
+                while buf.len() < cfg.batch_size {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(e)) => buf.push(e),
+                        Ok(None) | Err(_) => break,
+                    }
                 }
+            }
+            // Spooled events go first so rows arrive in order.
+            let replayed = match spool.as_mut() {
+                Some(s) if !s.is_empty() => s.replay(cfg.batch_size, |b| hot.log_batch(b)).await.is_ok(),
+                _ => true,
+            };
+            if buf.is_empty() {
+                continue;
             }
             let n = buf.len();
             let batch = std::mem::replace(&mut buf, Vec::with_capacity(cfg.batch_size));
-            if let Err(e) = hot.log_batch(batch).await {
-                tracing::warn!(target: "warren::plugin", plugin = %hot.cfg.name, "log.batch of {n} events failed (dropped): {e:#}");
-                crate::metrics::global().plugin_log_failed(&hot.cfg.name, n as u64);
+            let res = match (replayed, spool.is_some()) {
+                (false, _) => Err(("spool replay pending".to_string(), batch)),
+                // Keep a copy only when there is a spool to put it in.
+                (true, true) => hot.log_batch(batch.clone()).await.map_err(|e| (format!("{e:#}"), batch)),
+                (true, false) => hot.log_batch(batch).await.map_err(|e| (format!("{e:#}"), vec![])),
+            };
+            if let Err((e, batch)) = res {
+                match spool.as_mut().map(|s| s.append(&batch, &e)) {
+                    Some(Ok(())) => {
+                        if replayed {
+                            tracing::warn!(target: "warren::plugin", plugin = %hot.cfg.name, "log.batch of {n} events failed (spooled): {e}");
+                        }
+                    }
+                    other => {
+                        let why = match other {
+                            Some(Err(io)) => format!("{e}; spool write failed: {io}"),
+                            _ => e,
+                        };
+                        tracing::warn!(target: "warren::plugin", plugin = %hot.cfg.name, "log.batch of {n} events failed (dropped): {why}");
+                        crate::metrics::global().plugin_log_failed(&hot.cfg.name, n as u64);
+                    }
+                }
             }
         }
     });

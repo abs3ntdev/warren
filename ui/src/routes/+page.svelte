@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
-	import { fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
+	import { fmtAgo, fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
 	import type { Bucket, CoreStats, RateLimitStatus, Status, StatsResponse, Upstreams } from '#lib/types.ts';
 	import Chart from '#lib/components/Chart.svelte';
 	import Stat from '#lib/components/Stat.svelte';
@@ -92,6 +92,12 @@
 </PageHeader>
 
 {#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
+{#each Object.entries(overview?.log_spool ?? {}).filter(([, s]) => s.events > 0) as [plugin, s] (plugin)}
+	<div class="card mb-4 border-warn/40 text-sm" data-testid="log-spool">
+		Query log <span class="font-mono">{plugin}</span> is buffering on disk: {fmtInt(s.events)} events ({fmtCompact(s.bytes)}B of {fmtCompact(s.max_bytes)}B){#if s.oldest_ms}, oldest {fmtAgo(Math.floor(s.oldest_ms / 1000))}{/if}. They are replayed when it recovers.{#if s.dropped}<span class="text-block"> {fmtInt(s.dropped)} oldest events dropped (spool full).</span>{/if}
+		{#if s.last_error}<div class="mt-1 truncate text-xs text-muted" title={s.last_error}>{s.last_error}</div>{/if}
+	</div>
+{/each}
 
 <div class="grid grid-cols-2 gap-3 lg:grid-cols-5">
 	{#if t}
