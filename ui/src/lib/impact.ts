@@ -100,3 +100,9 @@ export function describe(r: ImpactReq): string {
 	if (r.rule) return `${r.rule.action === 'block' ? 'blocking' : 'allowing'} ${r.rule.domain}`;
 	return 'change';
 }
+
+/** Exceptions chosen in the preview become permanent allow rules (all groups) once enabled. */
+export async function applyExceptions(domains: string[]): Promise<void> {
+	const { clientsApi } = await import('./clients/api');
+	for (const domain of domains) await clientsApi.addRule({ domain, action: 'allow', scope: 'everyone', ttl_secs: null, reason: 'ui: impact preview exception' });
+}

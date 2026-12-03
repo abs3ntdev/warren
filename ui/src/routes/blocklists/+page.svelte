@@ -6,6 +6,8 @@
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import BlocklistCatalog from '#lib/components/BlocklistCatalog.svelte';
+	import ImpactPreview from '#lib/components/ImpactPreview.svelte';
+	import { applyExceptions, type ImpactReq } from '#lib/impact.ts';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 
@@ -81,6 +83,37 @@
 		await api.removeTempRule(id).catch((e) => app.notify(errText(e), 'err'));
 		await load();
 	}
+	// "Preview impact" (what would this break?) for removing a list, adding a URL, or a rule.
+	let impactOpen = $state(false);
+	let impactReq = $state<ImpactReq | null>(null);
+	let impactApply = $state<((exc: string[]) => Promise<void>) | undefined>();
+	let impactLabel = $state('Enable');
+	function previewImpact(req: ImpactReq, label: string, apply?: (exc: string[]) => Promise<void>) {
+		impactReq = req;
+		impactLabel = label;
+		impactApply = apply;
+		impactOpen = true;
+	}
+	function previewTemp() {
+		const domain = tform.domain.trim();
+		if (!domain) return app.notify('Enter a domain first', 'err');
+		previewImpact({ rule: { domain, action: tform.action }, groups: tform.group ? [tform.group] : null }, tform.action === 'allow' ? 'Allow' : 'Block', async (exc) => {
+			await api.addTempRule({ domain, action: tform.action, ttl_secs: Math.round(tform.hours * 3600), group: tform.group || null, reason: 'ui' });
+			await applyExceptions(exc);
+			tform.domain = '';
+			await load();
+		});
+	}
+	function previewList() {
+		if (!form.url) return;
+		const f = { ...form };
+		previewImpact({ url: f.url }, 'Save', async (exc) => {
+			await api.saveList({ name: f.name, url: f.url || null, path: f.path || null, format: f.format }, orig);
+			await applyExceptions(exc);
+			open = false;
+			await load();
+		});
+	}
 	const formats: ListFormat[] = ['auto', 'domains', 'wildcard', 'hosts', 'hosts_exact', 'adblock', 'dnsmasq', 'rpz', 'unbound', 'clash', 'regex', 'ips'];
 </script>
 
@@ -98,7 +131,7 @@
 </div>
 
 {#if tab === 'catalog'}
-	<BlocklistCatalog onchange={load} />
+	<BlocklistCatalog onchange={load} onpreview={(id, apply) => previewImpact({ catalog_id: id }, 'Enable', apply)} />
 {:else}
 
 <div class="card overflow-x-auto p-0">
@@ -113,7 +146,7 @@
 					<td class="text-right tabular-nums">{fmtInt(l.entries)}</td>
 					<td class="text-xs text-muted">{fmtAgo(l.updated_at)}</td>
 					<td class="hidden sm:table-cell">{#each l.used_by as g (g)}<span class="chip mr-1 bg-panel2">{g}</span>{:else}<span class="text-xs text-muted">unused</span>{/each}</td>
-					<td class="text-right whitespace-nowrap">{#if l.source === 'config'}<button class="text-xs text-muted hover:text-fg" onclick={() => edit(l)}>edit</button><button class="ml-2 text-xs text-muted hover:text-block" onclick={() => del(l)}>delete</button>{:else}<span class="text-xs text-muted" title="from a blocklist-source plugin">read-only</span>{/if}</td>
+					<td class="text-right whitespace-nowrap">{#if l.used_by.length}<button class="mr-2 text-xs text-muted hover:text-fg" title="What would removing this list unblock?" onclick={() => previewImpact({ remove_list: l.name }, 'Remove from groups')}>preview removal</button>{/if}{#if l.source === 'config'}<button class="text-xs text-muted hover:text-fg" onclick={() => edit(l)}>edit</button><button class="ml-2 text-xs text-muted hover:text-block" onclick={() => del(l)}>delete</button>{:else}<span class="text-xs text-muted" title="from a blocklist-source plugin">read-only</span>{/if}</td>
 				</tr>
 			{/each}
 		</tbody>
@@ -127,6 +160,7 @@
 	<select class="input" bind:value={tform.hours}>{#each [0.25, 1, 4, 12, 24, 168] as h (h)}<option value={h}>{h < 1 ? `${h * 60}m` : h < 24 ? `${h}h` : `${h / 24}d`}</option>{/each}</select>
 	<select class="input" bind:value={tform.group}><option value="">all groups</option>{#each groups as g (g)}<option value={g}>{g}</option>{/each}</select>
 	<button class="btn-primary justify-center">Add</button>
+	<button type="button" class="btn justify-center sm:col-span-5 sm:justify-self-end" onclick={previewTemp}>Preview impact</button>
 </form>
 <div class="card p-0">
 	{#each temp as t (t.id)}
@@ -151,6 +185,8 @@
 		<label class="block space-y-1"><span class="label">URL</span><input class="input w-full" type="url" placeholder="https://…" bind:value={form.url} /></label>
 		<label class="block space-y-1"><span class="label">or local path</span><input class="input w-full" placeholder="/etc/warren/lists/mine.txt" bind:value={form.path} /></label>
 		<label class="block space-y-1"><span class="label">Format</span><select class="input w-full" bind:value={form.format}>{#each formats as f (f)}<option>{f}</option>{/each}</select></label>
-		<div class="flex justify-end gap-2 pt-2"><button type="button" class="btn" onclick={() => (open = false)}>Cancel</button><button class="btn-primary" disabled={!form.url && !form.path}>Save</button></div>
+		<div class="flex justify-end gap-2 pt-2"><button type="button" class="btn mr-auto" disabled={!form.url} title="Replay recent history against this list" onclick={previewList}>Preview impact</button><button type="button" class="btn" onclick={() => (open = false)}>Cancel</button><button class="btn-primary" disabled={!form.url && !form.path}>Save</button></div>
 	</form>
 </Modal>
+
+<ImpactPreview bind:open={impactOpen} req={impactReq} applyLabel={impactLabel} onapply={impactApply} />
