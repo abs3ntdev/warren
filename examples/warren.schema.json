@@ -122,11 +122,9 @@
       "default": {
         "action": "drop",
         "burst": 400.0,
-        "enabled": true,
-        "exempt": [
-          "127.0.0.0/8",
-          "::1/128"
-        ],
+        "enabled": false,
+        "exempt": [],
+        "limit_private": false,
         "max_clients": 16384,
         "qps": 200.0
       }
@@ -1494,7 +1492,7 @@
       ]
     },
     "RateLimitConfig": {
-      "description": "Per-client token bucket. Defaults: enabled, 200 qps, burst 400, loopback exempt.\n\n200 qps sustained is ~10x what a busy household client produces (a browser cold start or\na smart TV boot is a burst of 50 to 150 names, absorbed by `burst`), so legitimate LAN\nclients never hit it, while a looping/misconfigured device or reflection flood is capped.\nLoopback and literal-IP `cluster.peers` are always exempt (local forwarders and sibling\nnodes legitimately aggregate many clients).",
+      "description": "Per-client token bucket. Off by default; when enabled: 200 qps, burst 400, LAN ranges not limited.\n\nOff by default because the zero-lookup-regression rule is measured in instructions\n(cachegrind, `benches/lookup.rs`, base 15,560 instr/lookup): disabled costs +13 (one atomic\nload), enabled costs +37 for LAN clients and +285 for limited (public/tailnet) clients.\nTurn it on for nodes whose listeners are reachable from the internet or a tailnet.\n\n200 qps sustained is ~10x what a busy household client produces (a browser cold start or\na smart TV boot is a burst of 50 to 150 names, absorbed by `burst`), so legitimate clients\nnever hit it, while a looping device, a compromised tailnet node or a reflection flood on an\nexposed listener is capped. Private ranges (RFC 1918, loopback, link-local, ULA) skip the\nlimiter unless `limit_private`; literal-IP `cluster.peers` are always exempt (sibling nodes\nlegitimately aggregate many clients).",
       "type": "object",
       "properties": {
         "action": {
@@ -1510,21 +1508,23 @@
         },
         "enabled": {
           "type": "boolean",
-          "default": true
+          "default": false
         },
         "exempt": {
           "description": "Client CIDRs never limited (loopback and literal-IP `cluster.peers` are added automatically).",
           "type": "array",
-          "default": [
-            "127.0.0.0/8",
-            "::1/128"
-          ],
+          "default": [],
           "items": {
             "type": "string"
           }
         },
+        "limit_private": {
+          "description": "Also limit RFC 1918 / loopback / link-local / ULA clients (default false: the LAN is trusted).\n100.64.0.0/10 (CGNAT, tailnet) is always limited.",
+          "type": "boolean",
+          "default": false
+        },
         "max_clients": {
-          "description": "Upper bound on tracked clients (memory cap, ~100 bytes each). Idle clients are evicted first.",
+          "description": "Tracked clients (fixed table, 48 bytes each, rounded up to a power of two).\nIdle clients are evicted first.",
           "type": "integer",
           "format": "uint",
           "default": 16384,

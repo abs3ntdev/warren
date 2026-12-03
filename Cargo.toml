@@ -46,6 +46,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 bytes = "1"
 crossbeam-queue = "0.3"
 getrandom = "0.3"
+libc = "0.2"
 form_urlencoded = "1"
 
 [dev-dependencies]

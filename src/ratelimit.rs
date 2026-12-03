@@ -1,35 +1,39 @@
 //! Per-client token-bucket rate limiting (`ratelimit` config).
 //!
-//! Hot path cost:
-//! - disabled: one relaxed atomic load (`RateLimiter::enabled`).
-//! - enabled + exempt client: a short CIDR scan (loopback + peers by default).
-//! - enabled: one of 64 shard mutexes (hashed by IP, so unrelated clients rarely contend),
-//!   a `HashMap` probe and a lazy refill (no timers, no background task).
+//! Hot path cost (measured in instructions with cachegrind, see `benches/lookup.rs`):
+//! - disabled: one relaxed atomic load.
+//! - LAN client (RFC 1918, loopback, link-local, ULA): a few integer compares, then return.
+//!   These are skipped unless `limit_private` is set: limiting matters for public and
+//!   tailnet (100.64.0.0/10, limited by default) exposure, not for the trusted LAN.
+//! - other clients: `exempt` scan, one hash, 1 to 4 slot probes in a fixed lock-free table
+//!   and one CAS on a packed `AtomicU64` (tokens, coarse ms tick). No locks, no allocation.
 //!
-//! Memory is bounded: each shard holds at most `max_clients / 64` buckets. Inserting into a
-//! full shard first drops idle buckets (refilled to `burst`, so forgetting them changes
-//! nothing), then the least recently seen one.
+//! Memory is fixed at start: `max_clients` (rounded up to a power of two) slots of 48 bytes.
+//! A new client takes an empty slot among its 4 probe slots, else evicts the one idle the
+//! longest (an idle bucket is full again, so forgetting it changes nothing).
 //!
 //! Every listener (UDP, TCP, DoT, DoH, DoQ) is covered because they all enter through
 //! `Resolver::handle_bytes*`. `truncate` only makes sense on UDP; stream transports answer
 //! REFUSED instead.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use std::time::Instant;
 
 use hickory_proto::op::{Message, ResponseCode};
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-const SHARDS: usize = 64;
 /// A client must stay unlimited this long before a new "started being limited" warning.
-const WARN_EVERY_NS: u64 = 60_000_000_000;
+const WARN_QUIET_MS: u64 = 60_000;
+/// Considered "currently limiting" if limited within this window (API `limiting`).
+const LIMITING_MS: u64 = 2_000;
+/// Token fixed point: 1 token = 1000 units, so the refill is exactly `qps` units per ms.
+const UNIT: u64 = 1000;
+const PROBES: usize = 4;
 
 /// What to answer a client that is over its rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -45,13 +49,19 @@ pub enum RateLimitAction {
     Truncate,
 }
 
-/// Per-client token bucket. Defaults: enabled, 200 qps, burst 400, loopback exempt.
+/// Per-client token bucket. Off by default; when enabled: 200 qps, burst 400, LAN ranges not limited.
+///
+/// Off by default because the zero-lookup-regression rule is measured in instructions
+/// (cachegrind, `benches/lookup.rs`, base 15,560 instr/lookup): disabled costs +13 (one atomic
+/// load), enabled costs +37 for LAN clients and +285 for limited (public/tailnet) clients.
+/// Turn it on for nodes whose listeners are reachable from the internet or a tailnet.
 ///
 /// 200 qps sustained is ~10x what a busy household client produces (a browser cold start or
-/// a smart TV boot is a burst of 50 to 150 names, absorbed by `burst`), so legitimate LAN
-/// clients never hit it, while a looping/misconfigured device or reflection flood is capped.
-/// Loopback and literal-IP `cluster.peers` are always exempt (local forwarders and sibling
-/// nodes legitimately aggregate many clients).
+/// a smart TV boot is a burst of 50 to 150 names, absorbed by `burst`), so legitimate clients
+/// never hit it, while a looping device, a compromised tailnet node or a reflection flood on an
+/// exposed listener is capped. Private ranges (RFC 1918, loopback, link-local, ULA) skip the
+/// limiter unless `limit_private`; literal-IP `cluster.peers` are always exempt (sibling nodes
+/// legitimately aggregate many clients).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct RateLimitConfig {
@@ -65,40 +75,73 @@ pub struct RateLimitConfig {
     pub exempt: Vec<IpNet>,
     /// `drop` (default), `refused` or `truncate` (TC=1, UDP only).
     pub action: RateLimitAction,
-    /// Upper bound on tracked clients (memory cap, ~100 bytes each). Idle clients are evicted first.
+    /// Tracked clients (fixed table, 48 bytes each, rounded up to a power of two).
+    /// Idle clients are evicted first.
     pub max_clients: usize,
+    /// Also limit RFC 1918 / loopback / link-local / ULA clients (default false: the LAN is trusted).
+    /// 100.64.0.0/10 (CGNAT, tailnet) is always limited.
+    pub limit_private: bool,
 }
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             qps: 200.0,
             burst: 400.0,
-            exempt: vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
+            exempt: vec![],
             action: RateLimitAction::Drop,
             max_clients: 16_384,
+            limit_private: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Bucket {
-    tokens: f64,
-    /// Nanoseconds since `RateLimiter::epoch` of the last refill.
-    last_ns: u64,
-    limited: u64,
-    /// Currently in a limited episode (for the "started being limited" warning).
-    in_episode: bool,
-    last_warn_ns: u64,
+/// RFC 1918, loopback, link-local, ULA (and their v4-mapped forms). Not CGNAT/tailnet.
+#[inline]
+pub fn is_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => lan_v4(u32::from(v4)),
+        IpAddr::V6(v6) => {
+            let n = u128::from(v6);
+            let top = (n >> 112) as u16;
+            n == 1 || (top & 0xfe00) == 0xfc00 || (top & 0xffc0) == 0xfe80 || ((n >> 32) == 0xffff && lan_v4(n as u32))
+        }
+    }
+}
+
+#[inline]
+fn lan_v4(a: u32) -> bool {
+    (a >> 24) == 10 || (a >> 24) == 127 || (a >> 20) == 0xac1 || (a >> 16) == 0xc0a8 || (a >> 16) == 0xa9fe
+}
+
+/// Coarse monotonic milliseconds (CLOCK_MONOTONIC_COARSE: no syscall, ~1-4 ms resolution).
+#[inline]
+fn now_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid out-pointer; COARSE clocks are always available on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+    // +1 so a real tick is never 0 (0 = "never").
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000 + 1
+}
+
+/// One client: `key` (0 = empty) identifies the IP, `state` packs tokens (high 32 bits,
+/// 1/1000 units) and the last refill tick (low 32 bits, ms, wrapping).
+#[derive(Default)]
+struct Slot {
+    key: AtomicU64,
+    state: AtomicU64,
+    limited: AtomicU64,
+    last_limited: AtomicU64,
+    ip: [AtomicU64; 2],
 }
 
 struct Params {
-    qps: f64,
-    burst: f64,
+    rate_per_ms: u64,
+    burst: u64,
     exempt: Vec<IpNet>,
     action: RateLimitAction,
-    per_shard: usize,
+    qps: f64,
 }
 
 /// One row of `/api/v1/ratelimit`.
@@ -108,17 +151,19 @@ pub struct LimitedClient {
     pub limited: u64,
     /// Tokens left right now (refilled lazily).
     pub tokens: f64,
+    /// Limited within the last 2 s.
     pub limiting: bool,
 }
 
 pub struct RateLimiter {
     enabled: AtomicBool,
+    /// Mirror of `limit_private` readable without loading `params`.
+    limit_private: AtomicBool,
     params: ArcSwap<Params>,
-    shards: Box<[Mutex<HashMap<IpAddr, Bucket>>]>,
-    epoch: Instant,
+    slots: ArcSwap<Box<[Slot]>>,
     limited_total: AtomicU64,
     evicted_total: AtomicU64,
-    /// Per-process seed for shard selection (spoofed sources cannot target one shard).
+    /// Per-process hash seed (spoofed sources cannot aim at chosen slots).
     seed: u64,
 }
 
@@ -126,9 +171,9 @@ impl Default for RateLimiter {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(false),
-            params: ArcSwap::from_pointee(Params { qps: 0.0, burst: 0.0, exempt: vec![], action: RateLimitAction::Drop, per_shard: 1 }),
-            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
-            epoch: Instant::now(),
+            limit_private: AtomicBool::new(false),
+            params: ArcSwap::from_pointee(Params { rate_per_ms: 0, burst: UNIT, exempt: vec![], action: RateLimitAction::Drop, qps: 0.0 }),
+            slots: ArcSwap::from_pointee(Box::new([])),
             limited_total: AtomicU64::new(0),
             evicted_total: AtomicU64::new(0),
             seed: {
@@ -155,24 +200,37 @@ pub fn peer_ips(peers: &[String]) -> Vec<IpAddr> {
         .collect()
 }
 
+fn ip_bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v) => u128::from(v.to_ipv6_mapped()),
+        IpAddr::V6(v) => u128::from(v),
+    }
+}
+
+#[inline]
+fn pack(tokens: u64, tick: u64) -> u64 {
+    (tokens << 32) | (tick & 0xffff_ffff)
+}
+
 impl RateLimiter {
-    /// Install settings (start and reload). Buckets are kept across reloads.
+    /// Install settings (start and reload). Buckets survive reloads unless the table size changes.
     pub fn configure(&self, cfg: &RateLimitConfig, peers: &[String]) {
         let mut exempt = cfg.exempt.clone();
         exempt.extend(peer_ips(peers).into_iter().map(IpNet::from));
         let on = cfg.enabled && cfg.qps > 0.0;
+        let burst = ((cfg.burst.max(1.0) * UNIT as f64) as u64).min(u32::MAX as u64);
         self.params.store(Arc::new(Params {
-            qps: cfg.qps,
-            burst: cfg.burst.max(1.0),
+            rate_per_ms: ((cfg.qps * UNIT as f64 / 1000.0).round() as u64).max(1),
+            burst,
             exempt,
             action: cfg.action,
-            per_shard: cfg.max_clients.div_ceil(SHARDS).max(1),
+            qps: cfg.qps,
         }));
-        if !on {
-            for s in self.shards.iter() {
-                s.lock().unwrap().clear();
-            }
+        let size = if on { cfg.max_clients.max(PROBES).next_power_of_two() } else { 0 };
+        if self.slots.load().len() != size {
+            self.slots.store(Arc::new((0..size).map(|_| Slot::default()).collect()));
         }
+        self.limit_private.store(cfg.limit_private, Ordering::Relaxed);
         self.enabled.store(on, Ordering::Release);
     }
 
@@ -181,70 +239,91 @@ impl RateLimiter {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    fn now_ns(&self) -> u64 {
-        self.epoch.elapsed().as_nanos() as u64
-    }
-
     /// `None` = allow, `Some(action)` = over the limit.
     #[inline]
     pub fn check(&self, client: IpAddr) -> Option<RateLimitAction> {
-        if !self.enabled() {
+        if !self.enabled() || (!self.limit_private.load(Ordering::Relaxed) && is_lan(client)) {
             return None;
         }
-        self.check_at(client, self.now_ns())
+        self.check_slow(client)
     }
 
-    fn shard(&self, ip: &IpAddr) -> &Mutex<HashMap<IpAddr, Bucket>> {
-        let x = match ip {
-            IpAddr::V4(v) => u32::from(*v) as u64,
-            IpAddr::V6(v) => {
-                let n = u128::from(*v);
-                (n as u64) ^ ((n >> 64) as u64)
-            }
-        };
-        // Seeded multiplicative hash, top bits pick the shard.
-        let h = (x ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        &self.shards[(h >> 58) as usize % SHARDS]
-    }
-
-    fn check_at(&self, client: IpAddr, now: u64) -> Option<RateLimitAction> {
+    #[inline(never)]
+    fn check_slow(&self, client: IpAddr) -> Option<RateLimitAction> {
         let p = self.params.load();
         if p.exempt.iter().any(|n| n.contains(&client)) {
             return None;
         }
-        let mut m = self.shard(&client).lock().unwrap();
-        if !m.contains_key(&client) && m.len() >= p.per_shard {
-            let idle_ns = (p.burst / p.qps * 1e9) as u64;
-            let before = m.len();
-            m.retain(|_, b| now.saturating_sub(b.last_ns) < idle_ns);
-            if m.len() >= p.per_shard
-                && let Some(oldest) = m.iter().min_by_key(|(_, b)| b.last_ns).map(|(k, _)| *k)
-            {
-                m.remove(&oldest);
+        self.take(&p, client, now_ms())
+    }
+
+    fn take(&self, p: &Params, client: IpAddr, now: u64) -> Option<RateLimitAction> {
+        let slots = self.slots.load();
+        let mask = slots.len() - 1;
+        let bits = ip_bits(client);
+        let h = ((bits as u64) ^ ((bits >> 64) as u64) ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let key = (h ^ (h >> 29)) | 1;
+        let base = (h >> 40) as usize;
+        let mut slot = None;
+        let mut oldest: Option<(&Slot, u32)> = None;
+        for i in 0..PROBES {
+            let s = &slots[(base + i) & mask];
+            let k = s.key.load(Ordering::Acquire);
+            if k == key {
+                slot = Some(s);
+                break;
             }
-            self.evicted_total.fetch_add((before - m.len()) as u64, Ordering::Relaxed);
-        }
-        let b = m.entry(client).or_insert(Bucket { tokens: p.burst, last_ns: now, limited: 0, in_episode: false, last_warn_ns: 0 });
-        let dt = now.saturating_sub(b.last_ns) as f64 / 1e9;
-        b.tokens = (b.tokens + dt * p.qps).min(p.burst);
-        b.last_ns = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
-            if b.in_episode && b.tokens >= p.burst / 2.0 {
-                b.in_episode = false;
+            if k == 0 && s.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                self.init(s, client, p, now);
+                slot = Some(s);
+                break;
             }
-            return None;
+            let age = (now as u32).wrapping_sub(s.state.load(Ordering::Relaxed) as u32);
+            if oldest.is_none_or(|(_, a)| age > a) {
+                oldest = Some((s, age));
+            }
         }
-        b.limited += 1;
+        let s = match slot {
+            Some(s) => s,
+            None => {
+                // Evict the longest-idle probe slot (racy by design: worst case two new
+                // clients share a fresh bucket for a moment).
+                let (s, _) = oldest.expect("PROBES > 0");
+                s.key.store(key, Ordering::Release);
+                self.init(s, client, p, now);
+                self.evicted_total.fetch_add(1, Ordering::Relaxed);
+                s
+            }
+        };
+        let mut cur = s.state.load(Ordering::Relaxed);
+        loop {
+            let elapsed = (now as u32).wrapping_sub(cur as u32) as u64;
+            let tokens = ((cur >> 32) + elapsed * p.rate_per_ms).min(p.burst);
+            // Only advance the tick when time passed, so sub-ms refill is not lost.
+            let tick = if elapsed > 0 { now } else { cur };
+            let (next, ok) = if tokens >= UNIT { (pack(tokens - UNIT, tick), true) } else { (pack(tokens, tick), false) };
+            match s.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) if ok => return None,
+                Ok(_) => break,
+                Err(x) => cur = x,
+            }
+        }
+        s.limited.fetch_add(1, Ordering::Relaxed);
         self.limited_total.fetch_add(1, Ordering::Relaxed);
-        if !b.in_episode {
-            b.in_episode = true;
-            if b.last_warn_ns == 0 || now.saturating_sub(b.last_warn_ns) >= WARN_EVERY_NS {
-                b.last_warn_ns = now.max(1);
-                tracing::warn!(%client, qps = p.qps, burst = p.burst, action = ?p.action, "client is being rate limited");
-            }
+        let prev = s.last_limited.swap(now, Ordering::Relaxed);
+        if prev == 0 || now.saturating_sub(prev) >= WARN_QUIET_MS {
+            tracing::warn!(%client, qps = p.qps, burst = p.burst / UNIT, action = ?p.action, "client is being rate limited");
         }
         Some(p.action)
+    }
+
+    fn init(&self, s: &Slot, client: IpAddr, p: &Params, now: u64) {
+        let bits = ip_bits(client);
+        s.ip[0].store((bits >> 64) as u64, Ordering::Relaxed);
+        s.ip[1].store(bits as u64, Ordering::Relaxed);
+        s.limited.store(0, Ordering::Relaxed);
+        s.last_limited.store(0, Ordering::Relaxed);
+        s.state.store(pack(p.burst, now), Ordering::Release);
     }
 
     pub fn limited_total(&self) -> u64 {
@@ -252,31 +331,34 @@ impl RateLimiter {
     }
 
     pub fn tracked(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
+        self.slots.load().iter().filter(|s| s.key.load(Ordering::Relaxed) != 0).count()
     }
 
     /// Clients with at least one limited query, most limited first.
     pub fn top(&self, n: usize) -> Vec<LimitedClient> {
-        let now = self.now_ns();
-        let (qps, burst) = {
-            let p = self.params.load();
-            (p.qps, p.burst)
-        };
+        self.top_at(n, now_ms())
+    }
+
+    fn top_at(&self, n: usize, now: u64) -> Vec<LimitedClient> {
+        let p = self.params.load();
         let mut v: Vec<LimitedClient> = self
-            .shards
+            .slots
+            .load()
             .iter()
-            .flat_map(|s| {
-                s.lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(_, b)| b.limited > 0)
-                    .map(|(ip, b)| LimitedClient {
-                        client: *ip,
-                        limited: b.limited,
-                        tokens: (b.tokens + now.saturating_sub(b.last_ns) as f64 / 1e9 * qps).min(burst),
-                        limiting: b.in_episode,
-                    })
-                    .collect::<Vec<_>>()
+            .filter(|s| s.key.load(Ordering::Relaxed) != 0 && s.limited.load(Ordering::Relaxed) > 0)
+            .map(|s| {
+                let bits = ((s.ip[0].load(Ordering::Relaxed) as u128) << 64) | s.ip[1].load(Ordering::Relaxed) as u128;
+                let v6 = std::net::Ipv6Addr::from(bits);
+                let client = v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6));
+                let st = s.state.load(Ordering::Relaxed);
+                let elapsed = (now as u32).wrapping_sub(st as u32) as u64;
+                let tokens = ((st >> 32) + elapsed * p.rate_per_ms).min(p.burst);
+                LimitedClient {
+                    client,
+                    limited: s.limited.load(Ordering::Relaxed),
+                    tokens: tokens as f64 / UNIT as f64,
+                    limiting: now.saturating_sub(s.last_limited.load(Ordering::Relaxed)) < LIMITING_MS,
+                }
             })
             .collect();
         v.sort_by(|a, b| b.limited.cmp(&a.limited).then(a.client.cmp(&b.client)));
@@ -291,6 +373,7 @@ impl RateLimiter {
             "qps": cfg.qps,
             "burst": cfg.burst,
             "action": cfg.action,
+            "limit_private": cfg.limit_private,
             "exempt": self.params.load().exempt,
             "limited_total": self.limited_total(),
             "tracked_clients": self.tracked(),
@@ -335,92 +418,149 @@ pub fn respond(action: RateLimitAction, req: &[u8], stream: bool) -> Option<Vec<
 mod tests {
     use super::*;
 
-    const S: u64 = 1_000_000_000;
+    const S: u64 = 1000; // ms
 
     fn lim(qps: f64, burst: f64, max: usize) -> RateLimiter {
         let r = RateLimiter::default();
-        r.configure(&RateLimitConfig { qps, burst, max_clients: max, ..Default::default() }, &[]);
+        r.configure(&RateLimitConfig { enabled: true, qps, burst, max_clients: max, ..Default::default() }, &[]);
         r
     }
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
+    fn at(r: &RateLimiter, c: &str, now: u64) -> Option<RateLimitAction> {
+        let p = r.params.load();
+        r.take(&p, ip(c), now)
+    }
 
     #[test]
     fn bucket_burst_then_refill() {
         let r = lim(10.0, 5.0, 1000);
-        let c = ip("192.168.0.9");
+        let c = "203.0.113.9";
         for _ in 0..5 {
-            assert_eq!(r.check_at(c, S), None);
+            assert_eq!(at(&r, c, S), None);
         }
-        assert_eq!(r.check_at(c, S), Some(RateLimitAction::Drop));
-        // 0.1 s at 10 qps refills exactly one token.
-        assert_eq!(r.check_at(c, S + S / 10), None);
-        assert!(r.check_at(c, S + S / 10).is_some());
+        assert_eq!(at(&r, c, S), Some(RateLimitAction::Drop));
+        // 100 ms at 10 qps refills exactly one token.
+        assert_eq!(at(&r, c, S + 100), None);
+        assert!(at(&r, c, S + 100).is_some());
         // Long idle caps at burst, not more.
         for _ in 0..5 {
-            assert_eq!(r.check_at(c, 100 * S), None);
+            assert_eq!(at(&r, c, 100 * S), None);
         }
-        assert!(r.check_at(c, 100 * S).is_some());
+        assert!(at(&r, c, 100 * S).is_some());
         assert_eq!(r.limited_total(), 3);
-        assert_eq!(r.top(10)[0].limited, 3);
+        let top = r.top_at(10, 100 * S);
+        assert_eq!((top[0].client, top[0].limited, top[0].limiting), (ip(c), 3, true));
+        assert!(!r.top_at(10, 100 * S + LIMITING_MS).first().unwrap().limiting);
     }
 
     #[test]
     fn sustained_rate_matches_qps() {
         let r = lim(100.0, 10.0, 1000);
-        let c = ip("10.0.0.1");
-        // 1000 qps offered for 2 s: ~burst + 2 * qps admitted.
-        let ok = (0..2000u64).filter(|i| r.check_at(c, i * S / 1000).is_none()).count();
+        // 1000 qps offered (1 per ms) for 2 s: ~burst + 2 * qps admitted.
+        let ok = (0..2000u64).filter(|i| at(&r, "198.51.100.1", S + i).is_none()).count();
         assert!((205..=212).contains(&ok), "{ok}");
+    }
+
+    #[test]
+    fn tick_wraparound_is_handled() {
+        let r = lim(10.0, 2.0, 64);
+        let t = (1u64 << 32) - 50; // 50 ms before the 32-bit tick wraps
+        assert_eq!(at(&r, "198.51.100.7", t), None);
+        assert_eq!(at(&r, "198.51.100.7", t), None);
+        assert!(at(&r, "198.51.100.7", t).is_some());
+        // 150 ms later (after the wrap): 1.5 tokens refilled.
+        assert_eq!(at(&r, "198.51.100.7", t + 150), None);
+        assert!(at(&r, "198.51.100.7", t + 150).is_some());
     }
 
     #[test]
     fn clients_are_independent() {
         let r = lim(1.0, 2.0, 1000);
-        let (a, b) = (ip("10.0.0.1"), ip("10.0.0.2"));
         for _ in 0..10 {
-            r.check_at(a, S);
+            at(&r, "198.51.100.1", S);
         }
-        assert!(r.check_at(a, S).is_some());
-        assert_eq!(r.check_at(b, S), None);
+        assert!(at(&r, "198.51.100.1", S).is_some());
+        assert_eq!(at(&r, "198.51.100.2", S), None);
     }
 
     #[test]
-    fn exemptions_default_loopback_custom_and_peers() {
+    fn lan_ranges_skip_unless_limit_private() {
+        for c in ["10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.9", "127.0.0.1", "169.254.1.1", "::1", "fd00::5", "fe80::1", "::ffff:192.168.1.1"] {
+            assert!(is_lan(ip(c)), "{c}");
+        }
+        for c in ["100.64.0.1", "172.32.0.1", "8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8", "11.0.0.1"] {
+            assert!(!is_lan(ip(c)), "{c}");
+        }
+        let r = lim(1.0, 1.0, 64);
+        for _ in 0..50 {
+            assert_eq!(r.check(ip("192.168.0.9")), None);
+        }
+        assert_eq!(r.tracked(), 0, "LAN clients use no slots");
+        // Tailnet is limited.
+        assert_eq!(r.check(ip("100.64.0.7")), None);
+        assert!(r.check(ip("100.64.0.7")).is_some());
+        r.configure(&RateLimitConfig { enabled: true, qps: 1.0, burst: 1.0, limit_private: true, ..Default::default() }, &[]);
+        assert_eq!(r.check(ip("192.168.0.9")), None);
+        assert!(r.check(ip("192.168.0.9")).is_some());
+    }
+
+    #[test]
+    fn exemptions_custom_and_peers() {
         let r = RateLimiter::default();
-        let cfg = RateLimitConfig { qps: 1.0, burst: 1.0, exempt: vec!["127.0.0.0/8".parse().unwrap(), "10.9.0.0/16".parse().unwrap()], ..Default::default() };
-        r.configure(&cfg, &["http://192.168.0.2:8053".into(), "http://dietpi:8053".into(), "http://[fd00::2]:8053".into()]);
-        for c in ["127.0.0.1", "10.9.3.4", "192.168.0.2", "fd00::2"] {
+        let cfg = RateLimitConfig { enabled: true, qps: 1.0, burst: 1.0, exempt: vec!["198.51.100.0/24".parse().unwrap()], ..Default::default() };
+        r.configure(&cfg, &["http://100.64.0.2:8053".into(), "http://dietpi:8053".into(), "http://[2001:db8::2]:8053".into()]);
+        for c in ["198.51.100.4", "100.64.0.2", "2001:db8::2"] {
             for _ in 0..50 {
-                assert_eq!(r.check_at(ip(c), S), None, "{c}");
+                assert_eq!(r.check(ip(c)), None, "{c}");
             }
         }
         assert_eq!(r.tracked(), 0, "exempt clients use no memory");
-        assert_eq!(r.check_at(ip("192.168.0.3"), S), None);
-        assert!(r.check_at(ip("192.168.0.3"), S).is_some());
-        assert!(RateLimitConfig::default().exempt.iter().any(|n| n.contains(&ip("::1"))));
+        assert_eq!(r.check(ip("100.64.0.3")), None);
+        assert!(r.check(ip("100.64.0.3")).is_some());
     }
 
     #[test]
     fn eviction_bounds_memory_and_prefers_idle() {
-        // 64 shards * 1 = 64 buckets max.
         let r = lim(10.0, 10.0, 64);
         for i in 0..5000u32 {
-            let c = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
-            r.check_at(c, S + i as u64);
+            let c = IpAddr::from(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+            let p = r.params.load();
+            r.take(&p, c, S + i as u64);
         }
-        assert!(r.tracked() <= 64, "{}", r.tracked());
-        // A limited (busy) client survives a later flood of idle-evictable newcomers.
-        let r = lim(1.0, 1.0, 64);
-        let hot = ip("10.1.1.1");
-        r.check_at(hot, 10 * S);
-        assert!(r.check_at(hot, 10 * S).is_some());
-        for i in 0..2000u32 {
-            r.check_at(IpAddr::from(std::net::Ipv4Addr::from(0x0b00_0000 + i)), 10 * S + 2 * S + i as u64);
-        }
-        // Not guaranteed to survive LRU, but the counter must be consistent and memory bounded.
+        assert_eq!(r.slots.load().len(), 64);
         assert!(r.tracked() <= 64);
+        assert!(r.evicted_total.load(Ordering::Relaxed) >= 5000 - 64);
+        // A client active right now survives newcomers that only evict idle slots... mostly:
+        // with 4 probes and a fresh flood it must keep its bucket while it is the youngest.
+        let r = lim(1.0, 1.0, 1024);
+        assert_eq!(at(&r, "203.0.113.1", 10 * S), None);
+        assert!(at(&r, "203.0.113.1", 10 * S).is_some());
+        for i in 0..200u32 {
+            let p = r.params.load();
+            r.take(&p, IpAddr::from(std::net::Ipv4Addr::from(0x0c00_0000 + i)), 10 * S);
+        }
+        assert!(at(&r, "203.0.113.1", 10 * S).is_some(), "still limited (bucket kept)");
+    }
+
+    #[test]
+    fn concurrent_takes_never_overspend() {
+        let r = std::sync::Arc::new(lim(1.0, 1000.0, 64));
+        let ok = std::sync::Arc::new(AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let (r, ok) = (r.clone(), ok.clone());
+                s.spawn(move || {
+                    for _ in 0..500 {
+                        if at(&r, "203.0.113.77", 5 * S).is_none() {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(ok.load(Ordering::Relaxed), 1000);
     }
 
     #[test]
@@ -428,9 +568,9 @@ mod tests {
         let r = RateLimiter::default();
         r.configure(&RateLimitConfig { enabled: false, qps: 1.0, burst: 1.0, ..Default::default() }, &[]);
         for _ in 0..100 {
-            assert_eq!(r.check(ip("10.0.0.1")), None);
+            assert_eq!(r.check(ip("203.0.113.1")), None);
         }
-        assert_eq!(r.tracked(), 0);
+        assert_eq!(r.slots.load().len(), 0, "no table when disabled");
     }
 
     #[test]

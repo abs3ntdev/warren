@@ -62,7 +62,7 @@ async fn flood(src: &str, server: SocketAddr, n: u16) -> Vec<Message> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flood_from_one_client_is_limited_others_are_not() {
-    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 5, "burst": 20, "exempt": ["127.0.0.9/32"], "action": "refused" }"#, "rl-flood").await;
+    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 5, "burst": 20, "exempt": ["127.0.0.9/32"], "action": "refused", "limit_private": true }"#, "rl-flood").await;
     let flooder = flood("127.0.0.2", addr, 200).await;
     let ok = flooder.iter().filter(|m| m.metadata.response_code == ResponseCode::NoError).count();
     let refused = flooder.iter().filter(|m| m.metadata.response_code == ResponseCode::Refused).count();
@@ -106,23 +106,26 @@ async fn flood_from_one_client_is_limited_others_are_not() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn truncate_action_sets_tc_and_drop_sends_nothing() {
-    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 1, "burst": 2, "exempt": [], "action": "truncate" }"#, "rl-tc").await;
+    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 1, "burst": 2, "exempt": [], "action": "truncate", "limit_private": true }"#, "rl-tc").await;
     let r = flood("127.0.0.4", addr, 10).await;
     assert_eq!(r.len(), 10);
     assert_eq!(r.iter().filter(|m| m.metadata.truncation && m.answers.is_empty()).count(), 8);
     server.shutdown().await;
 
-    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 1, "burst": 2, "exempt": [], "action": "drop" }"#, "rl-drop").await;
+    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 1, "burst": 2, "exempt": [], "action": "drop", "limit_private": true }"#, "rl-drop").await;
     assert_eq!(flood("127.0.0.5", addr, 10).await.len(), 2);
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn default_config_exempts_loopback() {
+async fn default_config_skips_lan_clients() {
     let cfg = Config::default();
-    assert!(cfg.ratelimit.enabled && cfg.ratelimit.qps == 200.0 && cfg.ratelimit.burst == 400.0);
-    let (server, addr) = start(r#""ratelimit": { "qps": 1, "burst": 1 }"#, "rl-default").await;
+    assert!(!cfg.ratelimit.enabled && cfg.ratelimit.qps == 200.0 && cfg.ratelimit.burst == 400.0 && !cfg.ratelimit.limit_private);
+    // Enabled with a tight budget, but loopback/LAN clients are not limited by default.
+    let (server, addr) = start(r#""ratelimit": { "enabled": true, "qps": 1, "burst": 1 }"#, "rl-default").await;
     assert_eq!(flood("127.0.0.1", addr, 50).await.len(), 50);
+    assert_eq!(flood("127.0.0.6", addr, 50).await.len(), 50);
+    assert_eq!(server.resolver.ratelimit().tracked(), 0);
     server.shutdown().await;
 }
 

@@ -1,32 +1,49 @@
 //! End-to-end lookup cost: `Resolver::handle_bytes` (parse, pipeline, metrics, encode) for a
-//! rewrite answer and a cache hit, the per-query server path every listener uses.
+//! rewrite answer, the per-query server path every listener uses.
 //!
-//! `cargo bench --bench lookup`. Used to prove features on the query path (rate limiting)
-//! cost nothing measurable when disabled and stay cheap when enabled.
+//! `cargo bench --bench lookup` runs criterion (wall clock). For noise-free comparisons use
+//! instruction counts: `WARREN_LOOKUP_ITERS=N <bench binary> <variant>` runs N lookups without
+//! criterion, so `valgrind --tool=cachegrind` at two N gives instructions per lookup:
+//! `(Ir(N2) - Ir(N1)) / (N2 - N1)`.
+//!
+//! Variants (`ratelimit` keys are skipped on trees without the limiter):
+//! - `default`: shipped config, LAN client 192.168.0.50.
+//! - `rl_off_public`: limiter disabled, public client 203.0.113.50 (base: plain default).
+//! - `rl_on_public`: limiter forced on with a huge budget, public client (enabled hot path).
 
 use std::hint::black_box;
 use std::net::IpAddr;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
 use warren::config::Config;
 use warren::pipeline::Resolver;
 
-fn cfg(extra: &str) -> Config {
+fn cfg(extra: &str) -> Option<Config> {
     let dir = std::env::temp_dir().join(format!("warren-bench-lookup-{}", std::process::id()));
     let text = format!(
         r#"{{
           "server": {{ "listen": [], "http_listen": null, "state_dir": "{d}", "control_socket": "{d}/c.sock" }},
+          "acl": {{ "allow": ["0.0.0.0/0", "::/0"] }},
           "upstream": {{ "servers": ["udp://127.0.0.1:9"], "timeout_ms": 50 }},
           "cache": {{ "persist": false }},
           "blocking": {{ "enabled": false }},
           "rewrites": [ {{ "name": "app.home.test", "answer": "192.168.0.10" }} ],
           {extra}
+          "$schema": "x"
         }}"#,
         d = dir.display()
     );
-    warren::config::parse_jsonc(&text, "bench").unwrap()
+    warren::config::parse_jsonc(&text, "bench").ok()
+}
+
+fn variants() -> Vec<(&'static str, &'static str, IpAddr)> {
+    vec![
+        ("default", "", "192.168.0.50".parse().unwrap()),
+        ("rl_off_public", r#""ratelimit": { "enabled": false },"#, "203.0.113.50".parse().unwrap()),
+        ("rl_on_public", r#""ratelimit": { "enabled": true, "qps": 1000000, "burst": 1000000 },"#, "203.0.113.50".parse().unwrap()),
+    ]
 }
 
 fn req(name: &str) -> Vec<u8> {
@@ -38,31 +55,45 @@ fn req(name: &str) -> Vec<u8> {
 
 fn bench(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    // `ratelimit` may not exist on older trees; the bench stays valid on both (unknown key -> skip).
-    let variants: Vec<(&str, String)> = vec![
-        // Same config as the base tree's default (no limiter there); on this tree it is `rl_off`.
-        ("default", r#""ratelimit": { "enabled": false }"#.into()),
-        ("rl_on", r#""ratelimit": { "enabled": true, "qps": 1000000000, "burst": 1000000000, "exempt": [] }"#.into()),
-    ];
-    let client: IpAddr = "192.168.0.50".parse().unwrap();
     let q = req("app.home.test.");
-    for (label, extra) in variants {
-        let cfg = match std::panic::catch_unwind(|| cfg(&extra)) {
-            Ok(c) => Ok(c),
-            // Base tree without `ratelimit`: plain default config.
-            Err(_) if label == "default" => std::panic::catch_unwind(|| cfg(r#""$schema": "x""#)),
-            Err(e) => Err(e),
-        };
-        let Ok(cfg) = cfg else {
+    for (label, extra, client) in variants() {
+        let Some(cfg) = cfg(extra) else {
             eprintln!("skipping {label}: config key unsupported on this tree");
             continue;
         };
         let r = Resolver::new(&cfg).unwrap();
-        c.bench_function(&format!("lookup/rewrite/{label}"), |b| {
-            b.iter(|| black_box(rt.block_on(r.handle_bytes(client, black_box(&q)))))
-        });
+        c.bench_function(&format!("lookup/rewrite/{label}"), |b| b.iter(|| black_box(rt.block_on(r.handle_bytes(client, black_box(&q))))));
+    }
+}
+
+/// Instruction-count mode: `WARREN_LOOKUP_ITERS=N lookup <variant>`.
+fn counted(iters: u64, variant: &str) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let q = req("app.home.test.");
+    let (_, extra, client) = variants().into_iter().find(|v| v.0 == variant).expect("unknown variant");
+    // Base tree has no `ratelimit`: `*_public` variants fall back to its plain config.
+    let Some(cfg) = cfg(extra).or_else(|| cfg("")) else {
+        println!("unsupported");
+        return;
+    };
+    let r = Resolver::new(&cfg).unwrap();
+    // Warm one-time paths (lazy statics, first allocation) out of the measured delta.
+    for _ in 0..1000 {
+        black_box(rt.block_on(r.handle_bytes(client, &q)));
+    }
+    for _ in 0..iters {
+        black_box(rt.block_on(r.handle_bytes(client, black_box(&q))));
     }
 }
 
 criterion_group!(benches, bench);
-criterion_main!(benches);
+
+fn main() {
+    if let Ok(n) = std::env::var("WARREN_LOOKUP_ITERS") {
+        let variant = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_else(|| "default".into());
+        counted(n.parse().unwrap(), &variant);
+        return;
+    }
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}

@@ -400,8 +400,10 @@ impl Resolver {
     }
 
     /// Handle a raw wire request from a datagram (UDP) listener.
-    pub async fn handle_bytes(&self, client: IpAddr, bytes: &[u8]) -> Option<Vec<u8>> {
-        self.handle_bytes_from(client, bytes, false).await
+    /// (Plain fn returning the inner future: no extra async state machine on the hot path.)
+    #[inline]
+    pub fn handle_bytes<'a>(&'a self, client: IpAddr, bytes: &'a [u8]) -> impl std::future::Future<Output = Option<Vec<u8>>> + Send + 'a {
+        self.handle_bytes_from(client, bytes, false)
     }
 
     /// Handle a raw wire request. `stream` = TCP/DoT/DoH/DoQ (rate-limit `truncate` answers
