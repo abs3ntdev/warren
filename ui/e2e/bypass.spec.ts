@@ -9,7 +9,7 @@ test('bypass: scored suspects, evidence, filters and toggles', async ({ page, ap
 	await expect(page.getByTestId('traffic-status')).toContainText('2,707 internet flows');
 	await expect(page.getByTestId('traffic-status')).toContainText('Traffic source: devices');
 	const rows = page.getByRole('table', { name: 'suspects' }).locator('tbody tr');
-	await expect(rows).toHaveCount(3);
+	await expect(rows).toHaveCount(2);
 	// Highest score first, with traffic evidence.
 	await expect(rows.first()).toContainText('android-tv');
 	await expect(rows.first().getByLabel('score')).toHaveText('100');
@@ -19,15 +19,20 @@ test('bypass: scored suspects, evidence, filters and toggles', async ({ page, ap
 	await expect(rows.filter({ hasText: 'kids-ipad' })).toContainText('DoH resolver IP');
 
 	await page.getByRole('button', { name: /^Encrypted DNS lookup/ }).click();
-	await expect(rows).toHaveCount(2);
+	await expect(rows).toHaveCount(1);
 	await page.getByRole('button', { name: /^All/ }).click();
-	await expect(rows).toHaveCount(3);
+	await expect(rows).toHaveCount(2);
 
 	// Quiet IoT and warren's own hosts are dismissed, not suspects.
 	await expect(page.getByRole('table', { name: 'dismissed' })).toHaveCount(0);
 	await page.getByRole('button', { name: /dismissed/ }).click();
 	const dis = page.getByRole('table', { name: 'dismissed' }).locator('tbody tr');
-	await expect(dis).toHaveCount(2);
+	await expect(dis).toHaveCount(3);
+	// An encrypted-DNS lookup without encrypted-DNS traffic in fresh flows is info only (0 points).
+	const mac = dis.filter({ hasText: 'macbook' });
+	await expect(mac.getByLabel('score')).toHaveText('5');
+	await mac.getByText('Evidence').click();
+	await expect(mac.getByRole('list', { name: 'evidence' })).toContainText('but no encrypted-DNS traffic seen in 60m (not scored)');
 	await expect(dis.filter({ hasText: 'pioneer ecoasis' })).toContainText('No queries here');
 	await expect(dis.filter({ hasText: 'Raspberry Pi' })).toContainText('excluded: warren listen');
 

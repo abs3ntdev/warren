@@ -498,7 +498,10 @@ to IPs with no matching warren answer for this client: hardcoded IPs or another 
 
 `score` (0..100) sums weighted evidence; `evidence` lists it strongest first as `+N reason` lines. Weights:
 DoT 60, plain DNS 50, DoH IP 45, unresolved 35 when the device sent no queries (25 when most of its web
-destinations are unresolved, else 3 per IP up to 12), encrypted-DNS lookups 30, no queries 20 (25 without
+destinations are unresolved, else 3 per IP up to 12), encrypted-DNS lookups 30 (0, kept as an info line
+"looked up X, but no encrypted-DNS traffic seen in Nm (not scored)", when a fresh (not `stale`) traffic
+analysis shows no DoT/DoQ, no DoH-resolver HTTPS and no unresolved web destinations for the device; unchanged
+when traffic data is off, unavailable or stale), no queries 20 (25 without
 traffic data, 5 when the flow source saw no internet flows from the device in the window: quiet IoT / LAN-only),
 Firefox probe 5, all destinations matched -10. DoT / port 53 only to warren's own upstream servers counts 15
 (resolver host). Non-web ports without a lookup (P2P, NTP, VPN) are reported but not scored. Devices under

@@ -129,8 +129,11 @@ fn yes() -> bool {
 pub enum TrafficMode {
     /// No flow source configured: "no queries" keeps its own weight.
     Off,
-    /// Flows analysed (fresh or last good).
+    /// Flows analysed from a fresh fetch.
     Ok,
+    /// Every flow source failed: scoring uses the last good analysis. Traffic evidence still
+    /// counts, but its absence proves nothing (see `encrypted_dns`).
+    Stale,
     /// Flow source configured but failing with no earlier result: traffic-derived signals are
     /// unknown, so "no queries" is not promoted (it would flag every quiet device).
     Unavailable,
@@ -208,6 +211,7 @@ pub async fn get(state: &AppState, q: &str) -> ApiResult<ApiResponse> {
     let min = cfg.bypass.traffic.min_score;
     let mode = match &traffic {
         None => TrafficMode::Off,
+        Some(t) if t.available && t.stale => TrafficMode::Stale,
         Some(t) if t.available => TrafficMode::Ok,
         Some(_) => TrafficMode::Unavailable,
     };
@@ -475,7 +479,8 @@ fn dests(v: &[bp::Dest]) -> String {
 }
 
 /// Score 0..100 with evidence. Strong: DoT/DoQ, plain DNS to the internet, DoH resolver IPs.
-/// Medium: encrypted-DNS lookups, traffic to many IPs warren never answered. Weak: no queries.
+/// Medium: encrypted-DNS lookups (unscored when fresh flows show no encrypted-DNS traffic),
+/// traffic to many IPs warren never answered. Weak: no queries.
 /// Quiet devices (no internet flows in the window) and resolver hosts are scored down.
 pub fn score(s: &mut Suspect, mode: TrafficMode, window_mins: u64, excluded: &Excluded) {
     let mut sc: i64 = 0;
@@ -532,7 +537,17 @@ pub fn score(s: &mut Suspect, mode: TrafficMode, window_mins: u64, excluded: &Ex
     }
     for r in &s.reasons {
         match r.kind.as_str() {
-            "encrypted_dns" => ev.push((30, format!("encrypted DNS lookups: {}", r.detail))),
+            "encrypted_dns" => {
+                // A lookup alone is weak: browsers and OSes probe DoH endpoints without using them.
+                // With fresh flows showing no DoT/DoQ, no DoH-resolver HTTPS and every web
+                // destination resolved through warren, keep it as information only.
+                let quiet = mode == TrafficMode::Ok && s.traffic.as_ref().is_none_or(|t| t.dot.is_empty() && t.doh.is_empty() && t.unresolved_count == 0);
+                if quiet {
+                    ev.push((0, format!("{}, but no encrypted-DNS traffic seen in {window_mins}m (not scored)", r.detail)));
+                } else {
+                    ev.push((30, format!("encrypted DNS lookups: {}", r.detail)));
+                }
+            }
             "firefox_canary" => ev.push((5, r.detail.clone())),
             "no_queries" => {
                 if mode == TrafficMode::Off {

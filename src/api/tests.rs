@@ -769,6 +769,56 @@ fn bypass_score_quiet_iot_and_excluded() {
     assert!(node.evidence[0].starts_with("excluded"));
 }
 
+#[test]
+fn bypass_score_encrypted_dns_needs_traffic_evidence() {
+    use super::bypass::{Reason, Suspect, TrafficMode, score};
+    let ex = crate::bypass::Excluded::default();
+    let mk = |traffic: Option<crate::bypass::Traffic>| Suspect {
+        ip: "192.168.0.31".into(),
+        ips: vec!["192.168.0.31".into()],
+        mac: None,
+        name: None,
+        vendor: None,
+        network: None,
+        vlan: None,
+        online: Some(true),
+        queries: 500,
+        last_query: None,
+        reasons: vec![Reason { kind: "encrypted_dns".into(), detail: "looked up dns.google".into(), count: Some(3), last_seen: None }],
+        score: 0,
+        evidence: vec![],
+        traffic,
+        excluded: None,
+    };
+    let clean = crate::bypass::Traffic { flows: 40, destinations: 12, resolved: 12, ..Default::default() };
+    // Fresh flows, nothing encrypted, everything resolved: info only (0 points).
+    let mut s = mk(Some(clean.clone()));
+    score(&mut s, TrafficMode::Ok, 60, &ex);
+    assert_eq!(s.score, 0, "{:?}", s.evidence);
+    assert!(s.evidence.iter().any(|e| e == "looked up dns.google, but no encrypted-DNS traffic seen in 60m (not scored)"), "{:?}", s.evidence);
+    // Fresh, and the device had no internet flows at all: also nothing seen.
+    let mut s = mk(None);
+    score(&mut s, TrafficMode::Ok, 60, &ex);
+    assert_eq!(s.score, 0, "{:?}", s.evidence);
+    // DoH resolver traffic, DoT, or unresolved web destinations: the lookup scores again.
+    let dest = crate::bypass::Dest { ip: "8.8.8.8".into(), port: 443, flows: 3, bytes: 900, domains: vec![] };
+    for t in [
+        crate::bypass::Traffic { doh: vec![dest.clone()], ..clean.clone() },
+        crate::bypass::Traffic { dot: vec![crate::bypass::Dest { port: 853, ..dest.clone() }], ..clean.clone() },
+        crate::bypass::Traffic { unresolved: vec![dest.clone()], unresolved_count: 1, ..clean.clone() },
+    ] {
+        let mut s = mk(Some(t));
+        score(&mut s, TrafficMode::Ok, 60, &ex);
+        assert!(s.evidence.iter().any(|e| e.starts_with("+30 encrypted DNS lookups")), "{:?}", s.evidence);
+    }
+    // Stale (last good analysis), unavailable or no flow source: unchanged +30.
+    for mode in [TrafficMode::Stale, TrafficMode::Unavailable, TrafficMode::Off] {
+        let mut s = mk(Some(clean.clone()));
+        score(&mut s, mode, 60, &ex);
+        assert!(s.evidence.iter().any(|e| e == "+30 encrypted DNS lookups: looked up dns.google"), "{mode:?}: {:?}", s.evidence);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn blocklist_impact_validation_auth_and_jobs() {
     let (_d, s) = setup("impact").await;

@@ -44,20 +44,21 @@ const suspects = (): BypassSuspect[] => [
 		],
 		evidence: ['+45 HTTPS to known DoH resolver 1.1.1.1:443 without a warren answer', '+30 encrypted DNS lookups: looked up dns.google, mozilla.cloudflare-dns.com'],
 		traffic: traffic({ mac: '6c:5a:b0:2e:ee:09', ips: ['192.168.0.57'], name: 'kids-ipad', network: 'Default', flows: 120, bytes: 9_800_000, destinations: 40, resolved: 39, doh: [{ ip: '1.1.1.1', port: 443, flows: 3, bytes: 9000 }] })
-	},
-	{
-		ip: '192.168.0.11', ips: ['192.168.0.11'], mac: 'f0:18:98:44:2c:aa', name: 'macbook', vendor: 'Apple, Inc.',
-		network: 'Default', vlan: null, online: true, queries: 5012, last_query: nowS() - 20, score: 25,
-		reasons: [
-			{ kind: 'firefox_canary', detail: 'Firefox checked use-application-dns.net (NXDOMAIN keeps its DoH off when firefox_canary is on)', count: 4, last_seen: nowS() - 900 },
-			{ kind: 'encrypted_dns', detail: 'looked up mozilla.cloudflare-dns.com', count: 2, last_seen: nowS() - 900 }
-		],
-		evidence: ['+30 encrypted DNS lookups: looked up mozilla.cloudflare-dns.com', '+5 Firefox checked use-application-dns.net', '-10 all 52 internet destinations match warren answers'],
-		traffic: traffic({ mac: 'f0:18:98:44:2c:aa', ips: ['192.168.0.11'], name: 'macbook', network: 'Default', flows: 300, bytes: 20_000_000, destinations: 52, resolved: 52 })
 	}
 ];
 
 const dismissed = (): BypassSuspect[] => [
+	{
+		ip: '192.168.0.11', ips: ['192.168.0.11'], mac: 'f0:18:98:44:2c:aa', name: 'macbook', vendor: 'Apple, Inc.',
+		network: 'Default', vlan: null, online: true, queries: 5012, last_query: nowS() - 20, score: 5,
+		reasons: [
+			{ kind: 'firefox_canary', detail: 'Firefox checked use-application-dns.net (NXDOMAIN keeps its DoH off when firefox_canary is on)', count: 4, last_seen: nowS() - 900 },
+			{ kind: 'encrypted_dns', detail: 'looked up mozilla.cloudflare-dns.com', count: 2, last_seen: nowS() - 900 }
+		],
+		// Fresh flows show no encrypted-DNS traffic: the lookup is info only (0 points).
+		evidence: ['+5 Firefox checked use-application-dns.net', 'looked up mozilla.cloudflare-dns.com, but no encrypted-DNS traffic seen in 60m (not scored)', '-10 all 52 internet destinations match warren answers'],
+		traffic: traffic({ mac: 'f0:18:98:44:2c:aa', ips: ['192.168.0.11'], name: 'macbook', network: 'Default', flows: 300, bytes: 20_000_000, destinations: 52, resolved: 52 })
+	},
 	{
 		ip: '192.168.40.184', ips: ['192.168.40.184'], mac: 'f8:17:2d:45:a7:2b', name: 'pioneer ecoasis', vendor: null,
 		network: 'IoT', vlan: 40, online: true, queries: 0, last_query: null, score: 5,
