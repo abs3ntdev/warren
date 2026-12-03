@@ -403,7 +403,7 @@ pub struct HotPlugin {
     pre: InstancePre<State2>,
     idx: Indices,
     env: Arc<PluginEnv>,
-    allow_http: Arc<Vec<String>>,
+    allow_http: AllowList,
     allow_net: Arc<NetAllow>,
     services: Option<Arc<dyn HostServices>>,
     caller: Option<Arc<dyn PluginCaller>>,
@@ -459,7 +459,7 @@ impl HotPlugin {
             wasi: wasi.build(),
             http: WasiHttpCtx::new(),
             table: ResourceTable::new(),
-            hooks: AllowList::new(self.allow_http.clone()),
+            hooks: self.allow_http.fresh(),
             limits: StoreLimitsBuilder::new()
                 .memory_size((self.cfg.limits.memory_mb as usize) << 20)
                 .instances(64)
@@ -966,7 +966,7 @@ pub async fn load(
         pre,
         idx,
         env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
-        allow_http: Arc::new(cfg.capabilities.allow_http.clone()),
+        allow_http: AllowList::from_caps(&cfg.capabilities),
         allow_net: {
             // Names resolve now (best effort, warned on failure) and again on each
             // `net.resolve`, so a load never fails because a container is briefly down.
