@@ -62,6 +62,9 @@ pub struct Config {
     /// Per-client token-bucket rate limit on every DNS listener (UDP, TCP, DoT, DoH, DoQ).
     #[serde(default)]
     pub ratelimit: crate::ratelimit::RateLimitConfig,
+    /// `GET /health` degraded detection (HTTP 503, `status: degraded`).
+    #[serde(default)]
+    pub health: HealthConfig,
     /// Bypass page traffic-vs-DNS cross-check (flows come from `hooks.flows` plugins).
     /// Never used on the DNS path.
     #[serde(default)]
@@ -364,6 +367,24 @@ pub struct UpstreamConfig {
     pub consistency_sample: f64,
     /// Background DNSSEC validation check of every upstream (never on the query path).
     pub dnssec_check: crate::upstream::dnssec::DnssecCheckConfig,
+}
+
+/// `GET /health` reports `status: degraded` (HTTP 503) with a `reason` when every configured
+/// upstream has failed `upstream_failures` times in a row AND has had no success for
+/// `upstream_down_secs`. Evaluated only when `/health` is requested, never on the query path.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct HealthConfig {
+    /// Minimum consecutive failures per upstream (values below 1 are treated as 1).
+    pub upstream_failures: u32,
+    /// Seconds since the start of each upstream's failure streak (0: no time requirement).
+    pub upstream_down_secs: u64,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self { upstream_failures: 3, upstream_down_secs: 30 }
+    }
 }
 
 /// Upstream routing strategy.

@@ -404,20 +404,27 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
             return Box::pin(async move { plugin_route(&server, &rest, query.as_deref()).await });
         }
         let r = match path {
-        "/health" => (
-            http::StatusCode::OK,
-            "application/json",
-            serde_json::json!({
-                "status": "ok",
+        "/health" => {
+            let cfg = server.resolver.config();
+            let degraded = upstreams_down(&cfg);
+            let mut v = serde_json::json!({
+                "status": if degraded.is_some() { "degraded" } else { "ok" },
                 "uptime_secs": server.started.elapsed().as_secs(),
                 "providers": server.providers.snapshot(),
-                "config_hash": crate::cluster::config_hash(&server.resolver.config()),
+                "config_hash": crate::cluster::config_hash(&cfg),
                 "sync_hash": server.sync.hash(),
                 "version": env!("CARGO_PKG_VERSION"),
                 "build": crate::build::local(),
-            })
-            .to_string(),
-        ),
+            });
+            let code = match degraded {
+                Some(reason) => {
+                    v["reason"] = reason.into();
+                    http::StatusCode::SERVICE_UNAVAILABLE
+                }
+                None => http::StatusCode::OK,
+            };
+            (code, "application/json", v.to_string())
+        }
         "/metrics" => (
             http::StatusCode::OK,
             "text/plain; version=0.0.4",
@@ -432,6 +439,12 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
         Box::pin(std::future::ready(r))
     });
     serve_http_with(l, handler, Some(api), stop).await
+}
+
+/// `/health` degraded reason: every configured upstream is down per `[health]`.
+fn upstreams_down(cfg: &crate::config::Config) -> Option<String> {
+    let labels: Vec<String> = cfg.upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
+    crate::upstream::score::board().all_down(&labels, cfg.health.upstream_failures, cfg.health.upstream_down_secs, std::time::Instant::now())
 }
 
 /// `GET /plugins/<name>/<method>?k=v&...` -> plugin `control.call(method, {"k": "v", ...})`.
@@ -694,6 +707,24 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("{\"status\":\"ok\"}"), "{out}");
+    }
+
+    #[test]
+    fn health_degraded_when_all_upstreams_down() {
+        let mut cfg = crate::config::Config::default();
+        cfg.upstream.servers = vec!["udp://192.0.2.71:53".into(), "udp://192.0.2.72:53".into()];
+        cfg.health = crate::config::HealthConfig { upstream_failures: 2, upstream_down_secs: 0 };
+        let ucfg = crate::config::UpstreamConfig { eject_after: 0, ..Default::default() };
+        let labels: Vec<String> = cfg.upstream.servers.iter().map(|s| crate::upstream::Upstream::parse(s).unwrap().label()).collect();
+        let b = crate::upstream::score::board();
+        assert_eq!(upstreams_down(&cfg), None);
+        for l in &labels {
+            b.record_err(l, true, &ucfg);
+            b.record_err(l, true, &ucfg);
+        }
+        assert!(upstreams_down(&cfg).is_some_and(|r| r.contains("all 2 upstreams")));
+        b.record_ok(&labels[0], Duration::from_millis(3));
+        assert_eq!(upstreams_down(&cfg), None);
     }
 
     #[test]

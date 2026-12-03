@@ -128,6 +128,14 @@
         "$ref": "#/$defs/ForwarderConfig"
       }
     },
+    "health": {
+      "description": "`GET /health` degraded detection (HTTP 503, `status: degraded`).",
+      "$ref": "#/$defs/HealthConfig",
+      "default": {
+        "upstream_down_secs": 30,
+        "upstream_failures": 3
+      }
+    },
     "plugins": {
       "description": "Sandboxed WebAssembly plugins (see PLUGINS.md). Rule output ranks below static\nrewrites and built-in providers: `static` > `pangolin` > `docker` > `plugin:<name>`.",
       "type": "array",
@@ -1185,6 +1193,27 @@
         "name",
         "clients"
       ]
+    },
+    "HealthConfig": {
+      "description": "`GET /health` reports `status: degraded` (HTTP 503) with a `reason` when every configured\nupstream has failed `upstream_failures` times in a row AND has had no success for\n`upstream_down_secs`. Evaluated only when `/health` is requested, never on the query path.",
+      "type": "object",
+      "properties": {
+        "upstream_down_secs": {
+          "description": "Seconds since the start of each upstream's failure streak (0: no time requirement).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "minimum": 0
+        },
+        "upstream_failures": {
+          "description": "Minimum consecutive failures per upstream (values below 1 are treated as 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "HooksConfig": {
       "type": "object",

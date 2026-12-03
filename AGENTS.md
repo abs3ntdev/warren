@@ -56,7 +56,7 @@ Newline-delimited JSON-RPC 2.0 on a Unix socket. Methods: `ping`, `stats`, `relo
 echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe","client":"192.168.0.5"}}' | socat - UNIX-CONNECT:/var/lib/warren/control.sock
 ```
 
-HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`), `GET /metrics` (Prometheus) and `GET /plugins/<name>/<method>?k=v` (generic: plugin `control.call(method, {"k": "v"})`, JSON; 404 unknown plugin, 400 plugin error), e.g. `/plugins/insights/summary?since=1h` for a Grafana JSON/Infinity datasource.
+HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`; `503` + `status: degraded` + `reason` when every upstream is down per `health {upstream_failures: 3, upstream_down_secs: 30}`, computed from the upstream scoreboard's `failing_since` only on request, zero query-path cost), `GET /metrics` (Prometheus) and `GET /plugins/<name>/<method>?k=v` (generic: plugin `control.call(method, {"k": "v"})`, JSON; 404 unknown plugin, 400 plugin error), e.g. `/plugins/insights/summary?since=1h` for a Grafana JSON/Infinity datasource.
 Control method `vrrp.state {state}` backs `notify-state`.
 
 ## Pipeline (src/pipeline.rs)

@@ -49,6 +49,8 @@ struct Stats {
     queries: u64,
     failures: u64,
     consecutive_failures: u32,
+    /// Start of the current failure streak (set on its first failure, cleared on success).
+    failing_since: Option<Instant>,
     state: BreakerState,
     open_until: Option<Instant>,
     /// A half-open probe is in flight; others skip this upstream until it resolves.
@@ -67,6 +69,7 @@ impl Default for Stats {
             queries: 0,
             failures: 0,
             consecutive_failures: 0,
+            failing_since: None,
             state: BreakerState::Closed,
             open_until: None,
             probing: false,
@@ -155,6 +158,7 @@ impl Scoreboard {
             s.error_rate = ewma(s.error_rate, 0.0);
             s.timeout_rate = ewma(s.timeout_rate, 0.0);
             s.consecutive_failures = 0;
+            s.failing_since = None;
             s.probing = false;
             let was = s.state;
             s.state = BreakerState::Closed;
@@ -176,6 +180,9 @@ impl Scoreboard {
             s.error_rate = ewma(s.error_rate, (!timeout) as u8 as f64);
             s.timeout_rate = ewma(s.timeout_rate, timeout as u8 as f64);
             s.consecutive_failures += 1;
+            if s.failing_since.is_none() {
+                s.failing_since = Some(Instant::now());
+            }
             s.probing = false;
             let trip = cfg.eject_after > 0
                 && (s.state == BreakerState::HalfOpen
@@ -238,6 +245,30 @@ impl Scoreboard {
         if diverged {
             s.divergences += 1;
         }
+    }
+
+    /// `/health`: `Some(reason)` when every upstream in `labels` (at least one) has failed at
+    /// least `min_failures` times in a row and has had no success for `down_secs`.
+    /// Upstreams never queried count as up. Read-only, never called on the query path.
+    pub fn all_down(&self, labels: &[String], min_failures: u32, down_secs: u64, now: Instant) -> Option<String> {
+        if labels.is_empty() {
+            return None;
+        }
+        let m = self.stats.lock().unwrap();
+        let down = |l: &String| {
+            m.get(l).is_some_and(|s| {
+                s.consecutive_failures >= min_failures.max(1)
+                    && s.failing_since.is_some_and(|t| now.saturating_duration_since(t).as_secs() >= down_secs)
+            })
+        };
+        labels.iter().all(down).then(|| {
+            format!(
+                "all {} upstreams failing (>= {} consecutive failures, no success for >= {}s)",
+                labels.len(),
+                min_failures.max(1),
+                down_secs
+            )
+        })
     }
 
     /// Rows for `labels` (configured order), unknown upstreams included with defaults.
@@ -480,6 +511,34 @@ mod tests {
         assert_eq!(b.state(l), BreakerState::Closed);
         let row = &b.rows(&labels)[0];
         assert_eq!((row.ejections, row.consecutive_failures), (2, 0));
+    }
+
+    #[test]
+    fn all_down_needs_every_upstream_failing_long_enough() {
+        let b = board();
+        let cfg = UpstreamConfig { eject_after: 0, ..Default::default() };
+        let labels = vec!["test://down-a".to_string(), "test://down-b".to_string()];
+        for l in &labels {
+            b.reset(l);
+        }
+        let now = Instant::now();
+        assert_eq!(b.all_down(&[], 3, 0, now), None, "no upstreams: not degraded");
+        assert_eq!(b.all_down(&labels, 3, 0, now), None, "never queried: up");
+        for _ in 0..3 {
+            b.record_err(&labels[0], true, &cfg);
+        }
+        assert_eq!(b.all_down(&labels, 3, 0, Instant::now()), None, "one upstream still up");
+        for _ in 0..2 {
+            b.record_err(&labels[1], false, &cfg);
+        }
+        assert_eq!(b.all_down(&labels, 3, 0, Instant::now()), None, "below min_failures");
+        b.record_err(&labels[1], false, &cfg);
+        assert!(b.all_down(&labels, 3, 0, Instant::now()).unwrap().contains("all 2 upstreams"));
+        assert_eq!(b.all_down(&labels, 3, 30, Instant::now()), None, "streak younger than down_secs");
+        let later = Instant::now() + Duration::from_secs(31);
+        assert!(b.all_down(&labels, 3, 30, later).is_some());
+        b.record_ok(&labels[1], Duration::from_millis(5));
+        assert_eq!(b.all_down(&labels, 3, 30, later), None, "a success clears the streak");
     }
 
     #[test]

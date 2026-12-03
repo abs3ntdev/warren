@@ -58,6 +58,9 @@
   // burst 400 is ~10x a busy client. RFC 1918/loopback/ULA clients are skipped unless
   // `limit_private`; literal-IP cluster.peers are always exempt.
   "ratelimit": { "enabled": false, "qps": 200, "burst": 400, "exempt": [], "action": "drop" },
+  // GET /health -> 503 {"status":"degraded","reason":...} once every upstream has failed
+  // `upstream_failures` times in a row with no success for `upstream_down_secs`.
+  "health": { "upstream_failures": 3, "upstream_down_secs": 30 },
   "cache": {
     "max_entries": 100000,
     "serve_stale_secs": 259200, // 3 days

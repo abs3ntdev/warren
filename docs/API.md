@@ -8,6 +8,12 @@ unit-tested in `src/api/tests.rs`). Body shapes are also published as JSON Schem
 Served on `server.http_listen` next to `/health` and `/metrics`. **Disabled** (every route is
 `404`) until at least one token, user or OIDC provider is configured.
 
+`GET /health` (unauthenticated) returns `200 {"status":"ok", uptime_secs, providers, config_hash,
+sync_hash, version, build}`. When every configured upstream has at least `health.upstream_failures`
+(default 3) consecutive failures and no success for `health.upstream_down_secs` (default 30) it
+returns `503` with `"status":"degraded"` and a `reason` string (other fields unchanged). Upstreams
+never queried since start count as healthy.
+
 ## Configuration
 
 ```jsonc
