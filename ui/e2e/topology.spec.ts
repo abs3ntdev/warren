@@ -89,11 +89,11 @@ test.describe('topology', () => {
 		await page.getByRole('button', { name: 'Fit to screen' }).click();
 		const fitted = await g.getAttribute('transform');
 		expect(fitted).not.toBe(zoomed);
-		// Fit starts at the left edge (clients) and keeps the map vertically inside the viewport.
+		// Fit starts at the top edge (clients); the map flows downward from there.
 		const svg = (await page.getByTestId('topo-svg').boundingBox())!;
 		const bb = (await g.boundingBox())!;
-		expect(bb.x).toBeGreaterThanOrEqual(svg.x - 1);
-		expect(bb.x).toBeLessThanOrEqual(svg.x + svg.width / 2);
+		expect(bb.y).toBeGreaterThanOrEqual(svg.y - 1);
+		expect(bb.y).toBeLessThanOrEqual(svg.y + svg.height / 2);
 	});
 });
 

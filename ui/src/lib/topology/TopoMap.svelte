@@ -26,21 +26,22 @@
 	/** Smallest scale fit-to-screen goes to: below this labels get too small to read (pan instead). */
 	const MIN_FIT = 0.8;
 	/**
-	 * Fit the map, but never below MIN_FIT. Wide screens fit the height (the pipeline runs left to
-	 * right, so the rest is a horizontal pan); narrow ones fit the width. Overflow starts at the
-	 * top-left (where clients and listeners are) and is reached by dragging / wheel.
+	 * Fit the map, but never below MIN_FIT. The pipeline runs top to bottom, so fit the width and
+	 * let the rest be a vertical pan. Overflow starts at the top (where clients and listeners are)
+	 * and is reached by dragging / wheel.
 	 */
 	export function fit() {
 		if (!lay) return;
 		const pad = 16;
 		const kw = (box.w - pad * 2) / lay.width,
 			kh = (box.h - pad * 2) / lay.height;
-		const desktop = box.w >= 768;
-		const k = Math.min(1.25, Math.max(MIN_FIT, desktop ? kh : Math.min(kw, kh)));
-		const x = lay.width * k <= box.w - pad * 2 ? (box.w - lay.width * k) / 2 : pad;
-		// Taller than the card: center the pipeline spine (where queries flow), clamped to the map.
-		const spine = lay.nodes.get('acl')?.y ?? lay.height / 2;
-		const y = lay.height * k <= box.h - pad * 2 ? (box.h - lay.height * k) / 2 : Math.min(pad, Math.max(box.h - pad - lay.height * k, box.h / 2 - spine * k));
+		// Whole map if it stays readable, else fit the width (never below MIN_FIT) and pan vertically.
+		const whole = Math.min(1.25, kw, kh);
+		const k = whole >= MIN_FIT ? whole : Math.max(MIN_FIT, Math.min(1.25, kw));
+		const y = lay.height * k <= box.h - pad * 2 ? (box.h - lay.height * k) / 2 : pad;
+		// Wider than the card: center the pipeline spine (where queries flow), clamped to the map.
+		const spine = lay.nodes.get('acl')?.x ?? lay.width / 2;
+		const x = lay.width * k <= box.w - pad * 2 ? (box.w - lay.width * k) / 2 : Math.min(pad, Math.max(box.w - pad - lay.width * k, box.w / 2 - spine * k));
 		view = { k, x, y };
 	}
 	export function zoom(f: number, cx = box.w / 2, cy = box.h / 2) {

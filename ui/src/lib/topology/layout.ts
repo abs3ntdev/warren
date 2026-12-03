@@ -1,4 +1,4 @@
-// dagre layout (left to right). Node sizes are fixed per kind so the layout is stable between
+// dagre layout (top to bottom). Node sizes are fixed per kind so the layout is stable between
 // polls; we only re-run dagre when the set of nodes/edges changes, not when numbers change.
 
 import dagre from '@dagrejs/dagre';
@@ -35,7 +35,7 @@ export const SIZE: Record<Kind, [number, number]> = {
 	sink: [214, 62]
 };
 
-/** Edges that only position things (clients sit left of listeners). */
+/** Edges that only position things (clients sit above listeners). */
 const MINLEN: Record<string, number> = {};
 
 export const shapeKey = (g: Graph) => g.nodes.map((n) => n.id).join('|') + '#' + g.edges.map((e) => e.id).join('|');
@@ -44,7 +44,7 @@ export function layout(g: Graph): Layout {
 	const d = new dagre.graphlib.Graph({ multigraph: false });
 	const n = g.nodes.length;
 	// Denser spacing for large graphs keeps 50+ nodes readable without huge canvases.
-	d.setGraph({ rankdir: 'LR', nodesep: n > 40 ? 10 : 16, ranksep: n > 40 ? 44 : 56, edgesep: 8, marginx: 24, marginy: 24 });
+	d.setGraph({ rankdir: 'TB', nodesep: n > 40 ? 14 : 22, ranksep: n > 40 ? 40 : 52, edgesep: 8, marginx: 24, marginy: 24 });
 	d.setDefaultEdgeLabel(() => ({}));
 	const kind = new Map(g.nodes.map((x) => [x.id, x.kind]));
 	for (const x of g.nodes) {
@@ -69,7 +69,7 @@ export function layout(g: Graph): Layout {
 		const a = nodes.get(e.from),
 			b = nodes.get(e.to);
 		if (!a || !b) continue;
-		edges.set(e.id, ed?.points?.length ? ed.points : [{ x: a.x + a.w / 2, y: a.y }, { x: b.x - b.w / 2, y: b.y }]);
+		edges.set(e.id, ed?.points?.length ? ed.points : [{ x: a.x, y: a.y + a.h / 2 }, { x: b.x, y: b.y - b.h / 2 }]);
 	}
 	const gr = d.graph();
 	return { nodes, edges, width: gr.width ?? 0, height: gr.height ?? 0, key: shapeKey(g) };
@@ -80,8 +80,8 @@ export function pathD(p: Pt[]): string {
 	if (p.length < 2) return '';
 	if (p.length === 2) {
 		const [a, b] = p;
-		const mx = (a.x + b.x) / 2;
-		return `M${a.x},${a.y} C${mx},${a.y} ${mx},${b.y} ${b.x},${b.y}`;
+		const my = (a.y + b.y) / 2;
+		return `M${a.x},${a.y} C${a.x},${my} ${b.x},${my} ${b.x},${b.y}`;
 	}
 	let s = `M${p[0].x},${p[0].y}`;
 	for (let i = 0; i < p.length - 1; i++) {
