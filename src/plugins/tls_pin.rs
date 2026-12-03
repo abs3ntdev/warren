@@ -99,10 +99,10 @@ pub(crate) async fn send(mut req: http::Request<WasiBody>, options: Option<Reque
     let conn = tokio::spawn(conn);
     let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     *req.uri_mut() = http::Uri::builder().path_and_query(pq).build().map_err(|_| Error::HttpRequestUriInvalid)?;
-    if !req.headers().contains_key(http::header::HOST) {
-        if let Ok(v) = http::HeaderValue::from_str(auth.as_str()) {
-            req.headers_mut().insert(http::header::HOST, v);
-        }
+    if !req.headers().contains_key(http::header::HOST)
+        && let Ok(v) = http::HeaderValue::from_str(auth.as_str())
+    {
+        req.headers_mut().insert(http::header::HOST, v);
     }
     let res = tokio::time::timeout(fb, sender.send_request(req)).await.map_err(|_| Error::ConnectionReadTimeout)?.map_err(Error::from)?;
     let res = res.map(|b| b.map_err(Error::from).boxed_unsync());
