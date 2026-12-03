@@ -38,7 +38,7 @@ for (const [name, w, h, mobile] of [['desktop', 1280, 800, false], ['mobile', 39
 	await page.waitForTimeout(Number(process.env.TOPO_WAIT ?? 1500));
 	const px = await page.locator('[data-node="acl"] [data-label="title"]').evaluate((el) => (parseFloat(getComputedStyle(el).fontSize) * el.getBoundingClientRect().height) / el.offsetHeight);
 	const nodes = await page.locator('[data-node]').count();
-	if (process.env.TOPO_DEBUG) console.log(await page.evaluate(() => [document.querySelector('.svelte-flow__viewport')?.getAttribute('style'), JSON.stringify(document.querySelector('[data-testid=topo-svg]').getBoundingClientRect())]));
+	if (process.env.TOPO_DEBUG) console.log(await page.evaluate(() => [document.querySelector('.svelte-flow__viewport')?.getAttribute('style'), Math.max(...[...document.querySelectorAll('.svelte-flow__node')].map((n) => n.getBoundingClientRect().right)), Math.min(...[...document.querySelectorAll('.svelte-flow__node')].map((n) => n.getBoundingClientRect().left)), JSON.stringify(document.querySelector('[data-testid=topo-svg]').getBoundingClientRect())]));
 	await page.screenshot({ path: `${out}-${name}.png`, fullPage: mobile });
 	if (process.env.TOPO_HOVER && !mobile) {
 		await page.locator(`[data-node="${process.env.TOPO_HOVER}"]`).hover();

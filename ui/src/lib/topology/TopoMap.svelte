@@ -33,7 +33,7 @@
 	let fitted = '';
 	let touched = false;
 	/** Smallest scale fit-to-screen goes to: below this labels get too small to read (pan instead). */
-	const MIN_FIT = 0.8;
+	const MIN_FIT = 0.75; // 15px titles -> 11.25px on screen
 	/** Fit the whole map if readable, else fit the width (never below MIN_FIT), start at the top and center the spine. */
 	export function fit() {
 		if (!lay || !box.w) return;
@@ -42,10 +42,10 @@
 			kh = (box.h - pad * 2) / lay.height;
 		const whole = Math.min(1.25, kw, kh);
 		const k = whole >= MIN_FIT ? whole : Math.max(MIN_FIT, Math.min(1.25, kw));
-		const y = lay.height * k <= box.h - pad * 2 ? (box.h - lay.height * k) / 2 : pad;
-		const acl = lay.nodes.get('acl');
-		const spine = acl ? acl.x + acl.w / 2 : lay.width / 2;
-		const x = lay.width * k <= box.w - pad * 2 ? (box.w - lay.width * k) / 2 : Math.min(pad, Math.max(box.w - pad - lay.width * k, box.w / 2 - spine * k));
+		// Always start at the top of the graph (listeners); the flow reads downward from there.
+		const y = pad;
+		// Too wide even at the floor: start at the left edge so no node is clipped; pan right for the rest.
+		const x = lay.width * k <= box.w - pad * 2 ? (box.w - lay.width * k) / 2 : pad;
 		viewport = { x, y, zoom: k };
 	}
 	export function zoom(f: number) {

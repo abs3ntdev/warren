@@ -58,6 +58,11 @@ export const shapeKey = (g: Graph) => g.nodes.map((n) => n.id).join('|') + '#' +
 /** Edges that are never drawn. */
 export const dropped = (e: TEdge) => e.from.startsWith('sink:') && e.to === 'group';
 
+/** Max non-spine nodes per layer (ELK wraps the rest into extra layers); split 2 | spine | 2. */
+const ROW = 4;
+const PER_SIDE = 2;
+const GAPX = 28;
+const SPINE_SET = new Set<string>([...SPINE, 'answer']);
 const SIDE_FEED: Partial<Record<Kind, true>> = { client: true, source: true, list: true };
 
 let elk: InstanceType<typeof ELK> | null = null;
@@ -122,6 +127,23 @@ export async function layout(g: Graph): Promise<Layout> {
 			layoutOptions: r.role === 'spine' ? { 'elk.layered.priority.straightness': '100', 'elk.layered.priority.direction': '100' } : {}
 		});
 	}
+	// Wrap feeder rows: at most ROW nodes feeding the same stage share a layer. An invisible edge
+	// f[i+ROW] -> f[i] lifts the overflow into the layer above, so the map stays narrow.
+	const fans = new Map<string, string[]>();
+	for (const e of g.edges) {
+		const r = routes.get(e.id);
+		if (!r || r.role === 'spine' || r.role === 'fast') continue;
+		const [hub, leaf, up] = SPINE_SET.has(e.to) ? [e.to, e.from, true] : SPINE_SET.has(e.from) ? [e.from, e.to, false] : [null, null, false];
+		if (!hub || !leaf) continue;
+		const k = `${hub}:${up ? 'in' : 'out'}`;
+		if (!fans.get(k)?.includes(leaf)) fans.set(k, [...(fans.get(k) ?? []), leaf]);
+	}
+	for (const [k, fs] of fans) {
+		// Feeders (into the stage) stack upward; fan-outs (stage -> upstream servers) stack downward.
+		const up = k.endsWith(':in');
+		for (let i = 0; i + ROW < fs.length; i++)
+			edges.push(up ? { id: `wrap:${k}:${i}`, sources: [port(fs[i + ROW], 'b')], targets: [port(fs[i], 't')] } : { id: `wrap:${k}:${i}`, sources: [port(fs[i], 'b')], targets: [port(fs[i + ROW], 't')] });
+	}
 	const res = await engine().layout({
 		id: 'root',
 		layoutOptions: {
@@ -146,11 +168,50 @@ export async function layout(g: Graph): Promise<Layout> {
 	// Snap the spine to one column (ELK gets it close; this makes it exact).
 	const spine = [...SPINE, 'answer'].filter((s) => nodes.has(s));
 	const cx = (id: string) => nodes.get(id)!.x + nodes.get(id)!.w / 2;
-	const col = spine.map(cx).sort((a, b) => a - b)[Math.floor(spine.length / 2)] ?? 0;
+	let col = spine.map(cx).sort((a, b) => a - b)[Math.floor(spine.length / 2)] ?? 0;
 	for (const s of spine) {
 		const p = nodes.get(s)!;
 		p.x = col - p.w / 2;
 	}
+	// Balance every row around the spine: ELK puts feeders on one side, which makes the map lopsided.
+	// Nodes sharing a layer (same y) are split PER_SIDE left | spine | PER_SIDE right, in ELK's order.
+	const rows = new Map<number, string[]>();
+	for (const [id, p] of nodes) if (!spine.includes(id)) rows.set(Math.round(p.y), [...(rows.get(Math.round(p.y)) ?? []), id]);
+	const half = SIZE.stage[0] / 2 + GAPX;
+	for (const ids of rows.values()) {
+		ids.sort((a, b) => nodes.get(a)!.x - nodes.get(b)!.x);
+		const left = ids.filter((_, i) => i % 2 === 0).slice(0, PER_SIDE);
+		const right = ids.filter((id) => !left.includes(id));
+		let x = col - half;
+		for (const id of left.reverse()) {
+			const p = nodes.get(id)!;
+			p.x = x - p.w;
+			x = p.x - GAPX;
+		}
+		x = col + half;
+		for (const id of right) {
+			const p = nodes.get(id)!;
+			p.x = x;
+			x += p.w + GAPX;
+		}
+	}
+	// Side edges enter the stage from whichever side the feeder ended up on.
+	for (const [id, r] of routes) {
+		if (r.role !== 'side') continue;
+		const [a, b] = id.split('>');
+		const pa = nodes.get(a),
+			pb = nodes.get(b);
+		if (!pa || !pb) continue;
+		const leftOf = pa.x + pa.w / 2 < pb.x + pb.w / 2;
+		r.from = leftOf ? 'r' : 'l';
+		r.to = leftOf ? 'l' : 'r';
+	}
+	// Normalize: the top-left node sits at the padding.
+	let minX = Infinity,
+		minY = Infinity;
+	for (const p of nodes.values()) (minX = Math.min(minX, p.x)), (minY = Math.min(minY, p.y));
+	for (const p of nodes.values()) (p.x -= minX - 20), (p.y -= minY - 20);
+	col -= minX - 20;
 	// Fast lanes run right of everything between the stage and the answer, so they cross nothing.
 	const right = col + SIZE.stage[0] / 2;
 	const ans = nodes.get('answer');

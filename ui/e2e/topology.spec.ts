@@ -86,6 +86,13 @@ test.describe('topology', () => {
 		const xs = boxes.map((b) => b!.x + b!.width / 2);
 		for (const x of xs) expect(Math.abs(x - xs[0])).toBeLessThan(1);
 		for (let i = 1; i < boxes.length; i++) expect(boxes[i]!.y).toBeGreaterThan(boxes[i - 1]!.y);
+		// No node at negative map coordinates (fit starts at 0,0, so nothing is clipped on the left / top).
+		const pos = await page.locator('.svelte-flow__node').evaluateAll((ns) => ns.map((n) => (n as HTMLElement).style.transform.match(/translate\(([-\d.]+)px, ([-\d.]+)px/)!.slice(1).map(Number)));
+		for (const [x, y] of pos) expect(Math.min(x, y)).toBeGreaterThanOrEqual(0);
+		// Rows hold at most 2 nodes per side of the spine.
+		const rows = new Map<number, number>();
+		for (const [, y] of pos) rows.set(Math.round(y), (rows.get(Math.round(y)) ?? 0) + 1);
+		expect(Math.max(...rows.values())).toBeLessThanOrEqual(5);
 		// Feedback edges are not drawn; short-circuit answers are hidden until hover / selection / trace.
 		await expect(page.locator('[data-edge^="sink:"][data-edge$=">group"]')).toHaveCount(0);
 		await expect(page.locator('[data-role="fast"]')).toHaveCount(0);
@@ -146,10 +153,10 @@ test.describe('topology readability', () => {
 		const svg = (await page.getByTestId('topo-svg').boundingBox())!;
 		const g = page.locator('[data-testid="topo-svg"] .svelte-flow__viewport');
 		const bb = (await g.boundingBox())!;
-		// Desktop prefers fitting the height, but never below the 0.8 minimum scale (then it pans).
+		// Desktop prefers fitting the height, but never below the 0.75 minimum scale (then it pans).
 		const k = Number((await g.getAttribute('style'))!.match(/scale\(([\d.]+)\)/)![1]);
-		expect(k).toBeGreaterThanOrEqual(0.8);
-		if (k > 0.8) {
+		expect(k).toBeGreaterThanOrEqual(0.75);
+		if (k > 0.75) {
 			expect(bb.y).toBeGreaterThanOrEqual(svg.y - 1);
 			expect(bb.y + bb.height).toBeLessThanOrEqual(svg.y + svg.height + 1);
 		}
