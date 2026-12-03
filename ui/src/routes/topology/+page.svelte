@@ -206,14 +206,16 @@
 </form>
 
 <div class="relative flex flex-col gap-3 lg:flex-row">
-	<div class="card relative h-[62vh] min-h-[420px] flex-1 overflow-hidden !p-0 lg:h-[calc(100vh-17rem)] lg:min-h-[480px]">
+	<div class="card relative flex h-[62vh] min-h-[420px] flex-1 flex-col overflow-hidden !p-0 lg:h-[calc(100vh-17rem)] lg:min-h-[480px]">
 		{#if graph}
-			<TopoMap bind:this={map} {graph} {selected} trace={shown} onselect={pick} />
-			<div class="pointer-events-none absolute bottom-2 left-2 flex flex-wrap gap-2 rounded-lg bg-panel/80 px-2 py-1 text-[10px] text-muted backdrop-blur">
+			<div class="relative min-h-0 flex-1">
+				<TopoMap bind:this={map} {graph} {selected} trace={shown} onselect={pick} />
+			</div>
+			<div class="flex shrink-0 flex-wrap gap-2 border-t border-line bg-panel px-3 py-1.5 text-[10px] text-muted" data-testid="topo-legend">
 				{#each [['ok', 'ok'], ['warn', 'degraded'], ['error', 'error'], ['idle', 'idle'], ['off', 'off']] as [h, l] (h)}
 					<span class="flex items-center gap-1"><span class="h-2 w-2 rounded-full {HC[h]}"></span>{l}</span>
 				{/each}
-				<span>· dashed = short-circuit answer · drag to pan, wheel/pinch to zoom</span>
+				<span>· hover or select a node to see its edges and short-circuit answers · drag to pan, wheel/pinch to zoom</span>
 			</div>
 		{:else if !error}
 			<div class="grid h-full place-items-center text-sm text-muted">Loading topology…</div>

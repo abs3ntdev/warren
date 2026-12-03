@@ -78,16 +78,53 @@ test.describe('topology', () => {
 		await expect(page.locator('[data-hl="on"]')).toHaveCount(0);
 	});
 
+	test('spine is one straight column; short-circuit answers stay in a side lane', async ({ page, apiCalls: _ }) => {
+		await page.goto('/topology');
+		const spine = ['acl', 'group', 'temp_rules', 'rewrite', 'forwarder', 'blocking', 'cache', 'upstream', 'answer'];
+		await expect(page.locator(node('answer'))).toBeAttached();
+		const boxes = await Promise.all(spine.map((id) => page.locator(node(id)).boundingBox()));
+		const xs = boxes.map((b) => b!.x + b!.width / 2);
+		for (const x of xs) expect(Math.abs(x - xs[0])).toBeLessThan(1);
+		for (let i = 1; i < boxes.length; i++) expect(boxes[i]!.y).toBeGreaterThan(boxes[i - 1]!.y);
+		// No node at negative map coordinates (fit starts at 0,0, so nothing is clipped on the left / top).
+		const pos = await page.locator('.svelte-flow__node').evaluateAll((ns) => ns.map((n) => (n as HTMLElement).style.transform.match(/translate\(([-\d.]+)px, ([-\d.]+)px/)!.slice(1).map(Number)));
+		for (const [x, y] of pos) expect(Math.min(x, y)).toBeGreaterThanOrEqual(0);
+		// Rows hold at most 2 nodes per side of the spine.
+		const rows = new Map<number, number>();
+		for (const [, y] of pos) rows.set(Math.round(y), (rows.get(Math.round(y)) ?? 0) + 1);
+		expect(Math.max(...rows.values())).toBeLessThanOrEqual(5);
+		// Feedback edges are not drawn; short-circuit answers are hidden until hover / selection / trace.
+		await expect(page.locator('[data-edge^="sink:"][data-edge$=">group"]')).toHaveCount(0);
+		await expect(page.locator('[data-role="fast"]')).toHaveCount(0);
+		// Svelte Flow tracks hover on its node wrapper (the node may sit off-screen at fit zoom).
+		await page.locator('.svelte-flow__node[data-id="blocking"]').dispatchEvent('pointerenter');
+		const fast = page.locator('[data-edge="blocking>answer"][data-role="fast"]');
+		await expect(fast).toBeAttached();
+		// The fast lane runs right of every spine node: it cannot cross a spine edge.
+		const fb = (await fast.boundingBox())!;
+		const spineRight = Math.max(...boxes.map((b) => b!.x + b!.width));
+		expect(fb.x + fb.width).toBeGreaterThan(spineRight);
+		for (const id of spine.slice(0, -1)) {
+			const e = page.locator(`[data-edge="${id}>${spine[spine.indexOf(id) + 1]}"]`);
+			if (!(await e.count())) continue;
+			const sb = (await e.boundingBox())!;
+			expect(sb.x + sb.width).toBeLessThan(fb.x + fb.width - 8);
+		}
+		// Hover highlights in/out edges and dims the rest.
+		await expect(page.locator('[data-edge="acl>group"]')).toHaveAttribute('opacity', '0.15');
+		await expect(page.locator('[data-edge="cache>upstream"], [data-edge="blocking>cache"]').first()).toHaveAttribute('opacity', '1');
+	});
+
 	test('pan, zoom and fit keep the map usable', async ({ page, apiCalls: _ }) => {
 		await page.goto('/topology');
-		const g = page.locator('[data-testid="topo-svg"] > g');
-		await expect(g).toHaveAttribute('transform', /scale/);
-		const before = await g.getAttribute('transform');
+		const g = page.locator('[data-testid="topo-svg"] .svelte-flow__viewport');
+		await expect(g).toHaveAttribute('style', /scale/);
+		const before = await g.getAttribute('style');
 		await page.getByRole('button', { name: 'Zoom in' }).click();
-		expect(await g.getAttribute('transform')).not.toBe(before);
-		const zoomed = await g.getAttribute('transform');
+		expect(await g.getAttribute('style')).not.toBe(before);
+		const zoomed = await g.getAttribute('style');
 		await page.getByRole('button', { name: 'Fit to screen' }).click();
-		const fitted = await g.getAttribute('transform');
+		const fitted = await g.getAttribute('style');
 		expect(fitted).not.toBe(zoomed);
 		// Fit starts at the top edge (clients); the map flows downward from there.
 		const svg = (await page.getByTestId('topo-svg').boundingBox())!;
@@ -99,12 +136,12 @@ test.describe('topology', () => {
 
 /** Rendered (on-screen) font size of node titles: CSS size times the map's current scale. */
 async function labelPx(page: import('@playwright/test').Page, id: string) {
-	const t = page.locator(`${node(id)} text[data-label="title"]`);
+	const t = page.locator(`${node(id)} [data-label="title"]`);
 	await expect(t).toBeVisible();
 	return t.evaluate((el) => {
+		// HTML node inside the scaled Svelte Flow viewport: CSS size times rendered/layout height.
 		const css = parseFloat(getComputedStyle(el).fontSize);
-		const m = (el as SVGGraphicsElement).getScreenCTM()!;
-		return css * Math.hypot(m.a, m.b);
+		return (css * el.getBoundingClientRect().height) / (el as HTMLElement).offsetHeight;
 	});
 }
 
@@ -114,12 +151,12 @@ test.describe('topology readability', () => {
 		await page.goto('/topology');
 		for (const id of ['acl', 'cache', 'answer']) expect(await labelPx(page, id)).toBeGreaterThanOrEqual(11);
 		const svg = (await page.getByTestId('topo-svg').boundingBox())!;
-		const g = page.locator('[data-testid="topo-svg"] > g');
+		const g = page.locator('[data-testid="topo-svg"] .svelte-flow__viewport');
 		const bb = (await g.boundingBox())!;
-		// Desktop prefers fitting the height, but never below the 0.8 minimum scale (then it pans).
-		const k = Number((await g.getAttribute('transform'))!.match(/scale\(([\d.]+)\)/)![1]);
-		expect(k).toBeGreaterThanOrEqual(0.8);
-		if (k > 0.8) {
+		// Desktop prefers fitting the height, but never below the 0.75 minimum scale (then it pans).
+		const k = Number((await g.getAttribute('style'))!.match(/scale\(([\d.]+)\)/)![1]);
+		expect(k).toBeGreaterThanOrEqual(0.75);
+		if (k > 0.75) {
 			expect(bb.y).toBeGreaterThanOrEqual(svg.y - 1);
 			expect(bb.y + bb.height).toBeLessThanOrEqual(svg.y + svg.height + 1);
 		}
@@ -132,12 +169,12 @@ test.describe('topology readability', () => {
 		expect(await labelPx(page, 'upstream')).toBeGreaterThanOrEqual(11);
 		// Wider than the viewport? Dragging pans it.
 		if (bb.width > svg.width) {
-			const before = await g.getAttribute('transform');
+			const before = await g.getAttribute('style');
 			await page.mouse.move(svg.x + svg.width / 2, svg.y + 20);
 			await page.mouse.down();
 			await page.mouse.move(svg.x + svg.width / 2 - 200, svg.y + 20, { steps: 5 });
 			await page.mouse.up();
-			expect(await g.getAttribute('transform')).not.toBe(before);
+			expect(await g.getAttribute('style')).not.toBe(before);
 		}
 	});
 

@@ -27,7 +27,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const exe = process.env.CHROMIUM ?? (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 const browser = await chromium.launch({ executablePath: exe });
 const out = process.argv[2] ?? 'topology-live';
-for (const [name, w, h, mobile] of [['desktop', 1280, 800, false], ['mobile', 393, 851, true]]) {
+for (const [name, w, h, mobile] of [['desktop', 1280, 800, false], ['mobile', 393, 851, true], ...(process.env.TOPO_TALL ? [['tall', 1400, 2600, false]] : [])]) {
 	const page = await browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: mobile ? 2 : 1, isMobile: mobile, hasTouch: mobile });
 	await page.addInitScript((t) => {
 		localStorage.setItem('warren.token', t);
@@ -35,10 +35,16 @@ for (const [name, w, h, mobile] of [['desktop', 1280, 800, false], ['mobile', 39
 	}, process.env.WARREN_TOKEN ?? '');
 	await page.goto(`${base}/topology`);
 	await page.locator('[data-node="acl"]').waitFor();
-	await page.waitForTimeout(1500);
-	const px = await page.locator('[data-node="acl"] text[data-label="title"]').evaluate((el) => parseFloat(getComputedStyle(el).fontSize) * Math.hypot(el.getScreenCTM().a, el.getScreenCTM().b));
+	await page.waitForTimeout(Number(process.env.TOPO_WAIT ?? 1500));
+	const px = await page.locator('[data-node="acl"] [data-label="title"]').evaluate((el) => (parseFloat(getComputedStyle(el).fontSize) * el.getBoundingClientRect().height) / el.offsetHeight);
 	const nodes = await page.locator('[data-node]').count();
+	if (process.env.TOPO_DEBUG) console.log(await page.evaluate(() => [document.querySelector('.svelte-flow__viewport')?.getAttribute('style'), Math.max(...[...document.querySelectorAll('.svelte-flow__node')].map((n) => n.getBoundingClientRect().right)), Math.min(...[...document.querySelectorAll('.svelte-flow__node')].map((n) => n.getBoundingClientRect().left)), JSON.stringify(document.querySelector('[data-testid=topo-svg]').getBoundingClientRect())]));
 	await page.screenshot({ path: `${out}-${name}.png`, fullPage: mobile });
+	if (process.env.TOPO_HOVER && !mobile) {
+		await page.locator(`[data-node="${process.env.TOPO_HOVER}"]`).hover();
+		await page.waitForTimeout(400);
+		await page.screenshot({ path: `${out}-${name}-hover.png` });
+	}
 	console.log(`${name}: ${nodes} nodes, acl title ${px.toFixed(1)}px on screen -> ${out}-${name}.png`);
 }
 await browser.close();
