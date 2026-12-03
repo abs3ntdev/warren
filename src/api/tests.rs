@@ -585,3 +585,38 @@ async fn clients_pause_and_rules() {
     assert!(std::fs::read_to_string(d.join("warren.jsonc")).unwrap().contains("this comment must survive"));
     assert_eq!(call(&s, "GET", "/clients/not-an-ip", Some(READER), None).await.0, 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocklist_impact_validation_auth_and_jobs() {
+    let (_d, s) = setup("impact").await;
+    let body = json!({"rule": {"domain": "youtube.com", "action": "block"}});
+    // Admin only (it fetches lists and scans history).
+    assert_eq!(call(&s, "POST", "/blocklists/impact", Some(READER), Some(body.clone())).await.0, 403);
+    let (st, v) = call(&s, "POST", "/blocklists/impact", Some(ADMIN), Some(json!({}))).await;
+    assert_eq!((st, code(&v)), (400, "bad_request"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("exactly one"));
+    for bad in [
+        json!({"url": "file:///etc/passwd"}),
+        json!({"catalog_id": "no-such-list"}),
+        json!({"rule": {"domain": "a b", "action": "block"}}),
+        json!({"rule": {"domain": "x.test", "action": "nuke"}}),
+        json!({"remove_list": "local", "days": 365}),
+        json!({"remove_list": "local", "groups": ["nope"]}),
+        json!({"remove_list": "local", "bogus": 1}),
+    ] {
+        assert_eq!(call(&s, "POST", "/blocklists/impact", Some(ADMIN), Some(bad.clone())).await.0, 400, "{bad}");
+    }
+    assert_eq!(call(&s, "POST", "/blocklists/impact", Some(ADMIN), Some(json!({"remove_list": "zzz"}))).await.0, 404);
+    // Valid request, but no query-log plugin configured.
+    let (st, v) = call(&s, "POST", "/blocklists/impact", Some(ADMIN), Some(body)).await;
+    assert_eq!(st, 404, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("query-log"));
+    assert_eq!(call(&s, "GET", "/blocklists/impact/imp-999999", Some(READER), None).await.0, 404);
+    assert_eq!(call(&s, "DELETE", "/blocklists/impact/imp-999999", Some(ADMIN), None).await.0, 404);
+    assert_eq!(call(&s, "DELETE", "/blocklists/impact/imp-999999", Some(READER), None).await.0, 403);
+    let (st, v) = call(&s, "GET", "/blocklists/impact", Some(READER), None).await;
+    assert_eq!(st, 200);
+    assert!(v.is_array());
+    let schema = schema_json();
+    assert!(schema.contains("\"ImpactReq\"") && schema.contains("\"ImpactJob\"") && schema.contains("newly_blocked"));
+}

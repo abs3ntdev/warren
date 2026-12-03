@@ -479,6 +479,193 @@ async fn pg_querylog_writes_rows_and_prunes() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// Serve `body` for every HTTP request (a candidate blocklist URL).
+async fn serve_text(body: &'static str) -> std::net::SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                read_request(&mut s).await;
+                let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(r.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Blocklist impact simulator (`/blocklists/impact`) over real query history in PostgreSQL:
+/// pg-querylog `pairs` pagination, candidate list from a URL, rule, list removal, exceptions,
+/// heavy-hitter warnings with device names, cache and cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_blocklist_impact_replays_history() {
+    use warren::api::{ApiRequest, AppState, handle};
+    let Some(pg) = docker_pg() else { return };
+    for i in 0..120 {
+        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        if r.status.success() {
+            break;
+        }
+        assert!(i < 119, "postgres did not become ready");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let d = tmpdir("bg-pg-impact");
+    std::fs::write(d.join("pgpass"), "s3cret'pw\n").unwrap();
+    std::fs::write(d.join("admin.token"), "impact-admin-token\n").unwrap();
+    std::fs::write(d.join("ads.txt"), "tracker.ads.test\n").unwrap();
+    let list = serve_text("# smart tv list\nyoutube.com\nads.smarttv.test\n").await;
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let mut cfg = base(
+        &d,
+        up,
+        json!([{
+            "name": "querylog",
+            "path": build_plugin("pg-querylog"),
+            "capabilities": { "allow_net": [format!("127.0.0.1:{}", pg.port)] },
+            "secrets": { "password": { "file": d.join("pgpass") } },
+            "hooks": { "log": { "batch_size": 50, "flush_ms": 200, "queue": 1000 }, "rules": { "interval_secs": 3600 } },
+            "limits": { "bg_timeout_ms": 10000 },
+            "config": { "host": "127.0.0.1", "port": pg.port, "db": "dns", "user": "warren", "table": "iql" },
+        }]),
+    );
+    cfg["blocking"] = json!({
+        "lists": { "ads": { "path": d.join("ads.txt") } },
+        "groups": [
+            { "name": "lan", "clients": ["10.0.0.0/24"], "lists": ["ads"], "block": ["old.example"] },
+            { "name": "kids", "clients": ["10.0.1.0/24"], "lists": ["ads"] }
+        ]
+    });
+    cfg["api"] = json!({ "tokens": [{ "name": "root", "role": "admin", "secret": { "file": d.join("admin.token") } }] });
+    let server = start(&d, &cfg).await;
+    let st = AppState::new(server.clone());
+    // The plugin creates the table on its first connect (any control call that touches the db).
+    eventually(|| {
+        let d = d.clone();
+        async move { call(&d, "querylog", "count", Value::Null).await.ok() }
+    })
+    .await;
+    // History: 3 clients over the last week, plus one row outside the window.
+    let mut values = vec![];
+    let mut add = |ago_h: u32, client: &str, name: &str, n: u32, result: &str| {
+        for i in 0..n {
+            values.push(format!("(now() - interval '{ago_h} hours' - interval '{i} seconds', '{client}', '{name}', 1, 0, 'x', 'lan', 1, 'upstream', 'x', '{result}')"));
+        }
+    };
+    add(1, "10.0.0.5", "www.youtube.com", 600, "allowed");
+    add(30, "10.0.0.5", "i.ytimg.youtube.com", 20, "allowed");
+    add(2, "10.0.0.6", "youtube.com", 7, "allowed");
+    add(3, "10.0.1.9", "youtube.com", 40, "allowed");
+    add(3, "10.0.0.5", "a.old.example", 9, "blocked");
+    add(3, "10.0.0.5", "tracker.ads.test", 5, "blocked");
+    add(3, "10.0.0.5", "nas.youtube.com", 4, "rewrite");
+    add(24 * 10, "10.0.0.5", "ads.smarttv.test", 99, "allowed");
+    psql(&pg, &format!("INSERT INTO iql (ts, client, qname, qtype, rcode, decision, client_group, latency_us, stage, action, result) VALUES {}", values.join(",")));
+
+    // pairs: distinct (client, qname) in the window with counts, keyset pages.
+    let p = call(&d, "querylog", "pairs", json!({"limit": 3})).await.unwrap();
+    assert_eq!(p["total"], 7, "{p}");
+    let mut rows: Vec<Value> = p["rows"].as_array().unwrap().clone();
+    let mut cur = p["next_cursor"].clone();
+    while !cur.is_null() {
+        let p = call(&d, "querylog", "pairs", json!({"limit": 3, "cursor": cur})).await.unwrap();
+        assert!(p["total"].is_null());
+        rows.extend(p["rows"].as_array().unwrap().iter().cloned());
+        cur = p["next_cursor"].clone();
+    }
+    assert_eq!(rows.len(), 7);
+    assert!(rows.contains(&json!(["10.0.0.5", "www.youtube.com", 600, 0, 0])), "{rows:?}");
+    assert!(rows.contains(&json!(["10.0.0.5", "nas.youtube.com", 4, 0, 4])), "{rows:?}");
+    assert!(call(&d, "querylog", "pairs", json!({"cursor": "nope"})).await.is_err());
+
+    let api = |method: &str, path: &str, body: Option<Value>| {
+        let mut r = ApiRequest::new(method, &format!("/api/v1{path}")).bearer("impact-admin-token");
+        if let Some(b) = body {
+            r = r.json(b);
+        }
+        let st = st.clone();
+        async move {
+            let resp = handle(&st, r).await;
+            (resp.status, resp.body.unwrap_or(Value::Null))
+        }
+    };
+    let run = |body: Value| {
+        let api = &api;
+        async move {
+            let (code, job) = api("POST", "/blocklists/impact", Some(body)).await;
+            assert!(code == 202 || code == 200, "{code} {job}");
+            let id = job["id"].as_str().unwrap().to_string();
+            for _ in 0..400 {
+                let (_, j) = api("GET", &format!("/blocklists/impact/{id}"), None).await;
+                match j["state"].as_str().unwrap() {
+                    "done" => return j,
+                    "failed" | "cancelled" => panic!("{j}"),
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+            panic!("impact job {id} did not finish");
+        }
+    };
+
+    // Candidate list from a URL for group lan only, heavy threshold 500.
+    let url = format!("http://{list}/smarttv.txt");
+    let j = run(json!({"url": url, "groups": ["lan"], "heavy": 500})).await;
+    let r = &j["result"];
+    assert_eq!((r["list_entries"].as_u64(), r["days"].as_u64(), r["truncated"].as_bool()), (Some(2), Some(7), Some(false)), "{j}");
+    assert_eq!(j["progress"]["pairs_total"], 7, "{j}");
+    assert_eq!(j["progress"]["pairs_done"], 7, "{j}");
+    assert_eq!(r["pairs_scanned"], 6, "rewrite-only pair skipped: {r}");
+    assert_eq!(r["newly_blocked"], json!({"queries": 627, "pairs": 3, "clients": 2, "domains": 1}), "{r}");
+    assert_eq!(r["newly_unblocked"]["queries"], 0);
+    let yt = &r["by_domain"][0];
+    assert_eq!((yt["domain"].as_str(), yt["effect"].as_str(), yt["queries"].as_u64(), yt["clients"].as_u64()), (Some("youtube.com"), Some("block"), Some(627), Some(2)), "{yt}");
+    assert_eq!(yt["names"], json!(["www.youtube.com", "i.ytimg.youtube.com", "youtube.com"]));
+    assert_eq!(yt["groups"], json!(["lan"]));
+    assert_eq!(r["by_client"][0]["client"], "10.0.0.5");
+    assert_eq!(r["by_client"][0]["blocked_queries"], 620);
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["warnings"][0]["message"], "127.0.0.1 would block youtube.com on 10.0.0.5, 620 queries");
+
+    // Same request again: served from the cache. `fresh` reruns.
+    let (code, again) = api("POST", "/blocklists/impact", Some(json!({"url": url, "groups": ["lan"], "heavy": 500}))).await;
+    assert_eq!((code, again["cached"].as_bool(), again["id"].as_str()), (200, Some(true), j["id"].as_str()), "{again}");
+    let (code, fresh) = api("POST", "/blocklists/impact", Some(json!({"url": url, "groups": ["lan"], "heavy": 500, "fresh": true}))).await;
+    assert_eq!(code, 202);
+    assert_ne!(fresh["id"], j["id"]);
+
+    // Exception: allowing youtube.com in the candidate removes the impact.
+    let j = run(json!({"url": url, "groups": ["lan"], "exceptions": ["youtube.com"]})).await;
+    assert_eq!(j["result"]["newly_blocked"]["queries"], 0, "{j}");
+
+    // A single rule for every group: kids is affected too.
+    let j = run(json!({"rule": {"domain": "youtube.com", "action": "block"}})).await;
+    assert_eq!(j["result"]["newly_blocked"]["queries"], 667, "{j}");
+    assert_eq!(j["result"]["label"], "blocking youtube.com");
+
+    // Removing the list unblocks tracker.ads.test; allowing old.example unblocks the group rule.
+    let j = run(json!({"remove_list": "ads"})).await;
+    let r = &j["result"];
+    assert_eq!(r["newly_unblocked"]["queries"], 5, "{r}");
+    assert_eq!(r["by_domain"][0]["source"], "list:ads", "{r}");
+    let j = run(json!({"rule": {"domain": "old.example", "action": "allow"}, "days": 1})).await;
+    assert_eq!(j["result"]["newly_unblocked"]["queries"], 9, "{j}");
+
+    // Cancel: a fresh job is cancelled immediately and stays cancelled.
+    let (_, job) = api("POST", "/blocklists/impact", Some(json!({"remove_list": "ads", "days": 2, "fresh": true}))).await;
+    let id = job["id"].as_str().unwrap();
+    let (code, c) = api("DELETE", &format!("/blocklists/impact/{id}"), None).await;
+    assert_eq!((code, c["state"].as_str()), (200, Some("cancelled")), "{c}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(api("GET", &format!("/blocklists/impact/{id}"), None).await.1["state"], "cancelled");
+    let (_, list) = api("GET", "/blocklists/impact", None).await;
+    assert!(list.as_array().unwrap().iter().all(|j| j.get("result").is_none()));
+
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// pg-querylog with a host name (`localhost`) instead of an IP literal: the name is listed in
 /// `allow_net`, resolved by warren via `net.resolve` on connect and again after the backend
 /// is killed (reconnect). A name not in `allow_net` is refused.

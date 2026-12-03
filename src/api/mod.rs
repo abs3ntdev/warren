@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod clients;
 pub mod edit;
 pub mod http;
+pub mod impact;
 pub mod topology;
 
 use std::collections::BTreeMap;
@@ -520,6 +521,10 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("POST", ["blocklists", "catalog", "apply"]) => catalog::apply(state, from_body(b)?).await,
         ("GET", ["blocklists", "overlap"]) => catalog::overlap(state).await,
         ("GET", ["blocklists", "test"]) => catalog::test(state, from_query(q)?).await,
+        ("POST", ["blocklists", "impact"]) => impact::start(state, from_body(b)?).await,
+        ("GET", ["blocklists", "impact"]) => impact::list(),
+        ("GET", ["blocklists", "impact", id]) => impact::get(id),
+        ("DELETE", ["blocklists", "impact", id]) => impact::cancel(id),
         ("GET", ["blocklists"]) | ("GET", ["lists"]) => ok(blocklists(state)),
         ("POST", ["blocklists"]) | ("POST", ["lists"]) => list_upsert(state, None, from_body(b)?).await,
         ("POST", ["blocklists", "refresh"]) | ("POST", ["lists", "refresh"]) => ok(refresh(state).await),
@@ -1210,6 +1215,8 @@ pub fn schema_json() -> String {
     add!(LoginReq, LoginResp, Principal, Status, StatsQuery, Stats, UpstreamFailures, ExplainQuery, Group, AllowReq, TempRuleReq, Removed, BlockList, ListReq, RefreshResult, Rewrite, ConfigDoc, ConfigPut, ConfigApply, ConfigDiffReq, Rollback, HistoryQuery, SyncPushReq, SyncPullReq, SyncModeReq, topology::Topology);
     use catalog::{CatalogApplied, CatalogApply, CatalogResp, OverlapResp, TestQuery};
     add!(CatalogResp, CatalogApply, CatalogApplied, OverlapResp, TestQuery);
+    use impact::{ImpactReq, Job as ImpactJob};
+    add!(ImpactReq, ImpactJob);
     use crate::config_sync::{Payload as SyncPayload, PushResult as SyncPushResult, SyncStatus};
     add!(SyncStatus, SyncPushResult, SyncPayload);
     {

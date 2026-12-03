@@ -9,6 +9,7 @@
 //! - `search`, `stats`, `client_summary`: query-history read API for the web UI (see
 //!   PLUGINS.md; params/results are a stable JSON contract). `stats` also carries the
 //!   plugin counters below.
+//! - `pairs`: distinct (client, qname) with counts over a window, for the impact simulator.
 //! - `status`: inserted / failed / pruned counters and the last error (no database access).
 //! - `prune`: run retention now.
 //! - `count`: rows in the table.
@@ -303,6 +304,7 @@ impl Plugin for P {
                 }
                 "search" => with_conn(&mut s, |c, cfg| query::search(c, &cfg.table, &params))?,
                 "client_summary" => with_conn(&mut s, |c, cfg| query::client_summary(c, &cfg.table, &params, now))?,
+                "pairs" => with_conn(&mut s, |c, cfg| query::pairs(c, &cfg.table, &params, now))?,
                 "prune" => serde_json::json!({ "deleted": prune(&mut s)? }),
                 "rollup" => do_rollup(&mut s)?,
                 "trends" => {
@@ -322,7 +324,7 @@ impl Plugin for P {
                     let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
                     serde_json::json!({ "rows": n })
                 }
-                m => return Err(format!("unknown method {m} (search, stats, client_summary, trends, upstreams, new_domains, status, prune, rollup, count)")),
+                m => return Err(format!("unknown method {m} (search, stats, client_summary, pairs, trends, upstreams, new_domains, status, prune, rollup, count)")),
             };
             Ok(v.to_string())
         })
