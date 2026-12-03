@@ -166,6 +166,14 @@
             "null"
           ]
         },
+        "dismissed": {
+          "default": [],
+          "description": "Devices below `unifi.traffic.min_score` or excluded, with their evidence.",
+          "items": {
+            "$ref": "#/$defs/Suspect"
+          },
+          "type": "array"
+        },
         "generated_at": {
           "format": "uint64",
           "minimum": 0,
@@ -182,6 +190,18 @@
         },
         "toggles": {
           "$ref": "#/$defs/Toggles"
+        },
+        "traffic": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrafficState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Traffic cross-check state, null without `unifi.url` or with `unifi.traffic.enabled: false`."
         },
         "unifi": {
           "description": "UniFi poll state `{polled_at, clients, error}`, null when the plugin has no `unifi`."
@@ -869,6 +889,43 @@
         "stage",
         "action",
         "count"
+      ],
+      "type": "object"
+    },
+    "Dest": {
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "domains": {
+          "description": "Domains UniFi attached to the flow (DPI/SNI), if any.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "flows": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ip": {
+          "type": "string"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ip",
+        "port",
+        "flows",
+        "bytes"
       ],
       "type": "object"
     },
@@ -2430,7 +2487,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "`no_queries` (UniFi-active with traffic, no queries here), `encrypted_dns` (looked up a\nDoH/DoT provider) or `firefox_canary` (Firefox probed `use-application-dns.net`).",
+          "description": "`no_queries` (UniFi-active with traffic, no queries here), `encrypted_dns` (looked up a\nDoH/DoT provider), `firefox_canary` (Firefox probed `use-application-dns.net`), and from\nthe traffic cross-check: `dot` (port 853 to a non-warren resolver), `plain_dns` (port 53\nto an internet resolver), `doh_ip` (HTTPS to a known DoH resolver IP warren never\nanswered) and `unresolved` (traffic to IPs with no matching warren answer).",
           "type": "string"
         },
         "last_seen": {
@@ -3192,6 +3249,21 @@
     "Suspect": {
       "description": "One suspect device (devices plugin `bypass`).",
       "properties": {
+        "evidence": {
+          "default": [],
+          "description": "Human-readable evidence behind `score`, strongest first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "excluded": {
+          "description": "Why the device is never a suspect (warren host, gateway, `unifi.exclude`, forwards to\nwarren's own upstreams). Set only in `dismissed`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "ip": {
           "description": "Primary IP (first UniFi address, or the querying client).",
           "type": "string"
@@ -3247,6 +3319,25 @@
             "$ref": "#/$defs/Reason"
           },
           "type": "array"
+        },
+        "score": {
+          "default": 0,
+          "description": "0..100: how likely the device resolves names without warren (see `evidence`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "traffic": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Traffic"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "UniFi traffic cross-check for this device (null without `unifi.url` or no flows)."
         },
         "vendor": {
           "type": [
@@ -3644,6 +3735,173 @@
         "pairs",
         "clients",
         "domains"
+      ],
+      "type": "object"
+    },
+    "Traffic": {
+      "description": "Per-device evidence from flows.",
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "destinations": {
+          "description": "Distinct internet destinations.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "doh": {
+          "description": "HTTPS to known DoH resolver IPs that warren never answered for this client.",
+          "items": {
+            "$ref": "#/$defs/Dest"
+          },
+          "type": "array"
+        },
+        "dot": {
+          "description": "DNS-over-TLS / DoQ (port 853) to non-warren resolvers.",
+          "items": {
+            "$ref": "#/$defs/Dest"
+          },
+          "type": "array"
+        },
+        "flows": {
+          "description": "Outgoing internet flows in the window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ips": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "last_seen_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mac": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plain_dns": {
+          "description": "Plain DNS (port 53) to internet resolvers.",
+          "items": {
+            "$ref": "#/$defs/Dest"
+          },
+          "type": "array"
+        },
+        "resolved": {
+          "description": "Destinations answered to this client by warren (lookback window).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resolved_elsewhere": {
+          "description": "Destinations answered by warren to some other client (shared, weak evidence).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved": {
+          "description": "Web destinations (80/443/8080/8443) with no matching warren answer (sample, largest first).",
+          "items": {
+            "$ref": "#/$defs/Dest"
+          },
+          "type": "array"
+        },
+        "unresolved_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_other": {
+          "default": 0,
+          "description": "Unresolved destinations on other ports (P2P, NTP, games, VPN...): IP literals are normal\nthere, so they are reported but not scored.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream_only": {
+          "default": false,
+          "description": "Port 853/53 traffic goes only to warren's own upstream servers (a resolver host).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ips",
+        "flows",
+        "bytes",
+        "destinations",
+        "resolved",
+        "resolved_elsewhere",
+        "unresolved",
+        "unresolved_count",
+        "dot",
+        "plain_dns",
+        "doh",
+        "last_seen_ms"
+      ],
+      "type": "object"
+    },
+    "TrafficState": {
+      "description": "`BypassResp.traffic`.",
+      "properties": {
+        "devices": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dns_source": {
+          "description": "`querylog` (per-client answers from pg-querylog + cache) or `cache` (answer cache only,\nnot per client: weaker).",
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flows": {
+          "description": "Outgoing internet flows analysed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generated_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_mins": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generated_at",
+        "window_mins",
+        "flows",
+        "devices",
+        "dns_source"
       ],
       "type": "object"
     },

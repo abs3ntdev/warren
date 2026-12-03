@@ -67,7 +67,7 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
-fn client_config(mode: TlsMode) -> rustls::ClientConfig {
+pub(crate) fn client_config(mode: TlsMode) -> rustls::ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

@@ -149,7 +149,11 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - Built-in blocking sources (`blocking.rs` `configure` / `expand_builtins`, no extra lookup cost): group
   `block_encrypted_dns` adds list `builtin:encrypted-dns` (`src/blocking/encrypted_dns.txt`, also compiled into the
   devices plugin), `blocking.firefox_canary` (default on) adds `use-application-dns.net` to every group's `block`.
-  API `/bypass` (`src/api/bypass.rs`), UI `/bypass`.
+  API `/bypass` (`src/api/bypass.rs`), UI `/bypass`. `src/unifi.rs` (`unifi` config, off without `url`): read-only UniFi
+  controller client (API key from `api_key.file|env`, `tls_pin`) for the traffic-vs-DNS cross-check (`v2
+  traffic-flows` vs pg-querylog `answer_ips` / cache `answer_ips()`, scored suspects with evidence, request-time
+  only, cached `traffic.cache_secs`). Tests: `unifi::tests`, `tests/unifi_traffic.rs` (HTTPS mock controller;
+  ignored `replay_bypass_snapshot` scores a captured snapshot offline).
 - `host.call-plugin(name, method, params)` (hot.rs `call_plugin`): calls another plugin's `control.call` via
   `PluginManager::callable` (name -> running instance snapshot, updated in `apply`; never take `running` from
   inside a plugin call). Gated by `capabilities.call_plugins` (target -> methods), only when `State2.bg` (set in

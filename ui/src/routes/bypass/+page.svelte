@@ -2,7 +2,7 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, fmtInt } from '#lib/format.ts';
-	import type { BypassKind, BypassResp } from '#lib/types.ts';
+	import type { BypassKind, BypassResp, BypassSuspect } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 
 	let data = $state<BypassResp | null>(null);
@@ -11,26 +11,37 @@
 	let saving = $state(false);
 	let kind = $state<BypassKind | 'all'>('all');
 
-	async function load() {
+	let showDismissed = $state(false);
+
+	async function load(refresh = false) {
 		try {
-			data = await api.bypass(windowHours);
+			data = await api.bypass(windowHours, refresh);
 			error = null;
 		} catch (e) {
 			error = errText(e);
 		}
 	}
+	const fmtScore = (s: BypassSuspect) => (s.score >= 70 ? 'text-block' : s.score >= 40 ? 'text-amber-600 dark:text-amber-400' : 'text-muted');
 	$effect(() => {
 		void windowHours;
 		load();
 	});
 
 	const labels: Record<BypassKind, string> = {
-		no_queries: 'No queries here',
+		dot: 'DoT/DoQ traffic',
+		plain_dns: 'Other DNS server',
+		doh_ip: 'DoH resolver IP',
+		unresolved: 'Traffic without lookup',
 		encrypted_dns: 'Encrypted DNS lookup',
+		no_queries: 'No queries here',
 		firefox_canary: 'Firefox DoH probe'
 	};
 	const tone: Record<BypassKind, string> = {
-		no_queries: 'border-block/40 text-block',
+		dot: 'border-block/40 text-block',
+		plain_dns: 'border-block/40 text-block',
+		doh_ip: 'border-block/40 text-block',
+		unresolved: 'border-amber-500/40 text-amber-600 dark:text-amber-400',
+		no_queries: 'border-line text-muted',
 		encrypted_dns: 'border-amber-500/40 text-amber-600 dark:text-amber-400',
 		firefox_canary: 'border-line text-muted'
 	};
@@ -61,7 +72,7 @@
 				{#each [1, 6, 24, 72, 168] as h (h)}<option value={h}>{h < 24 ? `${h}h` : `${h / 24}d`}</option>{/each}
 			</select>
 		</label>
-		<button class="btn" onclick={load}>Refresh</button>
+		<button class="btn" onclick={() => load(true)}>Refresh</button>
 	{/snippet}
 </PageHeader>
 
@@ -112,19 +123,29 @@
 
 	<section class="card space-y-2 text-sm lg:col-span-2" aria-label="detector">
 		<h2 class="font-semibold">Detector</h2>
-		{#if data && !data.detector}
+		{#if data && !data.detector && !data.traffic}
 			<p class="text-muted">No devices plugin configured, so there is nothing to analyse. Add the <code>devices</code> plugin (optionally with its <code>unifi</code> source) to find devices that skip warren.</p>
 		{:else if data}
 			<p class="text-muted" data-testid="unifi-status">
-				{#if data.unifi}
+				{#if !data.detector}
+					No devices plugin: only the UniFi traffic cross-check is available.
+				{:else if data.unifi}
 					UniFi: {fmtInt(data.unifi.clients)} clients, polled {fmtAgo(data.unifi.polled_at)}{#if data.unifi.error}<span class="text-block"> · {data.unifi.error}</span>{/if}
 				{:else}
 					UniFi source not configured: only encrypted-DNS and Firefox signals are available.
 				{/if}
 			</p>
+			{#if data.traffic}
+				<p class="text-muted" data-testid="traffic-status">
+					Traffic cross-check: {fmtInt(data.traffic.flows)} internet flows from {fmtInt(data.traffic.devices)} devices in {data.traffic.window_mins}m, matched against
+					{data.traffic.dns_source === 'querylog' ? "each client's warren answers (query log)" : "warren's answer cache (not per client)"}{#if data.traffic.error}<span class="text-block"> · {data.traffic.error}</span>{/if}
+				</p>
+			{:else}
+				<p class="text-xs text-muted">Set <code>unifi.url</code> to cross-check UniFi traffic against warren's answers (hardcoded IPs, DoT, DoH resolver IPs).</p>
+			{/if}
 			<div class="flex flex-wrap gap-2" role="group" aria-label="filter reasons">
 				<button class="btn py-1 {kind === 'all' ? 'ring-1 ring-accent' : ''}" onclick={() => (kind = 'all')}>All {data.suspects.length}</button>
-				{#each Object.keys(labels) as k (k)}
+				{#each Object.keys(labels).filter((k) => count(k as BypassKind) > 0) as k (k)}
 					<button class="btn py-1 {kind === k ? 'ring-1 ring-accent' : ''}" onclick={() => (kind = k as BypassKind)}>{labels[k as BypassKind]} {count(k as BypassKind)}</button>
 				{/each}
 			</div>
@@ -132,35 +153,65 @@
 	</section>
 </div>
 
-{#if data?.detector}
+{#snippet row(s: BypassSuspect)}
+	<tr class="align-top hover:bg-panel2/50" data-testid="suspect-row">
+		<td>
+			<a class="font-medium hover:underline" href={`/clients/${encodeURIComponent(s.ip)}`}>{s.name ?? 'unnamed'}</a>
+			<div class="font-mono text-xs text-muted">{s.mac ?? ''}{s.vendor ? ` · ${s.vendor}` : ''}</div>
+			<div class="font-mono text-xs text-muted md:hidden">{s.ip}{s.network ? ` · ${s.network}` : ''}{s.vlan ? ` (VLAN ${s.vlan})` : ''}</div>
+		</td>
+		<td class="text-right"><span class="text-lg font-semibold tabular-nums {fmtScore(s)}" aria-label="score">{s.score}</span></td>
+		<td class="hidden font-mono text-xs md:table-cell">{s.ips.join(', ') || s.ip}</td>
+		<td class="hidden text-xs text-muted md:table-cell">{s.network ?? '–'}{s.vlan ? ` (VLAN ${s.vlan})` : ''}</td>
+		<td class="space-y-1">
+			<div class="flex flex-wrap gap-1">
+				{#each s.reasons as r (r.kind)}
+					<span class="rounded border px-1.5 py-0.5 text-xs {tone[r.kind] ?? 'border-line text-muted'}" title={r.detail}>{labels[r.kind] ?? r.kind}</span>
+				{/each}
+				{#if s.excluded}<span class="rounded border border-line px-1.5 py-0.5 text-xs text-muted">excluded: {s.excluded}</span>{/if}
+			</div>
+			<details class="text-xs text-muted">
+				<summary class="cursor-pointer select-none">Evidence</summary>
+				<ul class="mt-1 list-disc space-y-0.5 pl-4 break-words" aria-label="evidence">
+					{#each s.evidence as e, i (i)}<li>{e}</li>{/each}
+				</ul>
+			</details>
+		</td>
+		<td class="text-right tabular-nums">{fmtInt(s.queries)}</td>
+	</tr>
+{/snippet}
+
+{#if data?.detector || data?.traffic}
 	<div class="card mt-4 overflow-x-auto p-0">
 		<table class="tbl" aria-label="suspects">
 			<thead>
-				<tr><th>Device</th><th>IP</th><th class="hidden md:table-cell">Network</th><th>Reason</th><th class="text-right">Queries</th></tr>
+				<tr>
+					<th>Device</th><th class="text-right">Score</th><th class="hidden md:table-cell">IP</th><th class="hidden md:table-cell">Network</th><th>Evidence</th><th class="text-right">Queries</th>
+				</tr>
 			</thead>
 			<tbody>
 				{#each shown as s (s.mac ?? s.ip)}
-					<tr class="align-top hover:bg-panel2/50">
-						<td>
-							<a class="font-medium hover:underline" href={`/clients/${encodeURIComponent(s.ip)}`}>{s.name ?? 'unnamed'}</a>
-							<div class="font-mono text-xs text-muted">{s.mac ?? ''}{s.vendor ? ` · ${s.vendor}` : ''}</div>
-						</td>
-						<td class="font-mono text-xs">{s.ips.join(', ') || s.ip}</td>
-						<td class="hidden text-xs text-muted md:table-cell">{s.network ?? '–'}{s.vlan ? ` (VLAN ${s.vlan})` : ''}</td>
-						<td class="space-y-1">
-							{#each s.reasons as r (r.kind)}
-								<div>
-									<span class="rounded border px-1.5 py-0.5 text-xs {tone[r.kind]}">{labels[r.kind] ?? r.kind}</span>
-									<span class="ml-1 text-xs text-muted">{r.detail}{r.last_seen ? ` · ${fmtAgo(r.last_seen)}` : ''}</span>
-								</div>
-							{/each}
-						</td>
-						<td class="text-right tabular-nums">{fmtInt(s.queries)}</td>
-					</tr>
+					{@render row(s)}
 				{:else}
-					<tr><td colspan="5" class="py-6 text-center text-muted">No suspects in this window.</td></tr>
+					<tr><td colspan="6" class="py-6 text-center text-muted">No suspects in this window.</td></tr>
 				{/each}
 			</tbody>
 		</table>
 	</div>
+	{#if data.dismissed?.length}
+		<div class="mt-2">
+			<button class="btn py-1 text-sm" aria-expanded={showDismissed} onclick={() => (showDismissed = !showDismissed)}>
+				{showDismissed ? 'Hide' : 'Show'} {data.dismissed.length} dismissed (low score or excluded)
+			</button>
+		</div>
+		{#if showDismissed}
+			<div class="card mt-2 overflow-x-auto p-0">
+				<table class="tbl" aria-label="dismissed">
+					<tbody>
+						{#each data.dismissed as s (s.mac ?? s.ip)}{@render row(s)}{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+	{/if}
 {/if}

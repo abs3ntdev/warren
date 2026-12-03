@@ -531,6 +531,43 @@ pub(crate) fn parse_params<T: serde::de::DeserializeOwned + Default>(params: &st
     serde_json::from_str(t).map_err(|e| format!("params: {e}"))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerIpsReq {
+    since: Option<Time>,
+    /// Only these clients (IP literals). Empty = every client.
+    #[serde(default)]
+    clients: Vec<String>,
+    /// Max distinct (client, ip) rows (default 50000, clamped to 1..200000).
+    limit: Option<u32>,
+}
+
+/// Distinct A/AAAA answer addresses per client since `since` (default 24 h), for the bypass
+/// traffic cross-check: `{rows: [[client, ip], ...], truncated}`.
+pub fn answer_ips(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Value, String> {
+    let r: AnswerIpsReq = parse_params(params)?;
+    let limit = r.limit.unwrap_or(50_000).clamp(1, 200_000);
+    let mut p = Params::default();
+    let since = default_since(r.since, 24, now_ms);
+    let mut w = vec![format!("ts >= {}", p.time(&since)), "cardinality(answer) > 0".to_string()];
+    if !r.clients.is_empty() {
+        let ips: Vec<String> = r.clients.iter().map(|c| c.parse::<std::net::IpAddr>().map(|i| i.to_string()).map_err(|_| format!("clients: not an IP address: {c:?}"))).collect::<Result<_, _>>()?;
+        w.push(format!("client = ANY({}::inet[])", p.push(format!("{{{}}}", ips.join(",")))));
+    }
+    let lim = p.push((limit + 1).to_string());
+    // Answers hold IPs and names; keep the ones that parse as inet.
+    let sql = format!(
+        "SELECT DISTINCT host(client), a FROM {table}, unnest(answer) AS a
+         WHERE {} AND a ~ '^[0-9a-fA-F:.]+$' AND (a ~ '^[0-9.]+$' OR a LIKE '%:%') LIMIT {lim}::bigint",
+        w.join(" AND ")
+    );
+    let mut rows = c.query_params(&sql, &p.0)?.rows;
+    let truncated = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let out: Vec<Value> = rows.iter().map(|r| json!([text(r, 0), text(r, 1)])).collect();
+    Ok(json!({ "rows": out, "truncated": truncated }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

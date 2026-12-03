@@ -9,7 +9,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResponse, ApiResult, AppState, edit, has_plugin, modify, ok, query_map, set_groups};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use super::{ApiError, ApiResponse, ApiResult, AppState, edit, has_plugin, modify, ok, query_map, querylog_plugin, set_groups};
+use crate::unifi::{self, DohSet, Excluded, Traffic};
 use crate::blocking::{ENCRYPTED_DNS_LIST, FIREFOX_CANARY, encrypted_dns_domains};
 use crate::config::Config;
 
@@ -31,12 +36,28 @@ pub struct Suspect {
     pub queries: u64,
     pub last_query: Option<u64>,
     pub reasons: Vec<Reason>,
+    /// 0..100: how likely the device resolves names without warren (see `evidence`).
+    #[serde(default)]
+    pub score: u32,
+    /// Human-readable evidence behind `score`, strongest first.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// UniFi traffic cross-check for this device (null without `unifi.url` or no flows).
+    #[serde(default)]
+    pub traffic: Option<crate::unifi::Traffic>,
+    /// Why the device is never a suspect (warren host, gateway, `unifi.exclude`, forwards to
+    /// warren's own upstreams). Set only in `dismissed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Reason {
     /// `no_queries` (UniFi-active with traffic, no queries here), `encrypted_dns` (looked up a
-    /// DoH/DoT provider) or `firefox_canary` (Firefox probed `use-application-dns.net`).
+    /// DoH/DoT provider), `firefox_canary` (Firefox probed `use-application-dns.net`), and from
+    /// the traffic cross-check: `dot` (port 853 to a non-warren resolver), `plain_dns` (port 53
+    /// to an internet resolver), `doh_ip` (HTTPS to a known DoH resolver IP warren never
+    /// answered) and `unresolved` (traffic to IPs with no matching warren answer).
     pub kind: String,
     pub detail: String,
     #[serde(default)]
@@ -55,7 +76,27 @@ pub struct BypassResp {
     #[schemars(with = "Option<Value>")]
     pub unifi: Option<Value>,
     pub suspects: Vec<Suspect>,
+    /// Devices below `unifi.traffic.min_score` or excluded, with their evidence.
+    #[serde(default)]
+    pub dismissed: Vec<Suspect>,
+    /// Traffic cross-check state, null without `unifi.url` or with `unifi.traffic.enabled: false`.
+    #[serde(default)]
+    pub traffic: Option<TrafficState>,
     pub toggles: Toggles,
+}
+
+/// `BypassResp.traffic`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TrafficState {
+    pub generated_at: u64,
+    pub window_mins: u64,
+    /// Outgoing internet flows analysed.
+    pub flows: usize,
+    pub devices: usize,
+    /// `querylog` (per-client answers from pg-querylog + cache) or `cache` (answer cache only,
+    /// not per client: weaker).
+    pub dns_source: String,
+    pub error: Option<String>,
 }
 
 /// Current toggles (also the response of `PUT /bypass/settings`).
@@ -99,28 +140,315 @@ pub fn toggles(cfg: &Config) -> Toggles {
 pub async fn get(state: &AppState, q: &str) -> ApiResult<ApiResponse> {
     let cfg = state.cfg();
     let toggles = toggles(&cfg);
+    let qm = query_map(q);
     let name = cfg.api.devices_plugin.clone();
-    if !has_plugin(&cfg, &name) {
-        return ok(BypassResp { detector: None, window_hours: None, generated_at: None, unifi: None, suspects: vec![], toggles });
+    let detector = has_plugin(&cfg, &name);
+    let (mut window_hours, mut generated_at, mut unifi_state, mut suspects) = (None, None, None, vec![]);
+    if detector {
+        let mut params = json!({});
+        if let Some(w) = qm.get("window_hours") {
+            let w: u64 = w.parse().map_err(|_| ApiError::bad_request("window_hours: expected a positive integer"))?;
+            params["window_hours"] = json!(w);
+        }
+        let out = state.server.plugins.call(&name, "bypass", &params.to_string()).await.map_err(|e| ApiError::new(502, "plugin_error", format!("{e:#}")))?;
+        let v: Value = serde_json::from_str(&out).map_err(|_| ApiError::new(502, "plugin_error", format!("plugin {name} returned invalid JSON")))?;
+        suspects = serde_json::from_value(v.get("suspects").cloned().unwrap_or(json!([]))).map_err(|e| ApiError::new(502, "plugin_error", format!("plugin {name} bypass: {e}")))?;
+        window_hours = v.get("window_hours").and_then(|w| w.as_u64());
+        generated_at = v.get("generated_at").and_then(|w| w.as_u64());
+        unifi_state = v.get("unifi").cloned().filter(|u| !u.is_null());
     }
-    let mut params = json!({});
-    if let Some(w) = query_map(q).get("window_hours") {
-        let w: u64 = w.parse().map_err(|_| ApiError::bad_request("window_hours: expected a positive integer"))?;
-        params["window_hours"] = json!(w);
+    let refresh = qm.get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let analysis = traffic_analysis(state, &cfg, refresh).await;
+    let (traffic, devices, excluded) = match analysis {
+        Some(a) => (Some(a.state.clone()), a.devices.clone(), a.excluded.clone()),
+        None => (None, vec![], Excluded::default()),
+    };
+    let mut all = merge(suspects, devices);
+    let min = cfg.unifi.traffic.min_score;
+    let have_traffic = traffic.as_ref().is_some_and(|t| t.error.is_none());
+    let (mut keep, mut dismissed) = (vec![], vec![]);
+    for mut s in all.drain(..) {
+        score(&mut s, have_traffic, cfg.unifi.traffic.window_mins, &excluded);
+        if s.excluded.is_some() || s.score < min {
+            dismissed.push(s);
+        } else {
+            keep.push(s);
+        }
     }
-    let out = state.server.plugins.call(&name, "bypass", &params.to_string()).await.map_err(|e| ApiError::new(502, "plugin_error", format!("{e:#}")))?;
-    let v: Value = serde_json::from_str(&out).map_err(|_| ApiError::new(502, "plugin_error", format!("plugin {name} returned invalid JSON")))?;
-    let suspects: Vec<Suspect> =
-        serde_json::from_value(v.get("suspects").cloned().unwrap_or(json!([]))).map_err(|e| ApiError::new(502, "plugin_error", format!("plugin {name} bypass: {e}")))?;
-    ok(BypassResp {
-        detector: Some(name),
-        window_hours: v.get("window_hours").and_then(|w| w.as_u64()),
-        generated_at: v.get("generated_at").and_then(|w| w.as_u64()),
-        unifi: v.get("unifi").cloned().filter(|u| !u.is_null()),
-        suspects,
-        toggles,
-    })
+    let ord = |a: &Suspect, b: &Suspect| b.score.cmp(&a.score).then(a.ip.cmp(&b.ip));
+    keep.sort_by(ord);
+    dismissed.sort_by(ord);
+    ok(BypassResp { detector: detector.then_some(name), window_hours, generated_at, unifi: unifi_state, suspects: keep, dismissed, traffic, toggles })
 }
+
+/// One cached traffic analysis (the controller round trip takes seconds; never per query).
+struct Analysis {
+    at: std::time::Instant,
+    key: String,
+    state: TrafficState,
+    devices: Vec<Traffic>,
+    excluded: Excluded,
+}
+
+static ANALYSIS: std::sync::OnceLock<tokio::sync::Mutex<Option<Arc<Analysis>>>> = std::sync::OnceLock::new();
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// warren's own addresses: listen / advertise IPs, literal peers, `unifi.exclude`.
+fn base_excluded(cfg: &Config) -> Excluded {
+    let mut e = Excluded::default();
+    for ip in cfg.server.listen.iter().map(|a| a.ip()).chain(cfg.api.advertise_addresses.iter().copied()) {
+        e.add_ip(ip, "warren listen / advertise address");
+    }
+    for ip in crate::ratelimit::peer_ips(&cfg.cluster.peers) {
+        e.add_ip(ip, "warren cluster peer");
+    }
+    for x in &cfg.unifi.exclude {
+        e.add(x, "unifi.exclude");
+    }
+    e
+}
+
+/// IPs warren itself resolves through (its upstreams): DoT from a warren node to these is expected.
+fn upstream_ips(cfg: &Config) -> HashSet<IpAddr> {
+    cfg.upstream
+        .servers
+        .iter()
+        .chain(cfg.forwarders.iter().flat_map(|f| f.servers.iter()))
+        .filter_map(|s| {
+            let rest = s.split_once("://").map_or(s.as_str(), |(_, r)| r);
+            let host = rest.split('#').next()?;
+            host.parse::<std::net::SocketAddr>().map(|a| a.ip()).ok().or_else(|| host.trim_matches(['[', ']']).parse().ok())
+        })
+        .collect()
+}
+
+async fn traffic_analysis(state: &AppState, cfg: &Config, refresh: bool) -> Option<Arc<Analysis>> {
+    let u = &cfg.unifi;
+    if u.url.is_none() || !u.traffic.enabled {
+        return None;
+    }
+    let key = serde_json::to_string(u).unwrap_or_default();
+    let lock = ANALYSIS.get_or_init(Default::default);
+    let mut g = lock.lock().await;
+    if !refresh
+        && let Some(a) = g.as_ref()
+        && a.key == key
+        && a.at.elapsed().as_secs() < u.traffic.cache_secs
+    {
+        return Some(a.clone());
+    }
+    let a = Arc::new(run_analysis(state, cfg, key).await);
+    *g = Some(a.clone());
+    Some(a)
+}
+
+async fn run_analysis(state: &AppState, cfg: &Config, key: String) -> Analysis {
+    let u = &cfg.unifi;
+    let t = now_secs();
+    let mut excluded = base_excluded(cfg);
+    let mut st = TrafficState { generated_at: t, window_mins: u.traffic.window_mins, flows: 0, devices: 0, dns_source: "cache".into(), error: None };
+    let fail = |mut st: TrafficState, excluded: Excluded, e: String| {
+        st.error = Some(e);
+        Analysis { at: std::time::Instant::now(), key: key.clone(), state: st, devices: vec![], excluded }
+    };
+    let client = match unifi::Client::new(u, &crate::plugins::base_dir(state.server.config_path.as_deref())) {
+        Ok(Some(c)) => c,
+        Ok(None) => return fail(st, excluded, "unifi.url is not set".into()),
+        Err(e) => return fail(st, excluded, format!("{e:#}")),
+    };
+    match client.networks().await {
+        Ok(nets) => {
+            for n in nets {
+                if let Some(g) = n.gateway() {
+                    excluded.add_ip(g, &format!("gateway of {}", n.name));
+                }
+            }
+        }
+        Err(e) => return fail(st, excluded, format!("{e:#}")),
+    }
+    let to = t * 1000;
+    let from = to.saturating_sub(u.traffic.window_mins.max(1) * 60_000);
+    let flows = match client.flows(from, to, u.traffic.max_flows.max(1)).await {
+        Ok(f) => f,
+        Err(e) => return fail(st, excluded, format!("{e:#}")),
+    };
+    st.flows = flows.len();
+    // warren's answers: per client from pg-querylog when configured, else the shared cache.
+    let cache_ips = state.server.resolver.cache().answer_ips();
+    let mut per: HashMap<IpAddr, HashSet<IpAddr>> = HashMap::new();
+    let mut global: HashSet<IpAddr> = cache_ips.clone();
+    let mut per_client = false;
+    if let Some(ql) = querylog_plugin(cfg) {
+        let since = to.saturating_sub(u.traffic.dns_lookback_hours.max(1) * 3_600_000);
+        let srcs: BTreeSet<String> = flows.iter().map(|f| f.src_ip.to_string()).collect();
+        let params = json!({ "since": since, "clients": srcs, "limit": 200_000 });
+        match state.server.plugins.call(&ql, "answer_ips", &params.to_string()).await {
+            Ok(out) => {
+                let v: Value = serde_json::from_str(&out).unwrap_or_default();
+                for r in v.get("rows").and_then(Value::as_array).into_iter().flatten() {
+                    let (Some(c), Some(a)) = (r.get(0).and_then(Value::as_str), r.get(1).and_then(Value::as_str)) else { continue };
+                    if let (Ok(c), Ok(a)) = (c.parse::<IpAddr>(), a.parse::<IpAddr>()) {
+                        per.entry(c).or_default().insert(a);
+                        global.insert(a);
+                    }
+                }
+                per_client = true;
+                st.dns_source = "querylog".into();
+            }
+            Err(e) => st.error = Some(format!("{ql} answer_ips: {e:#} (falling back to the answer cache)")),
+        }
+    }
+    let warren: HashSet<IpAddr> = excluded.host_ips().into_iter().collect();
+    let doh = DohSet::new(&u.traffic.doh_ips);
+    let answers = |ips: &[IpAddr]| -> HashSet<IpAddr> {
+        if per_client {
+            ips.iter().filter_map(|i| per.get(i)).flatten().copied().collect()
+        } else {
+            cache_ips.clone()
+        }
+    };
+    let mut devices = unifi::analyze(&flows, &answers, &global, &warren, &doh);
+    // DoT / plain DNS only to warren's own upstreams: a resolver host, not a bypass.
+    let ups = upstream_ips(cfg);
+    for d in &mut devices {
+        let only_up = |v: &[unifi::Dest]| !v.is_empty() && v.iter().all(|x| x.ip.parse().is_ok_and(|ip: IpAddr| ups.contains(&ip)));
+        if only_up(&d.dot) || only_up(&d.plain_dns) {
+            d.upstream_only = true;
+        }
+    }
+    st.devices = devices.len();
+    Analysis { at: std::time::Instant::now(), key, state: st, devices, excluded }
+}
+
+/// Attach traffic to plugin suspects (by MAC, then IP) and add devices only traffic flagged.
+pub fn merge(mut suspects: Vec<Suspect>, devices: Vec<Traffic>) -> Vec<Suspect> {
+    for d in devices {
+        let hit = suspects.iter().position(|s| {
+            (d.mac.is_some() && s.mac.as_deref().and_then(unifi::norm_mac) == d.mac) || d.ips.iter().any(|ip| ip == &s.ip || s.ips.contains(ip))
+        });
+        match hit {
+            Some(i) => suspects[i].traffic = Some(d),
+            None => {
+                let flagged = !d.dot.is_empty() || !d.doh.is_empty() || !d.plain_dns.is_empty() || d.unresolved_count > 0;
+                if flagged {
+                    suspects.push(Suspect {
+                        ip: d.ips.first().cloned().unwrap_or_default(),
+                        ips: d.ips.clone(),
+                        mac: d.mac.clone(),
+                        name: d.name.clone(),
+                        vendor: None,
+                        network: d.network.clone(),
+                        vlan: None,
+                        online: Some(true),
+                        queries: 0,
+                        last_query: None,
+                        reasons: vec![],
+                        score: 0,
+                        evidence: vec![],
+                        traffic: Some(d),
+                        excluded: None,
+                    });
+                }
+            }
+        }
+    }
+    suspects
+}
+
+fn dests(v: &[unifi::Dest]) -> String {
+    let mut s: Vec<String> = v.iter().take(3).map(|d| if d.domains.is_empty() { format!("{}:{}", d.ip, d.port) } else { format!("{}:{} ({})", d.ip, d.port, d.domains.join(", ")) }).collect();
+    if v.len() > 3 {
+        s.push(format!("+{} more", v.len() - 3));
+    }
+    s.join(", ")
+}
+
+/// Score 0..100 with evidence. Strong: DoT/DoQ, plain DNS to the internet, DoH resolver IPs.
+/// Medium: encrypted-DNS lookups, traffic to many IPs warren never answered. Weak: no queries.
+/// Quiet devices (no internet flows in the window) and resolver hosts are scored down.
+pub fn score(s: &mut Suspect, have_traffic: bool, window_mins: u64, excluded: &Excluded) {
+    let mut sc: i64 = 0;
+    let mut ev: Vec<(i64, String)> = vec![];
+    let ips: Vec<IpAddr> = s.ips.iter().chain(std::iter::once(&s.ip)).filter_map(|i| i.parse().ok()).collect();
+    if let Some(why) = excluded.why(&ips, s.mac.as_deref()) {
+        s.excluded = Some(why);
+    }
+    let now = now_secs();
+    let push = |r: &mut Vec<Reason>, kind: &str, detail: String, count: Option<u64>| {
+        if !r.iter().any(|x| x.kind == kind) {
+            r.push(Reason { kind: kind.into(), detail, count, last_seen: Some(now) });
+        }
+    };
+    if let Some(t) = s.traffic.clone() {
+        let w = if t.upstream_only { 15 } else { 60 };
+        if !t.dot.is_empty() {
+            let d = format!("DoT/DoQ (port 853) to {}", dests(&t.dot));
+            ev.push((w, d.clone()));
+            push(&mut s.reasons, "dot", d, Some(t.dot.iter().map(|x| x.flows).sum()));
+        }
+        if !t.plain_dns.is_empty() {
+            let d = format!("plain DNS (port 53) to {}", dests(&t.plain_dns));
+            ev.push((if t.upstream_only { 15 } else { 50 }, d.clone()));
+            push(&mut s.reasons, "plain_dns", d, Some(t.plain_dns.iter().map(|x| x.flows).sum()));
+        }
+        if !t.doh.is_empty() {
+            let d = format!("HTTPS to known DoH resolver {} without a warren answer", dests(&t.doh));
+            ev.push((45, d.clone()));
+            push(&mut s.reasons, "doh_ip", d, Some(t.doh.iter().map(|x| x.flows).sum()));
+        }
+        if t.upstream_only {
+            ev.push((0, "port 853/53 traffic goes only to warren's own upstreams (likely a resolver host; add it to unifi.exclude)".into()));
+        }
+        let ext = t.destinations.max(1);
+        if t.unresolved_count > 0 {
+            let ratio = t.unresolved_count as f64 / ext as f64;
+            let w = if s.queries == 0 { 35 } else if ratio >= 0.5 && t.unresolved_count >= 3 { 25 } else { (t.unresolved_count as i64 * 3).min(12) };
+            let d = format!(
+                "{} of {} internet destinations (web ports) had no matching warren answer for this client (e.g. {}){}",
+                t.unresolved_count,
+                t.destinations,
+                dests(&t.unresolved),
+                if t.resolved_elsewhere > 0 { format!("; {} more were answered to other clients", t.resolved_elsewhere) } else { String::new() }
+            );
+            ev.push((w, d.clone()));
+            push(&mut s.reasons, "unresolved", d, Some(t.unresolved_count as u64));
+        } else if t.destinations > 0 && t.unresolved_other == 0 {
+            ev.push((-10, format!("all {} internet destinations match warren answers", t.destinations)));
+        }
+        if t.unresolved_other > 0 {
+            ev.push((0, format!("{} destinations on non-web ports without a lookup (P2P / NTP / VPN style, not scored)", t.unresolved_other)));
+        }
+    }
+    for r in &s.reasons {
+        match r.kind.as_str() {
+            "encrypted_dns" => ev.push((30, format!("encrypted DNS lookups: {}", r.detail))),
+            "firefox_canary" => ev.push((5, r.detail.clone())),
+            "no_queries" => {
+                if !have_traffic {
+                    ev.push((25, r.detail.clone()));
+                } else if s.traffic.is_none() {
+                    ev.push((5, format!("{} but no outgoing internet flows in {window_mins}m (quiet or LAN-only device)", r.detail)));
+                } else {
+                    ev.push((20, r.detail.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    ev.sort_by_key(|e| std::cmp::Reverse(e.0));
+    for (w, _) in &ev {
+        sc += w;
+    }
+    s.score = sc.clamp(0, 100) as u32;
+    if let Some(x) = &s.excluded {
+        ev.insert(0, (0, format!("excluded: {x}")));
+    }
+    s.evidence = ev.into_iter().map(|(w, e)| if w > 0 { format!("+{w} {e}") } else if w < 0 { format!("{w} {e}") } else { e }).collect();
+}
+
 
 pub async fn put_settings(state: &AppState, s: BypassSettings) -> ApiResult<ApiResponse> {
     let cfg = modify(state, None, "api: bypass settings", |cur, files, _| {
@@ -141,3 +469,4 @@ pub async fn put_settings(state: &AppState, s: BypassSettings) -> ApiResult<ApiR
     .await?;
     ok(toggles(&cfg))
 }
+

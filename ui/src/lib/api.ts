@@ -171,7 +171,7 @@ export const api = {
 	labelDevice: (ip: string, name: string) => request<Device>('PUT', `/devices/${enc(ip)}/label`, { body: { name } }),
 	forgetDevice: (ip: string) => request<unknown>('DELETE', `/devices/${enc(ip)}`),
 	/** Bypass detector: suspects (devices plugin) + encrypted DNS / Firefox canary toggles. */
-	bypass: (window_hours?: number) => request<BypassResp>('GET', '/bypass', { query: { window_hours } }),
+	bypass: (window_hours?: number, refresh?: boolean) => request<BypassResp>('GET', '/bypass', { query: { window_hours, refresh: refresh ? 1 : undefined } }),
 	saveBypass: (s: BypassSettings) => request<BypassToggles>('PUT', '/bypass/settings', { body: s }),
 
 	// config-backed resources

@@ -166,6 +166,28 @@
         "state_dir": "/var/lib/warren"
       }
     },
+    "unifi": {
+      "description": "UniFi Network controller (read-only) for the bypass page traffic-vs-DNS cross-check.\nNever used on the DNS path.",
+      "$ref": "#/$defs/UnifiConfig",
+      "default": {
+        "api_key": {},
+        "exclude": [],
+        "insecure_tls": false,
+        "site": "default",
+        "timeout_ms": 10000,
+        "tls_pin": null,
+        "traffic": {
+          "cache_secs": 60,
+          "dns_lookback_hours": 24,
+          "doh_ips": [],
+          "enabled": true,
+          "max_flows": 10000,
+          "min_score": 20,
+          "window_mins": 60
+        },
+        "url": null
+      }
+    },
     "upstream": {
       "$ref": "#/$defs/UpstreamConfig",
       "default": {
@@ -1941,6 +1963,123 @@
         },
         "key_file": {
           "description": "PEM private key (PKCS#8, PKCS#1 or SEC1). Required with `cert_file`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrafficConfig": {
+      "description": "Traffic-vs-DNS cross-check (`GET /bypass`): UniFi traffic flows of each client are matched\nagainst warren's recent answers for that client (pg-querylog, plus the answer cache).",
+      "type": "object",
+      "properties": {
+        "cache_secs": {
+          "description": "Reuse an analysis for this long (the controller call takes a few seconds).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        },
+        "dns_lookback_hours": {
+          "description": "Answers given to the client in the last N hours count as \"resolved\".",
+          "type": "integer",
+          "format": "uint64",
+          "default": 24,
+          "minimum": 0
+        },
+        "doh_ips": {
+          "description": "Extra DoH/DoT resolver addresses (IPs or CIDRs) on top of the built-in list.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "max_flows": {
+          "description": "Upper bound on flows read per analysis (pages of 2000).",
+          "type": "integer",
+          "format": "uint",
+          "default": 10000,
+          "minimum": 0
+        },
+        "min_score": {
+          "description": "Suspects below this score are listed under `dismissed`.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 20,
+          "minimum": 0
+        },
+        "window_mins": {
+          "description": "Flows from the last N minutes.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "UnifiConfig": {
+      "description": "`unifi`: UniFi Network controller used by the bypass page traffic cross-check (read-only).\nOff while `url` is unset.",
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "description": "API key (UniFi Network > Control Plane > Integrations). `file` or `env`, never inline.",
+          "$ref": "#/$defs/SecretSource",
+          "default": {}
+        },
+        "exclude": {
+          "description": "Hosts that are warren itself or other DNS servers (IPs, CIDRs or MACs): never\nsuspects. warren's listen / advertise addresses, literal `cluster.peers` and network\ngateways are added automatically.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "insecure_tls": {
+          "description": "Accept any controller certificate (prefer `tls_pin`).",
+          "type": "boolean",
+          "default": false
+        },
+        "site": {
+          "type": "string",
+          "default": "default"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 10000,
+          "minimum": 0
+        },
+        "tls_pin": {
+          "description": "SHA-256 (hex) of the controller's leaf certificate (self-signed gateways).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "traffic": {
+          "$ref": "#/$defs/TrafficConfig",
+          "default": {
+            "cache_secs": 60,
+            "dns_lookback_hours": 24,
+            "doh_ips": [],
+            "enabled": true,
+            "max_flows": 10000,
+            "min_score": 20,
+            "window_mins": 60
+          }
+        },
+        "url": {
+          "description": "Controller root, e.g. `https://192.168.0.1` (UniFi OS; paths use `/proxy/network`).",
           "type": [
             "string",
             "null"
