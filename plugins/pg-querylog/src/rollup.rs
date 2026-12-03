@@ -313,7 +313,7 @@ pub fn trends(c: &mut Conn, t: &str, params: &str, now_ms: i64) -> Result<Value,
         .rows;
     let doms = c
         .query_params(
-            &format!("SELECT {bd}, count(DISTINCT qname) FROM {t}_domains_daily WHERE day >= {TS} AND day < {TU} GROUP BY 1", bd = b("day")),
+            &format!("SELECT {bd}, count(DISTINCT qname) FROM {t}_domains_daily WHERE day >= date_trunc('day', {TS}, 'UTC') AND day < {TU} GROUP BY 1", bd = b("day")),
             &p(&[]),
         )?
         .rows;
