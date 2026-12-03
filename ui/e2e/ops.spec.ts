@@ -61,3 +61,25 @@ test('dashboard shows the query-log spool while the database is down', async ({ 
 	await expect(page.getByTestId('log-spool')).toContainText('18,240 events');
 	await expect(page.getByTestId('log-spool')).toContainText('connection refused');
 });
+
+test('drift banner: peer commit / plugin drift, dismissible; UI build shown', async ({ page, apiCalls: _ }) => {
+	await page.goto('/');
+	await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+	await expect(page.getByTestId('drift-banner')).toHaveCount(0);
+	await expect(page.getByTestId('ui-build')).toContainText(/ui \d+\.\d+\.\d+ · \w+/);
+	await page.evaluate(() => localStorage.setItem('warren.mock.drift', '1'));
+	await page.reload();
+	const b = page.getByTestId('drift-banner');
+	await expect(b).toContainText('Commit: this node 8ebb97012345, dietpi.lan e6ef9eb67890');
+	await expect(b).toContainText('Plugin devices: this node 9a8b7c6d5e4f, dietpi.lan 0123456789ab');
+	await b.getByRole('button', { name: 'dismiss drift banner' }).click();
+	await expect(b).toHaveCount(0);
+});
+
+test('drift banner: mock UI in front of a real server', async ({ page, apiCalls: _ }) => {
+	// A real build switched to the mock by localStorage probes the real API (forced here: the e2e build is mock-only).
+	await page.route('**/api/v1/status', (r) => r.fulfill({ json: { version: '0.1.0', config_hash: 'abc', node: 'tower' } }));
+	await page.addInitScript(() => localStorage.setItem('warren.mock.probe', '1'));
+	await page.goto('/');
+	await expect(page.getByTestId('drift-banner')).toContainText('demo data (mock API) but a real warren 0.1.0 answers');
+});

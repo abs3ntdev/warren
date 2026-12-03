@@ -3,6 +3,10 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -t warren .
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
 ARG TARGETARCH
+# Git commit baked into the binary (`.git` is not in the build context):
+#   docker buildx build --build-arg WARREN_GIT_SHA=$(git rev-parse --short=12 HEAD) ...
+ARG WARREN_GIT_SHA=unknown
+ENV WARREN_GIT_SHA=$WARREN_GIT_SHA
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang python3-pip \
  && pip3 install --break-system-packages ziglang \
  && cargo install --locked cargo-zigbuild \

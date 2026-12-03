@@ -1,10 +1,35 @@
+import { execSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
+// Build identity baked into the bundle (compared with the server's `/status` for the drift
+// banner). `WARREN_GIT_SHA` overrides (CI / Docker without .git); otherwise ask git.
+function gitSha(): string {
+	if (process.env.WARREN_GIT_SHA) return process.env.WARREN_GIT_SHA;
+	try {
+		return execSync('git rev-parse --short=12 HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() || 'unknown';
+	} catch {
+		return 'unknown';
+	}
+}
+// The server crate version (UI and server ship from one repo; the UI's own package.json is private).
+function serverVersion(): string {
+	try {
+		return /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8'))?.[1] ?? 'unknown';
+	} catch {
+		return 'unknown';
+	}
+}
+
 // SPA: every route falls back to index.html; warren serves `build/` as static files.
 export default defineConfig({
+	define: {
+		__WARREN_UI_COMMIT__: JSON.stringify(gitSha()),
+		__WARREN_UI_VERSION__: JSON.stringify(serverVersion())
+	},
 	plugins: [
 		tailwindcss(),
 		sveltekit({

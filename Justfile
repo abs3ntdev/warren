@@ -23,7 +23,7 @@ cross:
     done
 
 docker tag="warren:dev":
-    docker buildx build --platform linux/amd64,linux/arm64 -t {{tag}} .
+    docker buildx build --platform linux/amd64,linux/arm64 --build-arg WARREN_GIT_SHA=$(git rev-parse --short=12 HEAD) -t {{tag}} .
 
 # Install binary, scripts and units on the local machine (run on the node itself).
 install target="aarch64-unknown-linux-musl":

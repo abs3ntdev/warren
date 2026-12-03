@@ -148,6 +148,8 @@ pub async fn fetch_peer_hashes(client: &reqwest::Client, peer: &str) -> Result<(
     let url = format!("{}/health", peer.trim_end_matches('/'));
     let v: serde_json::Value = serde_json::from_str(&client.get(&url).send().await?.error_for_status()?.text().await?)?;
     let c = v.get("config_hash").and_then(|h| h.as_str()).map(String::from).context("peer /health has no config_hash")?;
+    // Build identity (newer peers): recorded for `/status` `build_drift`.
+    crate::build::set_peer(peer, v.get("build").and_then(|b| serde_json::from_value(b.clone()).ok()));
     Ok((c, v.get("sync_hash").and_then(|h| h.as_str()).filter(|s| !s.is_empty()).map(String::from)))
 }
 
@@ -166,6 +168,9 @@ pub async fn check_once_with(client: &reqwest::Client, tracker: &mut DriftTracke
     let mut out = vec![];
     for peer in &cfg.cluster.peers {
         let r = fetch_peer_hashes(client, peer).await.map_err(|e| format!("{e:#}"));
+        if r.is_err() {
+            crate::build::set_peer(peer, None);
+        }
         let (ours, r) = match (&shared, r) {
             (Some(s), Ok((_, Some(theirs)))) => {
                 if let Some(sy) = sync {
@@ -269,7 +274,7 @@ mod tests {
                 let (mut s, _) = l.accept().await.unwrap();
                 let mut b = [0u8; 1024];
                 let _ = s.read(&mut b).await;
-                let body = r#"{"status":"ok","config_hash":"deadbeef"}"#;
+                let body = r#"{"status":"ok","config_hash":"deadbeef","build":{"version":"9.9.9","commit":"cafe","plugins":{}}}"#;
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
@@ -278,5 +283,7 @@ mod tests {
         let mut t = DriftTracker::default();
         let r = check_once(&client, &mut t, &cfg).await;
         assert_eq!(r[0].1, PeerState::Drift { theirs: "deadbeef".into(), streak: 1 });
+        assert_eq!(crate::build::peer(&format!("http://{addr}")).unwrap().version, "9.9.9");
+        assert!(crate::build::drift(&cfg.cluster.peers).iter().any(|d| d.kind == "version" && d.theirs.as_deref() == Some("9.9.9")));
     }
 }

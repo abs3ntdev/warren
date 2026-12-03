@@ -265,6 +265,13 @@ pub struct Status {
     pub pause: Option<clients::Pause>,
     /// Query-log spools (`hooks.log.spool_max_mb`) per plugin: pending events, totals, last error.
     pub log_spool: BTreeMap<String, crate::plugins::spool::SpoolStatus>,
+    /// Git commit of the running binary (`unknown` when built without git).
+    pub commit: String,
+    /// Running plugin name -> module sha256.
+    pub plugin_hashes: BTreeMap<String, String>,
+    /// Differences against `cluster.peers` (binary version, commit, plugin module hashes) from
+    /// the last drift check. Empty = in step (or no peers / peers too old to report).
+    pub build_drift: Vec<crate::build::Drift>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
@@ -905,6 +912,9 @@ pub async fn status(state: &AppState) -> Status {
         cluster: topology::cluster_info(&cfg),
         pause: clients::global_pause(state),
         log_spool: crate::plugins::spool::statuses(),
+        commit: crate::build::COMMIT.into(),
+        plugin_hashes: crate::build::local().plugins,
+        build_drift: crate::build::drift(&cfg.cluster.peers),
     }
 }
 

@@ -162,6 +162,20 @@ export interface Status {
 	cluster?: { interval_secs: number; peers: { url: string; reachable: boolean | null; in_sync: boolean | null }[] };
 	/** Query-log spools (`hooks.log.spool_max_mb`) by plugin. */
 	log_spool?: Record<string, LogSpool>;
+	/** Git commit of the server binary (`unknown` without git). */
+	commit?: string;
+	/** Running plugin name -> module sha256. */
+	plugin_hashes?: Record<string, string>;
+	/** Differences against `cluster.peers` from the last drift check. */
+	build_drift?: BuildDrift[];
+}
+
+export interface BuildDrift {
+	peer: string;
+	kind: 'version' | 'commit' | 'plugin';
+	plugin?: string;
+	ours: string | null;
+	theirs: string | null;
 }
 
 export interface LogSpool {

@@ -97,10 +97,12 @@ test("unused rules: select all and window change", async ({
   ).toHaveCount(1);
   expect(apiCalls.some((c) => c.path === "/rules/stale?days=60")).toBe(true);
   await sec.getByLabel("select all unused").check();
-  const n = await sec.getByTestId("stale-row").count();
-  await expect(
-    sec.getByRole("button", { name: `Remove ${n} selected…` }),
-  ).toBeVisible();
+  // Rows can still settle after the window change: compare the label with the live count.
+  const btn = sec.getByRole("button", { name: /^Remove \d+ selected…$/ });
+  await expect(btn).toBeVisible();
+  await expect
+    .poll(async () => (await btn.textContent())?.match(/\d+/)?.[0] === String(await sec.getByTestId("stale-row").count()))
+    .toBe(true);
 });
 
 test("unused rules: explains when no query log is configured", async ({

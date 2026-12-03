@@ -12,7 +12,7 @@ use crate::control;
 use crate::server::Server;
 
 #[derive(Parser, Debug)]
-#[command(name = "warren", version, about = "Split-horizon DNS server")]
+#[command(name = "warren", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("WARREN_GIT_SHA"), ")"), about = "Split-horizon DNS server")]
 pub struct Cli {
     /// Config file or directory of *.jsonc / *.json files.
     #[arg(short, long, global = true, env = "WARREN_CONFIG", default_value = "/etc/warren")]

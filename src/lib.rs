@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod api;
 pub mod blocking;
+pub mod build;
 pub mod cache;
 pub mod cli;
 pub mod cluster;

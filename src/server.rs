@@ -414,6 +414,7 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
                 "config_hash": crate::cluster::config_hash(&server.resolver.config()),
                 "sync_hash": server.sync.hash(),
                 "version": env!("CARGO_PKG_VERSION"),
+                "build": crate::build::local(),
             })
             .to_string(),
         ),

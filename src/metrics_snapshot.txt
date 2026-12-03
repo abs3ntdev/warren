@@ -1,5 +1,5 @@
 TYPE warren_build_info gauge
-warren_build_info{version,config_hash}
+warren_build_info{version,commit,config_hash}
 TYPE warren_uptime_seconds gauge
 warren_uptime_seconds{}
 TYPE warren_queries_total counter

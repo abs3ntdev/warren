@@ -710,6 +710,16 @@ export async function handle(req: Request): Promise<Response> {
 					cluster: { interval_secs: 60, peers: [{ url: 'http://tower.lan:8053', reachable: true, in_sync: true }, { url: 'http://dietpi.lan:8053', reachable: true, in_sync: false }] },
 					pause: pauseFor(clientsCtx, null, null),
 					// `warren.mock.spool=1`: the query-log plugin's database is down and events are spooling.
+					commit: 'mockmockmock',
+					plugin_hashes: { 'pg-querylog': '4f1c0d9e2b7a', devices: '9a8b7c6d5e4f' },
+					// `warren.mock.drift=1`: dietpi runs an older binary and another devices plugin build.
+					build_drift:
+						typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.drift') === '1'
+							? [
+									{ peer: 'http://dietpi.lan:8053', kind: 'commit', ours: '8ebb97012345', theirs: 'e6ef9eb67890' },
+									{ peer: 'http://dietpi.lan:8053', kind: 'plugin', plugin: 'devices', ours: '9a8b7c6d5e4f', theirs: '0123456789ab' }
+								]
+							: [],
 					log_spool:
 						typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.spool') === '1'
 							? { 'pg-querylog': { events: 18_240, bytes: 3_400_000, max_bytes: 67_108_864, spooled: 18_240, replayed: 0, dropped: 0, oldest_ms: now() - 600_000, last_error: 'connect 192.168.0.229:5434: connection refused' } }

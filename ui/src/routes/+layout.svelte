@@ -8,6 +8,7 @@
 	import CommandPalette from '#lib/palette/CommandPalette.svelte';
 	import SearchButton from '#lib/palette/SearchButton.svelte';
 	import PauseControl from '#lib/clients/PauseControl.svelte';
+	import DriftBanner from '#lib/components/DriftBanner.svelte';
 
 	let { children } = $props();
 	let menu = $state(false);
@@ -101,6 +102,7 @@
 						<span class="rounded px-1.5 py-0.5 text-[10px] uppercase {app.role === 'admin' ? 'bg-accent/15 text-accent' : 'bg-panel2 text-muted'}">{app.role}</span>
 					</div>
 				{/if}
+				<div class="truncate font-mono text-[10px]" data-testid="ui-build" title="UI build (git commit)">ui {__WARREN_UI_VERSION__} · {__WARREN_UI_COMMIT__}</div>
 				<div class="flex items-center justify-between">
 					<button class="hover:text-fg" onclick={toggleTheme}>{dark ? '☀ light' : '☾ dark'}</button>
 					<button class="hover:text-fg" onclick={() => app.logout()}>sign out</button>
@@ -110,6 +112,7 @@
 
 		<CommandPalette />
 		<main class="min-w-0 flex-1 p-4 md:p-8">
+			<DriftBanner />
 			<PauseControl />
 			<div class="mx-auto max-w-7xl">{@render children()}</div>
 		</main>

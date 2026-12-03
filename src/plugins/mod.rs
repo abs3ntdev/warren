@@ -323,6 +323,7 @@ impl PluginManager {
         self.hot.set(hot);
         self.hot.logs.set(order.iter().filter_map(|n| running.get(*n)?.log.clone()).collect());
         *self.callable.write().unwrap() = running.iter().filter(|(_, r)| r.instance.v2().is_some()).map(|(n, r)| (n.clone(), r.instance.clone())).collect();
+        crate::build::set_plugins(running.iter().map(|(n, r)| (n.clone(), r.instance.sha256().to_string())).collect());
     }
 
     /// `control.call` on a running plugin.

@@ -618,7 +618,7 @@ impl Metrics {
         };
 
         head(&mut o, "warren_build_info", "gauge", "Build and config identity.");
-        let _ = writeln!(o, "warren_build_info{{version=\"{}\",config_hash=\"{}\"}} 1", env!("CARGO_PKG_VERSION"), esc(config_hash));
+        let _ = writeln!(o, "warren_build_info{{version=\"{}\",commit=\"{}\",config_hash=\"{}\"}} 1", env!("CARGO_PKG_VERSION"), crate::build::COMMIT, esc(config_hash));
         head(&mut o, "warren_uptime_seconds", "gauge", "Seconds since server start.");
         let _ = writeln!(o, "warren_uptime_seconds {uptime_secs}");
 

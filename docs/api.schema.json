@@ -1129,6 +1129,43 @@
       ],
       "type": "object"
     },
+    "Drift": {
+      "description": "One difference between this node and a peer.",
+      "properties": {
+        "kind": {
+          "description": "`version`, `commit` or `plugin`.",
+          "type": "string"
+        },
+        "ours": {
+          "description": "This node's value (`null` = plugin not running here).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer": {
+          "type": "string"
+        },
+        "plugin": {
+          "description": "Plugin name for `plugin`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "theirs": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "peer",
+        "kind"
+      ],
+      "type": "object"
+    },
     "Effect": {
       "description": "`block` = newly blocked by the candidate, `unblock` = blocked now, allowed by the candidate.",
       "enum": [
@@ -3306,10 +3343,21 @@
     },
     "Status": {
       "properties": {
+        "build_drift": {
+          "description": "Differences against `cluster.peers` (binary version, commit, plugin module hashes) from\nthe last drift check. Empty = in step (or no peers / peers too old to report).",
+          "items": {
+            "$ref": "#/$defs/Drift"
+          },
+          "type": "array"
+        },
         "cache": true,
         "cluster": {
           "$ref": "#/$defs/ClusterInfo",
           "description": "`cluster.peers` with the last drift-check result per peer."
+        },
+        "commit": {
+          "description": "Git commit of the running binary (`unknown` when built without git).",
+          "type": "string"
         },
         "config_hash": {
           "description": "Cluster-comparable hash of the running config.",
@@ -3357,6 +3405,13 @@
             }
           ],
           "description": "Global blocking pause (`null` = blocking active)."
+        },
+        "plugin_hashes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Running plugin name -> module sha256.",
+          "type": "object"
         },
         "plugins": {
           "format": "uint",
@@ -3429,7 +3484,10 @@
         "devices",
         "history",
         "cluster",
-        "log_spool"
+        "log_spool",
+        "commit",
+        "plugin_hashes",
+        "build_drift"
       ],
       "type": "object"
     },
