@@ -13,6 +13,9 @@
 //! - `status`: inserted / failed / pruned counters and the last error (no database access).
 //! - `prune`: run retention now.
 //! - `count`: rows in the table.
+//! - `rule_hits`: hit count + last hit per rule spec since a time (stale-rule cleanup;
+//!   `{since, rules: [{id, stage?, rule?, group?, domain?, matching?, exclude_stages?}]}` ->
+//!   `{hits: [{id, hits, hits_since, last_hit_ms}], oldest_ms, retention_days}`).
 //! - `trends`, `upstreams`, `new_domains`: analytics over the schema v3 rollup tables
 //!   (see `rollup.rs`); `rollup`: run the incremental rollup now.
 //!
@@ -302,6 +305,11 @@ impl Plugin for P {
                     }
                     v
                 }
+                "rule_hits" => {
+                    let mut v = with_conn(&mut s, |c, cfg| query::rule_hits(c, &cfg.table, &params))?;
+                    v["retention_days"] = s.cfg.as_ref().map(|c| c.retention_days).unwrap_or(0).into();
+                    v
+                }
                 "search" => with_conn(&mut s, |c, cfg| query::search(c, &cfg.table, &params))?,
                 "client_summary" => with_conn(&mut s, |c, cfg| query::client_summary(c, &cfg.table, &params, now))?,
                 "pairs" => with_conn(&mut s, |c, cfg| query::pairs(c, &cfg.table, &params, now))?,
@@ -324,7 +332,7 @@ impl Plugin for P {
                     let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
                     serde_json::json!({ "rows": n })
                 }
-                m => return Err(format!("unknown method {m} (search, stats, client_summary, pairs, trends, upstreams, new_domains, status, prune, rollup, count)")),
+                m => return Err(format!("unknown method {m} (search, stats, client_summary, pairs, rule_hits, trends, upstreams, new_domains, status, prune, rollup, count)")),
             };
             Ok(v.to_string())
         })

@@ -456,6 +456,73 @@ pub fn pairs(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Val
 }
 
 /// Control params: empty / `null` means defaults.
+/// One rule to count in `rule_hits`. All set fields must match a logged row:
+/// `stage` / `rule` exactly (the decided stage and its rule string), `group` = client group,
+/// `domain` per `matching` (`exact`, `suffix` = name and subdomains, `subdomains` = strict subdomains).
+#[derive(Deserialize, serde::Serialize, Default, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HitRule {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matching: Option<String>,
+    /// Skip rows decided by these stages (e.g. an allow rule ignores rows that were still blocked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_stages: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RuleHitsReq {
+    since: Option<Time>,
+    #[serde(default)]
+    rules: Vec<HitRule>,
+}
+
+/// Hit count (whole table, i.e. within retention), hits since `since` and last hit per rule. One aggregate scan
+/// grouped by (qname, group, stage, rule), joined against the rule set in SQL.
+pub fn rule_hits(c: &mut Conn, table: &str, params: &str) -> Result<Value, String> {
+    let r: RuleHitsReq = parse_params(params)?;
+    if r.rules.len() > 5000 {
+        return Err("at most 5000 rules per call".into());
+    }
+    for h in &r.rules {
+        if !matches!(h.matching.as_deref(), None | Some("exact" | "suffix" | "subdomains")) {
+            return Err(format!("matching must be exact, suffix or subdomains, got {:?}", h.matching));
+        }
+    }
+    let mut p = Params::default();
+    let rules = p.push(serde_json::to_string(&r.rules).map_err(|e| e.to_string())?);
+    let since = match &r.since {
+        Some(t) => format!("ts >= {}", p.time(t)),
+        None => "TRUE".into(),
+    };
+    // Everything in the table is counted (hits within retention); `since` only splits off `hits_since`.
+    let sql = format!(
+        "WITH r AS (SELECT * FROM json_to_recordset({rules}::json) AS x(id bigint, stage text, rule text, \"group\" text, domain text, matching text, exclude_stages text[])),
+              a AS (SELECT qname, client_group, stage, rule, count(*) AS n, count(*) FILTER (WHERE {since}) AS n_since, max(ts) AS last FROM {table} GROUP BY 1, 2, 3, 4)
+         SELECT r.id, coalesce(sum(a.n), 0)::bigint, coalesce(sum(a.n_since), 0)::bigint, (extract(epoch FROM max(a.last)) * 1000)::bigint
+         FROM r LEFT JOIN a ON (r.stage IS NULL OR a.stage = r.stage) AND (r.rule IS NULL OR a.rule = r.rule)
+              AND (r.\"group\" IS NULL OR a.client_group = r.\"group\")
+              AND NOT (coalesce(a.stage, '') = ANY (coalesce(r.exclude_stages, '{{}}'::text[])))
+              AND (r.domain IS NULL
+                   OR (coalesce(r.matching, 'exact') IN ('exact', 'suffix') AND a.qname = r.domain)
+                   OR (coalesce(r.matching, 'exact') IN ('suffix', 'subdomains') AND right(a.qname, length(r.domain) + 1) = '.' || r.domain))
+         GROUP BY r.id ORDER BY r.id"
+    );
+    let rows = c.query_params(&sql, &p.0)?.rows;
+    let hits: Vec<Value> = rows.iter().map(|r| json!({ "id": num(r, 0), "hits": num(r, 1), "hits_since": num(r, 2), "last_hit_ms": num(r, 3) })).collect();
+    let oldest = c.query(&format!("SELECT (extract(epoch FROM min(ts)) * 1000)::bigint FROM {table}"))?.rows;
+    Ok(json!({ "hits": hits, "oldest_ms": oldest.first().map_or(Value::Null, |r| num(r, 0)) }))
+}
+
 pub(crate) fn parse_params<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
     let t = params.trim();
     if t.is_empty() || t == "null" {
@@ -489,6 +556,13 @@ mod tests {
         assert!(p.0.iter().any(|v| v.as_deref() == Some("%.x\\%'; drop table t;--")));
         assert!(where_clause(&mut Params::default(), &serde_json::from_str(r#"{"result":"x"}"#).unwrap()).is_err());
         assert!(where_clause(&mut Params::default(), &serde_json::from_str(r#"{"client":"1.2.3.4'"}"#).unwrap()).is_err());
+    }
+
+    #[test]
+    fn hit_rules_parse() {
+        let r: RuleHitsReq = serde_json::from_str(r#"{"since":1000,"rules":[{"id":1,"stage":"blocking","rule":"ads.test","group":"lan"},{"id":2,"domain":"lan","matching":"suffix"}]}"#).unwrap();
+        assert_eq!(r.rules.len(), 2);
+        assert!(serde_json::from_str::<RuleHitsReq>(r#"{"rules":[{"id":1,"bogus":1}]}"#).is_err());
     }
 
     #[test]

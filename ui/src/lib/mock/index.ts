@@ -356,6 +356,10 @@ let rewritesState: Rewrite[] = [
 	{ name: 'tower.tail1234.ts.net', answer: ['100.101.7.1'], action: 'answer', ttl: 60, source: 'tailscale' },
 	{ name: 'paperless.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 30, source: 'docker' }
 ];
+const forwardersState = [
+	{ zone: '168.192.in-addr.arpa', servers: ['192.168.0.1'] },
+	{ zone: 'corp.example', servers: ['10.8.0.1'] }
+];
 let tempState: TempRule[] = [
 	{ id: 3, domain: 'roblox.com', action: 'block', group: 'kids', expires_at: nowS() + 2 * 3600, reason: 'until chores are done' },
 	{ id: 4, domain: 'ads.example-shop.com', action: 'allow', group: null, expires_at: nowS() + 1500, reason: 'checkout broken' }
@@ -616,6 +620,12 @@ export async function handle(req: Request): Promise<Response> {
 	if (/^\/blocklists\/(catalog|overlap|test)/.test(path)) {
 		const { catalogMock } = await import('./catalog');
 		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });
+	}
+	if (path === '/rules/stale' || path === '/rules/stale/remove') {
+		if (!querylogOn()) return err(404, 'not_found', 'no query-log plugin configured: rule hits come from the query history');
+		const { staleMock } = await import('./stale');
+		const bumpHash = () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0'));
+		return staleMock({ rewrites: () => rewritesState, setRewrites: (r) => (rewritesState = r), groups, forwarders: forwardersState, json, err, hash: () => cfgHash, bumpHash }, m, path, p, req);
 	}
 	try {
 		const own = await handleClients(clientsCtx, path, m, req, p);
