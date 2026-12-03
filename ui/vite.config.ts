@@ -8,7 +8,7 @@ import { defineConfig } from 'vite';
 // Build identity baked into the bundle (compared with the server's `/status` for the drift
 // banner). `WARREN_GIT_SHA` overrides (CI / Docker without .git); otherwise ask git.
 function gitSha(): string {
-	if (process.env.WARREN_GIT_SHA) return process.env.WARREN_GIT_SHA;
+	if (process.env.WARREN_GIT_SHA) return process.env.WARREN_GIT_SHA.slice(0, 12);
 	try {
 		return execSync('git rev-parse --short=12 HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() || 'unknown';
 	} catch {

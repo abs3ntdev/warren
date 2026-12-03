@@ -11,7 +11,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=WARREN_GIT_SHA");
-    let sha = std::env::var("WARREN_GIT_SHA").ok().filter(|s| !s.is_empty()).or_else(|| {
+    let sha = std::env::var("WARREN_GIT_SHA").ok().filter(|s| !s.is_empty()).map(|s| s.chars().take(12).collect::<String>()).or_else(|| {
         // Rebuild when HEAD moves (works in worktrees: ask git for the real paths).
         for p in ["HEAD", "packed-refs"] {
             if let Some(path) = git(&["rev-parse", "--git-path", p]) {

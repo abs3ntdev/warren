@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Baked into binaries (build.rs) for /status commit and the UI drift banner.
+env:
+  WARREN_GIT_SHA: ${{ github.sha }}
+
 jobs:
   clippy:
     runs-on: ubuntu-latest
