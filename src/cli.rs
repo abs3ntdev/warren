@@ -402,8 +402,15 @@ async fn run(cli: Cli) -> Result<()> {
                 "forwarders": cfg.forwarders.len(),
                 "groups": cfg.blocking.groups.len(),
                 "lists": cfg.blocking.lists.len(),
+                "warnings": cfg.warnings,
             });
-            print(cli.json, &v, |_| format!("{}: ok", p.display()));
+            print(cli.json, &v, |_| {
+                let mut s = format!("{}: ok", p.display());
+                for w in &cfg.warnings {
+                    s.push_str(&format!("\nwarning: {w}"));
+                }
+                s
+            });
         }
         Cmd::Schema { output: None } => print!("{}", config::schema_json()),
         Cmd::Schema { output: Some(o) } => {

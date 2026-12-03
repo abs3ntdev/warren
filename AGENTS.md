@@ -168,7 +168,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   (flows vs pg-querylog `answer_ips` / cache `answer_ips()`, scored suspects with evidence, request-time only,
   cached `traffic.cache_secs`). Flows come from every enabled plugin with `hooks.flows: true` via
   `control("flows")` (devices plugin: UniFi `v2 traffic-flows` + gateways as `exclude`, `plugins/devices/src/unifi.rs`
-  `flow_row`). The old top-level `unifi` key fails validation with a migration hint. Tests: `bypass::tests`,
+  `flow_row`). The old top-level `unifi` key is deprecated: load + `validate` warn, `exclude`/`traffic` map into `bypass` when absent (rolling deploys stay safe). Tests: `bypass::tests`,
   `tests/unifi_traffic.rs` (devices plugin vs HTTPS mock controller; ignored `replay_bypass_snapshot` scores a
   captured snapshot offline), `tests/plugin_example_leases.rs` (`plugins/example-leases`: names + PTR, groups,
   flows, list without UniFi). Contract docs: PLUGINS.md "Integrating your router/controller".

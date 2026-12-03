@@ -66,10 +66,15 @@ pub struct Config {
     /// Never used on the DNS path.
     #[serde(default)]
     pub bypass: crate::bypass::BypassConfig,
-    /// Removed top-level `unifi` key, kept only to fail validation with a migration hint.
+    /// Deprecated top-level `unifi` key (pre vendor-neutral bypass). Accepted with a warning:
+    /// `exclude` / `traffic` map into `bypass` when `bypass` is absent, the rest is ignored.
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     pub unifi: Option<serde_json::Value>,
+    /// Deprecation warnings found while loading (logged at load, printed by `validate`).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub warnings: Vec<String>,
 }
 
 /// Management API settings.
@@ -911,7 +916,12 @@ impl Config {
             o.remove("$schema");
         }
         let origin = sources.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>().join(", ");
-        let cfg: Config = serde_json::from_value(merged).with_context(|| format!("{origin}: invalid merged config"))?;
+        let has_bypass = merged.get("bypass").is_some();
+        let mut cfg: Config = serde_json::from_value(merged).with_context(|| format!("{origin}: invalid merged config"))?;
+        cfg.migrate_unifi(has_bypass).with_context(|| format!("{origin}: deprecated `unifi`"))?;
+        for w in &cfg.warnings {
+            tracing::warn!("{origin}: {w}");
+        }
         cfg.validate().with_context(|| format!("{origin}: invalid config"))?;
         Ok(cfg)
     }
@@ -921,12 +931,28 @@ impl Config {
         Self::from_sources(&[(origin.to_string(), s.to_string())])
     }
 
-    pub fn validate(&self) -> Result<()> {
-        if self.unifi.is_some() {
-            bail!(
-                "`unifi` was removed: move `unifi.exclude` and `unifi.traffic` to `bypass.exclude` / `bypass.traffic`, and set `hooks.flows: true` on the plugin that provides traffic flows (the devices plugin with its `unifi` source; see PLUGINS.md \"Integrating your router/controller\")"
-            );
+    /// Map the deprecated top-level `unifi` key: `exclude` / `traffic` into `bypass` unless the
+    /// config already has `bypass`; `url`, `api_key`, `tls_pin`, ... are ignored. Adds a warning.
+    fn migrate_unifi(&mut self, has_bypass: bool) -> Result<()> {
+        let Some(u) = self.unifi.take() else { return Ok(()) };
+        let mut msg = "deprecated top-level `unifi` key: move `unifi.exclude` / `unifi.traffic` to `bypass.exclude` / `bypass.traffic` and set `hooks.flows: true` on the plugin that provides traffic flows (the devices plugin with its `unifi` source; see PLUGINS.md \"Integrating your router/controller\"). `url`, `api_key`, `tls_pin` are ignored".to_string();
+        if has_bypass {
+            msg.push_str("; `bypass` is set, so `unifi.exclude` / `unifi.traffic` are ignored too");
+        } else {
+            let mut b = serde_json::Map::new();
+            for k in ["exclude", "traffic"] {
+                if let Some(v) = u.get(k) {
+                    b.insert(k.into(), v.clone());
+                }
+            }
+            self.bypass = serde_json::from_value(serde_json::Value::Object(b)).context("unifi.exclude / unifi.traffic")?;
+            msg.push_str("; using its `exclude` / `traffic` as `bypass` for now");
         }
+        self.warnings.push(msg);
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
         let rl = &self.ratelimit;
         if !(rl.qps.is_finite() && rl.qps >= 0.0 && rl.burst.is_finite() && rl.burst >= 1.0) {
             bail!("ratelimit: `qps` must be >= 0 and `burst` >= 1");
@@ -1105,10 +1131,22 @@ mod bypass_migration_tests {
     use super::Config;
 
     #[test]
-    fn old_unifi_key_fails_with_migration_hint() {
-        let e = Config::from_jsonc(r#"{ "unifi": { "url": "https://192.168.0.1", "exclude": ["10.0.0.1"] } }"#, "t.jsonc").and_then(|c| c.validate()).unwrap_err();
-        let m = format!("{e:#}");
-        assert!(m.contains("bypass.exclude") && m.contains("hooks.flows"), "{m}");
+    fn old_unifi_key_warns_and_maps_into_bypass() {
+        let old = r#"{ "unifi": { "url": "https://192.168.0.1", "api_key": { "file": "k" }, "tls_pin": "ab",
+            "exclude": ["10.0.0.1"], "traffic": { "window_mins": 30, "min_score": 40 } } }"#;
+        let c = Config::from_jsonc(old, "t.jsonc").unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.bypass.exclude, vec!["10.0.0.1".to_string()]);
+        assert_eq!((c.bypass.traffic.window_mins, c.bypass.traffic.min_score, c.bypass.traffic.cache_secs), (30, 40, 60));
+        assert_eq!(c.warnings.len(), 1);
+        assert!(c.warnings[0].contains("deprecated") && c.warnings[0].contains("hooks.flows"), "{:?}", c.warnings);
+        assert!(c.unifi.is_none() && !super::to_jsonc(&c, &[]).unwrap().contains("unifi"));
+        // An explicit `bypass` wins; the old values are ignored.
+        let both = Config::from_jsonc(r#"{ "unifi": { "exclude": ["10.0.0.1"] }, "bypass": { "exclude": ["10.0.0.2"] } }"#, "t.jsonc").unwrap();
+        assert_eq!(both.bypass.exclude, vec!["10.0.0.2".to_string()]);
+        assert!(both.warnings[0].contains("ignored too"));
+        // Bad old values are still a clear error.
+        assert!(Config::from_jsonc(r#"{ "unifi": { "traffic": { "bogus": 1 } } }"#, "t.jsonc").is_err());
         let c = Config::from_jsonc(r#"{ "bypass": { "exclude": ["10.0.0.1"], "traffic": { "min_score": 30 } } }"#, "t.jsonc").unwrap();
         c.validate().unwrap();
         assert_eq!(c.bypass.traffic.min_score, 30);
