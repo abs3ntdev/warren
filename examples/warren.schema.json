@@ -413,6 +413,10 @@
           "type": "boolean",
           "default": true
         },
+        "firefox_canary": {
+          "description": "Answer NXDOMAIN for Firefox's canary domain `use-application-dns.net` in every enabled\ngroup, which tells Firefox not to turn on its own DNS-over-HTTPS. Added as a group\nblock rule (no extra lookup cost). Clients outside every group are not covered.",
+          "type": "boolean"
+        },
         "groups": {
           "description": "Client groups; the longest matching CIDR selects the group.",
           "type": "array",
@@ -598,10 +602,24 @@
           "type": "boolean",
           "default": false
         },
+        "insecure_tls": {
+          "description": "HTTPS hosts whose certificate is not verified at all (handshake signature still is).\nPrefer `tls_pins`. Only for hosts that are also in `allow_http`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "kv": {
           "description": "Enable the persistent key/value store (`state_dir/plugins/<name>/kv.json`).",
           "type": "boolean",
           "default": false
+        },
+        "tls_pins": {
+          "description": "HTTPS hosts (`host` or `host:port`, must also be in `allow_http`) whose certificate is\nchecked against a pinned SHA-256 of the leaf certificate DER (hex, `:` allowed) instead\nof web PKI. For self-signed appliances, e.g. a UniFi gateway. Get the value with\n`openssl s_client -connect host:443 </dev/null | openssl x509 -outform der | sha256sum`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -894,6 +912,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "block_encrypted_dns": {
+          "description": "Block the built-in list of DNS-over-HTTPS / DoT / DoQ provider hostnames\n(`builtin:encrypted-dns`: dns.google, cloudflare-dns.com, dns.quad9.net, ...), so clients\nin this group cannot bypass warren with their own encrypted resolver.",
+          "type": "boolean"
         },
         "block_ips": {
           "description": "Block answers whose A/AAAA addresses fall in these CIDRs (plus `ips` format lists).",

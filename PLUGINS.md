@@ -463,6 +463,30 @@ Name precedence: manual `label` > DHCP lease > PTR. Lease auth: `bearer_secret`,
 `username_secret` + `password_secret` (HTTP basic for dnsmasq/json, ubus session login for
 openwrt). Secret values never appear in logs or errors.
 
+**UniFi source** (optional `unifi`): polls `GET {url}/proxy/network/api/s/{site}/stat/sta` (active
+clients) and `rest/user` (known clients, skipped when `known: false`) on every `rules` tick with header
+`X-API-KEY` from secret `api_key_secret`. UniFi OS gateways use a self-signed cert: pin it in the host
+capability `tls_pins` (`host[:port]` -> SHA-256 of the leaf cert DER) or, less safely, list the host in
+`insecure_tls`. Clients are merged by MAC (UniFi alias > hostname); every non-link-local IPv4/IPv6 gets a
+`lease:<ip>` with source `unifi` (other lease sources win), so `list`/`name`, insights, the query log
+and the client page show UniFi names. `list` rows for UniFi-known IPs add `vendor`, `network`, `vlan`,
+`online`, `seen_by_unifi`, `hostname`, `ips`. Optional `records: {suffix, ttl, online_only}` publishes
+`<label>.<suffix>` A/AAAA rewrites (provider `plugin:devices`; first MAC wins a duplicate label). On failure
+the last good snapshot stays (kv `unifi:clients`), the error is in `unifi:error` and `/health`.
+
+```jsonc
+"capabilities": { "kv": true, "allow_http": ["192.168.0.1"],
+                  "tls_pins": { "192.168.0.1": "<sha256 of the UCG cert DER>" } },
+"secrets": { "unifi_key": { "file": "secrets/unifi-api-key" } },
+"config": { "unifi": { "url": "https://192.168.0.1", "api_key_secret": "unifi_key", "records": { "suffix": "lan" } },
+            "bypass": { "window_hours": 6, "min_bytes": 1048576, "ignore": ["Cameras", "192.168.40.0/24"] } }
+```
+
+**Bypass detector** (`bypass` method, behind `GET /api/v1/bypass`): from `query-log` the plugin counts
+per client lookups of `builtin:encrypted-dns` hostnames and the Firefox canary (kv `doh:<ip>`); on call it
+combines them with the UniFi snapshot (active, `bytes >= min_bytes`, no query from any of the device's IPs
+in `window_hours`; `ignore` takes MACs, CIDRs or network names). Nothing runs per query.
+
 **Contract for other plugins and agents.** kv is private to each plugin. Other plugins call the
 control methods through `host.call-plugin` (allowlist it in the caller's config). Agents use
 `plugins.call {name: "devices", method, params}` or `warren plugin call devices <method> [json]`:
@@ -486,9 +510,11 @@ let n: Named = call_json("devices", "name", &serde_json::json!({ "ip": client })
 | `list` | none | `[{ip, mac, name, source, first_seen, last_seen, queries}]`, newest `last_seen` first. Lease-only devices have `queries: 0` and null times. |
 | `name` | `{"ip": "192.168.0.5"}` | `{ip, name, source, mac}` (`name` null when unknown) |
 | `label` | `{"ip", "name"}` | sets a manual name; empty/missing `name` clears it |
-| `forget` | `{"ip"}` | `{ip, forgotten}`; removes activity, lease, PTR and label |
+| `forget` | `{"ip"}` | `{ip, forgotten}`; removes activity, lease, PTR, label and DoH counters |
+| `bypass` | `{"window_hours"?}` | `{generated_at, window_hours, unifi, suspects}` (see docs/API.md "Bypass detector") |
+| `unifi` | none | `{configured, polled_at, error, clients: [{mac, name, hostname, alias, vendor, network, vlan, ips, online, last_seen, bytes, wired}]}` |
 
-`source` is `label`, `lease:<source name>` or `ptr`. Times are unix seconds. IPs are canonical
+`source` is `label`, `lease:<source name>`, `unifi` or `ptr`. Times are unix seconds. IPs are canonical
 (`::ffff:a.b.c.d` becomes `a.b.c.d`). kv layout (for debugging; read it via the file, not other
 plugins): `dev:<ip>` `{first_seen,last_seen,queries}`, `lease:<ip>` `{name,mac,source}`,
 `ptr:<ip>` `{name,checked}`, `label:<ip>` text, `meta:started` unix seconds. Metrics:

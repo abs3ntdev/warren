@@ -133,8 +133,11 @@ impl WasiHttpView for State {
 }
 
 /// `wasi:http` hooks: deny every request whose authority is not allowlisted.
+#[derive(Clone)]
 pub(crate) struct AllowList {
     hosts: Arc<Vec<String>>,
+    /// Hosts whose TLS certificate is pinned or not verified (`tls_pins` / `insecure_tls`).
+    tls: Arc<BTreeMap<String, super::tls_pin::TlsMode>>,
     /// URIs denied during this call; appended to the call's error so the cause is visible
     /// even when the guest only sees a generic stream error.
     pub(crate) denied: Arc<Mutex<Vec<String>>>,
@@ -154,7 +157,35 @@ impl AllowList {
 
 impl AllowList {
     pub(crate) fn new(hosts: Arc<Vec<String>>) -> Self {
-        Self { hosts, denied: Default::default() }
+        Self { hosts, tls: Default::default(), denied: Default::default() }
+    }
+
+    /// From plugin capabilities (`allow_http`, `tls_pins`, `insecure_tls`).
+    pub(crate) fn from_caps(c: &super::config::CapabilitiesConfig) -> Self {
+        use super::tls_pin::TlsMode;
+        let mut tls = BTreeMap::new();
+        for h in &c.insecure_tls {
+            tls.insert(h.to_ascii_lowercase(), TlsMode::Insecure);
+        }
+        for (h, pin) in &c.tls_pins {
+            tls.insert(h.to_ascii_lowercase(), TlsMode::Pin(pin.replace(':', "").to_ascii_lowercase()));
+        }
+        Self { hosts: Arc::new(c.allow_http.clone()), tls: Arc::new(tls), denied: Default::default() }
+    }
+
+    /// Fresh per-store copy (own `denied` list, shared config).
+    pub(crate) fn fresh(&self) -> Self {
+        Self { hosts: self.hosts.clone(), tls: self.tls.clone(), denied: Default::default() }
+    }
+
+    fn tls_mode(&self, uri: &http::Uri) -> Option<super::tls_pin::TlsMode> {
+        if uri.scheme() != Some(&http::uri::Scheme::HTTPS) || self.tls.is_empty() {
+            return None;
+        }
+        let a = uri.authority()?;
+        let host = a.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let with_port = format!("{host}:{}", a.port_u16().unwrap_or(443));
+        self.tls.get(&with_port).or_else(|| self.tls.get(&host)).cloned()
     }
 }
 
@@ -206,6 +237,9 @@ impl WasiHttpHooks for AllowList {
                 d.push(request.uri().authority().map(|a| a.to_string()).unwrap_or_default());
             }
             return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
+        }
+        if let Some(mode) = self.tls_mode(request.uri()) {
+            return Box::new(super::tls_pin::send(request, options, mode));
         }
         Box::new(async move {
             use http_body_util::BodyExt;
@@ -381,7 +415,7 @@ pub struct Instance {
     pub schema: serde_json::Value,
     pre: bindings::RuleProviderPre<State>,
     env: Arc<PluginEnv>,
-    allow: Arc<Vec<String>>,
+    allow: AllowList,
 }
 
 pub fn resolve_path(base_dir: &Path, p: &Path) -> PathBuf {
@@ -493,7 +527,7 @@ async fn load_v1(cfg: &PluginConfig, component: Component, sha: String, path: Pa
         schema: serde_json::Value::Null,
         pre,
         env,
-        allow: Arc::new(cfg.capabilities.allow_http.clone()),
+        allow: AllowList::from_caps(&cfg.capabilities),
     };
     let schema_text = inst.call(|p, s| Box::pin(async move { p.call_config_schema(s).await })).await.context("config-schema")?;
     let schema: serde_json::Value = serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;
@@ -514,7 +548,7 @@ impl Instance {
             wasi: wasi.build(),
             http: WasiHttpCtx::new(),
             table: ResourceTable::new(),
-            hooks: AllowList::new(self.allow.clone()),
+            hooks: self.allow.fresh(),
             limits: StoreLimitsBuilder::new()
                 .memory_size((self.cfg.limits.memory_mb as usize) << 20)
                 .instances(64)
@@ -614,7 +648,7 @@ mod tests {
 
     #[test]
     fn allowlist_matching() {
-        let a = AllowList { hosts: Arc::new(vec!["api.example.com".into(), "127.0.0.1:8080".into()]), denied: Default::default() };
+        let a = AllowList::new(Arc::new(vec!["api.example.com".into(), "127.0.0.1:8080".into()]));
         assert!(a.allows(&"https://api.example.com/v1".parse().unwrap()));
         assert!(a.allows(&"http://API.example.com:9000/x".parse().unwrap()), "bare host allows any port");
         assert!(a.allows(&"http://127.0.0.1:8080/".parse().unwrap()));

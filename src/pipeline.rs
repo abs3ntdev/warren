@@ -316,7 +316,7 @@ impl Resolver {
     pub fn reload(&self, cfg: &Config) -> Result<()> {
         let rt = Runtime::new(cfg)?;
         self.publish_static(cfg);
-        self.inner.blocker.set_groups(&cfg.blocking.groups);
+        self.inner.blocker.configure(&cfg.blocking);
         self.inner.predictor.set_max_names(cfg.cache.predictive.max_names);
         if !self.inner.sandbox {
             self.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);

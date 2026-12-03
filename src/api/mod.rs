@@ -9,6 +9,7 @@
 //! Contract: `docs/API.md`; machine-readable shapes: [`schema_json`] (`docs/api.schema.json`).
 
 pub mod auth;
+pub mod bypass;
 pub mod catalog;
 pub mod clients;
 pub mod edit;
@@ -597,6 +598,8 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             let v: Value = from_body(b)?;
             plugin_proxy(state, &state.cfg().api.devices_plugin, "label", json!({"ip": ip, "name": v.get("name")})).await
         }
+        ("GET", ["bypass"]) => bypass::get(state, q).await,
+        ("PUT", ["bypass", "settings"]) => bypass::put_settings(state, from_body(b)?).await,
         ("DELETE", ["devices", ip]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "forget", json!({"ip": ip})).await,
         (_, ["clients", ..] | ["pause"] | ["rules", ..]) => clients_route(state, req, &m, &p).await,
         _ => Err(ApiError::new(if known_path(&p) { 405 } else { 404 }, if known_path(&p) { "method_not_allowed" } else { "not_found" }, format!("{m} {}", req.path))),
@@ -606,7 +609,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights" | "onboarding")
+        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights" | "onboarding" | "bypass")
     )
 }
 
@@ -1246,6 +1249,10 @@ pub fn schema_json() -> String {
     {
         use clients::*;
         add!(Pause, PauseReq, PauseState, ClientInfo, ClientGroupReq, ClientBlockReq, RuleReq, RuleResult, RuleRemoveReq);
+    }
+    {
+        use bypass::{BypassResp, BypassSettings, Toggles};
+        add!(BypassResp, BypassSettings, Toggles);
     }
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({

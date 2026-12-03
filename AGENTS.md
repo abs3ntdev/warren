@@ -140,8 +140,15 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   `plugins/tailscale` (rules: tailnet devices -> `<host>.<suffix>` A/AAAA; secrets `api_key` or
   `oauth_client_id`+`oauth_client_secret`; tag filters; tests in `tests/plugin_tailscale.rs`). There is no built-in
   tailscale provider.
-  `plugins/devices` (query-log + rules + control: device inventory, PTR/lease names, new-device alerts; contract in
-  PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`).
+  `plugins/devices` (query-log + rules + control: device inventory, PTR/lease/UniFi names, new-device alerts, bypass
+  detector; contract in PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`, `tests/plugin_unifi.rs` (HTTPS
+  mock UniFi with a pinned self-signed cert), native `cargo test` in the crate for `src/unifi.rs`).
+- `capabilities.tls_pins` / `insecure_tls` (`plugins/tls_pin.rs`): per-host leaf-cert SHA-256 pin or no verification
+  for `wasi:http` HTTPS (self-signed appliances); other hosts keep webpki. Handshake signatures are still checked.
+- Built-in blocking sources (`blocking.rs` `configure` / `expand_builtins`, no extra lookup cost): group
+  `block_encrypted_dns` adds list `builtin:encrypted-dns` (`src/blocking/encrypted_dns.txt`, also compiled into the
+  devices plugin), `blocking.firefox_canary` (default on) adds `use-application-dns.net` to every group's `block`.
+  API `/bypass` (`src/api/bypass.rs`), UI `/bypass`.
 - `host.call-plugin(name, method, params)` (hot.rs `call_plugin`): calls another plugin's `control.call` via
   `PluginManager::callable` (name -> running instance snapshot, updated in `apply`; never take `running` from
   inside a plugin call). Gated by `capabilities.call_plugins` (target -> methods), only when `State2.bg` (set in

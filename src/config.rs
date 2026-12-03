@@ -399,6 +399,11 @@ pub struct BlockingConfig {
     pub lists: BTreeMap<String, ListConfig>,
     /// Client groups; the longest matching CIDR selects the group.
     pub groups: Vec<GroupConfig>,
+    /// Answer NXDOMAIN for Firefox's canary domain `use-application-dns.net` in every enabled
+    /// group, which tells Firefox not to turn on its own DNS-over-HTTPS. Added as a group
+    /// block rule (no extra lookup cost). Clients outside every group are not covered.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub firefox_canary: bool,
     /// Optional JSONC file `{"service": ["domain", ...]}` whose bundles replace or add to the
     /// built-in ones (`youtube`, `tiktok`, ...) by name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -417,6 +422,7 @@ impl Default for BlockingConfig {
             refresh_secs: 86_400,
             lists: BTreeMap::new(),
             groups: Vec::new(),
+            firefox_canary: true,
             services_file: None,
             catalog_file: None,
         }
@@ -453,6 +459,10 @@ pub const DEFAULT_LIST_MAX_BYTES: u64 = 256 << 20;
 
 fn default_list_max_bytes() -> u64 {
     DEFAULT_LIST_MAX_BYTES
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 fn is_default_max_bytes(v: &u64) -> bool {
@@ -546,6 +556,11 @@ pub struct GroupConfig {
     /// Time windows that add blocking while active.
     #[serde(default)]
     pub schedules: Vec<ScheduleConfig>,
+    /// Block the built-in list of DNS-over-HTTPS / DoT / DoQ provider hostnames
+    /// (`builtin:encrypted-dns`: dns.google, cloudflare-dns.com, dns.quad9.net, ...), so clients
+    /// in this group cannot bypass warren with their own encrypted resolver.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub block_encrypted_dns: bool,
 }
 
 /// A recurring time window that adds blocking to its group while active.
@@ -593,7 +608,7 @@ pub enum Weekday {
 impl GroupConfig {
     /// Group with defaults (enabled, CNAME inspection on, no clients or rules).
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new(), services: Vec::new(), schedules: Vec::new() }
+        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new(), services: Vec::new(), schedules: Vec::new(), block_encrypted_dns: false }
     }
 }
 
@@ -960,7 +975,7 @@ impl Config {
         for g in &self.blocking.groups {
             let sched_lists = g.schedules.iter().flat_map(|s| s.lists.iter());
             for l in g.lists.iter().chain(sched_lists) {
-                if !self.blocking.lists.contains_key(l) && !plugin_lists.contains(l) {
+                if !self.blocking.lists.contains_key(l) && !plugin_lists.contains(l) && l != crate::blocking::ENCRYPTED_DNS_LIST {
                     bail!("group {}: unknown list {l}", g.name);
                 }
             }

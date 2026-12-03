@@ -5,6 +5,9 @@
 
 import type {
 	BlockList,
+	BypassResp,
+	BypassSettings,
+	BypassToggles,
 	ClientSummary,
 	ConfigDiff,
 	ConfigDoc,
@@ -167,6 +170,9 @@ export const api = {
 	devices: () => request<Device[]>('GET', '/devices'),
 	labelDevice: (ip: string, name: string) => request<Device>('PUT', `/devices/${enc(ip)}/label`, { body: { name } }),
 	forgetDevice: (ip: string) => request<unknown>('DELETE', `/devices/${enc(ip)}`),
+	/** Bypass detector: suspects (devices plugin) + encrypted DNS / Firefox canary toggles. */
+	bypass: (window_hours?: number) => request<BypassResp>('GET', '/bypass', { query: { window_hours } }),
+	saveBypass: (s: BypassSettings) => request<BypassToggles>('PUT', '/bypass/settings', { body: s }),
 
 	// config-backed resources
 	groups: () => request<Group[]>('GET', '/groups'),

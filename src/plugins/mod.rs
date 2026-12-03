@@ -18,6 +18,7 @@ pub mod hot;
 pub mod net;
 pub mod oci;
 pub mod runtime;
+mod tls_pin;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -134,6 +134,16 @@ pub struct CapabilitiesConfig {
     /// Hosts reachable through `wasi:http` (`host` or `host:port`, case-insensitive).
     /// Everything else is denied with `HTTP-request-denied`.
     pub allow_http: Vec<String>,
+    /// HTTPS hosts (`host` or `host:port`, must also be in `allow_http`) whose certificate is
+    /// checked against a pinned SHA-256 of the leaf certificate DER (hex, `:` allowed) instead
+    /// of web PKI. For self-signed appliances, e.g. a UniFi gateway. Get the value with
+    /// `openssl s_client -connect host:443 </dev/null | openssl x509 -outform der | sha256sum`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tls_pins: std::collections::BTreeMap<String, String>,
+    /// HTTPS hosts whose certificate is not verified at all (handshake signature still is).
+    /// Prefer `tls_pins`. Only for hosts that are also in `allow_http`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub insecure_tls: Vec<String>,
     /// Enable the persistent key/value store (`state_dir/plugins/<name>/kv.json`).
     pub kv: bool,
     /// `wasi:sockets` TCP/UDP destinations as `host:port` (IP literal or name). Names are
