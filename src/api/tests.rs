@@ -585,3 +585,32 @@ async fn clients_pause_and_rules() {
     assert!(std::fs::read_to_string(d.join("warren.jsonc")).unwrap().contains("this comment must survive"));
     assert_eq!(call(&s, "GET", "/clients/not-an-ip", Some(READER), None).await.0, 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_rules_handlers() {
+    let (d, s) = setup("stale").await;
+    // Listing needs the query history: 404 without a query-log plugin; bad days -> 400.
+    let (st, v) = call(&s, "GET", "/rules/stale", Some(READER), None).await;
+    assert_eq!((st, code(&v)), (404, "not_found"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("query-log"));
+    assert_eq!(call(&s, "GET", "/rules/stale?days=0", Some(READER), None).await.0, 400);
+    assert_eq!(call(&s, "GET", "/rules/stale", None, None).await.0, 401);
+    // Remove is admin-only and edits in place, keeping comments.
+    let rm = json!({"rules": [{"kind": "rewrite", "name": "nas.lan"}, {"kind": "block", "name": "ads.example", "group": "lan"}]});
+    assert_eq!(call(&s, "POST", "/rules/stale/remove", Some(READER), Some(rm.clone())).await.0, 403);
+    assert_eq!(call(&s, "POST", "/rules/stale/remove", Some(ADMIN), Some(json!({"rules": [], "hash": "x"}))).await.0, 400);
+    assert_eq!(call(&s, "POST", "/rules/stale/remove", Some(ADMIN), Some(json!({"rules": [{"kind": "block", "name": "ads.example"}]}))).await.0, 400, "group required");
+    assert_eq!(call(&s, "POST", "/rules/stale/remove", Some(ADMIN), Some(json!({"rules": [{"kind": "rewrite", "name": "nas.lan"}], "hash": "stale"}))).await.0, 409);
+    let (st, v) = call(&s, "POST", "/rules/stale/remove", Some(ADMIN), Some(rm.clone())).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(v["removed"][0]["file"], "warren.jsonc");
+    let text = std::fs::read_to_string(d.join("warren.jsonc")).unwrap();
+    assert!(text.contains("this comment must survive") && text.contains("// static rewrites"), "{text}");
+    assert!(!text.contains("nas.lan") && !text.contains("ads.example"), "{text}");
+    assert!(s.cfg().rewrites.is_empty() && s.cfg().blocking.groups[0].block.is_empty(), "reloaded");
+    // Already gone: 404, nothing written (all-or-nothing).
+    let (st, v) = call(&s, "POST", "/rules/stale/remove", Some(ADMIN), Some(rm)).await;
+    assert_eq!((st, code(&v)), (404, "not_found"), "{v}");
+    s.server.shutdown().await;
+}

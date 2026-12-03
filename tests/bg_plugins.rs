@@ -572,3 +572,88 @@ async fn go_sdk_blocklist_example_blocks_and_answers_control() {
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// `GET /rules/stale` end to end: real pg-querylog history -> `rule_hits` -> per-rule status.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_rules_from_pg_querylog() {
+    let Some(pg) = docker_pg() else { return };
+    for i in 0..120 {
+        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        if r.status.success() {
+            break;
+        }
+        assert!(i < 119, "postgres did not become ready");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let d = tmpdir("bg-stale");
+    std::fs::write(d.join("pgpass"), "s3cret'pw\n").unwrap();
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let p = json!({
+        "name": "pglog",
+        "path": build_plugin("pg-querylog"),
+        "capabilities": { "allow_net": [format!("127.0.0.1:{}", pg.port)] },
+        "secrets": { "password": { "file": d.join("pgpass") } },
+        "hooks": { "log": { "batch_size": 50, "flush_ms": 100, "queue": 1000 }, "rules": { "interval_secs": 3600 } },
+        "limits": { "bg_timeout_ms": 10000 },
+        "config": { "host": "127.0.0.1", "port": pg.port, "db": "dns", "user": "warren", "table": "qlog", "retention_days": 30 },
+    });
+    let mut cfg = base(&d, up, json!([p]));
+    cfg["rewrites"] = json!([{ "name": "static.test", "answer": "10.0.0.1" }, { "name": "old.test", "answer": "10.0.0.2" }, { "name": "unused.test", "answer": "10.0.0.3" }]);
+    cfg["forwarders"] = json!([{ "zone": "corp.test", "servers": [format!("udp://{up}")] }]);
+    cfg["blocking"] = json!({ "groups": [ { "name": "lan", "clients": ["127.0.0.0/8"], "block": ["ads.test", "never.test"], "allow": ["ok.test"] } ] });
+    cfg["api"] = json!({ "tokens": [ { "name": "root", "role": "admin", "secret": { "file": d.join("tok") } } ] });
+    std::fs::write(d.join("tok"), "stale-admin-token\n").unwrap();
+    let server = start(&d, &cfg).await;
+    let dns = server.dns_addrs[0];
+    for n in ["static.test", "x.ads.test", "host.corp.test", "a.ok.test"] {
+        query_rcode(dns, n).await.unwrap();
+    }
+    // old.test matched 40 days ago: outside the 30-day window but (retention is 30d at the
+    // next prune) still in the table for this test.
+    let mut n = 0;
+    for _ in 0..200 {
+        n = psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap_or(0);
+        if n >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(n >= 4, "rows {n}");
+    psql(&pg, "INSERT INTO qlog (ts, client, qname, qtype, rcode, decision, rule, client_group, latency_us, stage, action, result) VALUES
+         (now() - interval '40 days', '127.0.0.1', 'old.test', 1, 0, 'rewrite:answer', 'static:old.test', 'lan', 5, 'rewrite', 'answer', 'rewrite')");
+    let state = warren::api::AppState::new(server.clone());
+    let get = |q: &str| {
+        let state = state.clone();
+        let q = q.to_string();
+        async move {
+            let r = warren::api::handle(&state, warren::api::ApiRequest::new("GET", &format!("/api/v1/rules/stale{q}")).bearer("stale-admin-token")).await;
+            assert_eq!(r.status, 200, "{:?}", r.body);
+            r.body.unwrap()
+        }
+    };
+    let v = get("?all=true").await;
+    assert_eq!(v["checked"], 7, "{v}");
+    assert_eq!(v["retention_days"], 30);
+    assert_eq!(v["querylog_plugin"], "pglog");
+    let by = |name: &str| v["rules"].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap_or_else(|| panic!("{name} missing: {v}"));
+    let st = |name: &str| by(name)["status"].as_str().unwrap().to_string();
+    assert_eq!(st("static.test"), "active");
+    assert_eq!(by("static.test")["hits"], 1);
+    assert_eq!(by("static.test")["source"], "config");
+    assert_eq!(by("static.test")["file"], "config.json");
+    assert_eq!(st("ads.test"), "active", "{}", by("ads.test"));
+    assert_eq!(st("corp.test"), "active", "{}", by("corp.test"));
+    assert_eq!(st("ok.test"), "active", "{}", by("ok.test"));
+    assert_eq!(st("old.test"), "stale");
+    assert_eq!((by("old.test")["hits"].as_u64(), by("old.test")["hits_in_window"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(st("unused.test"), "never_matched_within_retention");
+    assert!(by("unused.test")["last_hit_ms"].is_null());
+    assert_eq!(st("never.test"), "never_matched_within_retention");
+    // Default view: only unused rules, oldest first; a short window keeps everything active.
+    let v = get("").await;
+    let names: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["unused.test", "never.test", "old.test"], "{v}");
+    assert_eq!(get("?days=60").await["rules"].as_array().unwrap().len(), 2);
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}

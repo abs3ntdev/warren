@@ -196,6 +196,26 @@ or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`), which is r
 | PUT | `/rewrites` | `[Rewrite]` (entries with `source != config` are ignored) | `[Rewrite]`. Replaces `rewrites` |
 | GET | `/views` | none | `[]` (until views land) |
 
+### Unused rules
+
+Config rules with no matching queries in the last `days`, from the query-log plugin's history
+(pg-querylog `rule_hits`; the DNS path keeps no per-rule counters). Checked: static `rewrites`,
+group `allow` / `block`, schedule `block`, `forwarders`. Provider rewrites are not listed.
+`404 not_found` when no query-log plugin is configured.
+
+`StaleRule = {kind: rewrite|allow|block|schedule_block|forwarder, name, group?, schedule?, source: "config", file,
+hits, hits_in_window, last_hit_ms, status, approximate, detail}`. `hits` counts the whole query log
+(so: within retention), `hits_in_window` the last `days`. `status`: `active`, `stale` (matched, but not
+in the window) or `never_matched_within_retention` (`last_hit_ms: null`; history only reaches back
+`retention_days`, so this never means "never"). `approximate`: matched by name, not by the logged rule
+(`allow`, `action: upstream` rewrites and forwarders only add a trace step; the row records the stage
+that decided). Block rules match on the logged rule, so a list entry with the same name counts too.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/rules/stale?days=30&all=false` | none | `{days, querylog_plugin, retention_days, history_start_ms, history_shorter_than_window, checked, rules: [StaleRule], hash}`. Default: unused only, oldest last hit first; `all=true` adds active rules |
+| POST | `/rules/stale/remove` (admin) | `{rules: [{kind, name, group?, schedule?}], hash?}` | `{removed: [{kind, name, group?, schedule?, file}], config_hash}`. Removes each element in place in the file that defines it (comment-preserving), all or nothing, one reload + snapshot. `404` if a rule is not in the config, `409` on a stale `hash` |
+
 ## Config, snapshots, history
 
 | method | path | body | response |

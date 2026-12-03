@@ -1679,6 +1679,38 @@
       ],
       "type": "object"
     },
+    "RemovedRule": {
+      "description": "Identifies one config rule. `group` for allow / block / schedule_block, `schedule` for\nschedule_block. `name` is the rule exactly as written in the config.",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/RuleKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "file"
+      ],
+      "type": "object"
+    },
     "Rewrite": {
       "properties": {
         "action": {
@@ -1736,6 +1768,45 @@
       "required": [
         "rolled_back_to",
         "config_hash"
+      ],
+      "type": "object"
+    },
+    "RuleKind": {
+      "enum": [
+        "rewrite",
+        "allow",
+        "block",
+        "schedule_block",
+        "forwarder"
+      ],
+      "type": "string"
+    },
+    "RuleRef": {
+      "additionalProperties": false,
+      "description": "Identifies one config rule. `group` for allow / block / schedule_block, `schedule` for\nschedule_block. `name` is the rule exactly as written in the config.",
+      "properties": {
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/RuleKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "name"
       ],
       "type": "object"
     },
@@ -1923,6 +1994,206 @@
         "everyone"
       ],
       "type": "string"
+    },
+    "StaleQuery": {
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "description": "`true` (or `1`) = return every rule (with hits), not only unused ones.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "days": {
+          "description": "Unused for this many days (default 30, 1..=3650).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StaleRemoveReq": {
+      "additionalProperties": false,
+      "properties": {
+        "hash": {
+          "default": null,
+          "description": "`hash` from `GET /rules/stale`; optional optimistic-concurrency check.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/RuleRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rules"
+      ],
+      "type": "object"
+    },
+    "StaleRemoved": {
+      "properties": {
+        "config_hash": {
+          "type": "string"
+        },
+        "removed": {
+          "description": "Removed rules with the file each was removed from.",
+          "items": {
+            "$ref": "#/$defs/RemovedRule"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "removed",
+        "config_hash"
+      ],
+      "type": "object"
+    },
+    "StaleResp": {
+      "properties": {
+        "checked": {
+          "description": "Config rules checked (static rewrites, group allow / block, schedule block, forwarders).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "days": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hash": {
+          "description": "Raw config hash; pass back on remove (409 when the config changed in between).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "history_shorter_than_window": {
+          "description": "History is shorter than `days`: \"stale\" means \"no hit since history_start\".",
+          "type": "boolean"
+        },
+        "history_start_ms": {
+          "description": "Oldest row in the query log (Unix ms), `null` if empty.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "querylog_plugin": {
+          "description": "Query-log plugin the hits came from.",
+          "type": "string"
+        },
+        "retention_days": {
+          "description": "pg-querylog `retention_days` (0 = keep forever).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/StaleRule"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "days",
+        "querylog_plugin",
+        "retention_days",
+        "history_shorter_than_window",
+        "checked",
+        "rules"
+      ],
+      "type": "object"
+    },
+    "StaleRule": {
+      "description": "Identifies one config rule. `group` for allow / block / schedule_block, `schedule` for\nschedule_block. `name` is the rule exactly as written in the config.",
+      "properties": {
+        "approximate": {
+          "description": "Hits are inferred from names rather than the logged rule (see module docs).",
+          "type": "boolean"
+        },
+        "detail": {
+          "description": "Short human-readable detail (answer, servers, matching).",
+          "type": "string"
+        },
+        "file": {
+          "description": "Config file that defines the rule (`config.jsonc`, `local.jsonc`, a fragment).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hits": {
+          "description": "Rows matched over the whole query-log history (= within retention).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hits_in_window": {
+          "description": "Rows matched in the last `days`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/RuleKind"
+        },
+        "last_hit_ms": {
+          "description": "Last matched (Unix ms), `null` = never matched within retention.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "`config` (editable through this API). Provider-generated rewrites are not listed.",
+          "type": "string"
+        },
+        "status": {
+          "description": "`active`, `stale` (last hit older than `days`) or `never_matched_within_retention`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "source",
+        "hits",
+        "hits_in_window",
+        "status",
+        "approximate",
+        "detail"
+      ],
+      "type": "object"
     },
     "Stats": {
       "properties": {
@@ -2584,6 +2855,18 @@
     },
     "UpstreamFailures": {
       "$ref": "#/$defs/UpstreamFailures"
+    },
+    "stale::StaleQuery": {
+      "$ref": "#/$defs/StaleQuery"
+    },
+    "stale::StaleRemoveReq": {
+      "$ref": "#/$defs/StaleRemoveReq"
+    },
+    "stale::StaleRemoved": {
+      "$ref": "#/$defs/StaleRemoved"
+    },
+    "stale::StaleResp": {
+      "$ref": "#/$defs/StaleResp"
     },
     "topology::Topology": {
       "$ref": "#/$defs/Topology"

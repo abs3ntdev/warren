@@ -3,6 +3,7 @@
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type { Rewrite, View } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import StaleRules from '#lib/components/StaleRules.svelte';
 	import { page } from '$app/state';
 
 	let rewrites = $state<Rewrite[]>([]);
@@ -77,6 +78,8 @@
 		</tbody>
 	</table>
 </div>
+
+<StaleRules onchange={load} />
 
 <h2 class="mt-8 mb-3 text-lg font-semibold">Views</h2>
 {#if views.length}

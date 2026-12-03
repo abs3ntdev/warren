@@ -161,10 +161,74 @@ pub fn section(cfg: &Config, parent: &[&str], key: &str) -> Value {
     v.get(key).cloned().unwrap_or(Value::Null)
 }
 
+/// One step from the root to an array element: an object key, an object in an array whose
+/// `field` equals `value`, or a string element equal to the value.
+#[derive(Debug, Clone, Copy)]
+pub enum Sel<'a> {
+    Key(&'a str),
+    Named(&'a str, &'a str),
+    Str(&'a str),
+}
+
+fn node_str(n: &jsonc_parser::cst::CstNode) -> Option<String> {
+    n.as_string_lit().and_then(|s| s.decoded_value().ok())
+}
+
+/// The array element addressed by `path` (last step must be `Named` or `Str`).
+fn element_at(root: &CstRootNode, path: &[Sel]) -> Option<jsonc_parser::cst::CstNode> {
+    let mut cur = root.value()?;
+    for s in path {
+        cur = match *s {
+            Sel::Key(k) => cur.as_object()?.get(k)?.value()?,
+            Sel::Named(f, v) => cur.as_array()?.elements().into_iter().find(|e| e.as_object().and_then(|o| o.get(f)?.value()).and_then(|x| node_str(&x)).as_deref() == Some(v))?,
+            Sel::Str(v) => cur.as_array()?.elements().into_iter().find(|e| node_str(e).as_deref() == Some(v))?,
+        };
+    }
+    Some(cur)
+}
+
+/// Name of the (first) source file defining the element at `path`.
+pub fn locate(files: &BTreeMap<String, String>, path: &[Sel]) -> Option<String> {
+    files.iter().find(|(_, t)| CstRootNode::parse(t, &parse_options()).ok().is_some_and(|r| element_at(&r, path).is_some())).map(|(n, _)| n.clone())
+}
+
+/// Remove the array element at `path` in place (comments on the other elements and
+/// everywhere else survive). Returns the new file set and the edited file.
+pub fn remove_element(files: &BTreeMap<String, String>, path: &[Sel]) -> Result<(BTreeMap<String, String>, String)> {
+    for (name, text) in files {
+        let root = CstRootNode::parse(text, &parse_options()).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        if let Some(el) = element_at(&root, path) {
+            el.remove();
+            let mut out = files.clone();
+            out.insert(name.clone(), root.to_string());
+            return Ok((out, name.clone()));
+        }
+    }
+    bail!("not found in the config files: {path:?}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn remove_element_keeps_neighbour_comments() {
+        let f = BTreeMap::from([(
+            "w.jsonc".to_string(),
+            "{\n  \"rewrites\": [\n    { \"name\": \"a.lan\", \"answer\": \"10.0.0.1\" }, // keep a\n    { \"name\": \"b.lan\", \"answer\": \"10.0.0.2\" } // drop b\n  ],\n  \"blocking\": { \"groups\": [ { \"name\": \"g\", \"clients\": [], \"allow\": [\"x.com\", /* why y */ \"y.com\"] } ] }\n}\n"
+                .to_string(),
+        )]);
+        assert_eq!(locate(&f, &[Sel::Key("rewrites"), Sel::Named("name", "b.lan")]).as_deref(), Some("w.jsonc"));
+        let (out, file) = remove_element(&f, &[Sel::Key("rewrites"), Sel::Named("name", "b.lan")]).unwrap();
+        assert_eq!(file, "w.jsonc");
+        let (out, _) = remove_element(&out, &[Sel::Key("blocking"), Sel::Key("groups"), Sel::Named("name", "g"), Sel::Key("allow"), Sel::Str("x.com")]).unwrap();
+        let t = &out["w.jsonc"];
+        assert!(t.contains("// keep a") && t.contains("/* why y */") && !t.contains("b.lan") && !t.contains("x.com"), "{t}");
+        let c = validate(&out).unwrap();
+        assert_eq!((c.rewrites.len(), c.blocking.groups[0].allow.clone()), (1, vec!["y.com".to_string()]));
+        assert!(remove_element(&out, &[Sel::Key("rewrites"), Sel::Named("name", "nope")]).is_err());
+    }
 
     #[test]
     fn set_section_keeps_comments() {

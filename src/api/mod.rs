@@ -12,6 +12,7 @@ pub mod auth;
 pub mod catalog;
 pub mod clients;
 pub mod edit;
+pub mod stale;
 pub mod http;
 pub mod topology;
 
@@ -572,6 +573,8 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             plugin_proxy(state, &state.cfg().api.devices_plugin, "label", json!({"ip": ip, "name": v.get("name")})).await
         }
         ("DELETE", ["devices", ip]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "forget", json!({"ip": ip})).await,
+        ("GET", ["rules", "stale"]) => stale::list(state, from_query(q)?).await,
+        ("POST", ["rules", "stale", "remove"]) => stale::remove(state, from_body(b)?).await,
         (_, ["clients", ..] | ["pause"] | ["rules", ..]) => clients_route(state, req, &m, &p).await,
         _ => Err(ApiError::new(if known_path(&p) { 405 } else { 404 }, if known_path(&p) { "method_not_allowed" } else { "not_found" }, format!("{m} {}", req.path))),
     }
@@ -1216,6 +1219,7 @@ pub fn schema_json() -> String {
         use clients::*;
         add!(Pause, PauseReq, PauseState, ClientInfo, ClientGroupReq, ClientBlockReq, RuleReq, RuleResult, RuleRemoveReq);
     }
+    add!(stale::StaleQuery, stale::StaleResp, stale::StaleRemoveReq, stale::StaleRemoved);
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
