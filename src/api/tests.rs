@@ -585,3 +585,33 @@ async fn clients_pause_and_rules() {
     assert!(std::fs::read_to_string(d.join("warren.jsonc")).unwrap().contains("this comment must survive"));
     assert_eq!(call(&s, "GET", "/clients/not-an-ip", Some(READER), None).await.0, 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bypass_toggles_without_detector() {
+    let (d, s) = setup("bypass").await;
+    assert_eq!(call(&s, "GET", "/bypass", None, None).await.0, 401);
+    let (st, v) = call(&s, "GET", "/bypass", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["detector"].is_null() && v["suspects"] == json!([]));
+    assert_eq!(v["toggles"]["firefox_canary"], true, "default on");
+    assert_eq!(v["toggles"]["groups"], json!([{"name": "lan", "block_encrypted_dns": false}]));
+    assert!(v["toggles"]["encrypted_dns_domains"].as_u64().unwrap() > 40);
+    // Canary answered NXDOMAIN by the normal blocking path.
+    let e = s.server.resolver.explain("use-application-dns.net", hickory_proto::rr::RecordType::A, "127.0.0.1".parse().unwrap()).await.unwrap();
+    assert!(format!("{e:?}").contains("nxdomain"), "{e:?}");
+    // Read token cannot change settings, admin can; comments survive.
+    let body = json!({"firefox_canary": false, "groups": {"lan": true}});
+    assert_eq!(call(&s, "PUT", "/bypass/settings", Some(READER), Some(body.clone())).await.0, 403);
+    let (st, v) = call(&s, "PUT", "/bypass/settings", Some(ADMIN), Some(body)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["firefox_canary"].clone(), v["groups"][0]["block_encrypted_dns"].clone()), (json!(false), json!(true)));
+    let text = std::fs::read_to_string(d.join("warren.jsonc")).unwrap();
+    assert!(text.contains("this comment must survive") && text.contains("\"firefox_canary\": false") && text.contains("\"block_encrypted_dns\": true"), "{text}");
+    let blocked = |n: &str| s.server.resolver.blocker().check(Some("lan"), n);
+    assert!(matches!(blocked("dns.google"), crate::blocking::BlockDecision::Blocked { .. }));
+    assert!(!matches!(blocked("use-application-dns.net"), crate::blocking::BlockDecision::Blocked { .. }));
+    // Unknown group / field.
+    assert_eq!(call(&s, "PUT", "/bypass/settings", Some(ADMIN), Some(json!({"groups": {"nope": true}}))).await.0, 404);
+    assert_eq!(call(&s, "PUT", "/bypass/settings", Some(ADMIN), Some(json!({"bogus": 1}))).await.0, 400);
+    assert_eq!(call(&s, "GET", "/bypass?window_hours=x", Some(READER), None).await.0, 200, "no detector: query ignored");
+}

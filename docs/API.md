@@ -258,6 +258,23 @@ Thin proxies. `404 not_found` if the plugin is not configured.
 
 Result shapes: PLUGINS.md (pg-querylog "Query-history API", devices contract).
 
+## Bypass detector
+
+Devices that skip warren (own resolver, DoH/DoT). Analysis runs in the devices plugin's background
+instance when the endpoint is called (plugin method `bypass`), never per query. Types: `BypassResp`,
+`BypassSettings`, `Toggles` in `docs/api.schema.json`.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/bypass?window_hours=6` | none | `BypassResp`: `{detector, window_hours, generated_at, unifi: {polled_at, clients, error} \| null, suspects: [Suspect], toggles}`. Without the devices plugin: `detector: null`, `suspects: []`, toggles still filled. `400` for a non-numeric `window_hours`, `502 plugin_error` if the plugin fails |
+| PUT | `/bypass/settings` | `{firefox_canary?: bool, groups?: {"<group>": bool}}` (admin) | `Toggles`. Writes `blocking.firefox_canary` / `blocking.groups[].block_encrypted_dns` (comments kept) and reloads. `404` unknown group |
+
+`Suspect`: `{ip, ips, mac, name, vendor, network, vlan, online, queries, last_query, reasons: [{kind, detail, count?, last_seen}]}`.
+`kind`: `no_queries` (UniFi reports the device active with at least `bypass.min_bytes` of traffic in the
+window and none of its IPs queried warren), `encrypted_dns` (looked up a hostname in `builtin:encrypted-dns`),
+`firefox_canary` (Firefox probed `use-application-dns.net`, i.e. it would enable its own DoH without the
+canary NXDOMAIN). `Toggles`: `{firefox_canary, groups: [{name, block_encrypted_dns}], encrypted_dns_domains, list, canary}`.
+
 ## CORS
 
 Off by default (same-origin UI). With `api.cors_origins` set, matching `Origin`s get

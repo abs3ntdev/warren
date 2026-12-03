@@ -96,6 +96,9 @@
     "enabled": true,
     "nxdomain_ttl": 30,
     "refresh_secs": 86400,
+    // Default on: NXDOMAIN for Firefox's DoH canary use-application-dns.net in every group.
+    // "firefox_canary": true,
+    // Per group: "block_encrypted_dns": true blocks the built-in DoH/DoT provider list.
     // Optional: JSONC `{"service": ["domain", ...]}` replacing/adding built-in service bundles.
     // "services_file": "/etc/warren/services.jsonc",
     // Extra/replacement blocklist catalog entries for the UI (same shape as src/blocking/catalog.jsonc).

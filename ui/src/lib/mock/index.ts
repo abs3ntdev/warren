@@ -44,7 +44,7 @@ export const devices: Device[] = [
 	{ ip: '192.168.0.10', mac: 'a4:83:e7:12:9b:01', name: 'abs-desktop', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
 	{ ip: '192.168.0.11', mac: 'f0:18:98:44:2c:aa', name: 'macbook', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
 	{ ip: '192.168.0.23', mac: '3c:22:fb:90:11:7e', name: 'pixel-8', source: 'label', first_seen: 0, last_seen: 0, queries: 0 },
-	{ ip: '192.168.0.31', mac: '00:17:88:6a:40:12', name: 'hue-bridge', source: 'ptr', first_seen: 0, last_seen: 0, queries: 0 },
+	{ ip: '192.168.0.31', mac: '00:17:88:6a:40:12', name: 'hue-bridge', source: 'unifi', first_seen: 0, last_seen: 0, queries: 0, vendor: 'Philips Lighting BV', network: 'IoT', vlan: 40, online: true },
 	{ ip: '192.168.0.42', mac: 'd8:3a:dd:01:77:c3', name: 'living-room-tv', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
 	{ ip: '192.168.0.57', mac: '6c:5a:b0:2e:ee:09', name: 'kids-ipad', source: 'label', first_seen: 0, last_seen: 0, queries: 0 },
 	{ ip: '192.168.0.58', mac: '9e:01:4c:33:12:af', name: 'kids-switch', source: 'lease:router', first_seen: 0, last_seen: 0, queries: 0 },
@@ -596,6 +596,10 @@ export async function handle(req: Request): Promise<Response> {
 	if (path === '/auth/me') return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: session[0] === 'mock' && session.length >= 4 ? nowS() + 43200 : null });
 	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
 
+	if (path === '/bypass' || path.startsWith('/bypass/')) {
+		const { bypassMock } = await import('./bypass');
+		return bypassMock(m, path, p, req, { groups, json, err });
+	}
 	if (/^\/blocklists\/(catalog|overlap|test)/.test(path)) {
 		const { catalogMock } = await import('./catalog');
 		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });

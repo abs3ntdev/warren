@@ -81,7 +81,7 @@
 			app.notify(errText(e), 'err');
 		}
 	}
-	const sourceLabel = (s: string | null) => (s === null ? 'unknown' : s === 'label' ? 'manual' : s.startsWith('lease:') ? `DHCP (${s.slice(6)})` : s.toUpperCase());
+	const sourceLabel = (s: string | null) => (s === null ? 'unknown' : s === 'label' ? 'manual' : s === 'unifi' ? 'UniFi' : s.startsWith('lease:') ? `DHCP (${s.slice(6)})` : s.toUpperCase());
 </script>
 
 <PageHeader title="Devices" sub={`${app.devices.length} known · ${app.devices.filter((d) => online(d.last_seen)).length} active in the last 10 minutes`}>
@@ -121,7 +121,10 @@
 						{/if}
 					</td>
 					<td class="font-mono text-xs">{d.ip}</td>
-					<td class="hidden font-mono text-xs text-muted md:table-cell">{d.mac ?? '–'}</td>
+					<td class="hidden font-mono text-xs text-muted md:table-cell">
+						{d.mac ?? '–'}
+						{#if d.vendor || d.network}<div class="font-sans">{[d.vendor, d.network && (d.vlan ? `${d.network} (VLAN ${d.vlan})` : d.network)].filter(Boolean).join(' · ')}</div>{/if}
+					</td>
 					<td class="hidden text-xs text-muted lg:table-cell">{sourceLabel(d.source)}</td>
 					<td class="text-xs text-muted">{fmtAgo(d.last_seen)}</td>
 					<td class="text-right tabular-nums">{fmtInt(d.queries)}</td>

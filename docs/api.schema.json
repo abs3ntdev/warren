@@ -109,6 +109,73 @@
       ],
       "type": "object"
     },
+    "BypassResp": {
+      "description": "`GET /bypass`.",
+      "properties": {
+        "detector": {
+          "description": "Devices plugin answering the analysis, null when not configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "suspects": {
+          "items": {
+            "$ref": "#/$defs/Suspect"
+          },
+          "type": "array"
+        },
+        "toggles": {
+          "$ref": "#/$defs/Toggles"
+        },
+        "unifi": {
+          "description": "UniFi poll state `{polled_at, clients, error}`, null when the plugin has no `unifi`."
+        },
+        "window_hours": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "suspects",
+        "toggles"
+      ],
+      "type": "object"
+    },
+    "BypassSettings": {
+      "additionalProperties": false,
+      "description": "`PUT /bypass/settings` (admin). Omitted fields are unchanged.",
+      "properties": {
+        "firefox_canary": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "groups": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "default": {},
+          "description": "Group name -> `block_encrypted_dns`.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "CacheInfo": {
       "properties": {
         "enabled": {
@@ -814,6 +881,10 @@
           },
           "type": "array"
         },
+        "block_encrypted_dns": {
+          "description": "Block the built-in list of DNS-over-HTTPS / DoT / DoQ provider hostnames\n(`builtin:encrypted-dns`: dns.google, cloudflare-dns.com, dns.quad9.net, ...), so clients\nin this group cannot bypass warren with their own encrypted resolver.",
+          "type": "boolean"
+        },
         "block_ips": {
           "default": [],
           "description": "Block answers whose A/AAAA addresses fall in these CIDRs (plus `ips` format lists).",
@@ -938,6 +1009,21 @@
         "block_ips",
         "schedules",
         "active_schedules"
+      ],
+      "type": "object"
+    },
+    "GroupToggle": {
+      "properties": {
+        "block_encrypted_dns": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "block_encrypted_dns"
       ],
       "type": "object"
     },
@@ -1643,6 +1729,39 @@
       ],
       "type": "object"
     },
+    "Reason": {
+      "properties": {
+        "count": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "`no_queries` (UniFi-active with traffic, no queries here), `encrypted_dns` (looked up a\nDoH/DoT provider) or `firefox_canary` (Firefox probed `use-application-dns.net`).",
+          "type": "string"
+        },
+        "last_seen": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "detail"
+      ],
+      "type": "object"
+    },
     "RefreshResult": {
       "properties": {
         "entries": {
@@ -2088,6 +2207,87 @@
       ],
       "type": "object"
     },
+    "Suspect": {
+      "description": "One suspect device (devices plugin `bypass`).",
+      "properties": {
+        "ip": {
+          "description": "Primary IP (first UniFi address, or the querying client).",
+          "type": "string"
+        },
+        "ips": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "last_query": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mac": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "online": {
+          "description": "UniFi `stat/sta` presence; null when UniFi does not know the device.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "queries": {
+          "description": "Queries counted here for any of `ips`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reasons": {
+          "items": {
+            "$ref": "#/$defs/Reason"
+          },
+          "type": "array"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vlan": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ip",
+        "queries",
+        "reasons"
+      ],
+      "type": "object"
+    },
     "SyncMode": {
       "oneOf": [
         {
@@ -2260,6 +2460,40 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "Toggles": {
+      "description": "Current toggles (also the response of `PUT /bypass/settings`).",
+      "properties": {
+        "canary": {
+          "type": "string"
+        },
+        "encrypted_dns_domains": {
+          "description": "Hostnames in `builtin:encrypted-dns`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "firefox_canary": {
+          "type": "boolean"
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/GroupToggle"
+          },
+          "type": "array"
+        },
+        "list": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "firefox_canary",
+        "groups",
+        "encrypted_dns_domains",
+        "list",
+        "canary"
       ],
       "type": "object"
     },
@@ -2465,6 +2699,12 @@
     "BlockList": {
       "$ref": "#/$defs/BlockList"
     },
+    "BypassResp": {
+      "$ref": "#/$defs/BypassResp"
+    },
+    "BypassSettings": {
+      "$ref": "#/$defs/BypassSettings"
+    },
     "CatalogApplied": {
       "$ref": "#/$defs/CatalogApplied"
     },
@@ -2581,6 +2821,9 @@
     },
     "TestQuery": {
       "$ref": "#/$defs/TestQuery"
+    },
+    "Toggles": {
+      "$ref": "#/$defs/Toggles"
     },
     "UpstreamFailures": {
       "$ref": "#/$defs/UpstreamFailures"

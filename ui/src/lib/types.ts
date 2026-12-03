@@ -90,10 +90,19 @@ export interface Device {
 	ip: string;
 	mac: string | null;
 	name: string | null;
-	source: string | null; // label | lease:<name> | ptr
+	source: string | null; // label | lease:<name> | ptr | unifi
 	first_seen: number | null; // unix seconds
 	last_seen: number | null;
 	queries: number;
+	// Present when the devices plugin has a UniFi source that knows this IP.
+	vendor?: string | null;
+	network?: string | null;
+	vlan?: number | null;
+	online?: boolean;
+	/** UniFi `last_seen` (unix seconds). */
+	seen_by_unifi?: number | null;
+	hostname?: string | null;
+	ips?: string[];
 }
 
 export type Stage = 'acl' | 'temp_rules' | 'rewrite' | 'forwarder' | 'blocking' | 'cache' | 'upstream' | 'rebinding' | 'plugin';
@@ -430,4 +439,46 @@ export interface UpstreamFailures {
 	upstream: string;
 	/** Newest first, at most 50. */
 	failures: UpstreamFailure[];
+}
+
+// ---------------------------------------------------------------- bypass detector (GET /bypass)
+export type BypassKind = 'no_queries' | 'encrypted_dns' | 'firefox_canary';
+export interface BypassReason {
+	kind: BypassKind;
+	detail: string;
+	count?: number | null;
+	last_seen: number | null;
+}
+export interface BypassSuspect {
+	ip: string;
+	ips: string[];
+	mac: string | null;
+	name: string | null;
+	vendor: string | null;
+	network: string | null;
+	vlan: number | null;
+	/** UniFi presence; null when UniFi does not know the device. */
+	online: boolean | null;
+	queries: number;
+	last_query: number | null;
+	reasons: BypassReason[];
+}
+export interface BypassToggles {
+	firefox_canary: boolean;
+	groups: { name: string; block_encrypted_dns: boolean }[];
+	encrypted_dns_domains: number;
+	list: string;
+	canary: string;
+}
+export interface BypassResp {
+	detector: string | null;
+	window_hours: number | null;
+	generated_at: number | null;
+	unifi: { polled_at: number | null; clients: number; error: string | null } | null;
+	suspects: BypassSuspect[];
+	toggles: BypassToggles;
+}
+export interface BypassSettings {
+	firefox_canary?: boolean;
+	groups?: Record<string, boolean>;
 }
