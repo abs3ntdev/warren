@@ -104,6 +104,7 @@ export function route(g: Graph): Map<string, Routed> {
 
 export async function layout(g: Graph): Promise<Layout> {
 	const routes = route(g);
+	const kind = new Map(g.nodes.map((n) => [n.id, n.kind]));
 	const port = (id: string, s: Side) => `${id}:${s}`;
 	const SIDE = { t: 'NORTH', b: 'SOUTH', l: 'WEST', r: 'EAST' } as const;
 	const children: ElkNode[] = g.nodes.map((n, order) => {
@@ -173,27 +174,68 @@ export async function layout(g: Graph): Promise<Layout> {
 		const p = nodes.get(s)!;
 		p.x = col - p.w / 2;
 	}
-	// Balance every row around the spine: ELK puts feeders on one side, which makes the map lopsided.
-	// Nodes sharing a layer (same y) are split PER_SIDE left | spine | PER_SIDE right, in ELK's order.
-	const rows = new Map<number, string[]>();
-	for (const [id, p] of nodes) if (!spine.includes(id)) rows.set(Math.round(p.y), [...(rows.get(Math.round(p.y)) ?? []), id]);
+	// Bands: every non-spine node belongs to one spine stage (its anchor) and is laid out in rows
+	// inside that stage's vertical band: PER_SIDE left | spine | PER_SIDE right, in ELK's x order.
+	// A family needing more rows makes its band taller (more spine spacing) instead of spilling into
+	// the next stage. Listeners sit above their stage; upstream servers and log sinks below; side
+	// feeders (clients, sources, lists, forward zones) centred on it. Only ELK's ordering is kept.
+	const spineSet = new Set(spine);
+	const anchor = new Map<string, string>();
+	for (const e of g.edges) {
+		if (!routes.has(e.id) || routes.get(e.id)!.role === 'fast') continue;
+		for (const [n, other] of [[e.from, e.to], [e.to, e.from]]) {
+			if (spineSet.has(n) || !spineSet.has(other) || !nodes.has(n)) continue;
+			// Prefer a real stage over the answer (upstream servers also feed the answer).
+			if (!anchor.has(n) || anchor.get(n) === 'answer') anchor.set(n, other);
+		}
+	}
+	const fam = new Map<string, string[]>(spine.map((s) => [s, []]));
+	for (const [n, s] of anchor) fam.get(s)!.push(n);
+	const ROWH = 64 + 14; // tallest feeder + gap
+	const BAND_GAP = 44;
 	const half = SIZE.stage[0] / 2 + GAPX;
-	for (const ids of rows.values()) {
-		ids.sort((a, b) => nodes.get(a)!.x - nodes.get(b)!.x);
-		const left = ids.filter((_, i) => i % 2 === 0).slice(0, PER_SIDE);
-		const right = ids.filter((id) => !left.includes(id));
-		let x = col - half;
-		for (const id of left.reverse()) {
-			const p = nodes.get(id)!;
-			p.x = x - p.w;
-			x = p.x - GAPX;
+	let y = 20;
+	for (const s of spine) {
+		const st = nodes.get(s)!;
+		const members = fam.get(s)!.sort((a, b) => nodes.get(a)!.x - nodes.get(b)!.x);
+		const where = (n: string) => (kind.get(n) === 'listener' ? 'above' : kind.get(n) === 'upstream' || kind.get(n) === 'sink' ? 'below' : 'side');
+		const groups = { above: members.filter((n) => where(n) === 'above'), side: members.filter((n) => where(n) === 'side'), below: members.filter((n) => where(n) === 'below') };
+		const rowsOf = (ns: string[]) => Array.from({ length: Math.ceil(ns.length / (PER_SIDE * 2)) }, (_, i) => ns.slice(i * PER_SIDE * 2, (i + 1) * PER_SIDE * 2));
+		const place = (row: string[], cy: number) => {
+			const left = row.filter((_, i) => i % 2 === 0).slice(0, PER_SIDE);
+			const right = row.filter((n) => !left.includes(n));
+			let x = col - half;
+			for (const n of [...left].reverse()) {
+				const p = nodes.get(n)!;
+				p.x = x - p.w;
+				p.y = cy - p.h / 2;
+				x = p.x - GAPX;
+			}
+			x = col + half;
+			for (const n of right) {
+				const p = nodes.get(n)!;
+				p.x = x;
+				p.y = cy - p.h / 2;
+				x += p.w + GAPX;
+			}
+		};
+		for (const row of rowsOf(groups.above)) {
+			place(row, y + ROWH / 2);
+			y += ROWH;
 		}
-		x = col + half;
-		for (const id of right) {
-			const p = nodes.get(id)!;
-			p.x = x;
-			x += p.w + GAPX;
+		if (groups.above.length) y += 16;
+		const side = rowsOf(groups.side);
+		const sideH = side.length * ROWH;
+		const bandH = Math.max(st.h, sideH);
+		st.y = y + (bandH - st.h) / 2;
+		side.forEach((row, i) => place(row, y + (bandH - sideH) / 2 + i * ROWH + ROWH / 2));
+		y += bandH;
+		if (groups.below.length) y += 28;
+		for (const row of rowsOf(groups.below)) {
+			place(row, y + ROWH / 2);
+			y += ROWH;
 		}
+		y += BAND_GAP;
 	}
 	// Side edges enter the stage from whichever side the feeder ended up on.
 	for (const [id, r] of routes) {

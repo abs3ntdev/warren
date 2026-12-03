@@ -115,6 +115,36 @@ test.describe('topology', () => {
 		await expect(page.locator('[data-edge="cache>upstream"], [data-edge="blocking>cache"]').first()).toHaveAttribute('opacity', '1');
 	});
 
+	test('every feeder stays in its own stage band', async ({ page, apiCalls: _ }) => {
+		await page.addInitScript(() => localStorage.setItem('warren.mock.topo.many', '1'));
+		await page.goto('/topology');
+		await expect(page.locator(node('answer'))).toBeAttached();
+		// Expand the collapsed families so every feeder is drawn.
+		for (const id of ['grp:src', 'grp:list', 'grp:client', 'grp:fwd']) if (await page.locator(node(id)).count()) await page.locator(node(id)).dispatchEvent('click');
+		const spine = ['acl', 'group', 'temp_rules', 'rewrite', 'forwarder', 'blocking', 'cache', 'upstream', 'answer'];
+		// Flow coordinates (unaffected by pan/zoom): [top, bottom] per node.
+		const ys = await page.locator('.svelte-flow__node').evaluateAll((ns) =>
+			Object.fromEntries(ns.map((n) => [n.getAttribute('data-id'), [Number((n as HTMLElement).style.transform.match(/translate\([-\d.]+px, ([-\d.]+)px/)![1]), (n as HTMLElement).offsetHeight]]))
+		);
+		const band = (s: string) => [ys[s][0], ys[s][0] + ys[s][1]];
+		const feeders: [string, string][] = [];
+		for (const id of Object.keys(ys)) {
+			const pre = ['client:', 'src:', 'list:', 'fwd:'].find((p) => id.startsWith(p));
+			if (!pre) continue;
+			feeders.push([id, { 'client:': 'group', 'src:': 'rewrite', 'list:': 'blocking', 'fwd:': 'forwarder' }[pre]!]);
+		}
+		expect(feeders.length).toBeGreaterThan(8);
+		for (const [f, stage] of feeders) {
+			const [t, b] = [ys[f][0], ys[f][0] + ys[f][1]];
+			const i = spine.indexOf(stage);
+			// Between the neighbouring stages...
+			if (i > 0) expect(t, `${f} below ${spine[i - 1]}`).toBeGreaterThan(band(spine[i - 1])[1]);
+			if (i < spine.length - 1) expect(b, `${f} above ${spine[i + 1]}`).toBeLessThan(band(spine[i + 1])[0]);
+			// ...and overlapping no other stage.
+			for (const s of spine) if (s !== stage) expect(t >= band(s)[1] || b <= band(s)[0], `${f} clear of ${s}`).toBe(true);
+		}
+	});
+
 	test('pan, zoom and fit keep the map usable', async ({ page, apiCalls: _ }) => {
 		await page.goto('/topology');
 		const g = page.locator('[data-testid="topo-svg"] .svelte-flow__viewport');
