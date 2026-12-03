@@ -25,6 +25,7 @@ use crate::rewrite::normalize;
 
 pub mod catalog;
 pub mod fetch;
+pub mod impact;
 pub mod overlap;
 pub mod parse;
 pub mod schedule;
@@ -389,6 +390,11 @@ impl Blocker {
 
     pub fn list_status(&self) -> Vec<ListStatus> {
         self.cur.load().stats.lists.iter().map(|l| ListStatus { name: l.name.clone(), entries: l.entries }).collect()
+    }
+
+    /// Generation of the current compiled table (changes on every rebuild).
+    pub fn generation(&self) -> u64 {
+        self.cur.load().generation
     }
 
     /// Stats of the current compiled table.
@@ -956,7 +962,7 @@ fn cache_path(state_dir: &Path, name: &str) -> PathBuf {
     state_dir.join("lists").join(format!("{name}.txt"))
 }
 
-fn parse_bytes(cfg: &ListConfig, bytes: &[u8]) -> Result<Parsed> {
+pub fn parse_bytes(cfg: &ListConfig, bytes: &[u8]) -> Result<Parsed> {
     let text = fetch::decode(bytes, cfg.max_bytes.try_into().unwrap_or(usize::MAX))?;
     Ok(parse::parse(&text, cfg.format.into()))
 }

@@ -3,8 +3,20 @@
 	import { fmtAgo, fmtInt } from '#lib/format.ts';
 	import { analyze, catalogApi, fmtMB, includedBy, type Catalog, type CatalogList, type DomainTest, type Overlap } from '#lib/catalog.ts';
 	import { ApiError } from '#lib/api.ts';
+	import { applyExceptions } from '#lib/impact.ts';
 
-	let { onchange }: { onchange?: () => void } = $props();
+	let { onchange, onpreview }: { onchange?: () => void; onpreview?: (id: string, apply: (exceptions: string[]) => Promise<void>) => void } = $props();
+
+	// Enable one list (after an impact preview), then add the chosen exceptions as allow rules.
+	async function enableOne(id: string, exceptions: string[]) {
+		if (!cat) return;
+		const r = await catalogApi.apply({ enable: [id], disable: [], hash: cat.hash });
+		await applyExceptions(exceptions);
+		app.notify(`Enabled ${id}${exceptions.length ? ` with ${exceptions.length} exception(s)` : ''}`, 'ok');
+		cat = r.catalog;
+		selected = new Set(cat.lists.filter((l) => l.enabled).map((l) => l.id));
+		onchange?.();
+	}
 
 	let cat = $state<Catalog | null>(null);
 	let overlap = $state<Overlap | null>(null);
@@ -179,6 +191,13 @@
 								{#if l.caveat}<p class="mt-1 text-xs text-warn">{l.caveat}</p>{/if}
 								<p class="mt-1 text-xs text-muted">~{fmtInt(l.entries)} entries{#if l.includes.length} · includes {l.includes.map((i) => byId.get(i)?.name ?? i).join(', ')}{/if}</p>
 								{#if cov}<p class="mt-1 text-xs text-warn">Already covered by {cov.name}</p>{/if}
+								{#if onpreview && !l.enabled && l.format !== 'ips'}
+									<button
+										class="mt-2 rounded-md border border-line px-2 py-0.5 text-xs text-muted hover:text-fg"
+										data-testid="preview-{l.id}"
+										onclick={(e) => (e.preventDefault(), onpreview(l.id, (exc) => enableOne(l.id, exc)))}>Preview impact</button
+									>
+								{/if}
 								{#if l.live}
 									<div class="mt-2 text-xs">
 										<span class="tabular-nums">{fmtInt(l.live.entries)} live</span>

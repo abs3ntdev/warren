@@ -609,6 +609,10 @@ export async function handle(req: Request): Promise<Response> {
 		const { bypassMock } = await import('./bypass');
 		return bypassMock(m, path, p, req, { groups, json, err });
 	}
+	if (path.startsWith('/blocklists/impact')) {
+		const { impactMock } = await import('./impact');
+		return impactMock(m, path, req, json, err, listsState.map((l) => l.name), groups.map((g) => g.name));
+	}
 	if (/^\/blocklists\/(catalog|overlap|test)/.test(path)) {
 		const { catalogMock } = await import('./catalog');
 		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });

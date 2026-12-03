@@ -404,6 +404,57 @@ pub fn client_summary(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> R
     }))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PairsReq {
+    since: Option<Time>,
+    until: Option<Time>,
+    /// Page size (default 5000, clamped to 1..20000).
+    limit: Option<u32>,
+    /// `next_cursor` of the previous page.
+    cursor: Option<String>,
+}
+
+/// Distinct `(client, qname)` pairs in a window as `[client, qname, total, blocked, rewrite]`, keyset
+/// paginated by `(client, qname)`. Feeds the blocklist impact simulator (`/blocklists/impact`):
+/// the raw table is used because no rollup keeps per-client per-name counts.
+pub fn pairs(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Value, String> {
+    let r: PairsReq = parse_params(params)?;
+    let limit = r.limit.unwrap_or(5000).clamp(1, 20_000);
+    let mut p = Params::default();
+    let since = default_since(r.since, 24 * 7, now_ms);
+    let mut w = vec![format!("ts >= {}", p.time(&since))];
+    if let Some(u) = &r.until {
+        w.push(format!("ts < {}", p.time(u)));
+    }
+    // First page: distinct pair count for progress reporting.
+    let total = if r.cursor.is_none() {
+        let sql = format!("SELECT count(*) FROM (SELECT DISTINCT client, qname FROM {table} WHERE {}) s", w.join(" AND "));
+        c.query_params(&sql, &p.0)?.rows.first().map_or(Value::Null, |r| num(r, 0))
+    } else {
+        Value::Null
+    };
+    if let Some(cur) = &r.cursor {
+        let (ip, name) = cur.split_once('|').ok_or_else(|| format!("invalid cursor {cur:?}"))?;
+        let ip: std::net::IpAddr = ip.parse().map_err(|_| format!("invalid cursor {cur:?}"))?;
+        let (a, b) = (p.push(ip.to_string()), p.push(name));
+        w.push(format!("(client, qname) > ({a}::inet, {b})"));
+    }
+    let lim = p.push((limit + 1).to_string());
+    let sql = format!(
+        "SELECT host(client), qname, count(*), count(*) FILTER (WHERE result = 'blocked'),
+                count(*) FILTER (WHERE result = 'rewrite')
+         FROM {table} WHERE {} GROUP BY client, qname ORDER BY client, qname LIMIT {lim}::bigint",
+        w.join(" AND ")
+    );
+    let mut rows = c.query_params(&sql, &p.0)?.rows;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = if more { rows.last().map(|r| format!("{}|{}", col(r, 0).unwrap_or(""), col(r, 1).unwrap_or(""))) } else { None };
+    let out: Vec<Value> = rows.iter().map(|r| json!([text(r, 0), text(r, 1), num(r, 2), num(r, 3), num(r, 4)])).collect();
+    Ok(json!({ "rows": out, "next_cursor": next_cursor, "total": total }))
+}
+
 /// Control params: empty / `null` means defaults.
 pub(crate) fn parse_params<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
     let t = params.trim();

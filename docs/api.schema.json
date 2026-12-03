@@ -264,6 +264,23 @@
       ],
       "type": "object"
     },
+    "CandidateRule": {
+      "additionalProperties": false,
+      "description": "A single candidate rule (suffix match, like group `allow` / `block`).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RuleAction"
+        },
+        "domain": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "action"
+      ],
+      "type": "object"
+    },
     "CatalogApplied": {
       "properties": {
         "catalog": {
@@ -572,6 +589,50 @@
       },
       "type": "object"
     },
+    "ClientImpact": {
+      "properties": {
+        "blocked_queries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "client": {
+          "type": "string"
+        },
+        "domains": {
+          "description": "Affected registrable domains, busiest first (at most 20).",
+          "items": {
+            "$ref": "#/$defs/DomainCount"
+          },
+          "type": "array"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Device name (devices plugin), when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unblocked_queries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "client",
+        "blocked_queries",
+        "unblocked_queries",
+        "domains"
+      ],
+      "type": "object"
+    },
     "ClientInfo": {
       "properties": {
         "blocked": {
@@ -848,6 +909,84 @@
       ],
       "type": "object"
     },
+    "DomainCount": {
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/Effect"
+        },
+        "queries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "domain",
+        "effect",
+        "queries"
+      ],
+      "type": "object"
+    },
+    "DomainImpact": {
+      "properties": {
+        "clients": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "domain": {
+          "description": "Registrable domain (eTLD+1, public suffix list), or the name itself.",
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/Effect"
+        },
+        "groups": {
+          "description": "Groups the affected clients are in.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "names": {
+          "description": "Affected names under the domain, busiest first (at most 10).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "queries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rule": {
+          "description": "Candidate rule that decides it (`block`) or the live rule that stops applying (`unblock`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "domain",
+        "effect",
+        "queries",
+        "clients",
+        "names",
+        "groups"
+      ],
+      "type": "object"
+    },
     "DownloadToken": {
       "properties": {
         "expires_at": {
@@ -871,6 +1010,14 @@
         "expires_at"
       ],
       "type": "object"
+    },
+    "Effect": {
+      "description": "`block` = newly blocked by the candidate, `unblock` = blocked now, allowed by the candidate.",
+      "enum": [
+        "block",
+        "unblock"
+      ],
+      "type": "string"
     },
     "Endpoints": {
       "description": "`GET /onboarding`: everything a client needs to point at this server.",
@@ -1254,6 +1401,241 @@
         "port"
       ],
       "type": "object"
+    },
+    "ImpactReq": {
+      "additionalProperties": false,
+      "description": "Exactly one of `catalog_id`, `url`, `remove_list`, `rule`.",
+      "properties": {
+        "catalog_id": {
+          "description": "Catalog entry to add (`GET /blocklists/catalog`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "days": {
+          "description": "Days of history to replay (default 7, 1..=90).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exceptions": {
+          "description": "Domains allowed in the candidate (preview with exceptions before enabling).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fresh": {
+          "description": "Ignore a cached result.",
+          "type": "boolean",
+          "writeOnly": true
+        },
+        "groups": {
+          "description": "Groups the change applies to (default: every group; for `remove_list`, its users).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "heavy": {
+          "description": "Heavy-hitter warning threshold: queries for one client + domain (default 500).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "remove_list": {
+          "description": "Configured list to remove (from every group and schedule).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CandidateRule"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A single block or allow rule."
+        },
+        "url": {
+          "description": "Blocklist URL to add (any supported format).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ImpactResult": {
+      "properties": {
+        "by_client": {
+          "description": "Clients with any change, most affected first.",
+          "items": {
+            "$ref": "#/$defs/ClientImpact"
+          },
+          "type": "array"
+        },
+        "by_domain": {
+          "description": "Affected registrable domains, most queries first.",
+          "items": {
+            "$ref": "#/$defs/DomainImpact"
+          },
+          "type": "array"
+        },
+        "days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "heavy": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "description": "Short name for the change (catalog id, list name, URL host or rule).",
+          "type": "string"
+        },
+        "list_entries": {
+          "description": "Domains in the candidate list (`catalog_id` / `url`).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "newly_blocked": {
+          "$ref": "#/$defs/Totals"
+        },
+        "newly_unblocked": {
+          "$ref": "#/$defs/Totals"
+        },
+        "pairs_scanned": {
+          "description": "Pairs and queries replayed (rewrite-only pairs are skipped).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queries_scanned": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "since_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "More than [`MAX_PAIRS`] pairs: only the first were replayed.",
+          "type": "boolean"
+        },
+        "warnings": {
+          "description": "Single client + domain combinations at or above the heavy-hitter threshold.",
+          "items": {
+            "$ref": "#/$defs/Warning"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "label",
+        "days",
+        "since_ms",
+        "truncated",
+        "heavy",
+        "newly_blocked",
+        "newly_unblocked",
+        "pairs_scanned",
+        "queries_scanned",
+        "by_client",
+        "by_domain",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "Job": {
+      "properties": {
+        "cached": {
+          "description": "Served from the result cache.",
+          "type": "boolean"
+        },
+        "created_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finished_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/$defs/Progress"
+        },
+        "request": {
+          "$ref": "#/$defs/ImpactReq"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImpactResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when `state` is `done` (omitted from the job list)."
+        },
+        "state": {
+          "$ref": "#/$defs/JobState"
+        }
+      },
+      "required": [
+        "id",
+        "state",
+        "request",
+        "progress",
+        "created_ms",
+        "cached"
+      ],
+      "type": "object"
+    },
+    "JobState": {
+      "enum": [
+        "queued",
+        "fetching",
+        "running",
+        "done",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
     },
     "LatencyPoint": {
       "description": "One sparkline point: queries answered during the `LATENCY_SAMPLE_SECS` window ending at `ts`.",
@@ -1878,6 +2260,28 @@
       ],
       "type": "object"
     },
+    "Progress": {
+      "properties": {
+        "pairs_done": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pairs_total": {
+          "description": "Distinct pairs in the window (`null` until the first page).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pairs_done"
+      ],
+      "type": "object"
+    },
     "ProtocolSeen": {
       "properties": {
         "count": {
@@ -2157,6 +2561,13 @@
         "config_hash"
       ],
       "type": "object"
+    },
+    "RuleAction": {
+      "enum": [
+        "block",
+        "allow"
+      ],
+      "type": "string"
     },
     "RuleRemoveReq": {
       "additionalProperties": false,
@@ -2932,6 +3343,39 @@
       ],
       "type": "object"
     },
+    "Totals": {
+      "properties": {
+        "clients": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "domains": {
+          "description": "Distinct registrable domains.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pairs": {
+          "description": "Distinct (client, name) pairs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "queries",
+        "pairs",
+        "clients",
+        "domains"
+      ],
+      "type": "object"
+    },
     "UpstreamFailures": {
       "description": "`GET /upstreams/{label}/failures`.",
       "properties": {
@@ -2974,6 +3418,42 @@
         "name",
         "clients",
         "providers"
+      ],
+      "type": "object"
+    },
+    "Warning": {
+      "properties": {
+        "client": {
+          "type": "string"
+        },
+        "client_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain": {
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/Effect"
+        },
+        "message": {
+          "description": "e.g. `smarttv would block youtube.com on Living Room TV, 1,204 queries`.",
+          "type": "string"
+        },
+        "queries": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "domain",
+        "effect",
+        "client",
+        "queries",
+        "message"
       ],
       "type": "object"
     },
@@ -3058,6 +3538,12 @@
     },
     "HistoryQuery": {
       "$ref": "#/$defs/HistoryQuery"
+    },
+    "ImpactJob": {
+      "$ref": "#/$defs/Job"
+    },
+    "ImpactReq": {
+      "$ref": "#/$defs/ImpactReq"
     },
     "ListReq": {
       "$ref": "#/$defs/ListReq"

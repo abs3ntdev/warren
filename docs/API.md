@@ -172,6 +172,10 @@ result). Per-client pauses and one-click temp rules are not mirrored (temp rules
 | POST | `/blocklists/catalog/apply` | `{enable: [id], disable: [id], groups?: [name], hash?, refresh?: bool}` (admin) | `{enabled: [[id, list]], disabled: [[id, list]], catalog}` (`409` stale `hash`) |
 | GET | `/blocklists/overlap` | none | `{generation, total, lists: [{name, entries, unique}], pairs: [[n]], compute_ms, catalog_ids}` |
 | GET | `/blocklists/test?name&client?&qtype?` | none | `{name, matches: [{kind: list\|group, source, rule, action, matching, catalog_id}], explain}` |
+| POST | `/blocklists/impact` | `ImpactReq` (admin) | `202 ImpactJob` (new job), `200 ImpactJob` (`cached: true` or an identical job still running) |
+| GET | `/blocklists/impact` | none | `[ImpactJob]` newest first, without `result` |
+| GET | `/blocklists/impact/{id}` | none | `ImpactJob` (poll until `state` is `done`, `failed` or `cancelled`) |
+| DELETE | `/blocklists/impact/{id}` | none (admin) | `ImpactJob` (`state: cancelled` if it was still running) |
 
 ### Catalog
 
@@ -185,6 +189,38 @@ plus `format` if set) and appends it to every group (or `groups`), removes disab
 references, via the comment-preserving editor, then reloads and fetches the new lists in the background.
 `includes` / `exclusive` drive the UI's redundancy warnings. Overlap is computed from the compiled table on first
 request after each rebuild (off the DNS path) and cached per table generation.
+
+### Impact preview ("what would this break?")
+
+Replays the last `days` of real query history through the live blocklist table and a candidate table and reports
+what would change. Needs the query-log plugin (`404` without one). Admin only to start or cancel (it downloads
+lists and scans the history table); `read` tokens may poll.
+
+`ImpactReq = {catalog_id | url | remove_list | rule: {domain, action: block|allow}, groups?: [name], days?: 1..90
+(7), exceptions?: [domain], heavy?: n (500), fresh?: bool}`: exactly one of the four candidates. `groups` limits the
+change (default: every group). `exceptions` are added as group `allow` rules in the candidate, so the UI can preview
+"enable with these exceptions". `fresh` skips the result cache.
+
+How it runs (`src/api/impact.rs`, `src/blocking/impact.rs`): the candidate is a separate `Blocker` that copies the
+live compiled lists and applies the change through the normal rebuild (a URL or catalog entry is downloaded and
+parsed with the same code as configured lists), so verdicts come from the real matcher (`Blocker::check`), including
+group allow/block, schedules' base rules and list allow entries. History comes from pg-querylog `pairs`: distinct
+`(client, qname)` in the window with total / blocked / rewrite counts, paged by keyset (10,000 per page, at most
+500,000 pairs, then `truncated`). Rollups are not used because none keeps per-client per-name counts. Rewrite-only
+pairs are skipped (rewrites answer before blocking). The scan runs in a background task with `spawn_blocking`
+batches, never on the DNS path. Finished results are cached for 10 minutes per request + table generation + config
+hash; at most 32 jobs are kept.
+
+`ImpactJob = {id, state: queued|fetching|running|done|failed|cancelled, request, progress: {pairs_done,
+pairs_total | null}, created_ms, finished_ms, cached, error, result?}`.
+
+`result = {label, days, since_ms, list_entries | null, truncated, heavy, newly_blocked, newly_unblocked:
+{queries, pairs, clients, domains}, pairs_scanned, queries_scanned, by_client: [{client, name, group,
+blocked_queries, unblocked_queries, domains: [{domain, effect, queries}]}], by_domain: [{domain, effect: block|unblock,
+queries, clients, names, rule, source, groups}], warnings: [{domain, effect, client, client_name, queries,
+message}]}`. Domains are registrable domains (public suffix list via the `psl` crate). `name` / `client_name` come
+from the devices plugin. A warning is one client + domain at or above `heavy` queries, e.g.
+`perflyst-smarttv would block youtube.com on Living Room TV, 1,204 queries`.
 
 ## Rewrites
 

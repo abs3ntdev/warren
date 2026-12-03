@@ -2,6 +2,8 @@
 	import { app, errText } from '../stores.svelte';
 	import { clientsApi, type Scope } from './api';
 	import { describeRule, undoToast } from './state.svelte';
+	import ImpactPreview from '../components/ImpactPreview.svelte';
+	import { applyExceptions, type ImpactReq } from '../impact';
 
 	let {
 		domain,
@@ -42,6 +44,15 @@
 			busy = false;
 		}
 	}
+
+	// "Preview impact": replay history for this rule (group scope = that group, client scope = the client's group).
+	let previewOpen = $state(false);
+	let previewAction = $state<'allow' | 'block'>('block');
+	const previewReq = $derived<ImpactReq>({ rule: { domain, action: previewAction }, groups: scope === 'everyone' || !group ? null : [group] });
+	function preview() {
+		previewAction = compact ? initial : 'block';
+		previewOpen = true;
+	}
 </script>
 
 {#if app.readOnly}
@@ -62,5 +73,7 @@
 			<button class="btn-primary py-1 text-xs" disabled={busy} onclick={() => go('allow')}>Allow</button>
 			<button class="btn-danger py-1 text-xs" disabled={busy} onclick={() => go('block')}>Block</button>
 		{/if}
+		<button class="btn py-1 text-xs" onclick={preview}>Preview impact</button>
 	</div>
+	<ImpactPreview bind:open={previewOpen} req={previewReq} applyLabel={previewAction === 'allow' ? 'Allow' : 'Block'} onapply={async (exc) => (await go(previewAction), await applyExceptions(exc))} />
 {/if}
