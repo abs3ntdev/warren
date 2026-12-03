@@ -118,7 +118,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   (an `Arc<Vec<..>>` swapped by `PluginManager::apply`; sandboxes used by `diff` never run plugins).
 
 - `config.rs`: `plugins: [...]` entries (`name`, `path`, `sha256`, `enabled`, `hooks.rules.{interval_secs,cache_max_age_secs}`,
-  `capabilities.{allow_http,kv}`, `secrets.<k>.{file|env}`, `limits.{memory_mb,bg_timeout_ms,fuel}`, `config`), all `deny_unknown_fields`.
+  `capabilities.{allow_http,kv}`, `secrets.<k>.{file|env}`, `limits.{memory_mb,bg_timeout_ms,control_timeout_ms,fuel}`, `config`), all `deny_unknown_fields`.
   Relative `path` / secret files resolve against the config dir. `config` is validated against the plugin's own `config-schema` at load.
 - `runtime.rs`: one shared wasmtime engine (fuel + epoch interruption, 10 ms epoch thread). Every call
   instantiates a fresh store (`init` then `refresh`), with a memory limit, optional fuel and a wall-clock deadline (epoch trap for CPU,

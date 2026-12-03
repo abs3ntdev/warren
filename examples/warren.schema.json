@@ -1084,6 +1084,15 @@
           "default": 30,
           "minimum": 0
         },
+        "control_timeout_ms": {
+          "description": "Wall-clock limit for one `control` call (API / CLI requests such as `flows`), ms.\nUnset: `bg_timeout_ms`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "fuel": {
           "description": "Optional fuel (instruction budget) per call. Unset: unlimited (timeout still applies).",
           "type": [

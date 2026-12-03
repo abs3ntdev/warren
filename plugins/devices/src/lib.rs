@@ -13,7 +13,8 @@
 //!   never per query): UniFi-active devices with traffic but no queries here, queries for
 //!   DoH/DoT provider hostnames (`doh:<ip>` from `query-log`), Firefox canary lookups.
 //! - `control` methods: `list`, `name`, `forget`, `label`, `bypass`, `unifi`, `names`, `groups`,
-//!   `flows` (UniFi `v2 traffic-flows` for the host's `hooks.flows` bypass cross-check).
+//!   `flows` (UniFi `v2 traffic-flows` for the host's `hooks.flows` bypass cross-check, fetched on
+//!   every rules tick into kv `unifi:flows` and answered from there).
 //!
 //! Instances: `query-log` and `control` run on the host's shared background instance, which
 //! keeps the activity map in memory (loaded from kv at init, written back throttled).
@@ -84,6 +85,18 @@ const SCHEMA: &str = r#"{
           "additionalProperties": { "type": "string" },
           "default": {},
           "description": "Network-aware groups: UniFi network name, `vlan:<n>` or `ssid:<name>` -> blocking group. Online (and fixed-IP) clients join the group of their current network. Needs hooks.rules.groups: true. Exact config client entries win."
+        },
+        "flows": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Traffic flows for the host's bypass cross-check (`flows` method, hooks.flows: true). Fetched on every rules tick into kv `unifi:flows` so `flows` answers from memory.",
+          "properties": {
+            "cache": { "type": "boolean", "default": true, "description": "Refresh flows on every rules tick and serve `flows` from that cache. false = fetch live on every `flows` call (slow on busy networks)." },
+            "window_mins": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 60, "description": "Window fetched per rules tick (match bypass.traffic.window_mins)." },
+            "max_flows": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 20000, "description": "Newest outgoing flows kept in the rolling cache (kv `unifi:flows`, ~250 bytes each)." },
+            "max_age_secs": { "type": "integer", "minimum": 0, "default": 300, "description": "`flows` answers from the cache while it is at most this old, else fetches live." },
+            "budget_ms": { "type": "integer", "minimum": 500, "default": 6000, "description": "Stop paging after this long and keep the newest flows fetched so far (`truncated: true`). UniFi answers deep pages slowly." }
+          }
         }
       }
     },
@@ -173,6 +186,24 @@ struct Unifi {
     records: Option<names::NameCfg>,
     #[serde(default)]
     groups: BTreeMap<String, String>,
+    #[serde(default)]
+    flows: FlowsCfg,
+}
+
+/// `unifi.flows`: background traffic-flow cache for the `flows` method.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields, default)]
+struct FlowsCfg {
+    cache: bool,
+    window_mins: u64,
+    max_flows: usize,
+    max_age_secs: u64,
+    budget_ms: u64,
+}
+impl Default for FlowsCfg {
+    fn default() -> Self {
+        Self { cache: true, window_mins: 60, max_flows: 20_000, max_age_secs: 300, budget_ms: 6_000 }
+    }
 }
 fn d_site() -> String {
     "default".into()
@@ -570,33 +601,165 @@ async fn fetch_leases(cfg: &Cfg, s: &LeaseSrc) -> Result<Vec<(String, Lease)>, S
 
 // ---------- UniFi ----------
 
-/// `flows` control method (host `hooks.flows` contract): UniFi `v2 traffic-flows` in
-/// `[since, until]` (ms), newest first, at most `limit` (pages of 2000), plus LAN gateways as
-/// `exclude`. Read-only: one GET and the read-only traffic-flows POST query.
-async fn unifi_flows(cfg: &Cfg, u: &Unifi, since: u64, until: u64, limit: usize, clients: Option<BTreeSet<String>>) -> Result<Value, String> {
-    let key = secret(&Some(u.api_key_secret.clone()), "UniFi API key", "unifi")?.ok_or("unifi: api_key_secret is empty")?;
+/// One UniFi traffic-flow fetch (kv `unifi:flows`).
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct FlowSnap {
+    fetched_at: u64,
+    since: u64,
+    until: u64,
+    /// Paging stopped early (`budget_ms` / `max_flows`): older flows in the window are missing.
+    truncated: bool,
+    fetch_ms: u64,
+    /// Rolling cache: oldest flow time (ms) the cache is complete from.
+    #[serde(default)]
+    complete_since: u64,
+    flows: Vec<unifi::FlowRow>,
+    exclude: Vec<Value>,
+}
+
+fn ms_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// LAN gateways from `rest/networkconf` as flow `exclude` entries.
+async fn unifi_exclude(cfg: &Cfg, u: &Unifi, key: &str) -> Result<Vec<Value>, String> {
     let root = u.url.trim_end_matches('/');
-    let t = http_h(cfg, &format!("{root}/proxy/network/api/s/{}/rest/networkconf", u.site), None, Some(("x-api-key", key.clone())), "unifi rest/networkconf").await?;
+    let t = http_h(cfg, &format!("{root}/proxy/network/api/s/{}/rest/networkconf", u.site), None, Some(("x-api-key", key.to_string())), "unifi rest/networkconf").await?;
     let nets: Value = serde_json::from_str(&t).map_err(|e| format!("unifi rest/networkconf: decoding JSON: {e}"))?;
     let nets = nets.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
-    let exclude: Vec<Value> = unifi::gateways(&nets).into_iter().map(|(ip, n)| json!({"addr": ip, "reason": format!("gateway of {n}")})).collect();
-    let url = format!("{root}/proxy/network/v2/api/site/{}/traffic-flows", u.site);
-    let size = 2000usize.min(limit.max(1));
-    let mut flows: Vec<Value> = vec![];
-    for page in 0..limit.div_ceil(size).max(1) {
-        let body = json!({ "timestampFrom": since, "timestampTo": until, "pageNumber": page, "pageSize": size }).to_string();
-        let t = http_h(cfg, &url, Some(body), Some(("x-api-key", key.clone())), "unifi traffic-flows").await?;
-        let v: Value = serde_json::from_str(&t).map_err(|e| format!("unifi traffic-flows: decoding JSON: {e}"))?;
-        let data = v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
-        let n = data.len();
-        flows.extend(data.iter().filter_map(unifi::flow_row).filter(|r| clients.as_ref().is_none_or(|c| r["client"].as_str().is_some_and(|x| c.contains(x)))));
-        if n < size || !v.get("has_next").and_then(|b| b.as_bool()).unwrap_or(false) || flows.len() >= limit {
-            break;
+    Ok(unifi::gateways(&nets).into_iter().map(|(ip, n)| json!({"addr": ip, "reason": format!("gateway of {n}")})).collect())
+}
+
+/// Outgoing internet flows in `[since, until]` (ms), walking backward from `until`.
+///
+/// UniFi OS returns at most ~5000 rows per query (newest first) and answers deep pages slowly
+/// (seconds each: 13k flows/hour took ~18 s to page through), so every request is page 0 of a
+/// shrinking window: `timestampTo` moves to the oldest row seen. `direction: [outgoing]` is
+/// filtered on the controller, rows decode into small typed structs. Stops when the window is
+/// done, after `limit` rows, or before a request that would overrun `deadline`. Returns the
+/// rows and the time (ms) from which they are complete (`since` when nothing was cut).
+async fn walk_flows(cfg: &Cfg, u: &Unifi, key: &str, since: u64, until: u64, limit: usize, deadline: std::time::Instant) -> Result<(Vec<unifi::FlowRow>, u64), String> {
+    let url = format!("{}/proxy/network/v2/api/site/{}/traffic-flows", u.url.trim_end_matches('/'), u.site);
+    let (mut flows, mut cursor, mut slowest) = (vec![], until, Duration::ZERO);
+    loop {
+        let tq = std::time::Instant::now();
+        let body = json!({ "timestampFrom": since, "timestampTo": cursor, "pageNumber": 0, "pageSize": 5000, "direction": ["outgoing"] }).to_string();
+        let t = http_h(cfg, &url, Some(body), Some(("x-api-key", key.to_string())), "unifi traffic-flows").await?;
+        let p: unifi::FlowPage = serde_json::from_str(&t).map_err(|e| format!("unifi traffic-flows: decoding JSON: {e}"))?;
+        drop(t);
+        let n = p.data.len() as u64;
+        let oldest = p.data.iter().filter_map(|r| r.time).min();
+        flows.extend(p.data.iter().filter_map(unifi::flow_row));
+        let capped = p.has_next || p.total_element_count.is_some_and(|c| c > n);
+        let Some(oldest) = oldest.filter(|_| capped) else { return Ok((flows, since)) };
+        // Rows at `oldest` may continue past the cap: re-read that millisecond (deduped later).
+        let next = if oldest < cursor { oldest } else { cursor.saturating_sub(1) };
+        slowest = slowest.max(tq.elapsed());
+        if next <= since || flows.len() >= limit || std::time::Instant::now() + slowest * 2 >= deadline {
+            return Ok((flows, next.max(since)));
+        }
+        cursor = next;
+    }
+}
+
+/// One live fetch of `[since, until]` (no cache): the `cache: false` path.
+async fn unifi_flows(cfg: &Cfg, u: &Unifi, since: u64, until: u64, limit: usize) -> Result<FlowSnap, String> {
+    let t0 = std::time::Instant::now();
+    let key = secret(&Some(u.api_key_secret.clone()), "UniFi API key", "unifi")?.ok_or("unifi: api_key_secret is empty")?;
+    let exclude = unifi_exclude(cfg, u, &key).await?;
+    let (rows, complete_since) = walk_flows(cfg, u, &key, since, until, limit, t0 + Duration::from_millis(u.flows.budget_ms.max(500))).await?;
+    let flows = unifi::merge_flows(vec![], rows, since, limit);
+    let fetch_ms = t0.elapsed().as_millis() as u64;
+    host::gauge("unifi_flows_fetch_ms", &[], fetch_ms as f64);
+    Ok(FlowSnap { fetched_at: now(), since, until, truncated: complete_since > since, fetch_ms, complete_since, flows, exclude })
+}
+
+/// Rules tick: roll kv `unifi:flows` forward. Fetches flows newer than the previous fetch (2 min
+/// overlap for late rows, deduped), then backfills older parts of the window that are still
+/// missing (first start, gaps) with whatever is left of `budget_ms`. A tick is usually one small
+/// request. Errors go to `unifi:flows_error` and never fail the tick (the old cache stays).
+fn refresh_flows(cfg: &Cfg, u: &Unifi) -> Result<(), String> {
+    if !u.flows.cache {
+        return Ok(());
+    }
+    let max = u.flows.max_flows.max(1);
+    let until = ms_now();
+    let since = until.saturating_sub(u.flows.window_mins.max(1) * 60_000);
+    let prev: Option<FlowSnap> = kv_json::<FlowSnap>("unifi:flows").filter(|p| p.until > since && p.until <= until);
+    let r: Result<FlowSnap, String> = wstd::runtime::block_on(async {
+        let t0 = std::time::Instant::now();
+        let deadline = t0 + Duration::from_millis(u.flows.budget_ms.max(500));
+        let key = secret(&Some(u.api_key_secret.clone()), "UniFi API key", "unifi")?.ok_or("unifi: api_key_secret is empty")?;
+        let exclude = unifi_exclude(cfg, u, &key).await?;
+        let from = prev.as_ref().map_or(since, |p| p.until.saturating_sub(120_000).max(since));
+        let (fwd, fwd_complete) = walk_flows(cfg, u, &key, from, until, max, deadline).await?;
+        let (old, mut complete) = match prev {
+            // Forward walk reached the previous fetch: completeness carries over.
+            Some(p) if fwd_complete <= from => (p.flows, p.complete_since.max(since)),
+            // Gap between the new rows and the old ones: complete only from the new rows.
+            Some(p) => (p.flows, fwd_complete),
+            None => (vec![], fwd_complete),
+        };
+        let mut flows = unifi::merge_flows(old, fwd, since, max);
+        // Backfill: the window start is still missing and there is budget left.
+        if complete > since && flows.len() < max && std::time::Instant::now() < deadline {
+            let (back, back_complete) = walk_flows(cfg, u, &key, since, complete, max - flows.len(), deadline).await?;
+            flows = unifi::merge_flows(flows, back, since, max);
+            complete = back_complete;
+        }
+        // The cap dropped old rows: complete only from the oldest kept one.
+        if flows.len() >= max {
+            complete = complete.max(flows.last().map_or(0, |r| r.ts));
+        }
+        let fetch_ms = t0.elapsed().as_millis() as u64;
+        Ok(FlowSnap { fetched_at: now(), since, until, truncated: complete > since, fetch_ms, complete_since: complete, flows, exclude })
+    });
+    match r {
+        Ok(snap) => {
+            host::gauge("unifi_flows", &[], snap.flows.len() as f64);
+            host::gauge("unifi_flows_fetch_ms", &[], snap.fetch_ms as f64);
+            kv_put("unifi:flows", &snap)?;
+            kv::delete("unifi:flows_error")
+        }
+        Err(e) => {
+            host::log(Level::Warn, &format!("devices plugin: flows: {e}"));
+            kv::set("unifi:flows_error", &e)
         }
     }
+}
+
+/// `flows` control method (host `hooks.flows` contract). With `unifi.flows.cache` (default) it
+/// answers from kv `unifi:flows`, first topping the cache up incrementally (one small page) when
+/// it is older than `max_age_secs` or the host asks for `refresh`. Without the cache: live fetch.
+fn flows_reply(cfg: &Cfg, u: &Unifi, since: u64, until: u64, limit: usize, clients: Option<BTreeSet<String>>, refresh: bool) -> Result<Value, String> {
+    let snap = if u.flows.cache {
+        let age_ok = |c: &FlowSnap| now().saturating_sub(c.fetched_at) <= u.flows.max_age_secs;
+        if refresh || !kv_json::<FlowSnap>("unifi:flows").is_some_and(|c| age_ok(&c)) {
+            refresh_flows(cfg, u)?;
+        }
+        match kv_json::<FlowSnap>("unifi:flows") {
+            Some(c) => c,
+            None => return Err(kv::get("unifi:flows_error").unwrap_or_else(|| "flows: no data yet".into())),
+        }
+    } else {
+        wstd::runtime::block_on(unifi_flows(cfg, u, since, until, limit))?
+    };
+    let mut flows: Vec<&unifi::FlowRow> = snap
+        .flows
+        .iter()
+        .filter(|r| r.ts == 0 || (since..=until).contains(&r.ts))
+        .filter(|r| clients.as_ref().is_none_or(|c| c.contains(&r.client)))
+        .collect();
+    let capped = flows.len() > limit;
     flows.truncate(limit);
-    host::gauge("unifi_flows", &[], flows.len() as f64);
-    Ok(json!({ "flows": flows, "exclude": exclude }))
+    // Incomplete when the source capped / budgeted, or the cache starts after the request
+    // (one rules tick of lag is normal and ignored).
+    let complete_since = if capped { flows.last().map_or(until, |r| r.ts) } else { snap.complete_since };
+    let truncated = complete_since > since.saturating_add(u.flows.max_age_secs.max(120) * 1000);
+    Ok(json!({
+        "flows": flows, "exclude": snap.exclude, "cached_at": snap.fetched_at, "fetch_ms": snap.fetch_ms,
+        "truncated": truncated, "complete_since": truncated.then_some(complete_since), "error": kv::get("unifi:flows_error"),
+    }))
 }
 
 async fn fetch_unifi(cfg: &Cfg, u: &Unifi) -> Result<UnifiSnap, String> {
@@ -909,6 +1072,7 @@ impl Plugin for Devices {
             if kv_json::<Vec<names::Member>>("unifi:groups").unwrap_or_default() != members {
                 kv_put("unifi:groups", &members)?;
             }
+            refresh_flows(&cfg, u)?;
         }
         for src in &cfg.leases {
             match wstd::runtime::block_on(fetch_leases(&cfg, src)) {
@@ -1040,8 +1204,8 @@ impl Plugin for Devices {
                     let since = v.get("since").and_then(|x| x.as_u64()).unwrap_or(until.saturating_sub(3_600_000));
                     let limit = v.get("limit").and_then(|x| x.as_u64()).unwrap_or(10_000).clamp(1, 100_000) as usize;
                     let clients = v.get("clients").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().and_then(canon)).collect());
-                    let cfg = st.cfg.clone();
-                    wstd::runtime::block_on(unifi_flows(&cfg, &u, since, until, limit, clients))?
+                    let refresh = v.get("refresh").and_then(|x| x.as_bool()).unwrap_or(false);
+                    flows_reply(&st.cfg, &u, since, until, limit, clients, refresh)?
                 }
                 m => return Err(format!("unknown method {m} (list, name, forget, label, bypass, unifi, names, groups, flows)")),
             };

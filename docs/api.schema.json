@@ -3885,6 +3885,19 @@
     "TrafficState": {
       "description": "`BypassResp.traffic`.",
       "properties": {
+        "available": {
+          "default": true,
+          "description": "Traffic evidence is usable for scoring (fresh or `stale`). false: every flow source\nfailed and no earlier result exists, so traffic is not scored (and does not inflate).",
+          "type": "boolean"
+        },
+        "complete_since_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "devices": {
           "format": "uint",
           "minimum": 0,
@@ -3906,6 +3919,15 @@
           "minimum": 0,
           "type": "integer"
         },
+        "flows_cached_at": {
+          "description": "Oldest source fetch time (unix s) of the flows, for sources that cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "generated_at": {
           "format": "uint64",
           "minimum": 0,
@@ -3918,6 +3940,16 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "stale": {
+          "default": false,
+          "description": "Every flow source failed: this is the last good analysis from `generated_at`.",
+          "type": "boolean"
+        },
+        "truncated": {
+          "default": false,
+          "description": "A source returned an incomplete window (e.g. UniFi's result cap); `complete_since_ms` is\nwhere its flows become complete.",
+          "type": "boolean"
         },
         "window_mins": {
           "format": "uint64",

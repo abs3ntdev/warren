@@ -486,6 +486,14 @@ impl HotPlugin {
         self.cfg.limits.bg_timeout_ms.div_ceil(TICK.as_millis() as u64).max(1)
     }
 
+    /// Wall-clock limit of a background-instance hook: `control_timeout_ms` for `control`.
+    fn hook_timeout_ms(&self, hook: &str) -> u64 {
+        match hook {
+            CONTROL => self.cfg.limits.control_timeout_ms.unwrap_or(self.cfg.limits.bg_timeout_ms),
+            _ => self.cfg.limits.bg_timeout_ms,
+        }
+    }
+
     fn hot_ticks(&self) -> u64 {
         // +1: the current tick may be about to end.
         self.cfg.limits.hot_timeout_us.div_ceil(TICK.as_micros() as u64).max(1) + 1
@@ -697,6 +705,7 @@ impl HotPlugin {
         f: impl for<'a> FnOnce(&'a Guests, &'a mut Store<State2>, std::marker::PhantomData<&'a &'q ()>) -> futures::future::BoxFuture<'a, wasmtime::Result<T>> + Send + 'q,
     ) -> Result<T> {
         let t0 = Instant::now();
+        let limit_ms = self.hook_timeout_ms(hook);
         let mut slot = if xcall {
             // Bounded wait: two plugins calling each other from busy bg hooks must not deadlock.
             match tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), self.bg.lock()).await {
@@ -715,13 +724,13 @@ impl HotPlugin {
         let live = slot.as_mut().expect("bg instance");
         live.store.data_mut().bg = true;
         live.store.data_mut().nested = xcall;
-        live.store.set_epoch_deadline(self.bg_ticks());
+        live.store.set_epoch_deadline(limit_ms.div_ceil(TICK.as_millis() as u64).max(1));
         if let Some(f) = self.cfg.limits.fuel {
             let _ = live.store.set_fuel(f);
         }
         let r = {
             let Live { store, g } = live;
-            tokio::time::timeout(Duration::from_millis(self.cfg.limits.bg_timeout_ms), f(g, store, std::marker::PhantomData)).await
+            tokio::time::timeout(Duration::from_millis(limit_ms), f(g, store, std::marker::PhantomData)).await
         };
         let (out, result) = match r {
             Ok(Ok(v)) => (Ok(v), "ok"),
@@ -732,7 +741,7 @@ impl HotPlugin {
             }
             Err(_) => {
                 *slot = None;
-                (Err(anyhow!("timed out after {} ms", self.cfg.limits.bg_timeout_ms)), "timeout")
+                (Err(anyhow!("timed out after {limit_ms} ms")), "timeout")
             }
         };
         crate::metrics::global().plugin_call(&self.cfg.name, hook, result, t0.elapsed());

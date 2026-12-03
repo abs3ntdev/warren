@@ -555,6 +555,15 @@ export interface BypassTrafficState {
 	sources?: string[];
 	dns_source: 'querylog' | 'cache';
 	error: string | null;
+	/** false: every flow source failed and there is no earlier result (traffic not scored). */
+	available?: boolean;
+	/** Every flow source failed: last good analysis from `generated_at`. */
+	stale?: boolean;
+	/** Oldest flow fetch time (unix s) for caching sources. */
+	flows_cached_at?: number;
+	/** A source returned an incomplete window; flows complete from `complete_since_ms`. */
+	truncated?: boolean;
+	complete_since_ms?: number;
 }
 export interface BypassToggles {
 	firefox_canary: boolean;

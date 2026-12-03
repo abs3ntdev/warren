@@ -102,6 +102,38 @@ pub struct TrafficState {
     /// not per client: weaker).
     pub dns_source: String,
     pub error: Option<String>,
+    /// Traffic evidence is usable for scoring (fresh or `stale`). false: every flow source
+    /// failed and no earlier result exists, so traffic is not scored (and does not inflate).
+    #[serde(default = "yes")]
+    pub available: bool,
+    /// Every flow source failed: this is the last good analysis from `generated_at`.
+    #[serde(default)]
+    pub stale: bool,
+    /// Oldest source fetch time (unix s) of the flows, for sources that cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flows_cached_at: Option<u64>,
+    /// A source returned an incomplete window (e.g. UniFi's result cap); `complete_since_ms` is
+    /// where its flows become complete.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_since_ms: Option<u64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// What the cross-check can say for scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficMode {
+    /// No flow source configured: "no queries" keeps its own weight.
+    Off,
+    /// Flows analysed (fresh or last good).
+    Ok,
+    /// Flow source configured but failing with no earlier result: traffic-derived signals are
+    /// unknown, so "no queries" is not promoted (it would flag every quiet device).
+    Unavailable,
 }
 
 /// Current toggles (also the response of `PUT /bypass/settings`).
@@ -174,10 +206,14 @@ pub async fn get(state: &AppState, q: &str) -> ApiResult<ApiResponse> {
     };
     let mut all = merge(suspects, devices);
     let min = cfg.bypass.traffic.min_score;
-    let have_traffic = traffic.as_ref().is_some_and(|t| t.error.is_none());
+    let mode = match &traffic {
+        None => TrafficMode::Off,
+        Some(t) if t.available => TrafficMode::Ok,
+        Some(_) => TrafficMode::Unavailable,
+    };
     let (mut keep, mut dismissed) = (vec![], vec![]);
     for mut s in all.drain(..) {
-        score(&mut s, have_traffic, cfg.bypass.traffic.window_mins, &excluded);
+        score(&mut s, mode, cfg.bypass.traffic.window_mins, &excluded);
         if s.excluded.is_some() || s.score < min {
             dismissed.push(s);
         } else {
@@ -255,13 +291,33 @@ async fn traffic_analysis(state: &AppState, cfg: &Config, refresh: bool) -> Opti
     {
         return Some(a.clone());
     }
-    let a = Arc::new(run_analysis(state, cfg, &sources, key).await);
+    let mut a = run_analysis(state, cfg, &sources, key, refresh).await;
+    if !a.state.available
+        && let Some(prev) = g.as_ref().filter(|p| p.key == a.key && p.state.available)
+    {
+        // Every source failed: keep the last good analysis (marked stale, with the error) rather
+        // than dropping traffic evidence and re-scoring every device blind.
+        let mut st = prev.state.clone();
+        st.stale = true;
+        st.error = a.state.error.take();
+        a = Analysis { at: a.at, key: a.key, state: st, devices: prev.devices.clone(), excluded: prev.excluded.clone() };
+    }
+    let a = Arc::new(a);
     *g = Some(a.clone());
     Some(a)
 }
 
+/// Freshness of what the sources returned (`TrafficState` fields).
+#[derive(Default)]
+struct Freshness {
+    cached_at: Option<u64>,
+    truncated: bool,
+    complete_since_ms: Option<u64>,
+    notes: Vec<String>,
+}
+
 /// Ask every flow source for `[since, until]`; errors are collected, not fatal while one answers.
-async fn collect_flows(state: &AppState, sources: &[String], req: &FlowsRequest, excluded: &mut Excluded) -> (Vec<Flow>, Vec<String>) {
+async fn collect_flows(state: &AppState, sources: &[String], req: &FlowsRequest, excluded: &mut Excluded, fr: &mut Freshness) -> (Vec<Flow>, Vec<String>) {
     let (mut flows, mut errs) = (vec![], vec![]);
     let params = serde_json::to_string(req).unwrap_or_default();
     for name in sources {
@@ -272,6 +328,18 @@ async fn collect_flows(state: &AppState, sources: &[String], req: &FlowsRequest,
                     excluded.add(&x.addr, &x.reason);
                 }
                 flows.extend(rep.flows.iter().filter_map(Flow::from_row));
+                if let Some(c) = rep.cached_at {
+                    fr.cached_at = Some(fr.cached_at.map_or(c, |x| x.min(c)));
+                }
+                if rep.truncated {
+                    fr.truncated = true;
+                    if let Some(c) = rep.complete_since {
+                        fr.complete_since_ms = Some(fr.complete_since_ms.map_or(c, |x| x.max(c)));
+                    }
+                }
+                if let Some(e) = rep.error {
+                    fr.notes.push(format!("{name} flows refresh failed, serving older flows: {e}"));
+                }
             }
             Err(e) => errs.push(format!("{name} flows: {e:#}")),
         }
@@ -281,20 +349,37 @@ async fn collect_flows(state: &AppState, sources: &[String], req: &FlowsRequest,
     (flows, errs)
 }
 
-async fn run_analysis(state: &AppState, cfg: &Config, sources: &[String], key: String) -> Analysis {
+async fn run_analysis(state: &AppState, cfg: &Config, sources: &[String], key: String, refresh: bool) -> Analysis {
     let tc = &cfg.bypass.traffic;
     let t = now_secs();
     let mut excluded = base_excluded(cfg);
-    let mut st = TrafficState { generated_at: t, window_mins: tc.window_mins, flows: 0, devices: 0, sources: sources.to_vec(), dns_source: "cache".into(), error: None };
+    let mut st = TrafficState {
+        generated_at: t,
+        window_mins: tc.window_mins,
+        flows: 0,
+        devices: 0,
+        sources: sources.to_vec(),
+        dns_source: "cache".into(),
+        error: None,
+        available: true,
+        stale: false,
+        flows_cached_at: None,
+        truncated: false,
+        complete_since_ms: None,
+    };
     let to = t * 1000;
     let from = to.saturating_sub(tc.window_mins.max(1) * 60_000);
-    let req = FlowsRequest { since: from, until: to, limit: tc.max_flows.max(1), clients: None };
-    let (flows, errs) = collect_flows(state, sources, &req, &mut excluded).await;
+    let req = FlowsRequest { since: from, until: to, limit: tc.max_flows.max(1), clients: None, refresh };
+    let mut fr = Freshness::default();
+    let (flows, mut errs) = collect_flows(state, sources, &req, &mut excluded, &mut fr).await;
     if errs.len() == sources.len() {
         st.error = Some(errs.join("; "));
+        st.available = false;
         return Analysis { at: std::time::Instant::now(), key, state: st, devices: vec![], excluded };
     }
     st.flows = flows.len();
+    (st.flows_cached_at, st.truncated, st.complete_since_ms) = (fr.cached_at, fr.truncated, fr.complete_since_ms);
+    errs.append(&mut fr.notes);
     // warren's answers: per client from pg-querylog when configured, else the shared cache.
     let cache_ips = state.server.resolver.cache().answer_ips();
     let mut per: HashMap<IpAddr, HashSet<IpAddr>> = HashMap::new();
@@ -392,7 +477,7 @@ fn dests(v: &[bp::Dest]) -> String {
 /// Score 0..100 with evidence. Strong: DoT/DoQ, plain DNS to the internet, DoH resolver IPs.
 /// Medium: encrypted-DNS lookups, traffic to many IPs warren never answered. Weak: no queries.
 /// Quiet devices (no internet flows in the window) and resolver hosts are scored down.
-pub fn score(s: &mut Suspect, have_traffic: bool, window_mins: u64, excluded: &Excluded) {
+pub fn score(s: &mut Suspect, mode: TrafficMode, window_mins: u64, excluded: &Excluded) {
     let mut sc: i64 = 0;
     let mut ev: Vec<(i64, String)> = vec![];
     let ips: Vec<IpAddr> = s.ips.iter().chain(std::iter::once(&s.ip)).filter_map(|i| i.parse().ok()).collect();
@@ -450,8 +535,10 @@ pub fn score(s: &mut Suspect, have_traffic: bool, window_mins: u64, excluded: &E
             "encrypted_dns" => ev.push((30, format!("encrypted DNS lookups: {}", r.detail))),
             "firefox_canary" => ev.push((5, r.detail.clone())),
             "no_queries" => {
-                if !have_traffic {
+                if mode == TrafficMode::Off {
                     ev.push((25, r.detail.clone()));
+                } else if mode == TrafficMode::Unavailable {
+                    ev.push((5, format!("{} (traffic data unavailable, not scored higher)", r.detail)));
                 } else if s.traffic.is_none() {
                     ev.push((5, format!("{} but no outgoing internet flows in {window_mins}m (quiet or LAN-only device)", r.detail)));
                 } else {

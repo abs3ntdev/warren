@@ -24,6 +24,8 @@ const IOT: &str = "net-iot";
 struct Ctl {
     /// "METHOD path" of every request.
     log: Vec<String>,
+    /// traffic-flows answers 500 (controller trouble).
+    fail_flows: bool,
 }
 
 fn now_ms() -> u64 {
@@ -114,7 +116,7 @@ async fn mock_controller(ctl: Arc<Mutex<Ctl>>) -> (SocketAddr, String) {
                     if !authed {
                         ("401 Unauthorized", json!({"error": "unauthorized"}))
                     } else {
-                        route(&m, &p)
+                        if c.fail_flows && p.contains("traffic-flows") { ("500 Internal Server Error", json!({"error": "boom"})) } else { route(&m, &p) }
                     }
                 };
                 let _ = s.write_all(http_resp(code, &out.to_string()).as_bytes()).await;
@@ -228,6 +230,15 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
     let n = flows(&ctl.lock().unwrap());
     assert_eq!(req(&c, M::GET, &format!("{base}/bypass?refresh=1"), reader, None).await.0, 200);
     assert_eq!(flows(&ctl.lock().unwrap()), n + 1, "refresh re-reads flows");
+    // Controller trouble: the last good flows stay (scores unchanged) and the page says so.
+    ctl.lock().unwrap().fail_flows = true;
+    let (st, v) = req(&c, M::GET, &format!("{base}/bypass?refresh=1"), reader, None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["traffic"]["available"], true, "{v}");
+    assert!(v["traffic"]["error"].as_str().unwrap().contains("refresh failed"), "{v}");
+    assert!(v["traffic"]["flows_cached_at"].as_u64().is_some(), "{v}");
+    assert_eq!(v["suspects"].as_array().unwrap().len(), 1, "no score inflation: {v:#}");
+    ctl.lock().unwrap().fail_flows = false;
     let log = ctl.lock().unwrap().log.clone();
     // Read-only: only GETs and the traffic-flows query.
     assert!(log.iter().all(|l| l.starts_with("GET ") || l == "POST /v2/api/site/default/traffic-flows"), "{log:?}");
@@ -243,7 +254,7 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
 fn replay_bypass_snapshot() {
     use std::collections::{HashMap, HashSet};
     use std::net::IpAddr;
-    use warren::api::bypass::{Suspect, merge, score};
+    use warren::api::bypass::{Suspect, TrafficMode, merge, score};
     use warren::bypass::{DohSet, Excluded, Flow, FlowRow, analyze};
     let Ok(dir) = std::env::var("WARREN_BYPASS_REPLAY") else { return };
     let dir = std::path::PathBuf::from(dir);
@@ -264,7 +275,7 @@ fn replay_bypass_snapshot() {
     let devices = analyze(&flows, &answers, &global, &warren, &DohSet::new(&[]));
     let mut all = merge(suspects, devices);
     for s in &mut all {
-        score(s, true, 60, &ex);
+        score(s, TrafficMode::Ok, 60, &ex);
     }
     all.sort_by(|a, b| b.score.cmp(&a.score).then(a.ip.cmp(&b.ip)));
     println!("flows={} devices={}", flows.len(), all.len());

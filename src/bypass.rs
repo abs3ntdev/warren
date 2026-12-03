@@ -129,6 +129,10 @@ pub struct FlowsRequest {
     /// Only these client IPs, when set (absent = all clients).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clients: Option<Vec<String>>,
+    /// The user asked for fresh data (`GET /bypass?refresh=1`): caching sources should update
+    /// before answering. Sources may ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
 }
 
 /// Reply of `control("flows")`.
@@ -140,6 +144,18 @@ pub struct FlowsReply {
     /// Infrastructure the source knows about (gateways, its own resolvers): never suspects.
     #[serde(default)]
     pub exclude: Vec<FlowExclude>,
+    /// Unix seconds the source fetched these flows (sources that cache), optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_at: Option<u64>,
+    /// The source could not return every flow in the window (paging cap / budget), optional.
+    #[serde(default)]
+    pub truncated: bool,
+    /// With `truncated`: unix ms from which the flows are complete, optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_since: Option<u64>,
+    /// Last background refresh error of a caching source (the flows are older), optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One flow row (wire shape). Unknown fields are ignored.

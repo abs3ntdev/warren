@@ -205,6 +205,10 @@ pub struct LimitsConfig {
     pub bg_timeout_ms: u64,
     /// Optional fuel (instruction budget) per call. Unset: unlimited (timeout still applies).
     pub fuel: Option<u64>,
+    /// Wall-clock limit for one `control` call (API / CLI requests such as `flows`), ms.
+    /// Unset: `bg_timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_timeout_ms: Option<u64>,
     /// Deadline for one hot hook call (request.*, response.post), microseconds.
     pub hot_timeout_us: u64,
     /// Pre-instantiated instances kept for hot hooks (concurrent calls beyond this create
@@ -218,7 +222,7 @@ pub struct LimitsConfig {
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { memory_mb: 64, bg_timeout_ms: 10_000, fuel: None, hot_timeout_us: 2000, instances: 4, breaker_failures: 5, breaker_secs: 30 }
+        Self { memory_mb: 64, bg_timeout_ms: 10_000, fuel: None, control_timeout_ms: None, hot_timeout_us: 2000, instances: 4, breaker_failures: 5, breaker_secs: 30 }
     }
 }
 
@@ -276,6 +280,9 @@ impl PluginConfig {
         let l = &self.limits;
         if l.memory_mb == 0 || l.bg_timeout_ms == 0 || l.hot_timeout_us == 0 || l.instances == 0 || l.breaker_failures == 0 {
             bail!("plugin {n}: limits.memory_mb, bg_timeout_ms, hot_timeout_us, instances and breaker_failures must be > 0");
+        }
+        if l.control_timeout_ms == Some(0) {
+            bail!("plugin {n}: limits.control_timeout_ms must be > 0");
         }
         if l.instances > 64 {
             bail!("plugin {n}: limits.instances must be <= 64");

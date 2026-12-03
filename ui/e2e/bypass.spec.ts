@@ -55,6 +55,16 @@ test('bypass: scored suspects, evidence, filters and toggles', async ({ page, ap
 	await expect(page).toHaveURL(/\/clients\/192\.168\.0\.57$/);
 });
 
+test('bypass: flow source down is stated, not hidden', async ({ page, apiCalls: _ }) => {
+	await page.addInitScript(() => localStorage.setItem('warren.mock.flows', 'down'));
+	await page.goto('/bypass');
+	const alert = page.getByTestId('traffic-unavailable');
+	await expect(alert).toContainText('Traffic cross-check unavailable');
+	await expect(alert).toContainText('timed out after 10000 ms');
+	await expect(alert).toContainText('traffic evidence not counted');
+	await expect(page.getByTestId('traffic-status')).toHaveCount(0);
+});
+
 test('devices page shows UniFi vendor and network', async ({ page, apiCalls: _ }) => {
 	await page.goto('/devices');
 	const row = page.locator('tbody tr', { hasText: 'hue-bridge' });

@@ -218,39 +218,109 @@ fn cidr_contains(cidr: &str, ip: &str) -> bool {
 
 // ---------- traffic flows (`flows` control method, host `hooks.flows` contract) ----------
 
+/// The fields of one `v2 traffic-flows` row the plugin uses. Decoding into this (instead of a
+/// `serde_json::Value` tree) skips the bulky fingerprint / policy / zone-id objects of every row.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RawFlow {
+    pub direction: Option<String>,
+    pub protocol: Option<String>,
+    pub time: Option<u64>,
+    pub source: Option<RawEnd>,
+    pub destination: Option<RawEnd>,
+    pub traffic_data: Option<RawTraffic>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RawEnd {
+    pub ip: Option<String>,
+    pub mac: Option<String>,
+    pub port: Option<u64>,
+    pub zone_name: Option<String>,
+    pub client_name: Option<String>,
+    pub host_name: Option<String>,
+    pub network_name: Option<String>,
+    pub domains: Vec<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RawTraffic {
+    pub bytes_total: Option<u64>,
+}
+/// One `v2 traffic-flows` page.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct FlowPage {
+    /// Newest first.
+    pub data: Vec<RawFlow>,
+    pub has_next: bool,
+    /// Rows the controller will return for the query (UniFi caps it, e.g. 5001 outgoing).
+    pub total_element_count: Option<u64>,
+}
+
+/// Merge a fresh fetch into the rolling cache: dedupe (same client, destination, protocol and
+/// time), drop rows older than `since`, keep the newest `max`, newest first.
+pub fn merge_flows(old: Vec<FlowRow>, new: Vec<FlowRow>, since: u64, max: usize) -> Vec<FlowRow> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<FlowRow> = new
+        .into_iter()
+        .chain(old)
+        .filter(|r| r.ts == 0 || r.ts >= since)
+        .filter(|r| seen.insert((r.client.clone(), r.dst_ip.clone(), r.dst_port, r.proto.clone(), r.ts)))
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.ts));
+    out.truncate(max);
+    out
+}
+
+/// The host's generic flow row (`hooks.flows` contract).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FlowRow {
+    pub client: String,
+    pub dst_ip: String,
+    pub dst_port: u64,
+    pub proto: String,
+    pub bytes: u64,
+    pub ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+}
+
+fn nz(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
 /// One `v2 traffic-flows` row as the host's generic flow row (`client, dst_ip, dst_port, proto,
-/// bytes, ts, sni?` plus optional `mac, name, network, domains`). Outgoing internet flows only
+/// bytes, ts` plus optional `mac, name, network, domains`). Outgoing internet flows only
 /// (`direction: outgoing`, destination zone not Internal/Gateway).
-pub fn flow_row(v: &Value) -> Option<Value> {
-    if v.get("direction").and_then(|x| x.as_str()) != Some("outgoing") {
+pub fn flow_row(v: &RawFlow) -> Option<FlowRow> {
+    if v.direction.as_deref() != Some("outgoing") {
         return None;
     }
-    let src = v.get("source")?;
-    let dst = v.get("destination")?;
-    if matches!(dst.get("zone_name").and_then(|x| x.as_str()), Some("Internal" | "Gateway")) {
+    let (src, dst) = (v.source.as_ref()?, v.destination.as_ref()?);
+    if matches!(dst.zone_name.as_deref(), Some("Internal" | "Gateway")) {
         return None;
     }
-    let client: IpAddr = s(src, "ip")?.parse().ok()?;
-    let dst_ip: IpAddr = s(dst, "ip")?.parse().ok()?;
-    let mac = s(src, "mac").map(|m| m.to_ascii_lowercase());
-    let domains: Vec<String> = dst.get("domains").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let mut row = serde_json::json!({
-        "client": client.to_string(),
-        "dst_ip": dst_ip.to_string(),
-        "dst_port": u(dst, "port").unwrap_or(0),
-        "proto": s(v, "protocol").unwrap_or_default().to_ascii_lowercase(),
-        "bytes": v.pointer("/traffic_data/bytes_total").and_then(|b| b.as_u64()).unwrap_or(0),
-        "ts": u(v, "time").unwrap_or(0),
-    });
-    for (k, x) in [("mac", mac), ("name", s(src, "client_name").or_else(|| s(src, "host_name"))), ("network", s(src, "network_name"))] {
-        if let Some(x) = x {
-            row[k] = Value::String(x);
-        }
-    }
-    if !domains.is_empty() {
-        row["domains"] = serde_json::json!(domains);
-    }
-    Some(row)
+    let client: IpAddr = src.ip.as_deref()?.trim().parse().ok()?;
+    let dst_ip: IpAddr = dst.ip.as_deref()?.trim().parse().ok()?;
+    Some(FlowRow {
+        client: client.to_string(),
+        dst_ip: dst_ip.to_string(),
+        dst_port: dst.port.unwrap_or(0),
+        proto: v.protocol.as_deref().unwrap_or_default().to_ascii_lowercase(),
+        bytes: v.traffic_data.as_ref().and_then(|t| t.bytes_total).unwrap_or(0),
+        ts: v.time.unwrap_or(0),
+        mac: nz(&src.mac).map(|m| m.to_ascii_lowercase()),
+        name: nz(&src.client_name).or_else(|| nz(&src.host_name)),
+        network: nz(&src.network_name),
+        domains: dst.domains.clone(),
+    })
 }
 
 /// Gateway addresses of LANs in `rest/networkconf` (`purpose: corporate|guest`), as
@@ -329,17 +399,24 @@ mod tests {
     }
     #[test]
     fn flow_rows_and_gateways() {
-        let f = json!({"direction": "outgoing", "time": 5u64, "protocol": "TCP",
-            "source": {"ip": "10.40.0.7", "mac": "B4:23:A2:00:00:07", "client_name": "pioneer", "network_name": "IoT"},
+        let page = r#"{"data": [{"direction": "outgoing", "time": 5, "protocol": "TCP", "risk": "low", "policies": [{"id": "x"}],
+            "source": {"ip": "10.40.0.7", "mac": "B4:23:A2:00:00:07", "client_name": "pioneer", "network_name": "IoT", "client_fingerprint": {"dev_id": 1}},
             "destination": {"ip": "1.1.1.1", "port": 853, "zone_name": "External", "domains": ["one.one.one.one"]},
-            "traffic_data": {"bytes_total": 4000u64}});
-        let r = flow_row(&f).unwrap();
-        assert_eq!(r, json!({"client": "10.40.0.7", "dst_ip": "1.1.1.1", "dst_port": 853, "proto": "tcp", "bytes": 4000, "ts": 5,
+            "traffic_data": {"bytes_total": 4000, "packets_total": 3}},
+            {"direction": "local", "source": {"ip": "10.0.0.1"}, "destination": {"ip": "10.0.0.2"}},
+            {"direction": "outgoing", "source": {"ip": "10.0.0.1"}, "destination": {"ip": "10.0.0.2", "zone_name": "Internal"}},
+            {"direction": "outgoing", "source": {"ip": "nope"}, "destination": {"ip": "1.1.1.1"}}], "has_next": true, "total_element_count": 4}"#;
+        let p: FlowPage = serde_json::from_str(page).unwrap();
+        assert!(p.has_next);
+        let rows: Vec<FlowRow> = p.data.iter().filter_map(flow_row).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(serde_json::to_value(&rows[0]).unwrap(), json!({"client": "10.40.0.7", "dst_ip": "1.1.1.1", "dst_port": 853, "proto": "tcp", "bytes": 4000, "ts": 5,
             "mac": "b4:23:a2:00:00:07", "name": "pioneer", "network": "IoT", "domains": ["one.one.one.one"]}));
-        assert!(flow_row(&json!({"direction": "local", "source": {"ip": "10.0.0.1"}, "destination": {"ip": "10.0.0.2"}})).is_none());
-        let mut lan = f.clone();
-        lan["destination"]["zone_name"] = json!("Internal");
-        assert!(flow_row(&lan).is_none());
+        // Rolling cache merge: dedupe overlap, prune old, newest first, capped.
+        let r = |c: &str, ts: u64| FlowRow { client: c.into(), dst_ip: "1.1.1.1".into(), dst_port: 443, proto: "tcp".into(), bytes: 1, ts, mac: None, name: None, network: None, domains: vec![] };
+        let m = merge_flows(vec![r("a", 10), r("a", 20), r("b", 5)], vec![r("a", 20), r("a", 30)], 8, 10);
+        assert_eq!(m.iter().map(|x| x.ts).collect::<Vec<_>>(), vec![30, 20, 10]);
+        assert_eq!(merge_flows(m, vec![], 0, 2).len(), 2);
         let g = gateways(&[json!({"name": "IoT", "purpose": "corporate", "ip_subnet": "10.40.0.1/24"}), json!({"name": "WAN", "purpose": "wan"})]);
         assert_eq!(g, vec![("10.40.0.1".to_string(), "IoT".to_string())]);
     }

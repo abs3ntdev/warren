@@ -627,7 +627,7 @@ async fn bypass_without_flow_source_has_no_traffic() {
 
 #[test]
 fn bypass_score_quiet_iot_and_excluded() {
-    use super::bypass::{Reason, Suspect, score};
+    use super::bypass::{Reason, Suspect, TrafficMode, score};
     let mk = |ip: &str, kinds: &[&str]| Suspect {
         ip: ip.into(),
         ips: vec![ip.into()],
@@ -649,16 +649,21 @@ fn bypass_score_quiet_iot_and_excluded() {
     ex.add("192.168.0.100", "warren host");
     // Quiet IoT: no queries, and the flow source saw no internet flows from it.
     let mut quiet = mk("192.168.40.5", &["no_queries"]);
-    score(&mut quiet, true, 60, &ex);
+    score(&mut quiet, TrafficMode::Ok, 60, &ex);
     assert_eq!(quiet.score, 5, "{:?}", quiet.evidence);
     assert!(quiet.evidence[0].contains("quiet"));
     // Without traffic data the old signal keeps some weight.
     let mut blind = mk("192.168.40.6", &["no_queries"]);
-    score(&mut blind, false, 60, &ex);
+    score(&mut blind, TrafficMode::Off, 60, &ex);
     assert_eq!(blind.score, 25);
+    // Flow source configured but failing: unknown, not promoted to a suspect.
+    let mut down = mk("192.168.40.7", &["no_queries"]);
+    score(&mut down, TrafficMode::Unavailable, 60, &ex);
+    assert_eq!(down.score, 5, "{:?}", down.evidence);
+    assert!(down.evidence[0].contains("unavailable"));
     // DNS server itself.
     let mut node = mk("192.168.0.100", &["no_queries", "encrypted_dns"]);
-    score(&mut node, false, 60, &ex);
+    score(&mut node, TrafficMode::Off, 60, &ex);
     assert_eq!(node.excluded.as_deref(), Some("warren host"));
     assert!(node.evidence[0].starts_with("excluded"));
 }

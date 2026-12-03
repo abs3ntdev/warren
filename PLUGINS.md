@@ -112,7 +112,7 @@ Config as implemented (all fields `deny_unknown_fields`):
     "call_plugins": { "devices": ["name", "list"] }    // host.call-plugin allowlist (target -> methods, "*" = any)
   },
   "secrets": { "api_key": { "file": "pangolin.key" } }, // or { "env": "PANGOLIN_API_KEY" }
-  "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null,
+  "limits": { "memory_mb": 32, "bg_timeout_ms": 10000, "fuel": null, "control_timeout_ms": null, // control calls; null = bg_timeout_ms
               "hot_timeout_us": 2000, "instances": 4, "breaker_failures": 5, "breaker_secs": 30 },
   "failure": "fail_open",
   "config": { "names": { "app.home.arpa": ["192.168.0.10", "192.168.0.11"] }, "check_port": 443 }
@@ -387,7 +387,8 @@ enabled plugin with `hooks.flows: true` and merges the replies:
 
 ```jsonc
 // params
-{ "since": 1796311000000, "until": 1796314600000, "limit": 10000, "clients": ["192.168.40.23"] } // clients optional
+{ "since": 1796311000000, "until": 1796314600000, "limit": 10000, "clients": ["192.168.40.23"], // clients optional
+  "refresh": true }                     // optional: the user pressed Refresh, caching sources should update
 // reply
 {
   "flows": [
@@ -396,7 +397,12 @@ enabled plugin with `hooks.flows: true` and merges the replies:
       "sni": "one.one.one.one",              // optional TLS SNI / DPI hostname
       "domains": [], "mac": "aa:bb:cc:dd:ee:ff", "name": "TV", "network": "IoT" } // optional
   ],
-  "exclude": [ { "addr": "192.168.40.1", "reason": "gateway of IoT" } ]   // optional: IP, CIDR or MAC
+  "exclude": [ { "addr": "192.168.40.1", "reason": "gateway of IoT" } ],  // optional: IP, CIDR or MAC
+  // optional freshness, shown on the Bypass page:
+  "cached_at": 1796314590,              // unix s the source fetched these flows (caching sources)
+  "truncated": false,                   // the window is incomplete (paging cap / time budget)
+  "complete_since": 1796313000000,      // with truncated: flows are complete from here (ms)
+  "error": null                         // last background refresh error (flows are older)
 }
 ```
 
@@ -406,7 +412,14 @@ flows group by client IP. `exclude` lists infrastructure that must never be a su
 own resolvers). The host owns everything else: matching destinations against the answers warren gave
 each client (pg-querylog `answer_ips`, else the answer cache), DoT / DoH / plain-DNS classification,
 scoring, `bypass.exclude`. An error from one source lands in `traffic.error` while the others still count.
-Sources must be read-only: never change rules on the device.
+When every source fails the host keeps the last good analysis (`traffic.stale: true` plus `error`); with
+none yet it sets `traffic.available: false` and does not score traffic-derived signals (a quiet device is
+not promoted to a suspect because its flows are unknown). Sources must be read-only: never change rules
+on the device.
+
+`flows` is answered on request, bounded by `limits.control_timeout_ms` (default `bg_timeout_ms`, 10 s).
+Controllers are slow on big windows, so fetch in the background (`rules` tick) into kv and answer from
+there, as the devices plugin does.
 
 **4. Inventory.** `control("list")` returns `[{ip, mac, name, source, first_seen?, last_seen?, queries?,
 vendor?, network?, vlan?, online?}]`. Point `api.devices_plugin` at your plugin for the Devices page, or
@@ -643,7 +656,16 @@ per client lookups of `builtin:encrypted-dns` hostnames and the Firefox canary (
 combines them with the UniFi snapshot (active, `bytes >= min_bytes`, no query from any of the device's IPs
 in `window_hours`; `ignore` takes MACs, CIDRs or network names). Nothing runs per query. With
 `hooks.flows: true` the same UniFi source also feeds the host's traffic cross-check through the
-`flows` method (same `api_key_secret`, `allow_http` and `tls_pins`; read-only).
+`flows` method (same `api_key_secret`, `allow_http` and `tls_pins`; read-only). Flows are fetched on every
+rules tick into kv `unifi:flows` (`unifi.flows`: `cache` true, `window_mins` 60, `max_flows` 20000,
+`max_age_secs` 300, `budget_ms` 6000) and `flows` answers from that cache in milliseconds. Each tick only
+asks for flows newer than the last fetch (2 min overlap, deduped) with `direction: ["outgoing"]` filtered
+on the controller and pages of 5000 (the API maximum). This matters on busy networks: UniFi OS returns at
+most ~5000 rows per query (newest first) and answers deep pages in seconds each (13k flows/hour took ~18 s
+to page through, over the 10 s limit). The cache rolls forward so it covers the whole window; a cache older
+than `max_age_secs` or `refresh: true` tops it up before answering. Refresh errors keep the old cache and
+are returned as `error`; `truncated` / `complete_since` say when the window is incomplete (first tick on a
+very busy network, or `max_flows` reached).
 
 **Contract for other plugins and agents.** kv is private to each plugin. Other plugins call the
 control methods through `host.call-plugin` (allowlist it in the caller's config). Agents use
@@ -673,7 +695,7 @@ let n: Named = call_json("devices", "name", &serde_json::json!({ "ip": client })
 | `unifi` | none | `{configured, polled_at, error, clients: [{mac, name, hostname, alias, vendor, network, vlan, ips, online, last_seen, first_seen, bytes, wired, fixed_ip, ssid}]}` |
 | `names` | none | `{configured, suffix, records: [{name, mac, ips, kind: alias\|hostname\|mac_suffix, present, stale}], conflicts: [{name, owner, losers: [{mac, alternative}]}]}` |
 | `groups` | none | `{members: [{ip, group, source, mac}]}` (what the host applies with `hooks.rules.groups`) |
-| `flows` | `{since, until, limit, clients?}` | `{flows: [FlowRow], exclude: [{addr, reason}]}` from the UniFi source (`v2 traffic-flows`, outgoing internet only, pages of 2000; LAN gateways from `rest/networkconf` as `exclude`). Set `hooks.flows: true` so the host's Bypass page uses it |
+| `flows` | `{since, until, limit, clients?, refresh?}` | `{flows: [FlowRow], exclude: [{addr, reason}], cached_at, truncated, complete_since?, fetch_ms, error?}` from the UniFi source (`v2 traffic-flows`, outgoing internet only, served from the rules-tick cache kv `unifi:flows`; LAN gateways from `rest/networkconf` as `exclude`). Set `hooks.flows: true` so the host's Bypass page uses it |
 
 `source` is `label`, `lease:<source name>`, `unifi` or `ptr`. Times are unix seconds. IPs are canonical
 (`::ffff:a.b.c.d` becomes `a.b.c.d`). kv layout (for debugging; read it via the file, not other

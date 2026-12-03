@@ -101,7 +101,11 @@ export async function bypassMock(m: string, path: string, q: URLSearchParams, re
 			source: { name: 'unifi', polled_at: nowS() - 42, clients: 90, error: null },
 			suspects: suspects(),
 			dismissed: dismissed(),
-			traffic: { generated_at: nowS() - 5, window_mins: 60, flows: 2707, devices: 16, sources: ['devices'], dns_source: 'querylog', error: null },
+			// `localStorage['warren.mock.flows'] = 'down'`: every flow source failed, no earlier result.
+			traffic:
+				typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.flows') === 'down'
+					? { generated_at: nowS(), window_mins: 60, flows: 0, devices: 0, sources: ['devices'], dns_source: 'cache', error: 'devices flows: timed out after 10000 ms', available: false, stale: false, truncated: false }
+					: { generated_at: nowS() - 5, window_mins: 60, flows: 2707, devices: 16, sources: ['devices'], dns_source: 'querylog', error: null, available: true, stale: false, flows_cached_at: nowS() - 30, truncated: false },
 			toggles: toggles(c)
 		};
 		return c.json(r);

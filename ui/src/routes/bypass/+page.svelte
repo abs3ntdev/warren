@@ -135,12 +135,21 @@
 					No inventory source configured: only encrypted-DNS and Firefox signals are available.
 				{/if}
 			</p>
-			{#if data.traffic}
+			{#if data.traffic && data.traffic.available === false}
+				<div class="card text-sm text-block" role="alert" data-testid="traffic-unavailable">
+					Traffic cross-check unavailable: {data.traffic.error ?? 'the flow source failed'}. Scores below use DNS signals only (traffic evidence not counted). Retry with Refresh.
+				</div>
+			{:else if data.traffic?.stale}
+				<div class="card text-sm text-block" role="alert" data-testid="traffic-stale">
+					Flow source failing ({data.traffic.error}). Showing the last good traffic analysis from {fmtAgo(data.traffic.generated_at)}.
+				</div>
+			{/if}
+			{#if data.traffic && data.traffic.available !== false}
 				<p class="text-muted" data-testid="traffic-status">
 					Traffic source: {data.traffic.sources?.length ? data.traffic.sources.join(', ') : 'plugin'} · {fmtInt(data.traffic.flows)} internet flows from {fmtInt(data.traffic.devices)} devices in {data.traffic.window_mins}m, matched against
-					{data.traffic.dns_source === 'querylog' ? "each client's warren answers (query log)" : "warren's answer cache (not per client)"}{#if data.traffic.error}<span class="text-block"> · {data.traffic.error}</span>{/if}
+					{data.traffic.dns_source === 'querylog' ? "each client's warren answers (query log)" : "warren's answer cache (not per client)"}{#if data.traffic.flows_cached_at}, flows fetched {fmtAgo(data.traffic.flows_cached_at)}{/if}{#if data.traffic.truncated}<span class="text-block"> · partial window: flows complete only from {data.traffic.complete_since_ms ? fmtAgo(Math.floor(data.traffic.complete_since_ms / 1000)) : 'recently'}</span>{/if}{#if data.traffic.error && !data.traffic.stale}<span class="text-block"> · {data.traffic.error}</span>{/if}
 				</p>
-			{:else}
+			{:else if !data.traffic}
 				<p class="text-xs text-muted">Enable <code>hooks.flows</code> on a plugin that reads your router or controller (e.g. the devices plugin's UniFi source) to cross-check traffic against warren's answers (hardcoded IPs, DoT, DoH resolver IPs).</p>
 			{/if}
 			<div class="flex flex-wrap gap-2" role="group" aria-label="filter reasons">
