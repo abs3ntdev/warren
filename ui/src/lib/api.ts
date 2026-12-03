@@ -1,7 +1,8 @@
 // Typed client for the warren management API (`/api/v1`, contract in docs/API.md + docs/api.schema.json on the server).
 // Until the server implements it, requests are answered by an in-browser mock
-// (`src/lib/mock`) seeded with data in exactly the wire shapes. Mock is on unless
-// built/run with VITE_MOCK=0; `localStorage['warren.mock'] = '0' | '1'` overrides at runtime.
+// (`src/lib/mock`) seeded with data in exactly the wire shapes. Mock is OFF unless
+// built/run with VITE_MOCK=1 (the e2e suite does this); `localStorage['warren.mock'] = '0' | '1'`
+// overrides at runtime. Default off so a plain `pnpm build` is always safe to deploy.
 
 import type {
 	BlockList,
@@ -66,7 +67,7 @@ export class ApiError extends Error {
 export function mockEnabled(): boolean {
 	const o = typeof localStorage !== 'undefined' ? localStorage.getItem('warren.mock') : null;
 	if (o === '0' || o === '1') return o === '1';
-	return import.meta.env.VITE_MOCK !== '0';
+	return import.meta.env.VITE_MOCK === '1';
 }
 
 let token: string | null = typeof localStorage !== 'undefined' ? localStorage.getItem(TOKEN_KEY) : null;

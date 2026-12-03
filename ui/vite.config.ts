@@ -8,7 +8,7 @@ export default defineConfig({
 	plugins: [
 		tailwindcss(),
 		sveltekit({
-			adapter: adapter({ pages: 'build', assets: 'build', fallback: 'index.html', strict: true }),
+			adapter: adapter({ pages: process.env.UI_OUT ?? 'build', assets: process.env.UI_OUT ?? 'build', fallback: 'index.html', strict: true }),
 			paths: { relative: false }
 		})
 	],

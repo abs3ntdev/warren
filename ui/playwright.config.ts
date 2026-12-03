@@ -27,7 +27,9 @@ export default defineConfig({
 		{ name: 'mobile', use: { ...devices['Pixel 7'] }, testMatch: /(pages|devsort-latency|analytics|clients|upstream-failures|connect|bypass)\.spec/ }
 	],
 	webServer: {
-		command: `pnpm preview --host 127.0.0.1 --port ${port} --strictPort`,
+		// Mock build in its own dir so the deployable `build/` (real API) is never overwritten.
+		command: `VITE_MOCK=1 UI_OUT=build-e2e pnpm build && UI_OUT=build-e2e pnpm preview --outDir build-e2e --host 127.0.0.1 --port ${port} --strictPort`,
+		timeout: 180_000,
 		url: `http://127.0.0.1:${port}`,
 		reuseExistingServer: false
 	}
