@@ -269,6 +269,8 @@
   //   "sync": { "mode": "auto", "debounce_ms": 2000, "watch_files": true }, // auto | manual | off
   // },
   // "api": { "tokens": [ { "name": "peer", "role": "admin", "secret": { "file": "peer.token" } } ] },
+  // With a wildcard listen, list the keepalived VIPs for the "Connect a device" page:
+  // "api": { "advertise_addresses": ["192.168.0.101", "fd44:1169:b238:ea01::101"] },
   //
   // local.jsonc on Tower:
   // {

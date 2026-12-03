@@ -30,8 +30,15 @@ pub async fn serve(state: &AppState, req: Request<Incoming>) -> Response<Full<By
             r.body = c.to_bytes().to_vec();
             handle(state, r).await
         }
-        Err(_) => super::ApiResponse { status: 413, body: Some(serde_json::json!({"error": {"code": "payload_too_large", "message": "request body over 4 MiB"}})) },
+        Err(_) => super::ApiResponse { status: 413, body: Some(serde_json::json!({"error": {"code": "payload_too_large", "message": "request body over 4 MiB"}})), raw: None },
     };
+    if let Some(raw) = resp.raw {
+        b = b.header("cache-control", "no-store").header("content-type", raw.content_type);
+        if let Some(f) = &raw.filename {
+            b = b.header("content-disposition", format!("attachment; filename=\"{f}\""));
+        }
+        return b.status(resp.status).body(Full::new(Bytes::from(raw.bytes))).expect("valid response");
+    }
     for (k, v) in RESPONSE_HEADERS {
         b = b.header(*k, *v);
     }

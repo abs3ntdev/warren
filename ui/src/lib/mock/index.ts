@@ -587,6 +587,10 @@ export async function handle(req: Request): Promise<Response> {
 		const role = username === 'read' ? 'read' : 'admin';
 		return json({ token: `mock.${role}.${btoa(username)}.${Date.now()}`, user: username, role, expires_at: nowS() + 43200 });
 	}
+	if (/^\/onboarding\/apple\/download\//.test(path)) {
+		const { onboardingMock } = await import('./onboarding');
+		return (await onboardingMock(m, path, p, req, { json, err, role: 'public' }))!;
+	}
 	const auth = req.headers.get('Authorization');
 	if (!auth?.startsWith('Bearer ') || auth.length <= 7) return err(401, 'unauthorized', 'missing or invalid bearer token');
 	if (auth.slice(7) === 'invalid') return err(401, 'unauthorized', 'invalid bearer token');
@@ -596,6 +600,11 @@ export async function handle(req: Request): Promise<Response> {
 	if (path === '/auth/me') return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: session[0] === 'mock' && session.length >= 4 ? nowS() + 43200 : null });
 	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
 
+	if (path.startsWith('/onboarding')) {
+		const { onboardingMock } = await import('./onboarding');
+		const r = await onboardingMock(m, path, p, req, { json, err, role });
+		if (r) return r;
+	}
 	if (/^\/blocklists\/(catalog|overlap|test)/.test(path)) {
 		const { catalogMock } = await import('./catalog');
 		return catalogMock(m, path, p, req, { lists: listsState, groups, usedBy, json, err, bumpHash: () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0')), hash: () => cfgHash, explain: explainFor });

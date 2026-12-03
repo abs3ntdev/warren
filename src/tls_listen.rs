@@ -265,6 +265,7 @@ async fn serve_dot(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver
                 if !cfg.allows(peer.ip()) {
                     continue;
                 }
+                crate::api::onboarding::seen(peer.ip(), Transport::Dot);
                 let (acceptor, resolver) = (acceptor.clone(), resolver.clone());
                 tokio::spawn(async move {
                     let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else { return };
@@ -365,6 +366,7 @@ async fn serve_doh(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver
                 if !cfg.allows(peer.ip()) {
                     continue;
                 }
+                crate::api::onboarding::seen(peer.ip(), Transport::Doh);
                 let (acceptor, resolver, path) = (acceptor.clone(), resolver.clone(), path.clone());
                 tokio::spawn(async move {
                     let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else { return };
@@ -400,6 +402,7 @@ async fn serve_doq(ep: quinn::Endpoint, resolver: Resolver, cfg: Arc<TlsConfig>,
                 tokio::spawn(async move {
                     let Ok(conn) = inc.await else { return };
                     let peer = conn.remote_address().ip();
+                    crate::api::onboarding::seen(peer, Transport::Doq);
                     // RFC 9250: one query per client-initiated bidirectional stream.
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         let resolver = resolver.clone();

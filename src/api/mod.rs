@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod clients;
 pub mod edit;
 pub mod http;
+pub mod onboarding;
 pub mod topology;
 
 use std::collections::BTreeMap;
@@ -67,6 +68,23 @@ pub struct ApiResponse {
     pub status: u16,
     /// `None` = no body (204).
     pub body: Option<Value>,
+    /// Non-JSON body (e.g. `.mobileconfig`); takes precedence over `body`.
+    pub raw: Option<RawBody>,
+}
+
+/// Binary/non-JSON response body with its own content type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawBody {
+    pub content_type: &'static str,
+    /// Sent as `Content-Disposition: attachment; filename=...`.
+    pub filename: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl ApiResponse {
+    pub fn raw(r: RawBody) -> Self {
+        Self { status: 200, body: None, raw: Some(r) }
+    }
 }
 
 /// Error body: `{"error": {"code", "message"}}`.
@@ -105,13 +123,13 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 /// `200` with a typed body.
 fn ok<T: Serialize>(v: T) -> ApiResult<ApiResponse> {
-    Ok(ApiResponse { status: 200, body: Some(serde_json::to_value(v).map_err(|e| ApiError::internal(e.into()))?) })
+    Ok(ApiResponse { status: 200, body: Some(serde_json::to_value(v).map_err(|e| ApiError::internal(e.into()))?), raw: None })
 }
 fn created<T: Serialize>(v: T) -> ApiResult<ApiResponse> {
     ok(v).map(|r| ApiResponse { status: 201, ..r })
 }
 fn no_content() -> ApiResult<ApiResponse> {
-    Ok(ApiResponse { status: 204, body: None })
+    Ok(ApiResponse { status: 204, body: None, raw: None })
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +474,7 @@ fn percent_decode(s: &str) -> String {
 pub async fn handle(state: &AppState, req: ApiRequest) -> ApiResponse {
     match route(state, &req).await {
         Ok(r) => r,
-        Err(e) => ApiResponse { status: e.status, body: Some(json!({"error": {"code": e.code, "message": e.message}})) },
+        Err(e) => ApiResponse { status: e.status, body: Some(json!({"error": {"code": e.code, "message": e.message}})), raw: None },
     }
 }
 
@@ -467,6 +485,9 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
     let m = req.method.to_ascii_uppercase();
     let access = match (m.as_str(), p.as_slice()) {
         ("POST", ["auth", "login"]) => Access::Public,
+        // The random, short-lived token is the credential (a phone scanning a QR code has no bearer token).
+        ("GET", ["onboarding", "apple", "download", _]) => Access::Public,
+        ("GET", ["onboarding", "apple", "profile"]) => Access::Admin,
         ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
         ("GET", _) | ("POST", ["auth", "logout"]) | ("POST", ["config", "diff"]) => Access::Read,
         _ => Access::Admin,
@@ -502,6 +523,11 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["upstreams"]) => ok(upstreams(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),
         ("GET", ["upstreams", label, "failures"]) => upstream_failures(state, label),
+        ("GET", ["onboarding"]) => ok(onboarding::endpoints(state)),
+        ("GET", ["onboarding", "apple", "profile"]) => onboarding::profile_response(state, &from_query(q)?),
+        ("POST", ["onboarding", "apple", "token"]) => onboarding::issue_token(state, from_body_or_default(b)?),
+        ("GET", ["onboarding", "apple", "download", t]) => onboarding::download(state, t),
+        ("GET", ["onboarding", "check"]) => onboarding::check(state, from_query(q)?).await,
         ("GET", ["ratelimit"]) => ok(state.server.resolver.ratelimit().status(&state.cfg().ratelimit, 50)),
         ("POST", ["cache", "flush"]) => {
             state.server.resolver.cache().clear();
@@ -580,7 +606,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights")
+        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights" | "onboarding")
     )
 }
 
@@ -1187,6 +1213,7 @@ async fn sync_receive(state: &AppState, p: crate::config_sync::Payload) -> ApiRe
         Err(crate::config_sync::SyncError::Conflict { ours, theirs }) => Ok(ApiResponse {
             status: 409,
             body: Some(json!({"error": {"code": "sync_conflict", "theirs": ours, "message": format!("receiver changed since the last common version; not overwritten (receiver {ours}, sender {theirs})")}})),
+            raw: None,
         }),
         Err(e) => Err(sync_err(e)),
     }
@@ -1212,6 +1239,10 @@ pub fn schema_json() -> String {
     add!(CatalogResp, CatalogApply, CatalogApplied, OverlapResp, TestQuery);
     use crate::config_sync::{Payload as SyncPayload, PushResult as SyncPushResult, SyncStatus};
     add!(SyncStatus, SyncPushResult, SyncPayload);
+    {
+        use onboarding::*;
+        add!(Endpoints, AppleProfileReq, DownloadToken, CheckQuery, DeviceCheck, RecentClient);
+    }
     {
         use clients::*;
         add!(Pause, PauseReq, PauseState, ClientInfo, ClientGroupReq, ClientBlockReq, RuleReq, RuleResult, RuleRemoveReq);

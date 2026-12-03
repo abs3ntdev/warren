@@ -84,6 +84,9 @@ pub struct ApiConfig {
     /// Extra `plugin:method` pairs (or `plugin:*`) a `read` token may call through
     /// `POST /plugins/{name}/call/{method}`. Built-in read methods are always allowed.
     pub read_methods: Vec<String>,
+    /// Plain DNS addresses shown on the "Connect a device" page (e.g. keepalived VIPs). Default: the
+    /// non-wildcard `server.listen` IPs.
+    pub advertise_addresses: Vec<std::net::IpAddr>,
 }
 
 impl Default for ApiConfig {
@@ -96,6 +99,7 @@ impl Default for ApiConfig {
             devices_plugin: "devices".into(),
             history_plugin: "config-history".into(),
             read_methods: vec![],
+            advertise_addresses: vec![],
         }
     }
 }

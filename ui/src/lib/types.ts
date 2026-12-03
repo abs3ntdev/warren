@@ -431,3 +431,48 @@ export interface UpstreamFailures {
 	/** Newest first, at most 50. */
 	failures: UpstreamFailure[];
 }
+
+// ---- onboarding ("Connect a device"), GET /onboarding etc.
+export interface HostPort {
+	host: string;
+	port: number;
+}
+export interface OnboardingEndpoints {
+	hostname: string | null;
+	doh_url: string | null;
+	dot: HostPort | null;
+	doq: HostPort | null;
+	plain: string[];
+	plain_wildcard: boolean;
+	can_sign: boolean;
+	querylog: boolean;
+}
+export type AppleProtocol = 'doh' | 'dot';
+export type OnDemand = 'none' | 'always' | 'except_ssids';
+export interface AppleProfileReq {
+	protocol?: AppleProtocol;
+	on_demand?: OnDemand;
+	ssids?: string[];
+	signed?: boolean;
+	include_addresses?: boolean;
+}
+export interface DownloadToken {
+	token: string;
+	path: string;
+	expires_at: number;
+}
+export interface ProtocolSeen {
+	protocol: 'dot' | 'doh' | 'doq';
+	last_seen: number;
+	count: number;
+}
+export interface DeviceCheck {
+	client: string;
+	encrypted: ProtocolSeen[];
+	queries: { total: number; last_seen: number | null } | null;
+	latest: 'dot' | 'doh' | 'doq' | 'plain' | null;
+}
+export interface RecentClient {
+	client: string;
+	protocols: ProtocolSeen[];
+}

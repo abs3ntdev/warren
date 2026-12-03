@@ -21,7 +21,8 @@ Served on `server.http_listen` next to `/health` and `/metrics`. **Disabled** (e
   "querylog_plugin": null,            // default: plugin named "querylog" or whose path/source mentions pg-querylog
   "devices_plugin": "devices",
   "history_plugin": "config-history",
-  "read_methods": []                  // extra "plugin:method" / "plugin:*" a read token may call
+  "read_methods": [],                 // extra "plugin:method" / "plugin:*" a read token may call
+  "advertise_addresses": []           // plain DNS IPs shown on "Connect a device" (e.g. keepalived VIPs); default: non-wildcard server.listen IPs
 }
 ```
 
@@ -230,6 +231,38 @@ config keyed as `config.jsonc`), also exposed as `sync_hash` on `GET /health`.
 
 Times are unix seconds. A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
 snapshots and the config-history plugin record it, and the `config-reloaded` event carries `origin: "peer"`.
+
+## Connect a device (onboarding)
+
+Everything is derived from the running config: hostname = first non-wildcard `server.tls.acme.domains`
+(else the first DNS SAN of `cert_file`), DoH = `https://<host>[:port]<doh_path>` from the first `doh_listen`
+(port omitted when 443), DoT / DoQ = `<host>:<port>` from the first `dot_listen` / `doq_listen`, plain =
+`api.advertise_addresses` or the non-wildcard `server.listen` IPs.
+
+| method | path | body / query | response |
+|---|---|---|---|
+| GET | `/onboarding` | none | `Endpoints {hostname, doh_url, dot: {host, port}, doq, plain: [ip], plain_wildcard, can_sign, querylog}` (`null` fields when not configured) |
+| GET | `/onboarding/apple/profile` | `?protocol=doh\|dot&on_demand=none\|always\|except_ssids&ssids=a,b&signed=true&include_addresses=true` (admin) | `.mobileconfig`: `Content-Type: application/x-apple-aspen-config`, `Content-Disposition: attachment; filename="<host>-<proto>.mobileconfig"` |
+| POST | `/onboarding/apple/token` | `AppleProfileReq` `{protocol?, on_demand?, ssids?, signed?, include_addresses?}` (admin) | `{token, path, expires_at}`: one-time-setup download link valid 10 min (in memory, max 64) |
+| GET | `/onboarding/apple/download/{token}` | none, **no auth** (the random token is the credential, for a phone scanning a QR code) | same as `/apple/profile`; `410 expired` for unknown or expired tokens |
+| GET | `/onboarding/check?client=IP&since_secs=3600` | none | `DeviceCheck {client, encrypted: [{protocol: dot\|doh\|doq, last_seen, count}], queries: {total, last_seen} \| null, latest: dot\|doh\|doq\|plain\|null}` |
+| GET | `/onboarding/check` | none | `[RecentClient {client, protocols}]` clients with an encrypted connection in the window, newest first (max 100) |
+
+Profile: one `com.apple.dnsSettings.managed` payload (`DNSProtocol` `HTTPS` + `ServerURL`, or `TLS` +
+`ServerName`; `ServerAddresses` with `include_addresses`). Stable `PayloadUUID`s per host + protocol, so
+reinstalling replaces the old profile. `on_demand`: `none` = no `OnDemandRules`; `always` = `[{Action: Connect}]`;
+`except_ssids` = `[{Action: Disconnect, InterfaceTypeMatch: WiFi, SSIDMatch: ssids}, {Action: Connect}]`
+(needs at least one SSID, else `400`). `signed=true` wraps the plist in a CMS SignedData (attached content,
+SHA-256/384 with ECDSA P-256/P-384 or RSA PKCS#1) signed by the TLS key: `cert_file` / `key_file`, or the ACME
+`state_dir/acme/{cert,key}.pem`; `409` when no PKCS#8 key is usable (`can_sign` in `/onboarding`). `409` also when
+TLS is not configured, when `protocol=doh` has no `doh_listen`, or `protocol=dot` is not on port 853 (Apple and
+Android ignore other ports).
+
+Device check: the DoT / DoH / DoQ listeners record the peer IP **once per connection** (not per query) in a
+bounded in-memory table (4096 clients, least recently seen evicted; per node, reset on restart). `count` is
+connections. The query log has no transport column, so `queries` (from the query-log plugin's
+`client_summary`) counts every query from that IP; `latest = plain` means queries were logged but no
+encrypted connection was seen.
 
 ## Plugins
 

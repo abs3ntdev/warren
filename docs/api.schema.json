@@ -46,6 +46,53 @@
       ],
       "type": "string"
     },
+    "AppleProfileReq": {
+      "additionalProperties": false,
+      "description": "Profile options (`GET /onboarding/apple/profile` query or `POST /onboarding/apple/token` body).",
+      "properties": {
+        "include_addresses": {
+          "default": false,
+          "description": "Include the plain addresses as `ServerAddresses` (bootstrap without a DNS lookup of the hostname).",
+          "type": "boolean"
+        },
+        "on_demand": {
+          "$ref": "#/$defs/OnDemand",
+          "default": "none"
+        },
+        "protocol": {
+          "$ref": "#/$defs/AppleProtocol",
+          "default": "doh"
+        },
+        "signed": {
+          "default": false,
+          "description": "CMS-sign the profile with the server's TLS certificate (shows \"Verified\" on iOS). 409 if no usable key.",
+          "type": "boolean"
+        },
+        "ssids": {
+          "default": [],
+          "description": "Trusted Wi-Fi names for `on_demand = except_ssids`. In a query string: comma separated.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "AppleProtocol": {
+      "oneOf": [
+        {
+          "const": "doh",
+          "description": "DNS-over-HTTPS (`DNSProtocol = HTTPS`, `ServerURL`).",
+          "type": "string"
+        },
+        {
+          "const": "dot",
+          "description": "DNS-over-TLS (`DNSProtocol = TLS`, `ServerName`).",
+          "type": "string"
+        }
+      ]
+    },
     "BlockList": {
       "properties": {
         "entries": {
@@ -411,6 +458,28 @@
       ],
       "type": "object"
     },
+    "CheckQuery": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "description": "Client IP. Omit to list recently seen encrypted clients instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since_secs": {
+          "description": "Only report activity newer than this many seconds (default 3600).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ClientBlockReq": {
       "additionalProperties": false,
       "properties": {
@@ -672,6 +741,134 @@
         "stage",
         "action",
         "count"
+      ],
+      "type": "object"
+    },
+    "DeviceCheck": {
+      "properties": {
+        "client": {
+          "type": "string"
+        },
+        "encrypted": {
+          "description": "Encrypted connections (DoT/DoH/DoQ) seen in the window, most recent first. Recorded per connection\nby the listeners (in memory, per node, reset on restart).",
+          "items": {
+            "$ref": "#/$defs/ProtocolSeen"
+          },
+          "type": "array"
+        },
+        "latest": {
+          "description": "Verdict: `dot` / `doh` / `doq` (most recent encrypted connection), `plain` (queries logged but no\nencrypted connection, so UDP/TCP 53), or `None` (nothing seen).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queries": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QueryActivity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "All queries from this client in the window, from the query log (any transport). `None` without a query-log plugin."
+        }
+      },
+      "required": [
+        "client",
+        "encrypted"
+      ],
+      "type": "object"
+    },
+    "DownloadToken": {
+      "properties": {
+        "expires_at": {
+          "description": "Unix seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Path under the API (`/api/v1/onboarding/apple/download/<token>`). The UI prefixes its origin for the QR code.",
+          "type": "string"
+        },
+        "token": {
+          "description": "Opaque, 32 hex chars. Works without auth until `expires_at`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token",
+        "path",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "Endpoints": {
+      "description": "`GET /onboarding`: everything a client needs to point at this server.",
+      "properties": {
+        "can_sign": {
+          "description": "A certificate + key usable to sign `.mobileconfig` profiles is loaded.",
+          "type": "boolean"
+        },
+        "doh_url": {
+          "description": "`https://<hostname>[:port]<doh_path>` from the first `doh_listen`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "doq": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostPort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "DoQ `hostname:port` from the first `doq_listen`."
+        },
+        "dot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostPort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "DoT `hostname:port` from the first `dot_listen` (Android Private DNS needs port 853)."
+        },
+        "hostname": {
+          "description": "TLS hostname (first non-wildcard `server.tls.acme.domains`, else the certificate's first DNS SAN).\n`None` when encrypted DNS is not configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plain": {
+          "description": "Plain DNS addresses: `api.advertise_addresses`, else the non-wildcard `server.listen` IPs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "plain_wildcard": {
+          "description": "Whether `server.listen` binds a wildcard and no `api.advertise_addresses` are set (plain list may be empty).",
+          "type": "boolean"
+        },
+        "querylog": {
+          "description": "Query-log plugin present (plain UDP/TCP activity in `/onboarding/check`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "plain",
+        "plain_wildcard",
+        "can_sign",
+        "querylog"
       ],
       "type": "object"
     },
@@ -952,6 +1149,24 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "HostPort": {
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "host",
+        "port"
+      ],
       "type": "object"
     },
     "LatencyPoint": {
@@ -1266,6 +1481,25 @@
       ],
       "type": "object"
     },
+    "OnDemand": {
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No `OnDemandRules`: the OS applies the settings on every network.",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Explicit `Connect` on every network.",
+          "type": "string"
+        },
+        {
+          "const": "except_ssids",
+          "description": "`Disconnect` on the listed SSIDs (e.g. home Wi-Fi, where plain DNS already reaches warren), `Connect` elsewhere.",
+          "type": "string"
+        }
+      ]
+    },
     "OverlapResp": {
       "additionalProperties": true,
       "properties": {
@@ -1558,6 +1792,32 @@
       ],
       "type": "object"
     },
+    "ProtocolSeen": {
+      "properties": {
+        "count": {
+          "description": "Connections since the server started (not queries: one DoT/DoH connection carries many).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_seen": {
+          "description": "Unix seconds of the last connection.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol": {
+          "description": "`dot`, `doh` or `doq`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol",
+        "last_seen",
+        "count"
+      ],
+      "type": "object"
+    },
     "Provider": {
       "additionalProperties": false,
       "properties": {
@@ -1614,6 +1874,28 @@
       ],
       "type": "object"
     },
+    "QueryActivity": {
+      "properties": {
+        "last_seen": {
+          "description": "Unix seconds of the newest logged query.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total"
+      ],
+      "type": "object"
+    },
     "QueryLatency": {
       "description": "End-to-end latency of every answered query (cache, local, blocked, upstream).",
       "properties": {
@@ -1640,6 +1922,24 @@
         "total",
         "by_source",
         "series"
+      ],
+      "type": "object"
+    },
+    "RecentClient": {
+      "properties": {
+        "client": {
+          "type": "string"
+        },
+        "protocols": {
+          "items": {
+            "$ref": "#/$defs/ProtocolSeen"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "client",
+        "protocols"
       ],
       "type": "object"
     },
@@ -2462,6 +2762,9 @@
     "AllowReq": {
       "$ref": "#/$defs/AllowReq"
     },
+    "AppleProfileReq": {
+      "$ref": "#/$defs/AppleProfileReq"
+    },
     "BlockList": {
       "$ref": "#/$defs/BlockList"
     },
@@ -2473,6 +2776,9 @@
     },
     "CatalogResp": {
       "$ref": "#/$defs/CatalogResp"
+    },
+    "CheckQuery": {
+      "$ref": "#/$defs/CheckQuery"
     },
     "ClientBlockReq": {
       "$ref": "#/$defs/ClientBlockReq"
@@ -2494,6 +2800,15 @@
     },
     "ConfigPut": {
       "$ref": "#/$defs/ConfigPut"
+    },
+    "DeviceCheck": {
+      "$ref": "#/$defs/DeviceCheck"
+    },
+    "DownloadToken": {
+      "$ref": "#/$defs/DownloadToken"
+    },
+    "Endpoints": {
+      "$ref": "#/$defs/Endpoints"
     },
     "ExplainQuery": {
       "$ref": "#/$defs/ExplainQuery"
@@ -2527,6 +2842,9 @@
     },
     "Principal": {
       "$ref": "#/$defs/Principal"
+    },
+    "RecentClient": {
+      "$ref": "#/$defs/RecentClient"
     },
     "RefreshResult": {
       "$ref": "#/$defs/RefreshResult"

@@ -35,6 +35,7 @@
       "description": "Management REST API (`/api/v1`) on `server.http_listen`. Off unless tokens are set.",
       "$ref": "#/$defs/ApiConfig",
       "default": {
+        "advertise_addresses": [],
         "cors_origins": [],
         "devices_plugin": "devices",
         "history_plugin": "config-history",
@@ -307,6 +308,15 @@
       "description": "Management API settings.",
       "type": "object",
       "properties": {
+        "advertise_addresses": {
+          "description": "Plain DNS addresses shown on the \"Connect a device\" page (e.g. keepalived VIPs). Default: the\nnon-wildcard `server.listen` IPs.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
         "cors_origins": {
           "description": "Origins allowed by CORS (`Access-Control-Allow-Origin`). Empty = CORS off (same-origin only).",
           "type": "array",

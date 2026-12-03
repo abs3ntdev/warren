@@ -35,7 +35,12 @@ import type {
 	Upstreams,
 	UpstreamFailures,
 	RateLimitStatus,
-	View
+	View,
+	OnboardingEndpoints,
+	AppleProfileReq,
+	DownloadToken,
+	DeviceCheck,
+	RecentClient
 } from './types';
 
 export const BASE = '/api/v1';
@@ -134,6 +139,12 @@ export const api = {
 	upstreamFailures: (label: string) => request<UpstreamFailures>('GET', `/upstreams/${enc(label)}/failures`),
 	coreStats: (top = 20) => request<CoreStats>('GET', '/stats', { query: { top } }),
 	ratelimit: () => request<RateLimitStatus>('GET', '/ratelimit'),
+
+	// onboarding ("Connect a device")
+	onboarding: () => request<OnboardingEndpoints>('GET', '/onboarding'),
+	appleToken: (r: AppleProfileReq) => request<DownloadToken>('POST', '/onboarding/apple/token', { body: r }),
+	deviceCheck: (client: string) => request<DeviceCheck>('GET', '/onboarding/check', { query: { client } }),
+	recentEncrypted: () => request<RecentClient[]>('GET', '/onboarding/check'),
 	flushCache: () => request<{ flushed: boolean }>('POST', '/cache/flush'),
 
 	// query history (query-log plugin)
@@ -208,3 +219,25 @@ export const api = {
 };
 
 export type Api = typeof api;
+
+/** Fetch a binary endpoint (e.g. `.mobileconfig`) with the bearer token and save it via a blob link. */
+export async function downloadFile(path: string, query?: Query): Promise<void> {
+	const url = `${BASE}${path}${qs(query)}`;
+	const headers: Record<string, string> = {};
+	if (token) headers.Authorization = `Bearer ${token}`;
+	let res: Response;
+	if (mockEnabled()) {
+		const { handle } = await import('./mock');
+		res = await handle(new Request(new URL(url, location.origin), { headers }));
+	} else res = await fetch(url, { headers });
+	if (!res.ok) {
+		const e = (await res.json().catch(() => null))?.error ?? {};
+		throw new ApiError(res.status, e.code ?? 'http_error', e.message ?? `${res.status}`);
+	}
+	const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? 'download';
+	const a = document.createElement('a');
+	a.href = URL.createObjectURL(await res.blob());
+	a.download = name;
+	a.click();
+	setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}

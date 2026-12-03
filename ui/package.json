@@ -28,7 +28,8 @@
     "@xyflow/svelte": "^2.0.3",
     "elkjs": "^0.12.2",
     "fuzzysort": "^4.0.2",
-    "uplot": "^1.6.32"
+    "uplot": "^1.6.32",
+    "uqr": "0.1.3"
   },
   "imports": {
     "#lib": "./src/lib",
