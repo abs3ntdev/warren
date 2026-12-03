@@ -46,6 +46,16 @@ fn variants() -> Vec<(&'static str, &'static str, IpAddr)> {
     ]
 }
 
+/// What a UDP listener runs per datagram: `handle_bytes_limited` only when the limiter is on
+/// (decided at spawn), else `handle_bytes`, identical to base trees.
+async fn entry(r: &Resolver, client: IpAddr, q: &[u8]) -> Option<Vec<u8>> {
+    if r.ratelimit().enabled() { r.handle_bytes_limited(client, q, false).await } else { r.handle_bytes(client, q).await }
+}
+
+fn limited(r: &Resolver) -> bool {
+    r.ratelimit().enabled()
+}
+
 fn req(name: &str) -> Vec<u8> {
     let mut m = Message::query();
     m.metadata.recursion_desired = true;
@@ -62,7 +72,7 @@ fn bench(c: &mut Criterion) {
             continue;
         };
         let r = Resolver::new(&cfg).unwrap();
-        c.bench_function(&format!("lookup/rewrite/{label}"), |b| b.iter(|| black_box(rt.block_on(r.handle_bytes(client, black_box(&q))))));
+        c.bench_function(&format!("lookup/rewrite/{label}"), |b| b.iter(|| black_box(rt.block_on(entry(&r, client, black_box(&q))))));
     }
 }
 
@@ -79,10 +89,18 @@ fn counted(iters: u64, variant: &str) {
     let r = Resolver::new(&cfg).unwrap();
     // Warm one-time paths (lazy statics, first allocation) out of the measured delta.
     for _ in 0..1000 {
-        black_box(rt.block_on(r.handle_bytes(client, &q)));
+        black_box(rt.block_on(entry(&r, client, &q)));
     }
-    for _ in 0..iters {
-        black_box(rt.block_on(r.handle_bytes(client, black_box(&q))));
+    // Spawn-time choice, like the UDP listener: the per-query loop is plain `handle_bytes`
+    // unless the limiter is on (base trees: always plain).
+    if limited(&r) {
+        for _ in 0..iters {
+            black_box(rt.block_on(entry(&r, client, black_box(&q))));
+        }
+    } else {
+        for _ in 0..iters {
+            black_box(rt.block_on(r.handle_bytes(client, black_box(&q))));
+        }
     }
 }
 

@@ -399,19 +399,20 @@ impl Resolver {
         &self.inner.ratelimit
     }
 
-    /// Handle a raw wire request from a datagram (UDP) listener.
-    /// (Plain fn returning the inner future: no extra async state machine on the hot path.)
-    #[inline]
-    pub fn handle_bytes<'a>(&'a self, client: IpAddr, bytes: &'a [u8]) -> impl std::future::Future<Output = Option<Vec<u8>>> + Send + 'a {
-        self.handle_bytes_from(client, bytes, false)
-    }
-
-    /// Handle a raw wire request. `stream` = TCP/DoT/DoH/DoQ (rate-limit `truncate` answers
-    /// REFUSED there, TC=1 is meaningless on a stream).
-    pub async fn handle_bytes_from(&self, client: IpAddr, bytes: &[u8], stream: bool) -> Option<Vec<u8>> {
+    /// Rate-limited entry: listeners call this instead of [`Self::handle_bytes`] only when
+    /// `ratelimit().enabled()` (checked per datagram / stream message, outside any extra async
+    /// layer), so `handle_bytes` and the default query path are identical to a build without
+    /// the limiter.
+    /// `stream` = TCP/DoT/DoH/DoQ (`truncate` answers REFUSED there).
+    pub async fn handle_bytes_limited(&self, client: IpAddr, bytes: &[u8], stream: bool) -> Option<Vec<u8>> {
         if let Some(action) = self.inner.ratelimit.check(client) {
             return crate::ratelimit::respond(action, bytes, stream);
         }
+        self.handle_bytes(client, bytes).await
+    }
+
+    /// Handle a raw wire request (the unlimited query path).
+    pub async fn handle_bytes(&self, client: IpAddr, bytes: &[u8]) -> Option<Vec<u8>> {
         let req = Message::from_vec(bytes).ok()?;
         let t0 = std::time::Instant::now();
         let (out, trace) = self.handle(client, &req).await;

@@ -12,8 +12,9 @@
 //! A new client takes an empty slot among its 4 probe slots, else evicts the one idle the
 //! longest (an idle bucket is full again, so forgetting it changes nothing).
 //!
-//! Every listener (UDP, TCP, DoT, DoH, DoQ) is covered because they all enter through
-//! `Resolver::handle_bytes*`. `truncate` only makes sense on UDP; stream transports answer
+//! Every listener (UDP, TCP, DoT, DoH, DoQ) is covered: each checks `enabled()` per
+//! message and calls `Resolver::handle_bytes_limited` only when enabled (so `handle_bytes`
+//! is unchanged when off). `truncate` only makes sense on UDP; stream transports answer
 //! REFUSED instead.
 
 use std::net::IpAddr;
