@@ -1174,6 +1174,24 @@
       ],
       "type": "string"
     },
+    "EnableReq": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
     "Endpoints": {
       "description": "`GET /onboarding`: everything a client needs to point at this server.",
       "properties": {
@@ -1730,6 +1748,93 @@
         "by_client",
         "by_domain",
         "warnings"
+      ],
+      "type": "object"
+    },
+    "InspectReq": {
+      "description": "`POST /plugins/inspect` body.",
+      "properties": {
+        "sha256": {
+          "default": null,
+          "description": "Optional expected sha256: the pull fails unless the registry serves exactly this module.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "OCI reference (`ghcr.io/owner/warren-plugin-x:1.0.0`). The registry must be in\n`api.plugin_registries`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "Inspected": {
+      "description": "Result of inspect / upload: the module is in the store but not configured or running.",
+      "properties": {
+        "api": {
+          "description": "WIT package version (`0.1.0` / `0.2.0`).",
+          "type": "string"
+        },
+        "config_schema": true,
+        "exports": {
+          "description": "Hooks the component implements (`rules.refresh`, `request.filter`, ...).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hot": {
+          "description": "Any per-query hook (request.*, response.post): runs on the DNS hot path.",
+          "type": "boolean"
+        },
+        "imports": {
+          "description": "Host interfaces the component imports (`warren:plugin/kv@0.2.0`, `wasi:http/...`): what it\ncould use if granted. Capabilities still gate every call.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Store file (`state_dir/plugins/store/<sha256>.wasm`): the `path` an upload installs with.",
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "description": "OCI reference (inspect) or `null` (upload).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used_by": {
+          "description": "Configured plugins already running this exact module.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "size",
+        "api",
+        "exports",
+        "hot",
+        "imports",
+        "config_schema",
+        "used_by"
       ],
       "type": "object"
     },
@@ -2317,6 +2422,39 @@
       ],
       "type": "object"
     },
+    "PeerPlugin": {
+      "description": "Peer view of one plugin (from the drift checker's last `/health` of each peer).",
+      "properties": {
+        "peer": {
+          "type": "string"
+        },
+        "reachable": {
+          "description": "`null` when the peer was not reached yet.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "same_module": {
+          "type": "boolean"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "peer",
+        "running",
+        "same_module"
+      ],
+      "type": "object"
+    },
     "PeerSync": {
       "properties": {
         "error": {
@@ -2382,6 +2520,123 @@
       ],
       "type": "object"
     },
+    "Permission": {
+      "description": "One human-readable permission line.",
+      "properties": {
+        "kind": {
+          "description": "`hook`, `http`, `net`, `tls`, `secret`, `kv`, `dns`, `call`.",
+          "type": "string"
+        },
+        "level": {
+          "description": "`warn` for hot-path hooks, raw sockets, wildcard plugin calls, disabled TLS checks.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "level",
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "PluginCallStats": {
+      "description": "Calls of one plugin hook since start (`GET /plugins` `calls`).",
+      "properties": {
+        "avg_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "errors": {
+          "description": "error + timeout + fuel results.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "filtered": {
+          "description": "Calls skipped by the plugin's filters before entering WASM.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hook": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hook",
+        "calls",
+        "errors",
+        "filtered",
+        "avg_ms"
+      ],
+      "type": "object"
+    },
+    "PluginDiff": {
+      "description": "`POST /plugins/{name}/diff`: what an edit or upgrade changes.",
+      "properties": {
+        "added": {
+          "items": {
+            "$ref": "#/$defs/Permission"
+          },
+          "type": "array"
+        },
+        "changed": {
+          "description": "Top-level entry keys whose value changes (`config`, `limits`, ...).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "removed": {
+          "items": {
+            "$ref": "#/$defs/Permission"
+          },
+          "type": "array"
+        },
+        "sha256_after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256_before": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_before": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "added",
+        "removed",
+        "changed"
+      ],
+      "type": "object"
+    },
     "PluginNode": {
       "properties": {
         "breaker": {
@@ -2417,6 +2672,26 @@
         "enabled",
         "provider",
         "exports"
+      ],
+      "type": "object"
+    },
+    "PluginWrite": {
+      "description": "`POST /plugins` (install) and `PUT /plugins/{name}` (edit / upgrade) body.",
+      "properties": {
+        "hash": {
+          "default": null,
+          "description": "`GET /config` `hash`; `409` when the config changed since it was read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin": {
+          "description": "The complete `plugins[]` entry. Must carry `sha256`, and `source` or a store `path`."
+        }
+      },
+      "required": [
+        "plugin"
       ],
       "type": "object"
     },
@@ -4451,6 +4726,30 @@
     },
     "UpstreamFailures": {
       "$ref": "#/$defs/UpstreamFailures"
+    },
+    "crate::metrics::PluginCallStats": {
+      "$ref": "#/$defs/PluginCallStats"
+    },
+    "plugins::EnableReq": {
+      "$ref": "#/$defs/EnableReq"
+    },
+    "plugins::InspectReq": {
+      "$ref": "#/$defs/InspectReq"
+    },
+    "plugins::Inspected": {
+      "$ref": "#/$defs/Inspected"
+    },
+    "plugins::PeerPlugin": {
+      "$ref": "#/$defs/PeerPlugin"
+    },
+    "plugins::Permission": {
+      "$ref": "#/$defs/Permission"
+    },
+    "plugins::PluginDiff": {
+      "$ref": "#/$defs/PluginDiff"
+    },
+    "plugins::PluginWrite": {
+      "$ref": "#/$defs/PluginWrite"
     },
     "stale::StaleQuery": {
       "$ref": "#/$defs/StaleQuery"

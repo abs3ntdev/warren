@@ -514,6 +514,54 @@ pub async fn load_any(
     Ok(Loaded::V1(Box::new(load_v1(cfg, component, sha, path, base_dir, state_dir).await?)))
 }
 
+/// What `POST /plugins/inspect` reports about a module (loaded offline, nothing granted).
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct Inspection {
+    pub sha256: String,
+    pub size: u64,
+    /// WIT package version (`0.1.0` / `0.2.0`).
+    pub api: String,
+    /// Hooks the component implements (`rules.refresh`, `request.filter`, ...).
+    pub exports: Vec<String>,
+    /// Any per-query hook (request.*, response.post): runs on the DNS hot path.
+    pub hot: bool,
+    /// Host interfaces the component imports (`warren:plugin/kv@0.2.0`, `wasi:http/...`): what it
+    /// could use if granted. Capabilities still gate every call.
+    pub imports: Vec<String>,
+    pub config_schema: serde_json::Value,
+}
+
+/// Compile and inspect a module without granting anything: no network, no secrets, no kv,
+/// `init` never runs (it would need config and capabilities). `sandbox` is a throwaway dir.
+pub async fn inspect(bytes: Vec<u8>, sandbox: &Path) -> Result<Inspection> {
+    if !bytes.starts_with(b"\0asm") {
+        bail!("not a wasm module");
+    }
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let size = bytes.len() as u64;
+    // Not cached: unreviewed modules never write into the real state dir's compile cache.
+    let component = tokio::task::spawn_blocking(move || Component::new(engine(), &bytes).map_err(anyhow::Error::from).context("compiling plugin component")).await??;
+    let imports: Vec<String> = component.component_type().imports(engine()).map(|(n, _)| n.to_string()).collect();
+    if super::hot::is_v2(&component) {
+        let (ex, schema) = super::hot::inspect(&component, sandbox).await?;
+        return Ok(Inspection { sha256: sha, size, api: "0.2.0".into(), exports: ex.names().iter().map(|s| s.to_string()).collect(), hot: ex.hot(), imports, config_schema: schema });
+    }
+    let cfg: PluginConfig = serde_json::from_value(serde_json::json!({"name": "inspect", "path": "inspect.wasm", "hooks": {"rules": {}}}))?;
+    let pre = bindings::RuleProviderPre::new(linker()?.instantiate_pre(&component).map_err(|e| anyhow!("linking plugin: {e:#}"))?)?;
+    let inst = Instance {
+        cfg: cfg.clone(),
+        sha256: sha.clone(),
+        path: PathBuf::new(),
+        schema: serde_json::Value::Null,
+        pre,
+        env: Arc::new(PluginEnv::new(&cfg, sandbox, sandbox)),
+        allow: AllowList::from_caps(&cfg.capabilities),
+    };
+    let text = inst.call(|p, s| Box::pin(async move { p.call_config_schema(s).await })).await.context("config-schema")?;
+    let schema = serde_json::from_str(&text).context("plugin config-schema is not JSON")?;
+    Ok(Inspection { sha256: sha, size, api: "0.1.0".into(), exports: vec![super::hot::RULES.into()], hot: false, imports, config_schema: schema })
+}
+
 async fn load_v1(cfg: &PluginConfig, component: Component, sha: String, path: PathBuf, base_dir: &Path, state_dir: &Path) -> Result<Instance> {
     if cfg.hooks.rules.is_none() {
         bail!("v0.1 rule-provider plugins need `hooks.rules`");

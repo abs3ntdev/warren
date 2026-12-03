@@ -42,6 +42,11 @@
         "login_lockout_secs": 30,
         "login_max_failures": 5,
         "oidc": null,
+        "plugin_max_mb": 32,
+        "plugin_pull_timeout_secs": 60,
+        "plugin_registries": [
+          "ghcr.io"
+        ],
         "querylog_plugin": null,
         "read_methods": [],
         "session_secret": null,
@@ -421,6 +426,30 @@
             }
           ],
           "default": null
+        },
+        "plugin_max_mb": {
+          "description": "Max plugin module size for API pulls and uploads, MiB.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 32,
+          "minimum": 0
+        },
+        "plugin_pull_timeout_secs": {
+          "description": "Time limit for one API plugin pull, seconds.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        },
+        "plugin_registries": {
+          "description": "Registries the web UI may install plugins from (`POST /plugins/inspect`), matched against\nthe host (`ghcr.io`, `localhost:5000`) of the OCI reference. Config files can still name any\n`source`; this only limits API installs and upgrades.",
+          "type": "array",
+          "default": [
+            "ghcr.io"
+          ],
+          "items": {
+            "type": "string"
+          }
         },
         "querylog_plugin": {
           "description": "Plugin serving `/querylog/*` (pg-querylog). Default: the first plugin named `querylog`\nor whose path/source mentions `pg-querylog`.",
@@ -1160,6 +1189,16 @@
     "HooksConfig": {
       "type": "object",
       "properties": {
+        "allow": {
+          "description": "Hooks this plugin may run, by name (`rules.refresh`, `request.filter`, `request.resolve`,\n`request.block`, `response.post`, `log.batch`, `blocklist.fetch`, `events.on`,\n`control.call`). Exports not listed are ignored at load, so they cost nothing per query.\nUnset: every hook the module exports (the web UI always writes an explicit list).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "blocklist": {
           "description": "`blocklist-source.fetch` timer and target list (used when the plugin exports it).",
           "anyOf": [

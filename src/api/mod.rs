@@ -19,6 +19,7 @@ pub mod onboarding;
 pub mod impact;
 pub mod topology;
 pub mod oidc;
+pub mod plugins;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -176,6 +177,10 @@ impl AppState {
     }
 
     /// `api.trusted_proxies` of the current config.
+    pub fn plugin_max_mb(&self) -> u64 {
+        self.cfg().api.plugin_max_mb
+    }
+
     pub fn trusted_proxies(&self) -> Vec<ipnet::IpNet> {
         self.cfg().api.trusted_proxies
     }
@@ -651,11 +656,20 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("POST", ["cluster", "sync", "pull"]) => sync_pull(state, from_body_or_default(b)?).await,
         ("POST", ["cluster", "sync", "receive"]) => sync_receive(state, from_body(b)?).await,
         ("PUT", ["cluster", "sync", "mode"]) => sync_mode(state, from_body(b)?).await,
-        ("GET", ["plugins"]) => ok(plugins(state).await),
+        ("GET", ["plugins"]) => ok(plugins::views(state, &state.cfg()).await),
+        ("GET", ["plugins", "store"]) => plugins::store(state),
         ("GET", ["plugins", name]) => {
-            let info = plugins(state).await.into_iter().find(|i| i.get("name").and_then(Value::as_str) == Some(*name));
-            info.map(ok).unwrap_or_else(|| Err(ApiError::not_found(format!("no plugin named {name}"))))
+            let v = plugins::view_for(state, &state.cfg(), name).await;
+            if v.is_null() { Err(ApiError::not_found(format!("no plugin named {name}"))) } else { ok(v) }
         }
+        ("POST", ["plugins", "inspect"]) => plugins::inspect(state, from_body(b)?).await,
+        ("POST", ["plugins", "upload"]) => plugins::upload(state, b).await,
+        ("POST", ["plugins"]) => plugins::install(state, from_body(b)?).await,
+        ("PUT", ["plugins", name]) => plugins::update(state, name, from_body(b)?).await,
+        ("POST", ["plugins", name, "diff"]) => plugins::diff(state, name, from_body(b)?).await,
+        ("POST", ["plugins", name, "enabled"]) => plugins::set_enabled(state, name, from_body(b)?).await,
+        ("DELETE", ["plugins", name, "data"]) => plugins::delete_data(state, name).await,
+        ("DELETE", ["plugins", name]) => plugins::remove(state, name, &query_map(q)).await,
         ("POST", ["plugins", name, "call", method]) => {
             let params: Value = from_body(b)?;
             plugin_proxy(state, name, method, params).await
@@ -1533,6 +1547,7 @@ pub fn schema_json() -> String {
         add!(BypassResp, BypassSettings, Toggles);
     }
     add!(stale::StaleQuery, stale::StaleResp, stale::StaleRemoveReq, stale::StaleRemoved);
+    add!(plugins::InspectReq, plugins::Inspected, plugins::PluginWrite, plugins::EnableReq, plugins::Permission, plugins::PluginDiff, plugins::PeerPlugin, crate::metrics::PluginCallStats);
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",

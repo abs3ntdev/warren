@@ -928,17 +928,8 @@ pub fn is_v2(component: &wasmtime::component::Component) -> bool {
     component.get_export_index(None, "warren:plugin/lifecycle@0.2.0").is_some()
 }
 
-/// Load a v0.2 component: link check, schema validation, first `init` (also yields filters),
-/// and pre-warm the instance pool.
-pub async fn load(
-    cfg: &PluginConfig,
-    component: &wasmtime::component::Component,
-    sha256: String,
-    base_dir: &Path,
-    state_dir: &Path,
-    services: Option<Arc<dyn HostServices>>,
-    caller: Option<Arc<dyn PluginCaller>>,
-) -> Result<HotPlugin> {
+/// Link check + exported hooks (honouring an optional `manifest` export).
+async fn probe_exports(cfg: &PluginConfig, component: &wasmtime::component::Component, base_dir: &Path, state_dir: &Path) -> Result<(InstancePre<State2>, Exports)> {
     let exported = |iface: &str| component.get_export_index(None, format!("warren:plugin/{iface}@0.2.0").as_str()).is_some();
     let pre = linker()?.instantiate_pre(component).map_err(|e| anyhow!("linking plugin: {e:#}"))?;
     // Components may declare which exported hooks are real (SDK `full` world exports all).
@@ -954,22 +945,54 @@ pub async fn load(
         None
     };
     let has = |iface: &str| exported(iface) && declared.as_ref().is_none_or(|d| d.iter().any(|h| h == iface));
+    // `hooks.allow` masks exports at load: a disallowed hot hook is never in the hot set.
+    let ok = |hook: &str| cfg.hooks.allows(hook);
     let exports = Exports {
-        rules: has("rules"),
-        view_rules: has("view-rules"),
-        filter: has("request-filter"),
-        resolve: has("request-resolve"),
-        block: has("request-block"),
-        post: has("response-post"),
-        log: has("query-log"),
-        log_ext: has("query-log-ext"),
-        blocklist: has("blocklist-source"),
-        events: has("events"),
-        control: has("control"),
+        rules: has("rules") && ok(RULES),
+        view_rules: has("view-rules") && ok(RULES),
+        filter: has("request-filter") && ok(FILTER),
+        resolve: has("request-resolve") && ok(RESOLVE),
+        block: has("request-block") && ok(BLOCK),
+        post: has("response-post") && ok(POST),
+        log: has("query-log") && ok(LOG),
+        log_ext: has("query-log-ext") && ok(LOG),
+        blocklist: has("blocklist-source") && ok(BLOCKLIST),
+        events: has("events") && ok(EVENTS),
+        control: has("control") && ok(CONTROL),
     };
     if !exports.rules && !exports.view_rules && !exports.hot() && !exports.log && !exports.log_ext && !exports.events && !exports.control && !exports.blocklist {
         bail!("component exports no hooks");
     }
+    Ok((pre, exports))
+}
+
+/// Offline inspection of a v0.2 component (`POST /plugins/inspect`): exported hooks and the
+/// config schema from a throwaway instance with no capabilities. `init` is never called.
+pub(crate) async fn inspect(component: &wasmtime::component::Component, sandbox: &Path) -> Result<(Exports, serde_json::Value)> {
+    let cfg: PluginConfig = serde_json::from_value(serde_json::json!({"name": "inspect", "path": "inspect.wasm"}))?;
+    let (pre, exports) = probe_exports(&cfg, component, sandbox, sandbox).await?;
+    let idx = ex::lifecycle::GuestIndices::new(&pre)?;
+    let mut store = Store::new(engine(), placeholder_state(&cfg, sandbox, sandbox));
+    store.set_epoch_deadline(2000);
+    store.epoch_deadline_trap();
+    store.set_fuel(10_000_000_000)?;
+    let inst = pre.instantiate_async(&mut store).await.map_err(|e| anyhow!("{e:#}"))?;
+    let text = idx.load(&mut store, &inst)?.call_config_schema(&mut store).await.map_err(|e| anyhow!("config-schema: {e:#}"))?;
+    Ok((exports, serde_json::from_str(&text).context("plugin config-schema is not JSON")?))
+}
+
+/// Load a v0.2 component: link check, schema validation, first `init` (also yields filters),
+/// and pre-warm the instance pool.
+pub async fn load(
+    cfg: &PluginConfig,
+    component: &wasmtime::component::Component,
+    sha256: String,
+    base_dir: &Path,
+    state_dir: &Path,
+    services: Option<Arc<dyn HostServices>>,
+    caller: Option<Arc<dyn PluginCaller>>,
+) -> Result<HotPlugin> {
+    let (pre, exports) = probe_exports(cfg, component, base_dir, state_dir).await?;
     let idx = Indices {
         lifecycle: ex::lifecycle::GuestIndices::new(&pre)?,
         rules: if exports.rules { Some(ex::rules::GuestIndices::new(&pre)?) } else { None },

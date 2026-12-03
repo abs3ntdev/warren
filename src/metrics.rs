@@ -56,6 +56,18 @@ impl Histogram {
     }
 }
 
+/// Calls of one plugin hook since start (`GET /plugins` `calls`).
+#[derive(Debug, Clone, Default, serde::Serialize, schemars::JsonSchema)]
+pub struct PluginCallStats {
+    pub hook: String,
+    pub calls: u64,
+    /// error + timeout + fuel results.
+    pub errors: u64,
+    /// Calls skipped by the plugin's filters before entering WASM.
+    pub filtered: u64,
+    pub avg_ms: f64,
+}
+
 /// Per-provider values read at scrape time.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderMetric {
@@ -540,6 +552,35 @@ impl Metrics {
         }
         self.vrrp_state(&st);
         Some(st)
+    }
+
+    /// Per-hook call counters of one plugin (for `GET /plugins`), read at request time.
+    pub fn plugin_call_stats(&self, plugin: &str) -> Vec<PluginCallStats> {
+        let s = self.state.lock().unwrap();
+        let mut out: BTreeMap<String, PluginCallStats> = BTreeMap::new();
+        for ((p, h, r), n) in &s.plugin_calls {
+            if p == plugin {
+                let e = out.entry(h.clone()).or_insert_with(|| PluginCallStats { hook: h.clone(), ..Default::default() });
+                e.calls += n;
+                if r != "ok" {
+                    e.errors += n;
+                }
+            }
+        }
+        for ((p, h), hist) in &s.plugin_latency {
+            if p == plugin
+                && let Some(e) = out.get_mut(h)
+                && hist.count > 0
+            {
+                e.avg_ms = hist.sum / hist.count as f64 * 1000.0;
+            }
+        }
+        for ((p, h), n) in &s.plugin_skips {
+            if p == plugin {
+                out.entry(h.clone()).or_insert_with(|| PluginCallStats { hook: h.clone(), ..Default::default() }).filtered += n;
+            }
+        }
+        out.into_values().collect()
     }
 
     /// One plugin hook call. `result`: ok, error, timeout, fuel.

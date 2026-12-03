@@ -102,8 +102,51 @@ impl Client {
     }
 }
 
+/// Size / time caps for a pull (the API uses the `api.plugin_*` settings).
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Max module (layer) size in bytes; manifests are capped at 1 MiB.
+    pub max_bytes: u64,
+    /// Total time for the whole pull.
+    pub timeout: std::time::Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_bytes: 256 << 20, timeout: std::time::Duration::from_secs(120) }
+    }
+}
+
 /// Pull `reference`, verify, store. Returns (sha256, stored path).
 pub async fn pull(reference: &str, pin: Option<&str>, state_dir: &Path) -> Result<(String, PathBuf)> {
+    pull_limited(reference, pin, state_dir, Limits::default()).await
+}
+
+/// Read a response body, refusing more than `max` bytes (checked against
+/// `Content-Length` first, then while streaming).
+async fn read_capped(mut resp: reqwest::Response, max: u64, what: &str) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > max) {
+        bail!("{what} is larger than the {max} byte limit");
+    }
+    let mut out = Vec::new();
+    while let Some(c) = resp.chunk().await? {
+        out.extend_from_slice(&c);
+        if out.len() as u64 > max {
+            bail!("{what} is larger than the {max} byte limit");
+        }
+    }
+    Ok(out)
+}
+
+/// [`pull`] with size and time limits.
+pub async fn pull_limited(reference: &str, pin: Option<&str>, state_dir: &Path, limits: Limits) -> Result<(String, PathBuf)> {
+    match tokio::time::timeout(limits.timeout, pull_inner(reference, pin, state_dir, limits)).await {
+        Ok(r) => r,
+        Err(_) => bail!("pull of {reference} timed out after {} s", limits.timeout.as_secs()),
+    }
+}
+
+async fn pull_inner(reference: &str, pin: Option<&str>, state_dir: &Path, limits: Limits) -> Result<(String, PathBuf)> {
     if let Some(p) = pin {
         let dest = store_path(state_dir, p);
         if dest.exists() {
@@ -115,13 +158,16 @@ pub async fn pull(reference: &str, pin: Option<&str>, state_dir: &Path) -> Resul
     }
     let r = parse(reference)?;
     let base = format!("{}://{}/v2/{}", scheme(&r.registry), r.registry, r.repo);
-    let http = reqwest::Client::builder().user_agent(concat!("warren/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(120)).build()?;
+    let http = reqwest::Client::builder().user_agent(concat!("warren/", env!("CARGO_PKG_VERSION"))).timeout(limits.timeout).build()?;
+    const MANIFEST_MAX: u64 = 1 << 20;
     let mut c = Client { http, token: None };
-    let mut manifest: Value = c.get(&format!("{base}/manifests/{}", r.reference), MANIFEST_ACCEPT).await?.bytes().await.map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)).context("manifest is not JSON")?;
+    let resp = c.get(&format!("{base}/manifests/{}", r.reference), MANIFEST_ACCEPT).await?;
+    let mut manifest: Value = serde_json::from_slice(&read_capped(resp, MANIFEST_MAX, "manifest").await?).context("manifest is not JSON")?;
     if let Some(ms) = manifest.get("manifests").and_then(Value::as_array) {
         // Index: wasm artifacts are platform independent, take the first entry.
         let d = ms.first().and_then(|m| m["digest"].as_str()).context("empty image index")?.to_string();
-        manifest = c.get(&format!("{base}/manifests/{d}"), MANIFEST_ACCEPT).await?.bytes().await.map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)).context("manifest is not JSON")?;
+        let resp = c.get(&format!("{base}/manifests/{d}"), MANIFEST_ACCEPT).await?;
+        manifest = serde_json::from_slice(&read_capped(resp, MANIFEST_MAX, "manifest").await?).context("manifest is not JSON")?;
     }
     let layers = manifest["layers"].as_array().context("manifest has no layers")?;
     let layer = layers
@@ -136,7 +182,10 @@ pub async fn pull(reference: &str, pin: Option<&str>, state_dir: &Path) -> Resul
     {
         bail!("sha256 pin mismatch: pinned {p}, registry has {want}");
     }
-    let bytes = c.get(&format!("{base}/blobs/{digest}"), "*/*").await?.bytes().await?;
+    if layer["size"].as_u64().is_some_and(|n| n > limits.max_bytes) {
+        bail!("module is {} bytes, over the {} byte limit", layer["size"], limits.max_bytes);
+    }
+    let bytes = read_capped(c.get(&format!("{base}/blobs/{digest}"), "*/*").await?, limits.max_bytes, "module").await?;
     let got = hex::encode(Sha256::digest(&bytes));
     if got != want {
         bail!("blob digest mismatch: manifest {want}, downloaded {got}");

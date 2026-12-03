@@ -28,12 +28,14 @@ pub async fn serve(state: &AppState, req: Request<Incoming>, peer: Option<std::n
         origin: hdr(http::header::ORIGIN),
         body: vec![],
     };
-    let resp = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+    // Plugin uploads may be larger (admin only, capped by `api.plugin_max_mb`).
+    let max = if super::plugins::is_upload(&r.path) { MAX_BODY.max((state.plugin_max_mb() as usize) << 20) } else { MAX_BODY };
+    let resp = match Limited::new(req.into_body(), max).collect().await {
         Ok(c) => {
             r.body = c.to_bytes().to_vec();
             handle(state, r).await
         }
-        Err(_) => super::ApiResponse { status: 413, body: Some(serde_json::json!({"error": {"code": "payload_too_large", "message": "request body over 4 MiB"}})), raw: None, headers: vec![] },
+        Err(_) => super::ApiResponse { status: 413, body: Some(serde_json::json!({"error": {"code": "payload_too_large", "message": format!("request body over {} MiB", max >> 20)}})), raw: None, headers: vec![] },
     };
     for (k, v) in &resp.headers {
         b = b.header(*k, v);

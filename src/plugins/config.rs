@@ -74,6 +74,19 @@ pub struct HooksConfig {
     /// `{"flows": [{client, dst_ip, dst_port, proto, bytes, ts, sni?}], "exclude": [{addr, reason}]}`
     /// (see PLUGINS.md "Integrating your router/controller"). Request time only, never per query.
     pub flows: bool,
+    /// Hooks this plugin may run, by name (`rules.refresh`, `request.filter`, `request.resolve`,
+    /// `request.block`, `response.post`, `log.batch`, `blocklist.fetch`, `events.on`,
+    /// `control.call`). Exports not listed are ignored at load, so they cost nothing per query.
+    /// Unset: every hook the module exports (the web UI always writes an explicit list).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+}
+
+impl HooksConfig {
+    /// Whether hook `name` may run (see `allow`).
+    pub fn allows(&self, name: &str) -> bool {
+        self.allow.as_ref().is_none_or(|a| a.iter().any(|h| h == name))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]

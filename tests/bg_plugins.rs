@@ -212,47 +212,6 @@ fn source_requires_sha256_and_excludes_path() {
     p(json!({"name": "x", "source": "ghcr.io/a/b:1", "sha256": "0".repeat(64)})).unwrap();
 }
 
-/// Serve a fake OCI registry (anonymous bearer flow) for `repo:tag` with `blob` as the layer.
-async fn fake_registry(blob: Vec<u8>) -> std::net::SocketAddr {
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&blob)));
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let manifest = json!({
-        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {"mediaType": "application/vnd.oci.empty.v1+json", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "size": 2},
-        "layers": [{"mediaType": "application/wasm", "digest": digest, "size": blob.len()}],
-    })
-    .to_string();
-    tokio::spawn(async move {
-        loop {
-            let (mut s, _) = l.accept().await.unwrap();
-            let (manifest, blob, digest) = (manifest.clone(), blob.clone(), digest.clone());
-            tokio::spawn(async move {
-                let req = read_request(&mut s).await;
-                let line = req.lines().next().unwrap_or("").to_string();
-                let authed = req.to_ascii_lowercase().contains("authorization: bearer tok");
-                let resp: Vec<u8> = if line.starts_with("GET /token") {
-                    http_resp("200 OK", r#"{"token":"tok"}"#).into_bytes()
-                } else if !authed {
-                    format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"reg\",scope=\"repository:o/p:pull\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").into_bytes()
-                } else if line.starts_with("GET /v2/o/p/manifests/1.0") {
-                    http_resp("200 OK", &manifest).into_bytes()
-                } else if line.starts_with(&format!("GET /v2/o/p/blobs/{digest}")) {
-                    let mut v = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", blob.len()).into_bytes();
-                    v.extend_from_slice(&blob);
-                    v
-                } else {
-                    http_resp("404 Not Found", "").into_bytes()
-                };
-                let _ = s.write_all(&resp).await;
-            });
-        }
-    });
-    addr
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn oci_pull_verifies_digest_and_pin_then_loads_from_store() {
     use sha2::Digest;

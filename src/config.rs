@@ -162,6 +162,14 @@ pub struct ApiConfig {
     /// addresses the last `X-Forwarded-For` entry is the client IP used for login rate limiting.
     #[schemars(with = "Vec<String>")]
     pub trusted_proxies: Vec<IpNet>,
+    /// Registries the web UI may install plugins from (`POST /plugins/inspect`), matched against
+    /// the host (`ghcr.io`, `localhost:5000`) of the OCI reference. Config files can still name any
+    /// `source`; this only limits API installs and upgrades.
+    pub plugin_registries: Vec<String>,
+    /// Max plugin module size for API pulls and uploads, MiB.
+    pub plugin_max_mb: u64,
+    /// Time limit for one API plugin pull, seconds.
+    pub plugin_pull_timeout_secs: u64,
 }
 
 /// Local login user.
@@ -249,6 +257,9 @@ impl Default for ApiConfig {
             login_max_failures: 5,
             login_lockout_secs: 30,
             trusted_proxies: vec![],
+            plugin_registries: vec!["ghcr.io".into()],
+            plugin_max_mb: 32,
+            plugin_pull_timeout_secs: 60,
         }
     }
 }
