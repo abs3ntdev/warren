@@ -226,6 +226,42 @@ struct Compiled {
     generation: u64,
 }
 
+/// Name of the built-in encrypted DNS provider list (`blocking.groups[].block_encrypted_dns`).
+pub const ENCRYPTED_DNS_LIST: &str = "builtin:encrypted-dns";
+/// Curated DoH / DoT / DoQ provider hostnames (one per line, `#` comments).
+pub const ENCRYPTED_DNS: &str = include_str!("blocking/encrypted_dns.txt");
+/// Firefox's DoH canary: NXDOMAIN here disables Firefox's default DoH.
+pub const FIREFOX_CANARY: &str = "use-application-dns.net";
+
+/// Encrypted DNS provider hostnames from the built-in list.
+pub fn encrypted_dns_domains() -> impl Iterator<Item = &'static str> {
+    ENCRYPTED_DNS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// Groups with the built-in sources folded into ordinary `lists` / `block` entries.
+pub fn expand_builtins(cfg: &BlockingConfig) -> Vec<GroupConfig> {
+    let mut gs = cfg.groups.clone();
+    for g in &mut gs {
+        if g.block_encrypted_dns && !g.lists.iter().any(|l| l == ENCRYPTED_DNS_LIST) {
+            g.lists.push(ENCRYPTED_DNS_LIST.into());
+        }
+        if cfg.firefox_canary && !g.block.iter().any(|d| d == FIREFOX_CANARY) {
+            g.block.push(FIREFOX_CANARY.into());
+        }
+    }
+    gs
+}
+
+/// The built-in list, when a group references it and it is not loaded yet.
+fn builtin_updates(inp: &Inputs) -> Vec<ListUpdate> {
+    let need = inp.groups.iter().any(|g| g.lists.iter().any(|l| l == ENCRYPTED_DNS_LIST));
+    if need && !inp.meta.contains_key(ENCRYPTED_DNS_LIST) {
+        vec![ListUpdate::from_parsed(ENCRYPTED_DNS_LIST, parse::parse(ENCRYPTED_DNS, parse::Format::Domains))]
+    } else {
+        Vec::new()
+    }
+}
+
 #[derive(Default)]
 struct Inputs {
     meta: BTreeMap<String, ListMeta>,
@@ -300,8 +336,18 @@ fn match_idx(m: Match) -> usize {
 impl Blocker {
     pub fn new(cfg: &BlockingConfig) -> Self {
         let b = Self::default();
-        b.set_groups(&cfg.groups);
+        b.configure(cfg);
         b
+    }
+
+    /// Apply `blocking` config groups plus the built-in sources: `block_encrypted_dns` adds the
+    /// list [`ENCRYPTED_DNS_LIST`] to the group, `firefox_canary` adds [`FIREFOX_CANARY`] to
+    /// every group's `block`. Both go through the normal compiled table, so lookups pay nothing.
+    pub fn configure(&self, cfg: &BlockingConfig) {
+        let mut inp = self.inputs.lock().unwrap();
+        inp.groups = expand_builtins(cfg);
+        let updates = builtin_updates(&inp);
+        self.rebuild(&mut inp, updates, None);
     }
 
     /// Disable ancestor pruning (tests / comparisons).
@@ -337,7 +383,8 @@ impl Blocker {
         };
         let mut inp = self.inputs.lock().unwrap();
         inp.meta = meta;
-        self.rebuild(&mut inp, Vec::new(), Some(src));
+        let updates = builtin_updates(&inp);
+        self.rebuild(&mut inp, updates, Some(src));
     }
 
     pub fn list_status(&self) -> Vec<ListStatus> {
@@ -1113,6 +1160,42 @@ mod tests {
         assert!(r.find("11.0.0.0".parse().unwrap()).is_none());
         assert!(r.find("192.168.1.0".parse().unwrap()).is_some());
         assert!(r.find("192.168.2.0".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn builtin_encrypted_dns_and_firefox_canary() {
+        let cfg: BlockingConfig = crate::config::parse_jsonc(
+            r#"{ "groups": [
+                {"name": "kids", "clients": ["10.0.0.0/8"], "block_encrypted_dns": true},
+                {"name": "adults", "clients": ["10.0.0.1/32"]},
+            ] }"#,
+            "test",
+        )
+        .unwrap();
+        assert!(cfg.firefox_canary, "canary is default-on");
+        let b = Blocker::new(&cfg);
+        let src = |g: &str, n: &str| match b.check(Some(g), n) {
+            BlockDecision::Blocked { source, .. } => Some(source),
+            _ => None,
+        };
+        assert_eq!(src("kids", "dns.google").as_deref(), Some(format!("list:{ENCRYPTED_DNS_LIST}").as_str()));
+        assert!(src("kids", "mozilla.cloudflare-dns.com").is_some() && src("kids", "firefox.dns.nextdns.io").is_some());
+        assert!(src("kids", "google.com").is_none() && src("kids", "cloudflare.com").is_none());
+        assert!(src("adults", "dns.google").is_none(), "toggle is per group");
+        assert!(src("adults", FIREFOX_CANARY).is_some() && src("kids", FIREFOX_CANARY).is_some());
+        assert!(b.list_status().iter().any(|l| l.name == ENCRYPTED_DNS_LIST && l.entries > 40));
+        // Off: neither source, and the built-in list is not loaded at all.
+        let mut off = cfg.clone();
+        off.firefox_canary = false;
+        off.groups[0].block_encrypted_dns = false;
+        b.configure(&off);
+        assert!(src("adults", FIREFOX_CANARY).is_none() && src("kids", "dns.google").is_none());
+        let plain = Blocker::new(&off);
+        assert!(plain.list_status().is_empty());
+        // Validation accepts the built-in name in `lists`, every entry is a valid name.
+        for d in encrypted_dns_domains() {
+            assert!(parse::normalize_name(d).is_some_and(|n| *n == *d), "{d}");
+        }
     }
 
     #[test]

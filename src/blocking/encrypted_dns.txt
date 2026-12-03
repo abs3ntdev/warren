@@ -1,0 +1,61 @@
+# Built-in list `builtin:encrypted-dns`: DNS-over-HTTPS / DNS-over-TLS / DoQ provider hostnames.
+# Used by `blocking.groups[].block_encrypted_dns` and the bypass detector (devices plugin).
+# Suffix matched. Only hostnames dedicated to DNS resolution, never a provider's whole site.
+# Sources: curl DoH wiki, Mozilla TRR list, Chromium DoH provider table, provider docs.
+
+# Google
+dns.google
+dns.google.com
+8888.google
+# Cloudflare (incl. mozilla., chrome., family/security 1.1.1.1)
+cloudflare-dns.com
+one.one.one.one
+1dot1dot1dot1.cloudflare-dns.com
+# Quad9
+dns.quad9.net
+dns9.quad9.net
+dns10.quad9.net
+dns11.quad9.net
+dns12.quad9.net
+# OpenDNS / Cisco Umbrella
+doh.opendns.com
+doh.familyshield.opendns.com
+doh.umbrella.com
+dns.umbrella.com
+# NextDNS (incl. firefox.dns.nextdns.io, chrome.dns.nextdns.io)
+dns.nextdns.io
+doh3.dns.nextdns.io
+# AdGuard
+adguard-dns.com
+dns.adguard.com
+dns-family.adguard.com
+dns-unfiltered.adguard.com
+# CleanBrowsing
+doh.cleanbrowsing.org
+# Control D
+dns.controld.com
+freedns.controld.com
+# Mullvad
+dns.mullvad.net
+doh.mullvad.net
+adblock.doh.mullvad.net
+# Others
+doh.dns.sb
+dot.sb
+doh.libredns.gr
+dns.alidns.com
+doh.pub
+dot.pub
+dns.twnic.tw
+ordns.he.net
+dns.digitale-gesellschaft.ch
+dns0.eu
+doh.ffmuc.net
+dns.switch.ch
+doh.xfinity.com
+doh.cox.net
+dns.comss.one
+doh.applied-privacy.net
+dns.njal.la
+dnsforge.de
+doh.tiar.app

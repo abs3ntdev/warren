@@ -5,7 +5,14 @@
 //!   optional DHCP lease sources (dnsmasq leases text, JSON array, OpenWrt `luci-rpc`).
 //! - State persisted in kv (`dev:<ip>`, `lease:<ip>`, `ptr:<ip>`, `label:<ip>`, `meta:started`).
 //! - `host.alert` when a never-seen client shows up (after a learning period, minus ignored CIDRs).
-//! - `control` methods: `list`, `name`, `forget`, `label`.
+//! - Optional UniFi Network source (`unifi`): active (`stat/sta`) and known (`rest/user`) clients
+//!   give names, MAC, vendor, network/VLAN, IPv4 + IPv6 and online/last_seen (`unifi:<mac>`, plus
+//!   `lease:<ip>` with source `unifi` so every name lookup sees them). Optional `<name>.<suffix>`
+//!   A/AAAA records from those names (`unifi.records`).
+//! - Bypass detector (`bypass` control method, computed on demand in the background instance,
+//!   never per query): UniFi-active devices with traffic but no queries here, queries for
+//!   DoH/DoT provider hostnames (`doh:<ip>` from `query-log`), Firefox canary lookups.
+//! - `control` methods: `list`, `name`, `forget`, `label`, `bypass`, `unifi`.
 //!
 //! Instances: `query-log` and `control` run on the host's shared background instance, which
 //! keeps the activity map in memory (loaded from kv at init, written back throttled).
@@ -23,7 +30,10 @@ use serde_json::{Value, json};
 use warren_plugin_sdk::host::{self, Level, Priority};
 use warren_plugin_sdk::prelude::*;
 
+mod unifi;
+
 const PTR: u16 = 12;
+const UNIFI_SRC: &str = "unifi";
 
 const SCHEMA: &str = r#"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -40,6 +50,40 @@ const SCHEMA: &str = r#"{
     "ptr_per_refresh": { "type": "integer", "minimum": 0, "default": 16 },
     "ptr_ttl_secs": { "type": "integer", "minimum": 1, "default": 3600, "description": "Re-check a device's PTR after this long." },
     "timeout_ms": { "type": "integer", "minimum": 500, "default": 10000 },
+    "unifi": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "api_key_secret"],
+      "description": "UniFi Network API (UniFi OS gateway). Self-signed TLS: pin it with capabilities.tls_pins (or insecure_tls).",
+      "properties": {
+        "url": { "type": "string", "pattern": "^https?://", "description": "Gateway base URL, e.g. https://192.168.0.1 (also list the host in capabilities.allow_http)." },
+        "site": { "type": "string", "default": "default" },
+        "api_key_secret": { "type": "string", "description": "Secret holding the UniFi API key (sent as X-API-KEY)." },
+        "known": { "type": "boolean", "default": true, "description": "Also read rest/user (known, possibly offline clients)." },
+        "known_max_age_secs": { "type": "integer", "minimum": 0, "default": 2592000, "description": "Skip known clients not seen for this long (0 = keep all)." },
+        "records": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["suffix"],
+          "description": "Publish <name>.<suffix> A/AAAA rewrites for named UniFi clients (off when absent).",
+          "properties": {
+            "suffix": { "type": "string", "minLength": 1 },
+            "ttl": { "type": "integer", "minimum": 0, "default": 300 },
+            "online_only": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "bypass": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Bypass detector settings for the `bypass` control method.",
+      "properties": {
+        "window_hours": { "type": "integer", "minimum": 1, "default": 6, "description": "UniFi-active devices with traffic in this window but no queries here are flagged." },
+        "min_bytes": { "type": "integer", "minimum": 0, "default": 1048576, "description": "Ignore devices with less UniFi-reported traffic (tx + rx since connect)." },
+        "ignore": { "type": "array", "items": { "type": "string" }, "default": [], "description": "MACs, CIDRs or UniFi network names never flagged for no queries." }
+      }
+    },
     "leases": {
       "type": "array",
       "default": [],
@@ -95,6 +139,57 @@ struct Cfg {
     timeout_ms: u64,
     #[serde(default)]
     leases: Vec<LeaseSrc>,
+    #[serde(default)]
+    unifi: Option<Unifi>,
+    #[serde(default)]
+    bypass: Bypass,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Unifi {
+    url: String,
+    #[serde(default = "d_site")]
+    site: String,
+    api_key_secret: String,
+    #[serde(default = "yes")]
+    known: bool,
+    #[serde(default = "d_known_age")]
+    known_max_age_secs: u64,
+    #[serde(default)]
+    records: Option<Records>,
+}
+fn d_site() -> String {
+    "default".into()
+}
+fn d_known_age() -> u64 {
+    30 * 86_400
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Records {
+    suffix: String,
+    #[serde(default = "d_rec_ttl")]
+    ttl: u32,
+    #[serde(default)]
+    online_only: bool,
+}
+fn d_rec_ttl() -> u32 {
+    300
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields, default)]
+struct Bypass {
+    window_hours: u64,
+    min_bytes: u64,
+    ignore: Vec<String>,
+}
+impl Default for Bypass {
+    fn default() -> Self {
+        Self { window_hours: 6, min_bytes: 1 << 20, ignore: vec![] }
+    }
 }
 fn d_learning() -> u64 {
     86_400
@@ -220,6 +315,30 @@ struct St {
     /// Last persisted `last_seen` per device.
     persisted: BTreeMap<String, u64>,
     started: u64,
+    /// Built-in DoH / DoT provider hostnames.
+    encrypted: BTreeSet<&'static str>,
+}
+
+/// `doh:<ip>`: encrypted-DNS provider and Firefox canary lookups by a client.
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Doh {
+    #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    last: u64,
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default)]
+    canary: u64,
+    #[serde(default)]
+    canary_last: u64,
+}
+
+/// kv `unifi:clients`: last good UniFi snapshot.
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct UnifiSnap {
+    polled_at: u64,
+    clients: Vec<unifi::Client>,
 }
 
 thread_local! {
@@ -380,6 +499,10 @@ fn secret(name: &Option<String>, what: &str, src: &str) -> Result<Option<String>
 }
 
 async fn http(cfg: &Cfg, url: &str, body: Option<String>, auth: Option<String>, src: &str) -> Result<String, String> {
+    http_h(cfg, url, body, auth.map(|a| ("authorization", a)), src).await
+}
+
+async fn http_h(cfg: &Cfg, url: &str, body: Option<String>, auth: Option<(&str, String)>, src: &str) -> Result<String, String> {
     use wstd::http::{Body, Client, Request};
     let mut client = Client::new();
     let t = Duration::from_millis(cfg.timeout_ms.max(500));
@@ -391,8 +514,8 @@ async fn http(cfg: &Cfg, url: &str, body: Option<String>, auth: Option<String>, 
         None => Request::get(url),
     };
     let mut b = b.header("user-agent", "warren-plugin-devices/0.1");
-    if let Some(a) = auth {
-        b = b.header("authorization", a);
+    if let Some((h, v)) = auth {
+        b = b.header(h, v);
     }
     let req = b.body(body.map(Body::from).unwrap_or_else(Body::empty)).map_err(|e| format!("{src}: building request: {e}"))?;
     let resp = client.send(req).await.map_err(|e| format!("{src}: request: {e:?}"))?;
@@ -440,6 +563,145 @@ async fn fetch_leases(cfg: &Cfg, s: &LeaseSrc) -> Result<Vec<(String, Lease)>, S
             if f == Format::Dnsmasq { Ok(parse_dnsmasq(&t, &src)) } else { parse_json(&t, &s.path, &s.fields, &src) }
         }
     }
+}
+
+// ---------- UniFi ----------
+
+async fn fetch_unifi(cfg: &Cfg, u: &Unifi) -> Result<UnifiSnap, String> {
+    let key = secret(&Some(u.api_key_secret.clone()), "UniFi API key", "unifi")?.ok_or("unifi: api_key_secret is empty")?;
+    let base = format!("{}/proxy/network/api/s/{}", u.url.trim_end_matches('/'), u.site);
+    let get = |path: &'static str| {
+        let (base, key) = (base.clone(), key.clone());
+        async move {
+            let t = http_h(cfg, &format!("{base}/{path}"), None, Some(("x-api-key", key)), &format!("unifi {path}")).await?;
+            unifi::data(&t, path)
+        }
+    };
+    let active = get("stat/sta").await?;
+    let known = if u.known { get("rest/user").await? } else { vec![] };
+    let t = now();
+    Ok(UnifiSnap { polled_at: t, clients: unifi::merge(&active, &known, t, u.known_max_age_secs) })
+}
+
+/// Persist the snapshot and mirror names/MACs into `lease:<ip>` (source `unifi`) so `name`,
+/// `list` and every caller (insights, the API) see them. Leases from other sources win;
+/// stale `unifi` leases are removed.
+fn store_unifi(snap: &UnifiSnap) -> Result<(), String> {
+    let mut want: BTreeMap<String, Lease> = BTreeMap::new();
+    for c in &snap.clients {
+        for ip in &c.ips {
+            want.entry(ip.clone()).or_insert(Lease { name: c.name.clone(), mac: Some(c.mac.clone()), source: UNIFI_SRC.into() });
+        }
+    }
+    for k in kv::keys("lease:") {
+        if kv_json::<Lease>(&k).is_some_and(|l| l.source == UNIFI_SRC) && !want.contains_key(&k["lease:".len()..]) {
+            kv::delete(&k)?;
+        }
+    }
+    for (ip, l) in want {
+        let k = format!("lease:{ip}");
+        match kv_json::<Lease>(&k) {
+            Some(cur) if cur.source != UNIFI_SRC && cur.name.is_some() => {}
+            Some(cur) if cur == l => {}
+            _ => kv_put(&k, &l)?,
+        }
+    }
+    kv_put("unifi:clients", snap)
+}
+
+fn unifi_records(r: &Records, snap: &UnifiSnap) -> Vec<Rule> {
+    let suffix = r.suffix.trim_matches('.').to_ascii_lowercase();
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut owner: BTreeMap<String, String> = BTreeMap::new();
+    for c in snap.clients.iter().filter(|c| c.online || !r.online_only) {
+        let Some(l) = c.name.as_deref().and_then(unifi::label) else { continue };
+        let name = format!("{l}.{suffix}");
+        // First MAC (sorted) owns a name; later duplicates are skipped, not merged.
+        if owner.entry(name.clone()).or_insert_with(|| c.mac.clone()) != &c.mac {
+            host::counter("unifi_record_conflicts", &[], 1);
+            continue;
+        }
+        by.entry(name).or_default().extend(c.ips.iter().cloned());
+    }
+    by.into_iter().filter(|(_, ips)| !ips.is_empty()).map(|(pattern, ips)| Rule { pattern, target: Target::Answer(Answer { ips, ttl: r.ttl }) }).collect()
+}
+
+fn unifi_by_ip(snap: &Option<UnifiSnap>) -> BTreeMap<String, &unifi::Client> {
+    snap.iter().flat_map(|s| s.clients.iter()).flat_map(|c| c.ips.iter().map(move |ip| (ip.clone(), c))).collect()
+}
+
+/// The `reasons` array of the suspect row `key`, creating the row on first use.
+fn reasons<'a>(out: &'a mut BTreeMap<String, Value>, acts: &BTreeMap<String, Act>, key: &str, ip: &str, c: Option<&unifi::Client>) -> &'a mut Vec<Value> {
+    let row = out.entry(key.to_string()).or_insert_with(|| {
+        let n = name_of(ip);
+        let ips: Vec<String> = c.map(|c| c.ips.clone()).unwrap_or_else(|| vec![ip.to_string()]);
+        let q: u64 = ips.iter().filter_map(|i| acts.get(i)).map(|a| a.queries).sum();
+        let lq = ips.iter().filter_map(|i| acts.get(i)).map(|a| a.last_seen).max();
+        json!({
+            "ip": ip, "ips": ips, "mac": c.map(|c| c.mac.clone()).or(n.mac), "name": n.name,
+            "vendor": c.and_then(|c| c.vendor.clone()), "network": c.and_then(|c| c.network.clone()),
+            "vlan": c.and_then(|c| c.vlan), "online": c.map(|c| c.online),
+            "queries": q, "last_query": lq, "reasons": [],
+        })
+    });
+    match row.get_mut("reasons") {
+        Some(Value::Array(r)) => r,
+        _ => unreachable!("row built with a reasons array"),
+    }
+}
+
+/// Bypass suspects (see PLUGINS.md `### devices`). Background only: reads kv + memory.
+fn bypass(cfg: &Cfg, acts: &BTreeMap<String, Act>, window_hours: u64) -> Value {
+    let t = now();
+    let since = t.saturating_sub(window_hours * 3600);
+    let snap: Option<UnifiSnap> = kv_json("unifi:clients");
+    let b = &cfg.bypass;
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    // 1. Active in UniFi, real traffic, no queries here in the window.
+    if let Some(s) = &snap {
+        for c in s.clients.iter().filter(|c| c.online && c.bytes >= b.min_bytes && c.last_seen.is_some_and(|l| l >= since)) {
+            if c.ips.is_empty() || unifi::ignored(&b.ignore, &c.mac, &c.ips, c.network.as_deref()) {
+                continue;
+            }
+            if c.ips.iter().any(|ip| acts.get(ip).is_some_and(|a| a.last_seen >= since)) {
+                continue;
+            }
+            {
+                reasons(&mut out, acts, &c.mac, &c.ips[0], Some(c)).push(json!({"kind": "no_queries", "detail": format!("{} bytes via UniFi, 0 queries in {window_hours}h", c.bytes), "last_seen": c.last_seen}));
+            }
+        }
+    }
+    // 2 + 3. Encrypted DNS provider and Firefox canary lookups.
+    let by_ip = unifi_by_ip(&snap);
+    for k in kv::keys("doh:") {
+        let ip = &k["doh:".len()..];
+        let Some(d) = kv_json::<Doh>(&k) else { continue };
+        let c = by_ip.get(ip).copied();
+        let key = c.map(|c| c.mac.clone()).unwrap_or_else(|| ip.to_string());
+        if d.last >= since && d.count > 0 {
+            {
+                reasons(&mut out, acts, &key, ip, c).push(json!({"kind": "encrypted_dns", "detail": format!("looked up {}", d.names.join(", ")), "count": d.count, "last_seen": d.last}));
+            }
+        }
+        if d.canary_last >= since && d.canary > 0 {
+            {
+                reasons(&mut out, acts, &key, ip, c).push(json!({"kind": "firefox_canary", "detail": "Firefox checked use-application-dns.net (NXDOMAIN keeps its DoH off when firefox_canary is on)", "count": d.canary, "last_seen": d.canary_last}));
+            }
+        }
+    }
+    let mut suspects: Vec<Value> = out.into_values().collect();
+    let rank = |v: &Value| v["reasons"].as_array().map(|r| r.iter().filter(|x| x["kind"] != "firefox_canary").count()).unwrap_or(0);
+    suspects.sort_by(|a, b| rank(b).cmp(&rank(a)).then(a["ip"].as_str().cmp(&b["ip"].as_str())));
+    json!({
+        "generated_at": t,
+        "window_hours": window_hours,
+        "unifi": cfg.unifi.as_ref().map(|_| json!({
+            "polled_at": snap.as_ref().map(|s| s.polled_at),
+            "clients": snap.as_ref().map(|s| s.clients.len()).unwrap_or(0),
+            "error": kv::get("unifi:error"),
+        })),
+        "suspects": suspects,
+    })
 }
 
 // ---------- names ----------
@@ -508,18 +770,42 @@ impl Plugin for Devices {
             }
         };
         host::log(Level::Info, &format!("devices plugin: {} lease source(s), ptr {}, learning until {}", cfg.leases.len(), cfg.ptr, started + cfg.learning_secs));
-        ST.with(|s| *s.borrow_mut() = Some(St { cfg, ignore, alert_ignore, acts: None, persisted: BTreeMap::new(), started }));
+        ST.with(|s| *s.borrow_mut() = Some(St { cfg, ignore, alert_ignore, acts: None, persisted: BTreeMap::new(), started, encrypted: unifi::encrypted_set() }));
         Ok(Filters::default())
     }
 
     fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
         let mut seen: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut doh: BTreeMap<String, Vec<(u64, &str)>> = BTreeMap::new();
+        let encrypted = ST.with(|s| s.borrow().as_ref().map(|s| s.encrypted.clone())).unwrap_or_default();
         for e in &events {
             let Some(ip) = canon(&e.client) else { continue };
             let t = e.timestamp_ms / 1000;
-            let s = seen.entry(ip).or_insert((t, 0));
+            let s = seen.entry(ip.clone()).or_insert((t, 0));
             s.0 = s.0.max(t);
             s.1 += 1;
+            if e.name == unifi::FIREFOX_CANARY || unifi::encrypted_match(&encrypted, &e.name).is_some() {
+                doh.entry(ip).or_default().push((t, e.name.as_str()));
+            }
+        }
+        for (ip, hits) in doh {
+            let k = format!("doh:{ip}");
+            let mut d: Doh = kv_json(&k).unwrap_or_default();
+            for (t, name) in hits {
+                if name == unifi::FIREFOX_CANARY {
+                    d.canary += 1;
+                    d.canary_last = d.canary_last.max(t);
+                } else {
+                    d.count += 1;
+                    d.last = d.last.max(t);
+                    if !d.names.iter().any(|n| n == name) {
+                        d.names.insert(0, name.to_string());
+                        d.names.truncate(8);
+                    }
+                }
+            }
+            host::counter("encrypted_dns_queries", &[], 1);
+            kv_put(&k, &d)?;
         }
         with_st(|st| {
             let acts = st.acts.as_mut().expect("loaded");
@@ -568,6 +854,24 @@ impl Plugin for Devices {
             kv::set("meta:started", &now().to_string()).map_err(|e| format!("kv: {e} (set capabilities.kv: true)"))?;
         }
         let mut errors = vec![];
+        let mut rules = vec![];
+        if let Some(u) = &cfg.unifi {
+            match wstd::runtime::block_on(fetch_unifi(&cfg, u)) {
+                Ok(snap) => {
+                    store_unifi(&snap)?;
+                    kv::delete("unifi:error")?;
+                    host::gauge("unifi_clients", &[], snap.clients.len() as f64);
+                }
+                Err(e) => {
+                    kv::set("unifi:error", &e)?;
+                    errors.push(e);
+                }
+            }
+            // Records from the last good snapshot (kept while the gateway is unreachable).
+            if let (Some(r), Some(snap)) = (&u.records, kv_json::<UnifiSnap>("unifi:clients")) {
+                rules = unifi_records(r, &snap);
+            }
+        }
         for src in &cfg.leases {
             match wstd::runtime::block_on(fetch_leases(&cfg, src)) {
                 Ok(ls) => {
@@ -605,7 +909,7 @@ impl Plugin for Devices {
                 kv_put(&format!("ptr:{ip}"), &Ptr { name, checked: t })?;
             }
         }
-        if errors.is_empty() { Ok(vec![]) } else { Err(errors.join("; ")) }
+        if errors.is_empty() { Ok(rules) } else { Err(errors.join("; ")) }
     }
 
     fn control(method: String, params: String) -> Result<String, String> {
@@ -614,6 +918,8 @@ impl Plugin for Devices {
             let v = match method.as_str() {
                 "list" => {
                     // Devices seen in queries plus lease-only devices.
+                    let snap: Option<UnifiSnap> = kv_json("unifi:clients");
+                    let by_ip = unifi_by_ip(&snap);
                     let mut ips: BTreeSet<String> = acts.keys().cloned().collect();
                     ips.extend(kv::keys("lease:").into_iter().map(|k| k["lease:".len()..].to_string()));
                     ips.extend(kv::keys("label:").into_iter().map(|k| k["label:".len()..].to_string()));
@@ -622,12 +928,22 @@ impl Plugin for Devices {
                         .map(|ip| {
                             let a = acts.get(&ip).cloned().unwrap_or_default();
                             let n = name_of(&ip);
-                            json!({
+                            let mut v = json!({
                                 "ip": ip, "mac": n.mac, "name": n.name, "source": n.source,
                                 "first_seen": (a.first_seen > 0).then_some(a.first_seen),
                                 "last_seen": (a.last_seen > 0).then_some(a.last_seen),
                                 "queries": a.queries,
-                            })
+                            });
+                            if let Some(c) = by_ip.get(&ip) {
+                                v["vendor"] = json!(c.vendor);
+                                v["network"] = json!(c.network);
+                                v["vlan"] = json!(c.vlan);
+                                v["online"] = json!(c.online);
+                                v["seen_by_unifi"] = json!(c.last_seen);
+                                v["hostname"] = json!(c.hostname);
+                                v["ips"] = json!(c.ips);
+                            }
+                            v
                         })
                         .collect();
                     out.sort_by(|a, b| b["last_seen"].as_u64().cmp(&a["last_seen"].as_u64()).then(a["ip"].as_str().cmp(&b["ip"].as_str())));
@@ -642,7 +958,7 @@ impl Plugin for Devices {
                     let (_, ip) = ip_param(&params)?;
                     let existed = acts.remove(&ip).is_some() | kv::get(&format!("lease:{ip}")).is_some() | kv::get(&format!("label:{ip}")).is_some();
                     st.persisted.remove(&ip);
-                    for p in ["dev", "lease", "ptr", "label"] {
+                    for p in ["dev", "lease", "ptr", "label", "doh"] {
                         kv::delete(&format!("{p}:{ip}"))?;
                     }
                     json!({ "ip": ip, "forgotten": existed })
@@ -656,7 +972,17 @@ impl Plugin for Devices {
                     let n = name_of(&ip);
                     json!({ "ip": ip, "name": n.name, "source": n.source })
                 }
-                m => return Err(format!("unknown method {m} (list, name, forget, label)")),
+                "bypass" => {
+                    let v: Value = serde_json::from_str(if params.trim().is_empty() { "{}" } else { &params }).map_err(|e| format!("params: {e}"))?;
+                    let w = v.get("window_hours").and_then(|w| w.as_u64().or_else(|| w.as_str()?.parse().ok())).unwrap_or(st.cfg.bypass.window_hours).clamp(1, 24 * 30);
+                    bypass(&st.cfg, acts, w)
+                }
+                "unifi" => {
+                    let snap: Option<UnifiSnap> = kv_json("unifi:clients");
+                    json!({ "configured": st.cfg.unifi.is_some(), "polled_at": snap.as_ref().map(|s| s.polled_at), "error": kv::get("unifi:error"),
+                            "clients": snap.map(|s| s.clients).unwrap_or_default() })
+                }
+                m => return Err(format!("unknown method {m} (list, name, forget, label, bypass, unifi)")),
             };
             Ok(v.to_string())
         })
