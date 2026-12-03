@@ -28,7 +28,7 @@ extern crate self as warren_plugin_sdk;
 #[doc(hidden)]
 pub mod bindings {
     wit_bindgen::generate!({
-        world: "full",
+        world: "full-ext",
         path: "wit",
         pub_export_macro: true,
         export_macro_name: "__export_full",
@@ -43,6 +43,12 @@ pub use wit_bindgen;
 pub use bindings::exports::warren::plugin::blocklist_source::{Entry as ListEntry, EntryKind, ListData, MatchKind, RawList};
 pub use bindings::exports::warren::plugin::events::{Event, EventKind};
 pub use bindings::exports::warren::plugin::query_log::QueryEvent;
+pub use bindings::exports::warren::plugin::query_log_ext::TaggedEvent;
+
+/// `TaggedEvent.tags` bit: client or name matches the server's `stats.system`.
+pub const TAG_SYSTEM: u32 = 1;
+/// `TaggedEvent.tags` bit: `<public fqdn>.<local search suffix>` (search-domain leak).
+pub const TAG_SEARCH_LEAK: u32 = 2;
 pub use bindings::exports::warren::plugin::request_block::BlockAction;
 pub use bindings::exports::warren::plugin::request_filter::FilterAction;
 pub use bindings::exports::warren::plugin::request_resolve::ResolveAction;
@@ -93,6 +99,10 @@ pub enum Hook {
     ResponsePost,
     /// `query-log.batch`.
     QueryLog,
+    /// `query-log-ext.batch`: like `QueryLog` with host-computed tags (`log_batch_tagged`).
+    /// List it instead of `QueryLog`; hosts that predate it call nothing (list both to fall
+    /// back to `log_batch` there).
+    QueryLogExt,
     /// `events.on`.
     Events,
     /// `control.call`.
@@ -110,6 +120,7 @@ impl Hook {
             Hook::RequestBlock => "request-block",
             Hook::ResponsePost => "response-post",
             Hook::QueryLog => "query-log",
+            Hook::QueryLogExt => "query-log-ext",
             Hook::Events => "events",
             Hook::Control => "control",
             Hook::BlocklistSource => "blocklist-source",
@@ -147,6 +158,11 @@ pub trait Plugin {
     }
     fn log_batch(_events: Vec<QueryEvent>) -> Result<(), String> {
         Ok(())
+    }
+    /// `Hook::QueryLogExt`: events with tag bits (`TAG_SYSTEM`, ...). Default: drop the tags and
+    /// call `log_batch`.
+    fn log_batch_tagged(events: Vec<TaggedEvent>) -> Result<(), String> {
+        Self::log_batch(events.into_iter().map(|e| e.event).collect())
     }
     fn on_event(_e: Event) {}
     /// Entries and/or raw list text for the plugin's blocklist (`Hook::BlocklistSource`).
@@ -208,6 +224,11 @@ macro_rules! export {
             impl __ex::query_log::Guest for __Shim {
                 fn batch(e: ::std::vec::Vec<$crate::QueryEvent>) -> ::std::result::Result<(), ::std::string::String> {
                     <$t as __P>::log_batch(e)
+                }
+            }
+            impl __ex::query_log_ext::Guest for __Shim {
+                fn batch(e: ::std::vec::Vec<$crate::TaggedEvent>) -> ::std::result::Result<(), ::std::string::String> {
+                    <$t as __P>::log_batch_tagged(e)
                 }
             }
             impl __ex::events::Guest for __Shim {
@@ -280,7 +301,7 @@ pub mod log {
 pub mod prelude {
     pub use crate::{
         Answer, BlockAction, EntryKind, ListData, ListEntry, MatchKind, RawList, DnsRecord, Event, EventKind, FilterAction, Filters, Hook, Plugin, Query, QueryEvent, ResolveAction, Response, Rule,
-        Target, call_json, dns, host, in_zone, kv, norm, parse_config,
+        TAG_SEARCH_LEAK, TAG_SYSTEM, TaggedEvent, Target, call_json, dns, host, in_zone, kv, norm, parse_config,
     };
 }
 

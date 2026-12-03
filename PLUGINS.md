@@ -263,6 +263,7 @@ from `rules.refresh` (use it as a timer). TinyGo components are ~1 MB vs ~100-35
 | `request-block.block` | `block` | hot, before built-in blocking | pool |
 | `response-post.post` | `post` | hot, every response | pool |
 | `query-log.batch` | `log_batch` | background, batched | bg |
+| `query-log-ext.batch` | `log_batch_tagged` (`Hook::QueryLogExt`) | background, batched; replaces `query-log.batch` when exported | bg |
 | `events.on` | `on_event` | background | bg |
 | `control.call` | `control` | `warren plugin call` | bg |
 | `blocklist-source.fetch` | `fetch_blocklist` | timer `hooks.blocklist.interval_secs` | fresh per call |
@@ -272,6 +273,14 @@ Host-side `hooks.rules` options for any rules plugin: `provider` (rule source na
 `plugin:<name>`; must not clash with a built-in or another plugin), `ptr` (derive PTR rules for the
 exact A/AAAA answers, config `rewrites` win) and `groups` (after each refresh, apply the plugin's
 `control("groups")` reply `{"members": [{ip, group, source}]}` as dynamic group membership).
+
+`query-log-ext` is additive in the same way: `batch(list<tagged-event>)` where `tagged-event = {event: query-event,
+tags: u32}`. The host computes `tags` on the log drain thread (never per query): bit `1` system traffic
+(`stats.system {clients, domains}`), bit `2` search-domain leak (`search_leaks.suffixes`). Unknown bits must be
+ignored. Rust SDK: list `Hook::QueryLogExt` (keep `Hook::QueryLog` too so older hosts still deliver untagged
+events) and override `log_batch_tagged`; its default drops the tags and calls `log_batch`. `TAG_SYSTEM` /
+`TAG_SEARCH_LEAK` are exported. pg-querylog stores them in `tags`; insights skips system events unless
+`include_system: true`.
 
 `view-rules` is an additive interface in `warren:plugin@0.2.0` (no version bump: existing components never
 import or export it and keep working). Each `view-rule` wraps a normal `rule` plus `views` (scope to client views
@@ -502,7 +511,8 @@ warren plugin pull ghcr.io/<you>/warren-plugin-<name>:<version>   # prints the s
 
 Table (created when `create_table`, default true): `ts timestamptz, client inet, qname text, qtype int, rcode int,
 answer text[], decision text, rule text, client_group text, latency_us int` plus (schema v2) `id bigint identity,
-stage text, action text, result text, upstream text`. On connect the plugin runs an idempotent migration: missing v2
+stage text, action text, result text, upstream text`, plus `tags integer NOT NULL DEFAULT 0` (the `query-log-ext`
+tag bits: `1` = `stats.system`, `2` = search-domain leak; older rows and older hosts write 0). On connect the plugin runs an idempotent migration: missing v2
 columns are added with `ADD COLUMN IF NOT EXISTS` and v0.2 rows are backfilled from `decision`/`rule`, so existing
 tables keep working and old rows are searchable. Indexes: `ts`, `(qname, ts)`, `(ts DESC, id DESC)`, `(client, ts DESC)`,
 `(result, ts DESC)`, `qname text_pattern_ops`, and a `pg_trgm` GIN index on `qname` when the extension can be created
@@ -522,8 +532,8 @@ results are RFC 3339 UTC strings (`ts`, `first_seen`, `last_seen`) or epoch ms (
 
 | method | params | result |
 |---|---|---|
-| `search` | `since`, `until` (half-open `[since, until)`), `client` (IP), `domain`, `domain_match` (`substring` default, or `suffix`; a `*.`/`.` prefix on `domain` also means suffix = that domain and its subdomains), `qtype` (number), `result`, `group`, `limit` (default 100, clamped to 1..1000), `cursor` | `{rows: [{ts, client, name, qtype, rcode, stage, action, group, upstream, duration_us, answer: [string], result, rule}], next_cursor: string\|null}` newest first |
-| `stats` | `since` (default now-24h), `until`, `bucket` (`1m`, `5m` default, `1h`), `top` (default 10, max 100), `client`, `group` | `{bucket, bucket_secs, totals: {total, blocked, cached, error, rewrite}, series: [{t, total, blocked, cached, error, rewrite}], top_domains, top_clients, top_blocked: [{key, count}], inserted, failed, pruned, connected, last_error}` (empty buckets are omitted) |
+| `search` | `since`, `until` (half-open `[since, until)`), `client` (IP), `domain`, `domain_match` (`substring` default, or `suffix`; a `*.`/`.` prefix on `domain` also means suffix = that domain and its subdomains), `qtype` (number), `result`, `group`, `system` (`include` default, `exclude`, `only`), `limit` (default 100, clamped to 1..1000), `cursor` | `{rows: [{ts, client, name, qtype, rcode, stage, action, group, upstream, duration_us, answer: [string], result, rule, system}], next_cursor: string\|null}` newest first |
+| `stats` | `since` (default now-24h), `until`, `bucket` (`1m`, `5m` default, `1h`), `top` (default 10, max 100), `client`, `group`, `include_system` (default false) | `{bucket, bucket_secs, include_system, totals: {total, blocked, cached, error, rewrite, system_hidden}, series: [{t, total, blocked, cached, error, rewrite}], top_domains, top_clients, top_blocked: [{key, count}], inserted, failed, pruned, connected, last_error}` (empty buckets are omitted) |
 | `client_summary` | `client` (required IP), `since` (default now-24h), `top` | `{client, total, blocked, cached, error, rewrite, distinct_domains, first_seen, last_seen, avg_duration_us, groups, qtypes, top_domains, top_blocked: [{key, count}]}` |
 | `pairs` | `since` (default now-7d), `until`, `limit` (5000, clamped 1..20000), `cursor` | `{rows: [[client, qname, total, blocked, rewrite]], next_cursor, total}` distinct client/name pairs in the window, keyset paged by `(client, qname)`; `total` (distinct pairs) only on the first page. Feeds `/blocklists/impact` |
 | `answer_ips` | `since` (default now-24h), `clients` (IP list, empty = all), `limit` (50000, clamped 1..200000) | `{rows: [[client, ip]], truncated}` distinct A/AAAA answer addresses per client. Feeds the `/bypass` traffic cross-check |

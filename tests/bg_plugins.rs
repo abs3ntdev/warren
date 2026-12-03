@@ -100,7 +100,9 @@ async fn query_log_full_queue_drops_without_blocking_and_failures_count() {
     let server = start(&d, &base(&d, up, json!([p]))).await;
     let dns = server.dns_addrs[0];
     let mut slowest = Duration::ZERO;
-    for i in 0..20 {
+    // 40 queries: at most queue (2) + one in-flight batch per 500 ms get through, so >= 10 drop
+    // with margin (20 was flaky: a slow first query let the consumer drain a few more).
+    for i in 0..40 {
         let t = std::time::Instant::now();
         query_rcode(dns, &format!("s{i}.test")).await.unwrap();
         slowest = slowest.max(t.elapsed());
@@ -345,7 +347,10 @@ async fn pg_querylog_writes_rows_and_prunes() {
         "limits": { "bg_timeout_ms": 10000 },
         "config": { "host": "127.0.0.1", "port": pg.port, "db": "dns", "user": "warren", "table": "qlog", "retention_days": 7 },
     });
-    let server = start(&d, &base(&d, up, json!([p]))).await;
+    let mut cfg = base(&d, up, json!([p]));
+    // `static.test` is health-check noise: tagged system (bit 1) on the drain thread.
+    cfg["stats"] = json!({ "system": { "domains": ["static.test"] } });
+    let server = start(&d, &cfg).await;
     let dns = server.dns_addrs[0];
     query_rcode(dns, "static.test").await.unwrap();
     for i in 0..20 {
@@ -370,6 +375,8 @@ async fn pg_querylog_writes_rows_and_prunes() {
     let row = psql(&pg, "SELECT stage, result, upstream IS NOT NULL FROM qlog WHERE qname = 'q3.test'");
     assert_eq!(row, "upstream|allowed|t");
     assert_eq!(psql(&pg, "SELECT result FROM qlog WHERE qname = 'static.test'"), "rewrite");
+    assert_eq!(psql(&pg, "SELECT tags FROM qlog WHERE qname = 'static.test'"), "1", "system tag");
+    assert_eq!(psql(&pg, "SELECT count(*) FROM qlog WHERE tags <> 0"), "1", "only the system name is tagged");
     let idx = psql(&pg, "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'qlog'");
     for i in ["qlog_ts_id", "qlog_client_ts", "qlog_qname_pat", "qlog_qname_trgm"] {
         assert!(idx.contains(i), "{idx}");
@@ -444,9 +451,20 @@ async fn pg_querylog_writes_rows_and_prunes() {
     assert!(call(&d, "pglog", "search", json!({"bogus": 1})).await.is_err());
     assert_eq!(search(json!({"limit": 5000})).await["rows"].as_array().unwrap().len(), total.min(1000));
 
-    // stats: buckets + top lists.
+    // system filter on search.
+    assert_eq!(names(&search(json!({"system": "only"})).await), ["static.test"]);
+    assert!(!names(&search(json!({"system": "exclude", "limit": 1000})).await).contains(&"static.test".to_string()));
+    assert_eq!(search(json!({"system": "only"})).await["rows"][0]["system"], true);
+    assert!(call(&d, "pglog", "search", json!({"system": "maybe"})).await.is_err());
+
+    // stats: buckets + top lists. System rows are excluded by default and counted in `system_hidden`.
     let v = call(&d, "pglog", "stats", json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3})).await.unwrap();
+    assert_eq!(v["totals"]["total"].as_u64().unwrap() as usize, total - 1, "{v}");
+    assert_eq!(v["totals"]["system_hidden"], 1, "{v}");
+    assert!(!v["top_domains"].as_array().unwrap().iter().any(|r| r["key"] == "static.test"), "{v}");
+    let v = call(&d, "pglog", "stats", json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3, "include_system": true})).await.unwrap();
     assert_eq!(v["totals"]["total"].as_u64().unwrap() as usize, total, "{v}");
+    assert_eq!(v["totals"]["system_hidden"], 0, "{v}");
     assert_eq!(v["totals"]["blocked"], 3, "{v}");
     assert_eq!(v["totals"]["error"], 1, "{v}");
     assert!(v["totals"]["cached"].as_u64().unwrap() >= 1, "{v}");

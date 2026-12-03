@@ -341,6 +341,31 @@ async fn temp_rules_stats_upstreams_plugins() {
     let (st, v) = call(&s, "GET", "/stats?top=5", Some(READER), None).await;
     assert_eq!(st, 200, "{v}");
     assert!(v["blocklist"]["stored"].as_u64().is_some(), "{v}");
+    // stats.system hides health-check names from top_names (read-time filter) unless asked.
+    {
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{Name, RecordType};
+        for n in ["nas.lan.", "nas.lan.", "health.nas.lan.", "health.nas.lan.", "health.nas.lan."] {
+            let mut m = Message::query();
+            m.add_query(Query::query(Name::from_ascii(n).unwrap(), RecordType::A));
+            s.server.resolver.handle_bytes("127.0.0.1".parse().unwrap(), &m.to_vec().unwrap()).await;
+        }
+        let names = |v: &Value| v["top_names"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (_, v) = call(&s, "GET", "/stats?top=5", Some(READER), None).await;
+        assert_eq!(names(&v), ["health.nas.lan", "nas.lan"], "no stats.system yet: {v}");
+        let mut cfg = s.server.resolver.config();
+        cfg.stats.system.domains = vec!["health.nas.lan".into()];
+        s.server.resolver.reload(&cfg).unwrap();
+        let (_, v) = call(&s, "GET", "/stats?top=5", Some(READER), None).await;
+        assert_eq!(names(&v), ["nas.lan"], "{v}");
+        let (_, v) = call(&s, "GET", "/stats?top=5&include_system=true", Some(READER), None).await;
+        assert_eq!(names(&v), ["health.nas.lan", "nas.lan"], "{v}");
+        cfg.stats.system = Default::default();
+        cfg.stats.system.clients = vec!["127.0.0.1/32".parse().unwrap()];
+        s.server.resolver.reload(&cfg).unwrap();
+        let (_, v) = call(&s, "GET", "/stats?top=5", Some(READER), None).await;
+        assert!(names(&v).is_empty(), "client filter: {v}");
+    }
     let (_, v) = call(&s, "GET", "/upstreams", Some(READER), None).await;
     assert_eq!(v["upstreams"][0]["upstream"], "udp://127.0.0.1:9", "{v}");
     {

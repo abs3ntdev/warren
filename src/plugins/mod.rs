@@ -283,7 +283,7 @@ impl PluginManager {
                     let mut bgt = vec![];
                     let mut log = None;
                     if let Some(h) = inst.v2() {
-                        if h.exports.log {
+                        if h.exports.log || h.exports.log_ext {
                             let (s, t) = bg::start_log(inst.clone(), h);
                             log = Some(s);
                             bgt.push(t);

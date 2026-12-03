@@ -18,6 +18,8 @@ export interface QueryRow {
 	answer: string[];
 	result: QueryResult;
 	rule: string | null;
+	/** Tagged `stats.system` (health checks, the server itself). */
+	system?: boolean;
 }
 
 export interface SearchParams {
@@ -29,6 +31,8 @@ export interface SearchParams {
 	qtype?: number;
 	result?: QueryResult;
 	group?: string;
+	/** `stats.system` rows: include (default), exclude or only. */
+	system?: 'include' | 'exclude' | 'only';
 	limit?: number;
 	cursor?: string;
 }
@@ -62,12 +66,15 @@ export interface StatsParams {
 	top?: number;
 	client?: string;
 	group?: string;
+	/** Count `stats.system` traffic (default false). */
+	include_system?: boolean;
 }
 
 export interface StatsResponse {
 	bucket: Bucket;
 	bucket_secs: number;
-	totals: Counts;
+	totals: Counts & { system_hidden?: number };
+	include_system?: boolean;
 	series: SeriesPoint[];
 	top_domains: TopEntry[];
 	top_clients: TopEntry[];

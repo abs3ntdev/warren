@@ -340,4 +340,13 @@
   //   "exclude": ["192.168.0.100", "192.168.0.229"],
   //   "traffic": { "window_mins": 60, "dns_lookback_hours": 24, "min_score": 20 },
   // },
+
+  // --- System traffic: health checks and the server's own lookups. Tagged on the log drain
+  // thread (no query-path cost); the dashboard, top lists and query-log stats hide it by default. ---
+  // "stats": {
+  //   "system": {
+  //     "clients": ["127.0.0.1/32", "192.168.0.229/32"],
+  //     "domains": ["warren-health.asdf.cafe"],
+  //   },
+  // },
 }

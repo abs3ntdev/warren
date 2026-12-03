@@ -35,6 +35,7 @@ const SCHEMA: &str = r#"{
   "additionalProperties": false,
   "properties": {
     "max_clients": { "type": "integer", "minimum": 1, "default": 1024, "description": "Clients tracked at once (least recently seen evicted). ~5 KiB each." },
+    "include_system": { "type": "boolean", "default": false, "description": "Count queries the server tags as system traffic (stats.system: health checks, the server itself). Default: skipped." },
     "alerts": {
       "type": "object",
       "additionalProperties": false,
@@ -62,6 +63,8 @@ struct Cfg {
     max_clients: usize,
     #[serde(default)]
     alerts: AlertCfg,
+    #[serde(default)]
+    include_system: bool,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +76,8 @@ struct Device {
 
 struct St {
     stats: Stats,
+    include_system: bool,
+    system_skipped: u64,
     alerts_sent: u64,
     /// Last `ANOMALY_RING` anomalies (newest last), mirrored to kv `anomalies` so they survive restarts.
     recent: Vec<Recorded>,
@@ -169,7 +174,7 @@ fn alert(a: &Anomaly, names: &std::collections::HashMap<IpAddr, String>) {
 struct P;
 
 impl Plugin for P {
-    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::Rules, Hook::Control];
+    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::QueryLogExt, Hook::Rules, Hook::Control];
 
     fn config_schema() -> String {
         SCHEMA.into()
@@ -179,16 +184,24 @@ impl Plugin for P {
         let cfg: Cfg = parse_config(&config)?;
         let stats = Stats::new(cfg.max_clients, cfg.alerts);
         let recent = kv::get("anomalies").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        ST.with(|s| *s.borrow_mut() = Some(St { stats, alerts_sent: 0, recent }));
+        ST.with(|s| *s.borrow_mut() = Some(St { stats, include_system: cfg.include_system, system_skipped: 0, alerts_sent: 0, recent }));
         Ok(Filters::default())
     }
 
     fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
+        Self::log_batch_tagged(events.into_iter().map(|event| TaggedEvent { event, tags: 0 }).collect())
+    }
+
+    fn log_batch_tagged(events: Vec<TaggedEvent>) -> Result<(), String> {
         let (found, clients) = with(|st| {
             let mut found = vec![];
             let mut ts = 0;
-            for e in &events {
+            for TaggedEvent { event: e, tags } in &events {
                 ts = ts.max(e.timestamp_ms);
+                if tags & TAG_SYSTEM != 0 && !st.include_system {
+                    st.system_skipped += 1;
+                    continue;
+                }
                 // Dropped queries (ACL, malformed) have no rcode: not client activity.
                 if e.rcode.is_none() || e.name.is_empty() {
                     continue;
@@ -280,7 +293,7 @@ impl Plugin for P {
                     serde_json::json!({ "anomalies": rows, "new_domains_per_minute": st.stats.alerts.new_domains_per_minute })
                 })?
             }
-            "stats" => with(|st| serde_json::json!({ "clients": st.stats.len(), "events": st.stats.events, "alerts": st.alerts_sent, "names": names.len(), "names_error": kv::get("names_error") }))?,
+            "stats" => with(|st| serde_json::json!({ "clients": st.stats.len(), "events": st.stats.events, "alerts": st.alerts_sent, "system_skipped": st.system_skipped, "names": names.len(), "names_error": kv::get("names_error") }))?,
             m => return Err(format!("unknown method {m} (top, summary, client, anomalies, stats)")),
         };
         Ok(v.to_string())

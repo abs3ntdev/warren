@@ -3214,6 +3214,13 @@
     },
     "StatsQuery": {
       "properties": {
+        "include_system": {
+          "description": "Include `stats.system` traffic in `top_names` (default false: hidden).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "top": {
           "description": "Number of top queried names (default 20, max 1000).",
           "format": "uint",

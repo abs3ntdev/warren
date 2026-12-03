@@ -28,7 +28,8 @@
 	// Each source loads independently: core endpoints (/status, /stats, /upstreams) always work,
 	// query history (/querylog/stats) only when a query-log plugin is configured.
 	async function load() {
-		const [o, c, u] = await Promise.allSettled([api.status(), api.coreStats(10), api.upstreams()]);
+		const sys = app.includeSystem;
+		const [o, c, u] = await Promise.allSettled([api.status(), api.coreStats(10, sys), api.upstreams()]);
 		if (o.status === 'fulfilled') overview = o.value;
 		if (c.status === 'fulfilled') core = c.value;
 		if (u.status === 'fulfilled') ups = u.value;
@@ -36,7 +37,7 @@
 		error = failed ? errText((failed as PromiseRejectedResult).reason) : '';
 		if (overview?.querylog) {
 			try {
-				stats = await api.stats({ since: Date.now() - range.ms, bucket: range.bucket });
+				stats = await api.stats({ since: Date.now() - range.ms, bucket: range.bucket, include_system: sys });
 			} catch (e) {
 				stats = null;
 				error ||= errText(e);
@@ -48,6 +49,7 @@
 
 	$effect(() => {
 		void range;
+		void app.includeSystem;
 		load();
 		const t = setInterval(load, 15000);
 		return () => clearInterval(t);
@@ -77,6 +79,10 @@
 
 <PageHeader title="Dashboard" sub={overview ? `${overview.node} · ${clusterLabel(overview)} · up ${fmtUptime(overview.uptime_secs)} · v${overview.version}` : ''}>
 	{#snippet actions()}
+		<label class="flex items-center gap-1.5 text-sm text-muted" title="Health checks and the server's own lookups (stats.system)">
+			<input type="checkbox" data-testid="include-system" checked={app.includeSystem} onchange={(e) => app.setIncludeSystem(e.currentTarget.checked)} />
+			System traffic{#if !app.includeSystem && t?.system_hidden}<span class="tabular-nums" data-testid="system-hidden"> ({fmtCompact(t.system_hidden)} hidden)</span>{/if}
+		</label>
 		<div class="flex rounded-lg border border-line bg-panel2 p-0.5">
 			{#each ranges as r (r.key)}
 				<button class="rounded-md px-3 py-1 text-sm {range.key === r.key ? 'bg-panel font-medium text-fg shadow' : 'text-muted'}" onclick={() => (range = r)}>{r.label}</button>

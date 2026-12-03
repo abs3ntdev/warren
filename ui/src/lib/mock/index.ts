@@ -231,6 +231,30 @@ function makeRow(tsMs: number, client?: string): StoredRow {
 	};
 }
 
+/** Mock `stats.system`: health checks from the server itself (tagged, hidden by default). */
+export const SYSTEM_NAME = 'warren-health.lan';
+function systemRow(tsMs: number): StoredRow {
+	return {
+		id: nextId++,
+		tsMs,
+		ts: new Date(tsMs).toISOString().replace(/\.(\d{3})Z$/, '.$1000Z'),
+		client: '127.0.0.1',
+		name: SYSTEM_NAME,
+		qtype: 1,
+		rcode: 0,
+		stage: 'rewrite',
+		action: 'answer',
+		group: null,
+		upstream: null,
+		duration_us: 20,
+		answer: ['192.168.0.229'],
+		result: 'rewrite',
+		rule: `config:${SYSTEM_NAME}`,
+		system: true
+	};
+}
+
+let seedTick = 0;
 function seedRows() {
 	const end = now();
 	let t = end - 24 * 3600_000;
@@ -240,6 +264,8 @@ function seedRows() {
 		const load = 0.25 + 0.75 * Math.max(0, Math.sin(((hour - 6) / 24) * Math.PI * 2 - 0.3) * 0.5 + 0.5);
 		t += Math.floor((8000 / load) * (0.2 + rnd()));
 		if (t < end) rows.push(makeRow(t));
+		// Health check every ~6th tick, appended after (does not consume the seeded RNG).
+		if (t < end && ++seedTick % 6 === 0) rows.push(systemRow(t));
 	}
 }
 seedRows();
@@ -459,6 +485,8 @@ function filterRows(p: URLSearchParams): StoredRow[] {
 	const qtype = p.get('qtype');
 	const result = p.get('result');
 	const group = p.get('group');
+	const system = p.get('system') ?? 'include';
+	if (!['include', 'exclude', 'only'].includes(system)) throw new Error(`system must be include, exclude or only`);
 	let domain = p.get('domain')?.trim().replace(/\.$/, '').toLowerCase() ?? '';
 	let suffix = p.get('domain_match') === 'suffix';
 	if (domain.startsWith('*.')) [domain, suffix] = [domain.slice(2), true];
@@ -472,6 +500,7 @@ function filterRows(p: URLSearchParams): StoredRow[] {
 			(!qtype || r.qtype === Number(qtype)) &&
 			(!result || r.result === result) &&
 			(!group || r.group === group) &&
+			(system === 'include' || (system === 'only') === !!r.system) &&
 			(!domain || (suffix ? r.name === domain || r.name.endsWith(`.${domain}`) : r.name.includes(domain)))
 	);
 }
@@ -676,7 +705,7 @@ export async function handle(req: Request): Promise<Response> {
 				return json({ enabled: true, qps: 200, burst: 400, action: 'drop', limited_total: 5321, tracked_clients: 14, clients: [{ client: '192.168.0.66', limited: 5300, tokens: 0, limiting: true }, { client: '192.168.0.57', limited: 21, tokens: 380, limiting: false }] });
 			case path === '/stats': {
 				const n = Math.min(Math.max(Number(p.get('top') ?? 20), 1), 100);
-				const st = rows.filter((r) => r.tsMs > now() - 86400_000);
+				const st = rows.filter((r) => r.tsMs > now() - 86400_000 && (p.get('include_system') === 'true' || !r.system));
 				const m = new Map<string, { name: string; qtype: string; count: number; client: string | null }>();
 				for (const r of st) {
 					const k = `${r.name}|${r.qtype}|${r.client}`;
@@ -752,7 +781,9 @@ export async function handle(req: Request): Promise<Response> {
 				const secs = { '1m': 60, '5m': 300, '1h': 3600 }[bucket];
 				if (!secs) return err(400, 'bad_request', `bucket must be 1m, 5m or 1h, got "${bucket}"`);
 				if (!p.get('since')) p.set('since', String(now() - 86400_000));
-				const rs = filterRows(p);
+				const includeSystem = p.get('include_system') === 'true';
+				const all = filterRows(p);
+				const rs = includeSystem ? all : all.filter((r) => !r.system);
 				const n = Math.min(Math.max(Number(p.get('top') ?? 10), 1), 100);
 				const series = new Map<number, SeriesPoint>();
 				for (const r of rs) {
@@ -765,7 +796,8 @@ export async function handle(req: Request): Promise<Response> {
 				return json({
 					bucket,
 					bucket_secs: secs,
-					totals: count(rs),
+					totals: { ...count(rs), system_hidden: all.length - rs.length },
+					include_system: includeSystem,
 					series: [...series.values()].sort((a, b) => a.t - b.t),
 					top_domains: top(rs, (r) => r.name, n),
 					top_clients: top(rs, (r) => r.client, n),

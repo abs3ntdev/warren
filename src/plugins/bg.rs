@@ -50,7 +50,12 @@ pub struct LogSinks(Arc<LogShared>);
 impl Default for LogSinks {
     fn default() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(1);
-        Self(Arc::new(LogShared { id: NEXT.fetch_add(1, Ordering::Relaxed), active: Default::default(), sinks: Default::default() }))
+        Self(Arc::new(LogShared {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            active: Default::default(),
+            sinks: Default::default(),
+            tagger: Default::default(),
+        }))
     }
 }
 
@@ -58,6 +63,45 @@ struct LogShared {
     id: u32,
     active: std::sync::atomic::AtomicBool,
     sinks: arc_swap::ArcSwap<Vec<LogSink>>,
+    /// Event tags (`stats.system`, search leaks), applied on the drain thread only.
+    tagger: arc_swap::ArcSwap<Tagger>,
+}
+
+/// Tag bits of `query-log-ext` (`wit/v0.2`): system traffic.
+pub const TAG_SYSTEM: u32 = 1;
+
+/// Computes `query-log-ext` tags from config. Runs on the drain thread, never per query.
+#[derive(Debug, Default, Clone)]
+pub struct Tagger {
+    clients: Vec<ipnet::IpNet>,
+    domains: Vec<String>,
+}
+
+impl Tagger {
+    pub fn new(cfg: &crate::config::Config) -> Self {
+        let n = |v: &[String]| v.iter().map(|d| crate::rewrite::normalize(d)).filter(|d| !d.is_empty()).collect();
+        Self {
+            clients: cfg.stats.system.clients.clone(),
+            domains: n(&cfg.stats.system.domains),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty() && self.domains.is_empty()
+    }
+
+    /// `stats.system` match (client CIDR or name suffix).
+    pub fn is_system(&self, client: std::net::IpAddr, name: &str) -> bool {
+        self.clients.iter().any(|n| n.contains(&client)) || self.domains.iter().any(|d| crate::rewrite::in_zone(name, d))
+    }
+
+    pub fn tags(&self, client: std::net::IpAddr, name: &str) -> u32 {
+        let mut t = 0;
+        if self.is_system(client, name) {
+            t |= TAG_SYSTEM;
+        }
+        t
+    }
 }
 
 /// Fixed-capacity inline UTF-8 string (truncated on a char boundary).
@@ -185,6 +229,11 @@ impl LogSinks {
         }
     }
 
+    /// Replace the event tagger (config load / reload).
+    pub fn set_tagger(&self, t: Tagger) {
+        self.0.tagger.store(Arc::new(t));
+    }
+
     pub(crate) fn set(&self, v: Vec<LogSink>) {
         let active = !v.is_empty();
         self.0.sinks.store(Arc::new(v));
@@ -221,13 +270,13 @@ fn drain_loop() {
         }
         nice(19);
     }
-    let mut sinks: std::collections::HashMap<u32, Arc<Vec<LogSink>>> = Default::default();
+    let mut sinks: std::collections::HashMap<u32, (Arc<Vec<LogSink>>, Arc<Tagger>)> = Default::default();
     loop {
         std::thread::sleep(Duration::from_millis(5));
         sinks.clear();
         for (id, w) in registry().lock().unwrap().iter() {
             if let Some(sh) = w.upgrade() {
-                sinks.insert(*id, sh.sinks.load_full());
+                sinks.insert(*id, (sh.sinks.load_full(), sh.tagger.load_full()));
             }
         }
         let all: Vec<Arc<Ring>> = {
@@ -240,10 +289,11 @@ fn drain_loop() {
             // Bounded per pass so one busy ring cannot starve the others.
             for _ in 0..RING {
                 let Some(rec) = ring.q.pop() else { break };
-                let Some(targets) = sinks.get(&rec.sink).filter(|t| !t.is_empty()) else { continue };
+                let Some((targets, tagger)) = sinks.get(&rec.sink).filter(|t| !t.0.is_empty()) else { continue };
+                let tags = if tagger.is_empty() { 0 } else { tagger.tags(rec.client, rec.name.as_str()) };
                 let ev = to_event(&rec);
                 for s in targets.iter() {
-                    if s.tx.try_send(ev.clone()).is_err() {
+                    if s.tx.try_send((ev.clone(), tags)).is_err() {
                         s.dropped.fetch_add(1, Ordering::Relaxed);
                         crate::metrics::global().plugin_log_dropped(&s.plugin);
                     }
@@ -272,17 +322,17 @@ fn to_event(r: &LogRecord) -> QueryEvent {
 #[derive(Clone)]
 pub struct LogSink {
     pub plugin: String,
-    tx: mpsc::Sender<QueryEvent>,
+    tx: mpsc::Sender<(QueryEvent, u32)>,
     dropped: Arc<AtomicU64>,
 }
 
 pub(crate) fn start_log(p: Arc<crate::plugins::runtime::Loaded>, hot: &HotPlugin) -> (LogSink, tokio::task::JoinHandle<()>) {
     let cfg = hot.cfg.hooks.log.clone();
-    let (tx, mut rx) = mpsc::channel::<QueryEvent>(cfg.queue);
+    let (tx, mut rx) = mpsc::channel::<(QueryEvent, u32)>(cfg.queue);
     let sink = LogSink { plugin: hot.cfg.name.clone(), tx, dropped: Default::default() };
     let task = bg_runtime().spawn(async move {
         let Some(hot) = p.v2() else { return };
-        let mut buf: Vec<QueryEvent> = Vec::with_capacity(cfg.batch_size);
+        let mut buf: Vec<(QueryEvent, u32)> = Vec::with_capacity(cfg.batch_size);
         let flush = Duration::from_millis(cfg.flush_ms);
         loop {
             // Wait for the first event, then gather until batch_size or flush interval.
@@ -298,11 +348,11 @@ pub(crate) fn start_log(p: Arc<crate::plugins::runtime::Loaded>, hot: &HotPlugin
                 }
             }
             let n = buf.len();
-            if let Err(e) = hot.log_batch(&buf).await {
+            let batch = std::mem::replace(&mut buf, Vec::with_capacity(cfg.batch_size));
+            if let Err(e) = hot.log_batch(batch).await {
                 tracing::warn!(target: "warren::plugin", plugin = %hot.cfg.name, "log.batch of {n} events failed (dropped): {e:#}");
                 crate::metrics::global().plugin_log_failed(&hot.cfg.name, n as u64);
             }
-            buf.clear();
         }
     });
     (sink, task)
@@ -353,4 +403,22 @@ pub(crate) fn start_events(p: Arc<crate::plugins::runtime::Loaded>) -> tokio::ta
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tagger_marks_system_clients_and_domains() {
+        let cfg = crate::config::Config::from_jsonc(r#"{"stats": {"system": {"clients": ["127.0.0.1/32", "192.168.0.229/32"], "domains": ["Warren-Health.asdf.cafe."]}}}"#, "t").unwrap();
+        let t = Tagger::new(&cfg);
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(t.tags(ip("127.0.0.1"), "example.com"), TAG_SYSTEM);
+        assert_eq!(t.tags(ip("192.168.0.5"), "warren-health.asdf.cafe"), TAG_SYSTEM);
+        assert_eq!(t.tags(ip("192.168.0.5"), "x.warren-health.asdf.cafe"), TAG_SYSTEM);
+        assert_eq!(t.tags(ip("192.168.0.5"), "asdf.cafe"), 0);
+        assert_eq!(t.tags(ip("192.168.0.5"), "notwarren-health.asdf.cafe"), 0);
+        assert!(Tagger::new(&crate::config::Config::default()).is_empty());
+    }
 }

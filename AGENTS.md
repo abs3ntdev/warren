@@ -187,6 +187,12 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   `cargo test`, e2e in `tests/insights.rs`).
   `just plugins` builds all ten (incl. `plugins/config-history`, `plugins/insights`, `plugins/example-leases`) into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
+- System traffic (`stats.system {clients, domains}`, `bg.rs` `Tagger`): tagged on the log drain thread (never per
+  query; the hot path is unchanged) and delivered through the additive `query-log-ext` interface (`tagged-event
+  {event, tags}`, bit 1 system, bit 2 search leak; world `full-ext`, which the Rust SDK uses, so `full` and the Go SDK
+  are unchanged). pg-querylog stores `tags`; `stats` excludes system rows unless `include_system`, `search` takes
+  `system=include|exclude|only`; `/stats` filters `top_names` at read time; insights skips them. UI toggle
+  `app.includeSystem` (localStorage `warren.includeSystem`).
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
   `bg::emit(kind, subject, detail)` from control.rs vrrp, blocking.rs list failure, upstream.rs, server reload,

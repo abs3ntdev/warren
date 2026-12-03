@@ -313,6 +313,7 @@ impl Resolver {
             }),
         };
         me.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);
+        me.inner.hot.logs.set_tagger(crate::plugins::bg::Tagger::new(cfg));
         me.publish_static(cfg);
         Ok(me)
     }
@@ -333,6 +334,7 @@ impl Resolver {
         self.inner.predictor.set_max_names(cfg.cache.predictive.max_names);
         if !self.inner.sandbox {
             self.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);
+            self.inner.hot.logs.set_tagger(crate::plugins::bg::Tagger::new(cfg));
         }
         *self.inner.rt.write().unwrap() = Arc::new(rt);
         Ok(())

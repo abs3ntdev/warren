@@ -171,7 +171,7 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 | method | path | response |
 |---|---|---|
 | GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, pause: Pause \| null, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}}` (`reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
-| GET | `/stats?top=20` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}` |
+| GET | `/stats?top=20&include_system=false` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}`. `top_names` hides `stats.system` names / clients unless `include_system=true` (read-time filter; the counter also feeds `diff`). |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
 | GET | `/upstreams` | `{strategy, divergence_total, dnssec_check, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences, dnssec: {validates: true\|false\|null, checked_at, detail, regressed}}]}`. `dnssec` comes from the background `upstream.dnssec_check` (`validates: null` = unknown / not checked yet, `regressed` = validated before, does not now). |
 | GET | `/upstreams/{label}/failures` | `{upstream, failures: [{ts, qname, qtype, client, kind, message, rcode, elapsed_ms}]}`: last 50 failures of a configured upstream, newest first. `label` is the URL-encoded `upstream` from `/upstreams` (e.g. `udp%3A%2F%2F9.9.9.9%3A53`); unknown -> 404. `kind`: `error` (transport), `timeout`, `servfail`, `refused` (`rcode` set for the last two). `ts` is unix ms. In memory only, recorded on the failure path only. `client` is `null` (not tracked at the upstream layer yet). |
@@ -453,8 +453,8 @@ Thin proxies. `404 not_found` if the plugin is not configured.
 
 | method | path | plugin method |
 |---|---|---|
-| GET | `/querylog/search?since&until&client&domain&domain_match&qtype&result&group&limit&cursor` | `search` (numeric `limit, qtype, top, since, until` are converted) |
-| GET | `/querylog/stats?since&until&bucket&top&client&group` | `stats` |
+| GET | `/querylog/search?since&until&client&domain&domain_match&qtype&result&group&system&limit&cursor` | `search` (numeric `limit, qtype, top, since, until` are converted). `system=include` (default) / `exclude` / `only` filters `stats.system` rows; rows carry `system: bool`. |
+| GET | `/querylog/stats?since&until&bucket&top&client&group&include_system` | `stats`. `stats.system` rows are excluded unless `include_system=true` (boolean params `include_system` are converted); `totals.system_hidden` counts what was left out. |
 | GET | `/querylog/clients/{ip}?since&top` | `client_summary` (`client` from the path) |
 | GET | `/querylog/trends?range=7d\|30d\|90d&bucket=day\|week&clients=ip,ip&top` | `trends` (rollups) |
 | GET | `/querylog/upstreams?range=24h\|7d\|30d\|90d&bucket=hour\|day` | `upstreams` (race wins, latency percentiles, failures) |

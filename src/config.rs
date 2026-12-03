@@ -66,6 +66,10 @@ pub struct Config {
     /// Never used on the DNS path.
     #[serde(default)]
     pub bypass: crate::bypass::BypassConfig,
+    /// Query statistics: which traffic counts as `system` (health checks, the server itself).
+    /// Tagged on the log drain thread, never on the query path.
+    #[serde(default, skip_serializing_if = "StatsConfig::is_empty")]
+    pub stats: StatsConfig,
     /// Deprecated top-level `unifi` key (pre vendor-neutral bypass). Accepted with a warning:
     /// `exclude` / `traffic` map into `bypass` when `bypass` is absent, the rest is ignored.
     #[serde(default, skip_serializing)]
@@ -75,6 +79,43 @@ pub struct Config {
     #[serde(skip)]
     #[schemars(skip)]
     pub warnings: Vec<String>,
+}
+
+/// `stats`: statistics settings (never used for answers).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct StatsConfig {
+    /// Queries marked `system` (self / health-check noise). The dashboard, top lists and
+    /// query-log stats hide them by default (toggle `include_system`); the query log keeps them
+    /// with `system = true`.
+    #[serde(skip_serializing_if = "SystemTraffic::is_empty")]
+    pub system: SystemTraffic,
+}
+
+impl StatsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.system.is_empty()
+    }
+}
+
+/// `stats.system`: a query is system traffic when its client is in `clients` OR its name is
+/// in `domains` (suffix match: `example.com` covers itself and every name below it).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SystemTraffic {
+    /// Client IPs / CIDRs, e.g. `127.0.0.1/32`, the reverse proxy, the monitoring host.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>")]
+    pub clients: Vec<IpNet>,
+    /// Domains (suffix match), e.g. `warren-health.example.com`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+}
+
+impl SystemTraffic {
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty() && self.domains.is_empty()
+    }
 }
 
 /// Management API settings.

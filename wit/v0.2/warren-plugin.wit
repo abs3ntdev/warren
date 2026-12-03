@@ -227,6 +227,22 @@ interface query-log {
   batch: func(events: list<query-event>) -> result<_, string>;
 }
 
+/// Optional, additive: `query-log` plus per-event tags computed by the host off the query
+/// path (on the log drain thread). When a component exports both, the host calls this one
+/// instead of `query-log.batch` (same batching, queue and drop rules).
+interface query-log-ext {
+  use query-log.{query-event};
+  /// Tag bits (unknown bits must be ignored; new bits may be added without a version bump).
+  /// - `1` system: client or name matches `stats.system` (health checks, the server itself).
+  /// - `2` search-leak: `<public fqdn>.<local search suffix>` (`search_leaks.suffixes`), a
+  ///   client appending its search domain to a name that already failed.
+  record tagged-event {
+    event: query-event,
+    tags: u32,
+  }
+  batch: func(events: list<tagged-event>) -> result<_, string>;
+}
+
 /// Background timer (`hooks.blocklist.interval_secs`, default 3600): the returned list becomes the
 /// named blocklist `hooks.blocklist.list_name` (default: the plugin name) that blocking groups
 /// reference like any configured list. Cached on disk; a failed fetch keeps the last list.
@@ -298,7 +314,7 @@ interface control {
 /// exports more interfaces than they use (e.g. the SDK's `full` world with default no-op
 /// hooks) export this so the host only calls the listed hooks. Names: `rules`, `view-rules`,
 /// `request-filter`, `request-resolve`, `request-block`, `response-post`, `query-log`,
-/// `events`, `control`, `blocklist-source`.
+/// `query-log-ext`, `events`, `control`, `blocklist-source`.
 interface manifest {
   hooks: func() -> list<string>;
 }
@@ -376,8 +392,15 @@ world view-rule-provider {
 /// Everything the host binds: `full` plus additive optional interfaces. Plugins build from
 /// `full` (or a smaller world) and add `export view-rules` as needed.
 world host-full {
-  include full;
+  include full-ext;
   export view-rules;
+}
+
+/// `full` plus the additive `query-log-ext` (the Rust SDK builds from this world). Kept separate
+/// so components generated from `full` (raw WIT, Go SDK) need no new export.
+world full-ext {
+  include full;
+  export query-log-ext;
 }
 
 /// Every hook (the host and the Rust SDK use this world; plugins built from it should

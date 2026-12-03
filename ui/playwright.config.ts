@@ -24,7 +24,7 @@ export default defineConfig({
 	},
 	projects: [
 		{ name: 'desktop', use: { ...devices['Desktop Chrome'] } },
-		{ name: 'mobile', use: { ...devices['Pixel 7'] }, testMatch: /(pages|devsort-latency|analytics|clients|upstream-failures|connect|bypass)\.spec/ }
+		{ name: 'mobile', use: { ...devices['Pixel 7'] }, testMatch: /(pages|devsort-latency|analytics|clients|upstream-failures|connect|bypass|ops)\.spec/ }
 	],
 	webServer: {
 		// Mock build in its own dir so the deployable `build/` (real API) is never overwritten.

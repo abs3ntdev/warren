@@ -43,6 +43,7 @@
 			result: result || undefined,
 			qtype: qtype ? Number(qtype) : undefined,
 			group: group || undefined,
+			system: app.includeSystem ? undefined : 'exclude',
 			since: w ? Date.now() - w : undefined,
 			limit: 100
 		};
@@ -110,7 +111,7 @@
 
 	let debounce: ReturnType<typeof setTimeout>;
 	$effect(() => {
-		void [domain, client, result, qtype, group, window_];
+		void [domain, client, result, qtype, group, window_, app.includeSystem];
 		clearTimeout(debounce);
 		debounce = setTimeout(reset, 250);
 	});
@@ -145,6 +146,7 @@
 
 <PageHeader title="Query log" sub="Newest first. Click a row for the resolution chain.">
 	{#snippet actions()}
+		<label class="flex items-center gap-2 text-sm text-muted" title="Health checks and the server's own lookups (stats.system)"><input type="checkbox" data-testid="include-system" checked={app.includeSystem} onchange={(e) => app.setIncludeSystem(e.currentTarget.checked)} class="accent-[var(--color-accent)]" /> system</label>
 		<label class="flex items-center gap-2 text-sm text-muted"><input type="checkbox" bind:checked={live} class="accent-[var(--color-accent)]" /> live</label>
 	{/snippet}
 </PageHeader>
@@ -184,7 +186,7 @@
 				onclick={() => toggle(r)}
 			>
 				<span class="order-3 text-xs text-muted tabular-nums md:order-none">{fmtTime(r.ts)}</span>
-				<span class="order-1 truncate font-mono text-[13px] md:order-none {r.result === 'blocked' ? 'text-block' : ''}">{r.name}</span>
+				<span class="order-1 truncate font-mono text-[13px] md:order-none {r.result === 'blocked' ? 'text-block' : ''}">{r.name}{#if r.system}<span class="chip ml-1.5 bg-panel2 align-middle font-sans text-[10px] text-muted" data-testid="system-chip">system</span>{/if}</span>
 				<span class="order-4 truncate text-xs text-muted md:order-none md:text-sm md:text-fg" title={r.client}>{app.deviceName(r.client) ?? r.client}</span>
 				<span class="hidden text-xs text-muted md:inline">{qtypeName(r.qtype)}</span>
 				<span class="order-2 md:order-none"><ResultChip result={r.result} /></span>

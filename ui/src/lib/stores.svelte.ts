@@ -9,6 +9,8 @@ class AppState {
 	method = $state<AuthMethod | null>(null);
 	devices = $state<Device[]>([]);
 	toast = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
+	/** Count `stats.system` traffic (health checks, the server itself) in stats and top lists. */
+	includeSystem = $state(typeof localStorage !== 'undefined' && localStorage.getItem('warren.includeSystem') === '1');
 	#toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor() {
@@ -62,6 +64,14 @@ class AppState {
 	}
 	async loadDevices() {
 		this.devices = await api.devices().catch(() => this.devices);
+	}
+	setIncludeSystem(v: boolean) {
+		this.includeSystem = v;
+		try {
+			localStorage.setItem('warren.includeSystem', v ? '1' : '0');
+		} catch {
+			/* private mode */
+		}
 	}
 	deviceName(ip: string): string | null {
 		return this.devices.find((d) => d.ip === ip)?.name ?? null;

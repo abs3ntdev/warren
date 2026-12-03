@@ -145,7 +145,7 @@ export const api = {
 	status: () => request<Status>('GET', '/status'),
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
 	upstreamFailures: (label: string) => request<UpstreamFailures>('GET', `/upstreams/${enc(label)}/failures`),
-	coreStats: (top = 20) => request<CoreStats>('GET', '/stats', { query: { top } }),
+	coreStats: (top = 20, include_system = false) => request<CoreStats>('GET', '/stats', { query: { top, include_system } }),
 	ratelimit: () => request<RateLimitStatus>('GET', '/ratelimit'),
 
 	// onboarding ("Connect a device")

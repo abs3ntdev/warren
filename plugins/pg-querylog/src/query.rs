@@ -11,7 +11,10 @@ use crate::pg::Conn;
 
 /// Upper bound on bind parameters per INSERT (protocol max is 32767).
 const MAX_PARAMS: usize = 30_000;
-const INSERT_COLS: usize = 14;
+const INSERT_COLS: usize = 15;
+
+/// `tags` bit 1: `stats.system` traffic (`query-log-ext`).
+pub const SYSTEM_SQL: &str = "(tags & 1) = 0";
 
 /// `CREATE TABLE` (v1 columns) followed by the idempotent v2 migration. Old tables gain
 /// `id`, `stage`, `action`, `result`, `upstream`; existing rows are backfilled from
@@ -39,7 +42,8 @@ pub fn ddl(table: &str) -> Vec<String> {
                 ADD COLUMN IF NOT EXISTS stage text,
                 ADD COLUMN IF NOT EXISTS action text,
                 ADD COLUMN IF NOT EXISTS result text,
-                ADD COLUMN IF NOT EXISTS upstream text"
+                ADD COLUMN IF NOT EXISTS upstream text,
+                ADD COLUMN IF NOT EXISTS tags integer NOT NULL DEFAULT 0"
         ),
         // Backfill rows written by v0.2 (no-op afterwards: new rows always set `result`).
         format!(
@@ -98,21 +102,21 @@ fn s(v: impl ToString) -> Option<String> {
 }
 
 /// Insert a batch with parameterized multi-row INSERTs (chunked under the parameter limit).
-pub fn insert(c: &mut Conn, table: &str, events: &[QueryEvent]) -> Result<(), String> {
+pub fn insert(c: &mut Conn, table: &str, events: &[(QueryEvent, u32)]) -> Result<(), String> {
     for chunk in events.chunks(MAX_PARAMS / INSERT_COLS) {
         let mut sql = format!(
-            "INSERT INTO {table} (ts, client, qname, qtype, rcode, answer, decision, rule, client_group, latency_us, stage, action, result, upstream) VALUES "
+            "INSERT INTO {table} (ts, client, qname, qtype, rcode, answer, decision, rule, client_group, latency_us, stage, action, result, upstream, tags) VALUES "
         );
         let mut params = Vec::with_capacity(chunk.len() * INSERT_COLS);
-        for (i, e) in chunk.iter().enumerate() {
+        for (i, (e, tags)) in chunk.iter().enumerate() {
             let b = i * INSERT_COLS;
             if i > 0 {
                 sql.push(',');
             }
             let p = |k: usize| b + k;
             sql.push_str(&format!(
-                "(to_timestamp(${}::bigint / 1000.0),${}::inet,${},${}::integer,${}::integer,ARRAY(SELECT json_array_elements_text(${}::json)),${},${},${},${}::integer,${},${},${},${})",
-                p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11), p(12), p(13), p(14)
+                "(to_timestamp(${}::bigint / 1000.0),${}::inet,${},${}::integer,${}::integer,ARRAY(SELECT json_array_elements_text(${}::json)),${},${},${},${}::integer,${},${},${},${},${}::integer)",
+                p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11), p(12), p(13), p(14), p(15)
             ));
             // client is validated as an IP so the inet cast cannot fail on garbage.
             let client = e.client.parse::<std::net::IpAddr>().map(|ip| ip.to_string()).unwrap_or_else(|_| "0.0.0.0".into());
@@ -133,6 +137,7 @@ pub fn insert(c: &mut Conn, table: &str, events: &[QueryEvent]) -> Result<(), St
                 s(action),
                 s(result),
                 upstream,
+                s(*tags),
             ]);
         }
         c.query_params(&sql, &params)?;
@@ -193,6 +198,8 @@ pub struct SearchReq {
     qtype: Option<u16>,
     result: Option<String>,
     group: Option<String>,
+    /// `include` (default) / `exclude` / `only`: `stats.system` traffic.
+    system: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
@@ -239,6 +246,12 @@ fn where_clause(p: &mut Params, r: &SearchReq) -> Result<String, String> {
     if let Some(g) = &r.group {
         w.push(format!("client_group = {}", p.push(g.clone())));
     }
+    match r.system.as_deref() {
+        None | Some("include") => {}
+        Some("exclude") => w.push(SYSTEM_SQL.into()),
+        Some("only") => w.push("(tags & 1) <> 0".into()),
+        Some(o) => return Err(format!("system must be include, exclude or only, got {o:?}")),
+    }
     Ok(if w.is_empty() { "TRUE".into() } else { w.join(" AND ") })
 }
 
@@ -274,7 +287,7 @@ pub fn search(c: &mut Conn, table: &str, params: &str) -> Result<Value, String> 
     let lim = p.push((limit + 1).to_string());
     let sql = format!(
         "SELECT {TS_TEXT}, host(client), qname, qtype, rcode, stage, action, client_group, upstream, latency_us,
-                array_to_json(answer)::text, result, rule, {TS_US}, id
+                array_to_json(answer)::text, result, rule, {TS_US}, id, tags
          FROM {table} WHERE {w} ORDER BY ts DESC, id DESC LIMIT {lim}::bigint"
     );
     let mut rows = c.query_params(&sql, &p.0)?.rows;
@@ -294,6 +307,7 @@ pub fn search(c: &mut Conn, table: &str, params: &str) -> Result<Value, String> 
                 "duration_us": num(r, 9),
                 "answer": col(r, 10).and_then(|a| serde_json::from_str::<Value>(a).ok()).unwrap_or_else(|| json!([])),
                 "result": text(r, 11), "rule": text(r, 12),
+                "system": col(r, 15).and_then(|t| t.parse::<u32>().ok()).is_some_and(|t| t & 1 != 0),
             })
         })
         .collect();
@@ -310,6 +324,8 @@ pub struct StatsReq {
     top: Option<u32>,
     client: Option<String>,
     group: Option<String>,
+    /// Count `stats.system` traffic (default false: excluded, reported as `totals.system`).
+    include_system: Option<bool>,
 }
 
 fn top(c: &mut Conn, table: &str, p: &[Option<String>], w: &str, column: &str, extra: &str, n: &str) -> Result<Value, String> {
@@ -332,9 +348,18 @@ pub fn stats(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Val
         b => return Err(format!("bucket must be 1m, 5m or 1h, got {b:?}")),
     };
     let since = default_since(r.since, 24, now_ms);
+    let include_system = r.include_system.unwrap_or(false);
     let q = SearchReq { since: Some(since), until: r.until, client: r.client, group: r.group, ..Default::default() };
     let mut p = Params::default();
-    let w = where_clause(&mut p, &q)?;
+    let all = where_clause(&mut p, &q)?;
+    // Hidden system rows, counted once so the UI can say what the toggle would add.
+    let system_hidden = if include_system {
+        0
+    } else {
+        let rows = c.query_params(&format!("SELECT count(*) FROM {table} WHERE {all} AND (tags & 1) <> 0"), &p.0)?.rows;
+        rows.first().map(|r| num(r, 0).as_i64().unwrap_or(0)).unwrap_or(0)
+    };
+    let w = if include_system { all } else { format!("{all} AND {SYSTEM_SQL}") };
     let top_n = r.top.unwrap_or(10).clamp(1, 100).to_string();
     let mut tp = Params(p.0.clone());
     let n = tp.push(top_n);
@@ -359,7 +384,8 @@ pub fn stats(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Val
         .collect();
     Ok(json!({
         "bucket": bucket, "bucket_secs": secs,
-        "totals": { "total": totals[0], "blocked": totals[1], "cached": totals[2], "error": totals[3], "rewrite": totals[4] },
+        "totals": { "total": totals[0], "blocked": totals[1], "cached": totals[2], "error": totals[3], "rewrite": totals[4], "system_hidden": system_hidden },
+        "include_system": include_system,
         "series": series,
         "top_domains": top(c, table, &tp, &w, "qname", "", &n)?,
         "top_clients": top(c, table, &tp, &w, "host(client)", "", &n)?,

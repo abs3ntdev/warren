@@ -77,6 +77,8 @@ pub struct Exports {
     pub block: bool,
     pub post: bool,
     pub log: bool,
+    /// `query-log-ext` (additive): tagged events; preferred over `query-log` when both exist.
+    pub log_ext: bool,
     pub blocklist: bool,
     pub events: bool,
     pub control: bool,
@@ -93,7 +95,7 @@ impl Exports {
             (self.resolve, RESOLVE),
             (self.block, BLOCK),
             (self.post, POST),
-            (self.log, LOG),
+            (self.log || self.log_ext, LOG),
             (self.blocklist, BLOCKLIST),
             (self.events, EVENTS),
             (self.control, CONTROL),
@@ -359,6 +361,7 @@ struct Indices {
     block: Option<ex::request_block::GuestIndices>,
     post: Option<ex::response_post::GuestIndices>,
     log: Option<ex::query_log::GuestIndices>,
+    log_ext: Option<ex::query_log_ext::GuestIndices>,
     blocklist: Option<ex::blocklist_source::GuestIndices>,
     events: Option<ex::events::GuestIndices>,
     control: Option<ex::control::GuestIndices>,
@@ -374,6 +377,7 @@ pub(crate) struct Guests {
     block: Option<ex::request_block::Guest>,
     post: Option<ex::response_post::Guest>,
     log: Option<ex::query_log::Guest>,
+    log_ext: Option<ex::query_log_ext::Guest>,
     blocklist: Option<ex::blocklist_source::Guest>,
     events: Option<ex::events::Guest>,
     control: Option<ex::control::Guest>,
@@ -511,6 +515,7 @@ impl HotPlugin {
             block: i.block.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             post: i.post.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             log: i.log.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
+            log_ext: i.log_ext.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             blocklist: i.blocklist.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             events: i.events.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
             control: i.control.as_ref().map(|x| x.load(&mut *store, &inst)).transpose()?,
@@ -748,8 +753,19 @@ impl HotPlugin {
         out
     }
 
-    pub async fn log_batch(&self, events: &[ex::query_log::QueryEvent]) -> Result<()> {
-        self.bg_call(LOG, false, |g, s, _| Box::pin(async move { g.log.as_ref().expect("export checked").call_batch(s, events).await }))
+    /// `query-log-ext.batch` (events + tags) when exported, else `query-log.batch`.
+    pub async fn log_batch(&self, events: Vec<(ex::query_log::QueryEvent, u32)>) -> Result<()> {
+        if self.exports.log_ext {
+            let tagged: Vec<_> = events.into_iter().map(|(event, tags)| ex::query_log_ext::TaggedEvent { event, tags }).collect();
+            let tagged = &tagged;
+            return self
+                .bg_call(LOG, false, |g, s, _| Box::pin(async move { g.log_ext.as_ref().expect("export checked").call_batch(s, tagged).await }))
+                .await?
+                .map_err(|e| anyhow!("{e}"));
+        }
+        let plain: Vec<_> = events.into_iter().map(|(e, _)| e).collect();
+        let plain = &plain;
+        self.bg_call(LOG, false, |g, s, _| Box::pin(async move { g.log.as_ref().expect("export checked").call_batch(s, plain).await }))
             .await?
             .map_err(|e| anyhow!("{e}"))
     }
@@ -946,11 +962,12 @@ pub async fn load(
         block: has("request-block"),
         post: has("response-post"),
         log: has("query-log"),
+        log_ext: has("query-log-ext"),
         blocklist: has("blocklist-source"),
         events: has("events"),
         control: has("control"),
     };
-    if !exports.rules && !exports.view_rules && !exports.hot() && !exports.log && !exports.events && !exports.control && !exports.blocklist {
+    if !exports.rules && !exports.view_rules && !exports.hot() && !exports.log && !exports.log_ext && !exports.events && !exports.control && !exports.blocklist {
         bail!("component exports no hooks");
     }
     let idx = Indices {
@@ -961,7 +978,8 @@ pub async fn load(
         resolve: if exports.resolve { Some(ex::request_resolve::GuestIndices::new(&pre)?) } else { None },
         block: if exports.block { Some(ex::request_block::GuestIndices::new(&pre)?) } else { None },
         post: if exports.post { Some(ex::response_post::GuestIndices::new(&pre)?) } else { None },
-        log: if exports.log { Some(ex::query_log::GuestIndices::new(&pre)?) } else { None },
+        log: if exports.log && !exports.log_ext { Some(ex::query_log::GuestIndices::new(&pre)?) } else { None },
+        log_ext: if exports.log_ext { Some(ex::query_log_ext::GuestIndices::new(&pre)?) } else { None },
         blocklist: if exports.blocklist { Some(ex::blocklist_source::GuestIndices::new(&pre)?) } else { None },
         events: if exports.events { Some(ex::events::GuestIndices::new(&pre)?) } else { None },
         control: if exports.control { Some(ex::control::GuestIndices::new(&pre)?) } else { None },

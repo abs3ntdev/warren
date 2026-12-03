@@ -269,6 +269,8 @@ pub struct Status {
 pub struct StatsQuery {
     /// Number of top queried names (default 20, max 1000).
     pub top: Option<usize>,
+    /// Include `stats.system` traffic in `top_names` (default false: hidden).
+    pub include_system: Option<bool>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -493,7 +495,11 @@ fn from_query<T: DeserializeOwned>(q: &str) -> ApiResult<T> {
     let m: serde_json::Map<String, Value> = query_map(q)
         .into_iter()
         .map(|(k, v)| {
-            let v = v.parse::<u64>().map(Value::from).unwrap_or(Value::String(v));
+            let v = match v.as_str() {
+                "true" if BOOLEAN.contains(&k.as_str()) => Value::Bool(true),
+                "false" if BOOLEAN.contains(&k.as_str()) => Value::Bool(false),
+                _ => v.parse::<u64>().map(Value::from).unwrap_or(Value::String(v)),
+            };
             (k, v)
         })
         .collect();
@@ -903,7 +909,20 @@ pub fn stats(state: &AppState, q: StatsQuery) -> Stats {
         blocklist: (*r.blocker().stats()).clone(),
         upstream_coalesced: crate::metrics::global().upstream_coalesced_total(),
         query_latency: crate::metrics::global().query_latency(),
-        top_names: r.top_names().top(q.top.unwrap_or(20).min(1000)),
+        top_names: {
+            let n = q.top.unwrap_or(20).min(1000);
+            let cfg = r.config();
+            if q.include_system.unwrap_or(false) || cfg.stats.system.is_empty() {
+                r.top_names().top(n)
+            } else {
+                // Read-time filter (the counter itself is shared with `diff` / cache warming).
+                let t = crate::plugins::bg::Tagger::new(&cfg);
+                let mut v = r.top_names().top(1000);
+                v.retain(|e| !t.is_system(e.client, &e.name));
+                v.truncate(n);
+                v
+            }
+        },
     }
 }
 
@@ -1361,13 +1380,25 @@ pub async fn plugin_proxy(state: &AppState, name: &str, method: &str, params: Va
 }
 
 const NUMERIC: &[&str] = &["limit", "qtype", "top", "since", "until", "burst"];
+/// Boolean query parameters (`true` / `false` / `1` / `0`) forwarded as JSON booleans.
+const BOOLEAN: &[&str] = &["include_system"];
 
 pub async fn querylog(state: &AppState, method: &str, q: &str, client: Option<&str>) -> ApiResult<ApiResponse> {
     let name = querylog_plugin(&state.cfg()).ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;
     let mut params: serde_json::Map<String, Value> = query_map(q)
         .into_iter()
         .map(|(k, v)| {
-            let v = if NUMERIC.contains(&k.as_str()) { v.parse::<i64>().map(Value::from).unwrap_or(Value::String(v)) } else { Value::String(v) };
+            let v = if NUMERIC.contains(&k.as_str()) {
+                v.parse::<i64>().map(Value::from).unwrap_or(Value::String(v))
+            } else if BOOLEAN.contains(&k.as_str()) {
+                match v.as_str() {
+                    "true" | "1" => Value::Bool(true),
+                    "false" | "0" => Value::Bool(false),
+                    _ => Value::String(v),
+                }
+            } else {
+                Value::String(v)
+            };
             (k, v)
         })
         .collect();

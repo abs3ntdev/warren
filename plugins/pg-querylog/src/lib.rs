@@ -198,7 +198,8 @@ fn fresh(st: &mut St) -> Result<(), String> {
 struct P;
 
 impl Plugin for P {
-    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::Rules, Hook::Events, Hook::Control];
+    // `QueryLogExt` (tags) on current hosts; older hosts fall back to `QueryLog` (tags = 0).
+    const HOOKS: &'static [Hook] = &[Hook::QueryLog, Hook::QueryLogExt, Hook::Rules, Hook::Events, Hook::Control];
 
     fn config_schema() -> String {
         SCHEMA.into()
@@ -224,6 +225,11 @@ impl Plugin for P {
     }
 
     fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
+        Self::log_batch_tagged(events.into_iter().map(|event| TaggedEvent { event, tags: 0 }).collect())
+    }
+
+    fn log_batch_tagged(events: Vec<TaggedEvent>) -> Result<(), String> {
+        let events: Vec<(QueryEvent, u32)> = events.into_iter().map(|e| (e.event, e.tags)).collect();
         if events.is_empty() {
             return Ok(());
         }
