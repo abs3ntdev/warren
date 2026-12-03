@@ -212,10 +212,16 @@ async fn devices_unifi_source_records_and_bypass() {
 
     // Bypass: no_queries for 127.0.0.7, encrypted_dns + firefox_canary for 127.0.0.3. Not the
     // querying device, not the quiet sensor, not the ignored camera network.
+    // Query-log batches are asynchronous: poll until the expected state (bounded).
+    let want = |b: &Value| {
+        let s = b["suspects"].as_array().cloned().unwrap_or_default();
+        let has = |mac: &str, n: usize| s.iter().any(|x| x["mac"] == mac && x["reasons"].as_array().is_some_and(|r| r.len() == n));
+        s.len() == 2 && has("b4:23:a2:00:00:07", 1) && has("02:f8:90:00:00:03", 2)
+    };
     let mut b = Value::Null;
-    for _ in 0..50 {
+    for _ in 0..100 {
         b = call(&d, "bypass", json!({})).await;
-        if b["suspects"].as_array().is_some_and(|s| s.len() == 2) {
+        if want(&b) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
