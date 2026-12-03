@@ -168,7 +168,7 @@
         },
         "dismissed": {
           "default": [],
-          "description": "Devices below `unifi.traffic.min_score` or excluded, with their evidence.",
+          "description": "Devices below `bypass.traffic.min_score` or excluded, with their evidence.",
           "items": {
             "$ref": "#/$defs/Suspect"
           },
@@ -181,6 +181,9 @@
             "integer",
             "null"
           ]
+        },
+        "source": {
+          "description": "Inventory source state of the devices plugin `{name, polled_at, clients, error}`, null\nwhen it has none. `name` is plugin-defined (e.g. `unifi`)."
         },
         "suspects": {
           "items": {
@@ -201,10 +204,7 @@
             }
           ],
           "default": null,
-          "description": "Traffic cross-check state, null without `unifi.url` or with `unifi.traffic.enabled: false`."
-        },
-        "unifi": {
-          "description": "UniFi poll state `{polled_at, clients, error}`, null when the plugin has no `unifi`."
+          "description": "Traffic cross-check state, null without a `hooks.flows` plugin or with\n`bypass.traffic.enabled: false`."
         },
         "window_hours": {
           "format": "uint64",
@@ -671,7 +671,7 @@
           "type": "boolean"
         },
         "group_source": {
-          "description": "Where the membership comes from: `config` (a `clients` CIDR) or a dynamic source such as\n`unifi:IoT` (devices plugin, `hooks.rules.groups`). `null` = no group.",
+          "description": "Where the membership comes from: `config` (a `clients` CIDR) or the opaque `source`\nstring a `hooks.rules.groups` plugin returned (plugin-defined, default\n`plugin:<name>`; e.g. `kea:lan`, `unifi:IoT`). `null` = no group.",
           "type": [
             "string",
             "null"
@@ -907,7 +907,7 @@
           "type": "integer"
         },
         "domains": {
-          "description": "Domains UniFi attached to the flow (DPI/SNI), if any.",
+          "description": "Hostnames the flow source attached (SNI / DPI), if any.",
           "items": {
             "type": "string"
           },
@@ -2494,7 +2494,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "`no_queries` (UniFi-active with traffic, no queries here), `encrypted_dns` (looked up a\nDoH/DoT provider), `firefox_canary` (Firefox probed `use-application-dns.net`), and from\nthe traffic cross-check: `dot` (port 853 to a non-warren resolver), `plain_dns` (port 53\nto an internet resolver), `doh_ip` (HTTPS to a known DoH resolver IP warren never\nanswered) and `unresolved` (traffic to IPs with no matching warren answer).",
+          "description": "`no_queries` (active in the inventory source with traffic, no queries here), `encrypted_dns` (looked up a\nDoH/DoT provider), `firefox_canary` (Firefox probed `use-application-dns.net`), and from\nthe traffic cross-check: `dot` (port 853 to a non-warren resolver), `plain_dns` (port 53\nto an internet resolver), `doh_ip` (HTTPS to a known DoH resolver IP warren never\nanswered) and `unresolved` (traffic to IPs with no matching warren answer).",
           "type": "string"
         },
         "last_seen": {
@@ -2631,7 +2631,7 @@
           ]
         },
         "shadowed_by": {
-          "description": "Set on a provider rule that never answers because a higher-precedence rule for the same\nname does (e.g. a config rewrite beats a `unifi` name): `provider:pattern` of the winner.\nRead-only; a name conflict report.",
+          "description": "Set on a provider rule that never answers because a higher-precedence rule for the same\nname does (e.g. a config rewrite beats a plugin's DHCP name): `provider:pattern` of the winner.\nRead-only; a name conflict report.",
           "type": [
             "string",
             "null"
@@ -3279,14 +3279,14 @@
           "type": "array"
         },
         "excluded": {
-          "description": "Why the device is never a suspect (warren host, gateway, `unifi.exclude`, forwards to\nwarren's own upstreams). Set only in `dismissed`.",
+          "description": "Why the device is never a suspect (warren host, gateway, `bypass.exclude`, forwards to\nwarren's own upstreams). Set only in `dismissed`.",
           "type": [
             "string",
             "null"
           ]
         },
         "ip": {
-          "description": "Primary IP (first UniFi address, or the querying client).",
+          "description": "Primary IP (first inventory address, or the querying client).",
           "type": "string"
         },
         "ips": {
@@ -3323,7 +3323,7 @@
           ]
         },
         "online": {
-          "description": "UniFi `stat/sta` presence; null when UniFi does not know the device.",
+          "description": "Presence from the devices plugin's inventory source; null when no source knows the device.",
           "type": [
             "boolean",
             "null"
@@ -3358,7 +3358,7 @@
             }
           ],
           "default": null,
-          "description": "UniFi traffic cross-check for this device (null without `unifi.url` or no flows)."
+          "description": "Traffic cross-check for this device (null without a flow source or no flows)."
         },
         "vendor": {
           "type": [
@@ -3910,6 +3910,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "sources": {
+          "default": [],
+          "description": "Plugins that supplied flows (`hooks.flows: true`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "window_mins": {
           "format": "uint64",

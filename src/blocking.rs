@@ -277,11 +277,12 @@ struct Inputs {
     dynamic: Option<Box<BTreeMap<String, BTreeMap<IpAddr, DynamicMember>>>>,
 }
 
-/// A client placed in a group by a provider (e.g. the devices plugin from its UniFi network).
+/// A client placed in a group by a provider (a `hooks.rules.groups` plugin, e.g. from a router's
+/// network / VLAN membership).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct DynamicMember {
     pub group: String,
-    /// Where the membership comes from, e.g. `unifi:IoT`.
+    /// Where the membership comes from: the plugin-defined `source` (default `plugin:<name>`).
     pub source: String,
 }
 

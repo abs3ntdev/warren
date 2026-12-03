@@ -124,24 +124,24 @@
 	<section class="card space-y-2 text-sm lg:col-span-2" aria-label="detector">
 		<h2 class="font-semibold">Detector</h2>
 		{#if data && !data.detector && !data.traffic}
-			<p class="text-muted">No devices plugin configured, so there is nothing to analyse. Add the <code>devices</code> plugin (optionally with its <code>unifi</code> source) to find devices that skip warren.</p>
+			<p class="text-muted">No devices plugin configured, so there is nothing to analyse. Add the <code>devices</code> plugin, or any plugin with <code>hooks.flows</code> (router / controller traffic), to find devices that skip warren.</p>
 		{:else if data}
-			<p class="text-muted" data-testid="unifi-status">
+			<p class="text-muted" data-testid="source-status">
 				{#if !data.detector}
-					No devices plugin: only the UniFi traffic cross-check is available.
-				{:else if data.unifi}
-					UniFi: {fmtInt(data.unifi.clients)} clients, polled {fmtAgo(data.unifi.polled_at)}{#if data.unifi.error}<span class="text-block"> · {data.unifi.error}</span>{/if}
+					No devices plugin: only the traffic cross-check is available.
+				{:else if data.source}
+					Inventory source {data.source.name ?? data.detector}: {fmtInt(data.source.clients)} clients, polled {fmtAgo(data.source.polled_at)}{#if data.source.error}<span class="text-block"> · {data.source.error}</span>{/if}
 				{:else}
-					UniFi source not configured: only encrypted-DNS and Firefox signals are available.
+					No inventory source configured: only encrypted-DNS and Firefox signals are available.
 				{/if}
 			</p>
 			{#if data.traffic}
 				<p class="text-muted" data-testid="traffic-status">
-					Traffic cross-check: {fmtInt(data.traffic.flows)} internet flows from {fmtInt(data.traffic.devices)} devices in {data.traffic.window_mins}m, matched against
+					Traffic source: {data.traffic.sources?.length ? data.traffic.sources.join(', ') : 'plugin'} · {fmtInt(data.traffic.flows)} internet flows from {fmtInt(data.traffic.devices)} devices in {data.traffic.window_mins}m, matched against
 					{data.traffic.dns_source === 'querylog' ? "each client's warren answers (query log)" : "warren's answer cache (not per client)"}{#if data.traffic.error}<span class="text-block"> · {data.traffic.error}</span>{/if}
 				</p>
 			{:else}
-				<p class="text-xs text-muted">Set <code>unifi.url</code> to cross-check UniFi traffic against warren's answers (hardcoded IPs, DoT, DoH resolver IPs).</p>
+				<p class="text-xs text-muted">Enable <code>hooks.flows</code> on a plugin that reads your router or controller (e.g. the devices plugin's UniFi source) to cross-check traffic against warren's answers (hardcoded IPs, DoT, DoH resolver IPs).</p>
 			{/if}
 			<div class="flex flex-wrap gap-2" role="group" aria-label="filter reasons">
 				<button class="btn py-1 {kind === 'all' ? 'ring-1 ring-accent' : ''}" onclick={() => (kind = 'all')}>All {data.suspects.length}</button>

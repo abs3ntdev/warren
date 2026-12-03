@@ -344,6 +344,116 @@ Go `warren.CallPlugin(name, method, params)` and `warren.CallJSON(name, method, 
 4. Drive custom commands with `warren plugin call <name> <method> '{"json": "params"}'`.
 5. Metrics: `curl :8053/metrics | grep warren_plugin_`.
 
+### Integrating your router/controller
+
+warren's core knows nothing about any vendor. Device names, network-aware groups, traffic flows for
+the Bypass page and the device inventory all come from plugins through four small contracts. The
+devices plugin's UniFi source is one implementation, and `plugins/example-leases` is a minimal
+vendor-neutral one (leases + flows JSON over HTTP; e2e test `tests/plugin_example_leases.rs`). Use it as
+a template for OPNsense / pfSense (Kea or ISC leases API), MikroTik (REST `/ip/dhcp-server/lease`),
+OpenWrt (ubus), Firewalla, Omada, dnsmasq, or a netflow/sFlow collector. Implement any subset.
+
+All four run in the background (`rules.refresh` timer or on request), never per query, so they cost
+nothing on the lookup path. Reach the device over `wasi:http` (`capabilities.allow_http`; self-signed
+appliances: `capabilities.tls_pins` / `insecure_tls`), keep credentials in `secrets` and read them with
+`host::secret`. Never put secrets in errors.
+
+| contract | plugin side | host config | host effect |
+|---|---|---|---|
+| names | `rules.refresh` returns A/AAAA `Rule`s (`<host>.<suffix>`) | `hooks.rules.provider: "<label>"`, `hooks.rules.ptr: true` | Rewrites (source `<label>`, read-only), PTR records for each address (config rewrites win) |
+| groups | `control("groups")` | `hooks.rules.groups: true` | Clients join blocking groups as host routes (exact config entries win, unknown groups ignored) |
+| flows | `control("flows")` | `hooks.flows: true` | Bypass page traffic-vs-DNS cross-check (`bypass.traffic`, `bypass.exclude`) |
+| inventory | `control("list")` (+ `name`) | `api.devices_plugin: "<name>"`, or `call_plugins` in callers | Devices page, insights client names |
+
+**1. Names.** Return one `Rule` per name: `Rule { pattern: "tv.lan", target: Target::Answer(Answer {
+ips: ["192.168.40.23", "fd00::23"], ttl: 300 }) }`. Return the full snapshot every refresh (the host
+diffs and caches it, `state_dir/providers/plugin-<name>.json`). With `hooks.rules.ptr`, the first rule
+naming an address owns its PTR, so put primary names first. `provider` is any label you like (`dhcp`,
+`opnsense`, `unifi`); it shows as the Rewrites `source` and must be unique.
+
+**2. Groups.** After each successful refresh the host calls `control("groups", "{}")`:
+
+```json
+{ "members": [ { "ip": "192.168.40.23", "group": "iot", "source": "opnsense:vlan40" } ] }
+```
+
+`group` must name a `blocking.groups[]` entry. `source` is optional and opaque: warren shows it as the
+client's `group_source` and the group's `dynamic_clients[].source` and never parses it (default
+`plugin:<name>`). Pick something a human recognises (`<vendor>:<network>`). An empty list clears the
+plugin's membership. IPv4-mapped IPv6 is canonicalised.
+
+**3. Flows.** `GET /api/v1/bypass` (cached `bypass.traffic.cache_secs`) calls `control("flows")` on every
+enabled plugin with `hooks.flows: true` and merges the replies:
+
+```jsonc
+// params
+{ "since": 1796311000000, "until": 1796314600000, "limit": 10000, "clients": ["192.168.40.23"] } // clients optional
+// reply
+{
+  "flows": [
+    { "client": "192.168.40.23", "dst_ip": "1.1.1.1", "dst_port": 853, "proto": "tcp",
+      "bytes": 4000, "ts": 1796314000000,
+      "sni": "one.one.one.one",              // optional TLS SNI / DPI hostname
+      "domains": [], "mac": "aa:bb:cc:dd:ee:ff", "name": "TV", "network": "IoT" } // optional
+  ],
+  "exclude": [ { "addr": "192.168.40.1", "reason": "gateway of IoT" } ]   // optional: IP, CIDR or MAC
+}
+```
+
+Times are unix milliseconds. Return outgoing internet flows only (drop LAN-to-LAN and traffic to the
+router itself), newest first, at most `limit`. `mac` groups a device's IPv4 and IPv6 flows; without it
+flows group by client IP. `exclude` lists infrastructure that must never be a suspect (gateways, your
+own resolvers). The host owns everything else: matching destinations against the answers warren gave
+each client (pg-querylog `answer_ips`, else the answer cache), DoT / DoH / plain-DNS classification,
+scoring, `bypass.exclude`. An error from one source lands in `traffic.error` while the others still count.
+Sources must be read-only: never change rules on the device.
+
+**4. Inventory.** `control("list")` returns `[{ip, mac, name, source, first_seen?, last_seen?, queries?,
+vendor?, network?, vlan?, online?}]`. Point `api.devices_plugin` at your plugin for the Devices page, or
+let other plugins read it through `host.call-plugin` (insights uses `list`). The bundled devices plugin
+already merges passive query-log discovery, PTR and lease sources (`dnsmasq`, `json`, `openwrt`), so for
+names alone a `leases` entry there may be enough.
+
+Minimal config for the example (a router serving `/leases.json` and `/flows.json`):
+
+```jsonc
+"plugins": [{
+  "name": "router",
+  "path": "/usr/share/warren/plugins/example-leases.wasm",
+  "hooks": { "rules": { "interval_secs": 60, "provider": "dhcp", "ptr": true, "groups": true }, "flows": true },
+  "capabilities": { "allow_http": ["192.168.0.1"] },
+  "config": {
+    "leases_url": "http://192.168.0.1/leases.json", // [{ip, mac?, hostname?, network?}] or {"leases": [...]}
+    "flows_url": "http://192.168.0.1/flows.json",   // the flows reply shape above
+    "suffix": "lan", "networks": { "iot": "iot", "guest": "guest" }
+  }
+}],
+"bypass": { "exclude": ["192.168.0.100"] }
+```
+
+The plugin is about 200 lines (`plugins/example-leases/src/lib.rs`); the core of it:
+
+```rust
+impl Plugin for ExampleLeases {
+    const HOOKS: &'static [Hook] = &[Hook::Rules, Hook::Control];
+    fn refresh() -> Result<Vec<Rule>, String> {            // names (+ PTR via hooks.rules.ptr)
+        let c = cfg()?;
+        Ok(rules(&c, &leases(&c)?))
+    }
+    fn control(method: String, params: String) -> Result<String, String> {
+        match method.as_str() {
+            "groups" => /* {"members": [{ip, group, source}]} */,
+            "flows"  => /* filter flows_url rows to [since, until], clients, limit */,
+            "list"   => /* [{ip, mac, name, network, source}] */,
+            m => Err(format!("unknown method {m}")),
+        }
+    }
+}
+```
+
+Check it offline with `warren plugin verify plugins/dist/example-leases.wasm --plugin-config '{...}'`
+and live with `warren plugin call router flows '{"since":0,"until":9999999999999,"limit":10}'`.
+
 ### Publishing
 
 ```sh
@@ -531,7 +641,9 @@ on `GET /clients/{ip}` and as `dynamic_clients` on `GET /groups` (client page an
 **Bypass detector** (`bypass` method, behind `GET /api/v1/bypass`): from `query-log` the plugin counts
 per client lookups of `builtin:encrypted-dns` hostnames and the Firefox canary (kv `doh:<ip>`); on call it
 combines them with the UniFi snapshot (active, `bytes >= min_bytes`, no query from any of the device's IPs
-in `window_hours`; `ignore` takes MACs, CIDRs or network names). Nothing runs per query.
+in `window_hours`; `ignore` takes MACs, CIDRs or network names). Nothing runs per query. With
+`hooks.flows: true` the same UniFi source also feeds the host's traffic cross-check through the
+`flows` method (same `api_key_secret`, `allow_http` and `tls_pins`; read-only).
 
 **Contract for other plugins and agents.** kv is private to each plugin. Other plugins call the
 control methods through `host.call-plugin` (allowlist it in the caller's config). Agents use
@@ -557,10 +669,11 @@ let n: Named = call_json("devices", "name", &serde_json::json!({ "ip": client })
 | `name` | `{"ip": "192.168.0.5"}` | `{ip, name, source, mac}` (`name` null when unknown) |
 | `label` | `{"ip", "name"}` | sets a manual name; empty/missing `name` clears it |
 | `forget` | `{"ip"}` | `{ip, forgotten}`; removes activity, lease, PTR, label and DoH counters |
-| `bypass` | `{"window_hours"?}` | `{generated_at, window_hours, unifi, suspects}` (see docs/API.md "Bypass detector") |
+| `bypass` | `{"window_hours"?}` | `{generated_at, window_hours, source: {name, polled_at, clients, error} \| null, suspects}` (see docs/API.md "Bypass detector") |
 | `unifi` | none | `{configured, polled_at, error, clients: [{mac, name, hostname, alias, vendor, network, vlan, ips, online, last_seen, first_seen, bytes, wired, fixed_ip, ssid}]}` |
 | `names` | none | `{configured, suffix, records: [{name, mac, ips, kind: alias\|hostname\|mac_suffix, present, stale}], conflicts: [{name, owner, losers: [{mac, alternative}]}]}` |
 | `groups` | none | `{members: [{ip, group, source, mac}]}` (what the host applies with `hooks.rules.groups`) |
+| `flows` | `{since, until, limit, clients?}` | `{flows: [FlowRow], exclude: [{addr, reason}]}` from the UniFi source (`v2 traffic-flows`, outgoing internet only, pages of 2000; LAN gateways from `rest/networkconf` as `exclude`). Set `hooks.flows: true` so the host's Bypass page uses it |
 
 `source` is `label`, `lease:<source name>`, `unifi` or `ptr`. Times are unix seconds. IPs are canonical
 (`::ffff:a.b.c.d` becomes `a.b.c.d`). kv layout (for debugging; read it via the file, not other

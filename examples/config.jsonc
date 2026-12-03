@@ -233,12 +233,14 @@
   //   // Same plugin with a UniFi gateway instead of lease sources: DHCP name sync (<name>.lan
   //   // A/AAAA + PTR, shown in Rewrites as source "unifi"; config rewrites win) and
   //   // network-aware groups (clients on the IoT network join group "iot"; exact config
-  //   // client entries win). Read-only API key in a secret file, gateway cert pinned.
+  //   // client entries win) and traffic flows for the Bypass page (`hooks.flows`). Read-only
+  //   // API key in a secret file, gateway cert pinned. Any plugin can provide these
+  //   // contracts (PLUGINS.md "Integrating your router/controller").
   //   {
   //     "name": "devices",
   //     "path": "/usr/share/warren/plugins/devices.wasm",
   //     "hooks": { "rules": { "interval_secs": 60, "provider": "unifi", "ptr": true, "groups": true },
-  //                "log": { "batch_size": 500, "flush_ms": 2000 } },
+  //                "log": { "batch_size": 500, "flush_ms": 2000 }, "flows": true },
   //     "capabilities": { "kv": true, "allow_http": ["192.168.0.1"],
   //                       "tls_pins": { "192.168.0.1": "<sha256 of the gateway cert DER>" } },
   //     "secrets": { "unifi_key": { "file": "secrets/unifi-api-key" } },
@@ -320,11 +322,9 @@
   //   },
   // }],
 
-  // --- UniFi controller for the Bypass page traffic cross-check (read-only). ---
-  // "unifi": {
-  //   "url": "https://192.168.0.1",
-  //   "api_key": { "file": "/run/secrets/unifi-api-key" },
-  //   "tls_pin": "<sha256 of the gateway's leaf cert DER>",
+  // --- Bypass page traffic cross-check. Flows come from plugins with `hooks.flows: true`
+  // (e.g. the devices plugin's UniFi source above); off without one. ---
+  // "bypass": {
   //   "exclude": ["192.168.0.100", "192.168.0.229"],
   //   "traffic": { "window_mins": 60, "dns_lookback_hours": 24, "min_score": 20 },
   // },

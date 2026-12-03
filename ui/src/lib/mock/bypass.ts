@@ -98,10 +98,10 @@ export async function bypassMock(m: string, path: string, q: URLSearchParams, re
 			detector: 'devices',
 			window_hours: w ? Number(w) : 6,
 			generated_at: nowS(),
-			unifi: { polled_at: nowS() - 42, clients: 90, error: null },
+			source: { name: 'unifi', polled_at: nowS() - 42, clients: 90, error: null },
 			suspects: suspects(),
 			dismissed: dismissed(),
-			traffic: { generated_at: nowS() - 5, window_mins: 60, flows: 2707, devices: 16, dns_source: 'querylog', error: null },
+			traffic: { generated_at: nowS() - 5, window_mins: 60, flows: 2707, devices: 16, sources: ['devices'], dns_source: 'querylog', error: null },
 			toggles: toggles(c)
 		};
 		return c.json(r);

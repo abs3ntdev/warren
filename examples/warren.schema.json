@@ -55,6 +55,22 @@
         "refresh_secs": 86400
       }
     },
+    "bypass": {
+      "description": "Bypass page traffic-vs-DNS cross-check (flows come from `hooks.flows` plugins).\nNever used on the DNS path.",
+      "$ref": "#/$defs/BypassConfig",
+      "default": {
+        "exclude": [],
+        "traffic": {
+          "cache_secs": 60,
+          "dns_lookback_hours": 24,
+          "doh_ips": [],
+          "enabled": true,
+          "max_flows": 10000,
+          "min_score": 20,
+          "window_mins": 60
+        }
+      }
+    },
     "cache": {
       "$ref": "#/$defs/CacheConfig",
       "default": {
@@ -164,28 +180,6 @@
           "0.0.0.0:53"
         ],
         "state_dir": "/var/lib/warren"
-      }
-    },
-    "unifi": {
-      "description": "UniFi Network controller (read-only) for the bypass page traffic-vs-DNS cross-check.\nNever used on the DNS path.",
-      "$ref": "#/$defs/UnifiConfig",
-      "default": {
-        "api_key": {},
-        "exclude": [],
-        "insecure_tls": false,
-        "site": "default",
-        "timeout_ms": 10000,
-        "tls_pin": null,
-        "traffic": {
-          "cache_secs": 60,
-          "dns_lookback_hours": 24,
-          "doh_ips": [],
-          "enabled": true,
-          "max_flows": 10000,
-          "min_score": 20,
-          "window_mins": 60
-        },
-        "url": null
       }
     },
     "upstream": {
@@ -510,6 +504,33 @@
       },
       "additionalProperties": false
     },
+    "BypassConfig": {
+      "description": "`bypass`: traffic-vs-DNS cross-check settings. Flows come from plugins with\n`hooks.flows: true`; without one the cross-check is off.",
+      "type": "object",
+      "properties": {
+        "exclude": {
+          "description": "Hosts that are warren itself or other DNS servers (IPs, CIDRs or MACs): never\nsuspects. warren's listen / advertise addresses, literal `cluster.peers` and the\n`exclude` entries a flow plugin returns (e.g. network gateways) are added automatically.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "traffic": {
+          "$ref": "#/$defs/TrafficConfig",
+          "default": {
+            "cache_secs": 60,
+            "dns_lookback_hours": 24,
+            "doh_ips": [],
+            "enabled": true,
+            "max_flows": 10000,
+            "min_score": 20,
+            "window_mins": 60
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "CacheConfig": {
       "type": "object",
       "properties": {
@@ -637,7 +658,7 @@
           "default": false
         },
         "tls_pins": {
-          "description": "HTTPS hosts (`host` or `host:port`, must also be in `allow_http`) whose certificate is\nchecked against a pinned SHA-256 of the leaf certificate DER (hex, `:` allowed) instead\nof web PKI. For self-signed appliances, e.g. a UniFi gateway. Get the value with\n`openssl s_client -connect host:443 </dev/null | openssl x509 -outform der | sha256sum`.",
+          "description": "HTTPS hosts (`host` or `host:port`, must also be in `allow_http`) whose certificate is\nchecked against a pinned SHA-256 of the leaf certificate DER (hex, `:` allowed) instead\nof web PKI. For self-signed appliances (routers, controllers, NAS boxes). Get the value with\n`openssl s_client -connect host:443 </dev/null | openssl x509 -outform der | sha256sum`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -1009,6 +1030,11 @@
             }
           ],
           "default": null
+        },
+        "flows": {
+          "description": "The plugin is a traffic-flow source for the bypass cross-check: `GET /bypass` calls its\n`control(\"flows\")` with `{since, until, limit, clients?}` and expects\n`{\"flows\": [{client, dst_ip, dst_port, proto, bytes, ts, sni?}], \"exclude\": [{addr, reason}]}`\n(see PLUGINS.md \"Integrating your router/controller\"). Request time only, never per query.",
+          "type": "boolean",
+          "default": false
         },
         "log": {
           "description": "`query-log.batch` batching (used when the plugin exports `query-log`).",
@@ -1392,6 +1418,7 @@
           "$ref": "#/$defs/HooksConfig",
           "default": {
             "blocklist": null,
+            "flows": false,
             "log": {
               "batch_size": 500,
               "flush_ms": 1000,
@@ -1715,7 +1742,7 @@
           "minimum": 0
         },
         "groups": {
-          "description": "After each successful refresh call the plugin's `control(\"groups\")` and apply the\nreturned dynamic group membership (`{\"members\": [{ip, group, source}]}`). Exact\nconfig entries (`/32`, `/128` in a group's `clients`) win; unknown groups are ignored.",
+          "description": "After each successful refresh call the plugin's `control(\"groups\")` and apply the\nreturned dynamic group membership (`{\"members\": [{ip, group, source?}]}`; `source` is an\nopaque plugin-defined label shown in the API, default `plugin:<name>`). Exact\nconfig entries (`/32`, `/128` in a group's `clients`) win; unknown groups are ignored.",
           "type": "boolean",
           "default": false
         },
@@ -1727,7 +1754,7 @@
           "minimum": 0
         },
         "provider": {
-          "description": "Provider name for the rules (Rewrites `source`, views' `providers`, `/health`).\nDefault `plugin:<name>`. Must not be a built-in provider or another plugin's.",
+          "description": "Provider name for the rules (Rewrites `source`, views' `providers`, `/health`).\nDefault `plugin:<name>`; any label (e.g. `dhcp`, `unifi`, `opnsense`). Must not be a\nbuilt-in provider or another plugin's.",
           "type": [
             "string",
             "null"
@@ -1991,11 +2018,11 @@
       "additionalProperties": false
     },
     "TrafficConfig": {
-      "description": "Traffic-vs-DNS cross-check (`GET /bypass`): UniFi traffic flows of each client are matched\nagainst warren's recent answers for that client (pg-querylog, plus the answer cache).",
+      "description": "Traffic-vs-DNS cross-check (`GET /bypass`): each client's flows (from `hooks.flows` plugins)\nare matched against warren's recent answers for that client (pg-querylog, plus the answer cache).",
       "type": "object",
       "properties": {
         "cache_secs": {
-          "description": "Reuse an analysis for this long (the controller call takes a few seconds).",
+          "description": "Reuse an analysis for this long (a flow source call can take a few seconds).",
           "type": "integer",
           "format": "uint64",
           "default": 60,
@@ -2021,7 +2048,7 @@
           "default": true
         },
         "max_flows": {
-          "description": "Upper bound on flows read per analysis (pages of 2000).",
+          "description": "Upper bound on flows read per analysis (passed to plugins as `limit`, applied in total).",
           "type": "integer",
           "format": "uint",
           "default": 10000,
@@ -2040,69 +2067,6 @@
           "format": "uint64",
           "default": 60,
           "minimum": 0
-        }
-      },
-      "additionalProperties": false
-    },
-    "UnifiConfig": {
-      "description": "`unifi`: UniFi Network controller used by the bypass page traffic cross-check (read-only).\nOff while `url` is unset.",
-      "type": "object",
-      "properties": {
-        "api_key": {
-          "description": "API key (UniFi Network > Control Plane > Integrations). `file` or `env`, never inline.",
-          "$ref": "#/$defs/SecretSource",
-          "default": {}
-        },
-        "exclude": {
-          "description": "Hosts that are warren itself or other DNS servers (IPs, CIDRs or MACs): never\nsuspects. warren's listen / advertise addresses, literal `cluster.peers` and network\ngateways are added automatically.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "insecure_tls": {
-          "description": "Accept any controller certificate (prefer `tls_pin`).",
-          "type": "boolean",
-          "default": false
-        },
-        "site": {
-          "type": "string",
-          "default": "default"
-        },
-        "timeout_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "default": 10000,
-          "minimum": 0
-        },
-        "tls_pin": {
-          "description": "SHA-256 (hex) of the controller's leaf certificate (self-signed gateways).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "traffic": {
-          "$ref": "#/$defs/TrafficConfig",
-          "default": {
-            "cache_secs": 60,
-            "dns_lookback_hours": 24,
-            "doh_ips": [],
-            "enabled": true,
-            "max_flows": 10000,
-            "min_score": 20,
-            "window_mins": 60
-          }
-        },
-        "url": {
-          "description": "Controller root, e.g. `https://192.168.0.1` (UniFi OS; paths use `/proxy/network`).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
         }
       },
       "additionalProperties": false

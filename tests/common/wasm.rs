@@ -19,6 +19,7 @@ pub fn build_plugin(name: &str) -> PathBuf {
         "tailscale" => ("plugins/tailscale", "warren_plugin_tailscale.wasm"),
         "devices" => ("plugins/devices", "warren_plugin_devices.wasm"),
         "config-history" => ("plugins/config-history", "warren_plugin_config_history.wasm"),
+        "example-leases" => ("plugins/example-leases", "warren_plugin_example_leases.wasm"),
         "hotprobe" => ("tests/plugins/hotprobe", "warren_plugin_hotprobe.wasm"),
         _ => panic!("unknown plugin {name}"),
     };

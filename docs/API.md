@@ -97,7 +97,8 @@ blocklist, group or temp rule, `upstream` includes forwarders, `other` = ACL dro
 `Group` = config `blocking.groups[]` (`name, clients, enabled, lists, allow, block, services,
 cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [string]` and
 `dynamic_clients: [{ip, source}]` (clients placed in the group by a plugin with `hooks.rules.groups`,
-e.g. `source: "unifi:IoT"`; never written to config; both ignored on write).
+`source` is the opaque label the plugin returned, default `plugin:<name>`, e.g. `leases:iot` or
+`unifi:IoT`; never written to config; both ignored on write).
 
 | method | path | body | response |
 |---|---|---|---|
@@ -132,8 +133,9 @@ Built on existing state (implementation: `src/api/clients.rs`):
 `Pause = {id, expires_at, forever, group, client}` (`id` is the temp rule id).
 `ClientInfo = {ip, group, group_exact, group_source, view, blocked, pause: Pause | null, temp_rules: [TempRule]}`. `pause`
 is the one that applies to the client (its own, else its group's, else the global one). `group_source` is
-`config` (a `clients` CIDR) or the dynamic source (`unifi:<network>`, `unifi:ssid:<ssid>`,
-`unifi:vlan:<n>`), `null` without a group. Exact config entries always win over dynamic membership.
+`config` (a `clients` CIDR) or the plugin-defined dynamic source string (whatever the
+`hooks.rules.groups` plugin returned as `source`, default `plugin:<name>`; the devices plugin's UniFi
+source uses `unifi:<network>`, `unifi:ssid:<ssid>`, `unifi:vlan:<n>`), `null` without a group. Exact config entries always win over dynamic membership.
 
 | method | path | body | response |
 |---|---|---|---|
@@ -230,10 +232,10 @@ from the devices plugin. A warning is one client + domain at or above `heavy` qu
 
 `Rewrite = {name, answer: [ip], action: answer|upstream|ptr, ttl, source, covered_by?, ptr?, shadowed_by?}`.
 `source` is `config` (editable) or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`, or a
-plugin's `hooks.rules.provider` such as `unifi`), which is read-only. `action: ptr` rows are reverse names
+plugin's `hooks.rules.provider`, any label such as `dhcp` or `unifi`), which is read-only. `action: ptr` rows are reverse names
 (`in-addr.arpa` / `ip6.arpa`) from plugins with `hooks.rules.ptr`, `ptr` is the target name.
 `shadowed_by` (`provider:pattern`) marks a provider rule that never answers because a higher-precedence
-rule for the same name does (name conflict, e.g. a config rewrite beats a `unifi` name).
+rule for the same name does (name conflict, e.g. a config rewrite beats a plugin's DHCP name).
 
 | method | path | body | response |
 |---|---|---|---|
@@ -358,42 +360,44 @@ Result shapes: PLUGINS.md (pg-querylog "Query-history API", devices contract).
 ## Bypass detector
 
 Devices that skip warren (own resolver, DoH/DoT, hardcoded IPs). Two sources, both computed when the
-endpoint is called and never per query: the devices plugin (`bypass` method: UniFi presence without
-queries, encrypted-DNS and Firefox canary lookups) and, with `unifi.url` set, a traffic cross-check
-(UniFi `v2 traffic-flows` for the last `unifi.traffic.window_mins`, matched against the A/AAAA answers
-warren gave each client: pg-querylog `answer_ips` over `dns_lookback_hours`, else the answer cache, which
-is not per client). Analyses are cached for `unifi.traffic.cache_secs` (`?refresh=1` bypasses it).
-Types: `BypassResp`, `BypassSettings`, `Toggles` in
-`docs/api.schema.json`. warren only reads from the controller (`networkconf`, `traffic-flows`); it never
-creates or changes UniFi rules.
+endpoint is called and never per query: the devices plugin (`bypass` method: inventory-source presence
+without queries, encrypted-DNS and Firefox canary lookups) and, when any enabled plugin sets
+`hooks.flows: true`, a traffic cross-check (each such plugin's `control("flows")` for the last
+`bypass.traffic.window_mins`, see PLUGINS.md "Integrating your router/controller", matched against the
+A/AAAA answers warren gave each client: pg-querylog `answer_ips` over `dns_lookback_hours`, else the
+answer cache, which is not per client). Analyses are cached for `bypass.traffic.cache_secs`
+(`?refresh=1` bypasses it). Types: `BypassResp`, `BypassSettings`, `Toggles` in `docs/api.schema.json`.
+Flow sources are read-only by contract (the devices plugin's UniFi source reads `networkconf` and
+`traffic-flows`; it never creates or changes controller rules).
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/bypass?window_hours=6&refresh=1` | none | `BypassResp`: `{detector, window_hours, generated_at, unifi: {polled_at, clients, error} \| null, suspects: [Suspect], dismissed: [Suspect], traffic: TrafficState \| null, toggles}`. Without the devices plugin: `detector: null` (traffic suspects still listed when `unifi.url` is set). `400` for a non-numeric `window_hours`, `502 plugin_error` if the plugin fails. A controller error lands in `traffic.error`, not the status |
+| GET | `/bypass?window_hours=6&refresh=1` | none | `BypassResp`: `{detector, window_hours, generated_at, source: {name, polled_at, clients, error} \| null, suspects: [Suspect], dismissed: [Suspect], traffic: TrafficState \| null, toggles}`. Without the devices plugin: `detector: null` (traffic suspects still listed when a `hooks.flows` plugin is configured). `400` for a non-numeric `window_hours`, `502 plugin_error` if the plugin fails. A flow source error lands in `traffic.error`, not the status |
 | PUT | `/bypass/settings` | `{firefox_canary?: bool, groups?: {"<group>": bool}}` (admin) | `Toggles`. Writes `blocking.firefox_canary` / `blocking.groups[].block_encrypted_dns` (comments kept) and reloads. `404` unknown group |
 
 `Suspect`: `{ip, ips, mac, name, vendor, network, vlan, online, queries, last_query, reasons: [{kind, detail, count?, last_seen}], score, evidence, traffic, excluded?}`.
-`kind`: `no_queries` (UniFi reports the device active with at least `bypass.min_bytes` of traffic in the
+`kind`: `no_queries` (the devices plugin's inventory source reports the device active with at least `bypass.min_bytes` of traffic in the
 window and none of its IPs queried warren), `encrypted_dns` (looked up a hostname in `builtin:encrypted-dns`),
 `firefox_canary` (Firefox probed `use-application-dns.net`, i.e. it would enable its own DoH without the
 canary NXDOMAIN), and from the traffic cross-check `dot` (tcp/udp 853 to a non-warren address), `plain_dns`
 (port 53 to an internet resolver), `doh_ip` (443 to a known DoH resolver IP, built-in list plus
-`unifi.traffic.doh_ips`, that warren never answered for this client) and `unresolved` (web ports 80/443/8080/8443
+`bypass.traffic.doh_ips`, that warren never answered for this client) and `unresolved` (web ports 80/443/8080/8443
 to IPs with no matching warren answer for this client: hardcoded IPs or another resolver).
 
 `score` (0..100) sums weighted evidence; `evidence` lists it strongest first as `+N reason` lines. Weights:
 DoT 60, plain DNS 50, DoH IP 45, unresolved 35 when the device sent no queries (25 when most of its web
 destinations are unresolved, else 3 per IP up to 12), encrypted-DNS lookups 30, no queries 20 (25 without
-traffic data, 5 when the controller saw no internet flows from the device in the window: quiet IoT / LAN-only),
+traffic data, 5 when the flow source saw no internet flows from the device in the window: quiet IoT / LAN-only),
 Firefox probe 5, all destinations matched -10. DoT / port 53 only to warren's own upstream servers counts 15
 (resolver host). Non-web ports without a lookup (P2P, NTP, VPN) are reported but not scored. Devices under
-`unifi.traffic.min_score` (default 20) or excluded go to `dismissed`. Excluded (never suspects): warren's `server.listen` / `api.advertise_addresses`, literal
-`cluster.peers` IPs, every network's gateway and `unifi.exclude` (IPs, CIDRs, MACs).
+`bypass.traffic.min_score` (default 20) or excluded go to `dismissed`. Excluded (never suspects): warren's `server.listen` / `api.advertise_addresses`, literal
+`cluster.peers` IPs, every `exclude` entry a flow source returns (the UniFi source: each network's
+gateway) and `bypass.exclude` (IPs, CIDRs, MACs).
 
 `traffic` (per device): `{mac, ips, name, network, flows, bytes, destinations, resolved, resolved_elsewhere,
 unresolved: [Dest], unresolved_count, unresolved_other, dot: [Dest], plain_dns: [Dest], doh: [Dest],
-last_seen_ms, upstream_only}`, `Dest = {ip, port, flows, bytes, domains?}` (`domains` from UniFi DPI/SNI).
-`TrafficState`: `{generated_at, window_mins, flows, devices, dns_source: querylog|cache, error}`.
+last_seen_ms, upstream_only}`, `Dest = {ip, port, flows, bytes, domains?}` (`domains` from the flow's `sni` / `domains`).
+`TrafficState`: `{generated_at, window_mins, flows, devices, sources: [plugin], dns_source: querylog|cache, error}`.
 `Toggles`: `{firefox_canary, groups: [{name, block_encrypted_dns}], encrypted_dns_domains, list, canary}`.
 
 ## CORS

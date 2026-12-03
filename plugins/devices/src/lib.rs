@@ -12,7 +12,8 @@
 //! - Bypass detector (`bypass` control method, computed on demand in the background instance,
 //!   never per query): UniFi-active devices with traffic but no queries here, queries for
 //!   DoH/DoT provider hostnames (`doh:<ip>` from `query-log`), Firefox canary lookups.
-//! - `control` methods: `list`, `name`, `forget`, `label`, `bypass`, `unifi`.
+//! - `control` methods: `list`, `name`, `forget`, `label`, `bypass`, `unifi`, `names`, `groups`,
+//!   `flows` (UniFi `v2 traffic-flows` for the host's `hooks.flows` bypass cross-check).
 //!
 //! Instances: `query-log` and `control` run on the host's shared background instance, which
 //! keeps the activity map in memory (loaded from kv at init, written back throttled).
@@ -569,6 +570,35 @@ async fn fetch_leases(cfg: &Cfg, s: &LeaseSrc) -> Result<Vec<(String, Lease)>, S
 
 // ---------- UniFi ----------
 
+/// `flows` control method (host `hooks.flows` contract): UniFi `v2 traffic-flows` in
+/// `[since, until]` (ms), newest first, at most `limit` (pages of 2000), plus LAN gateways as
+/// `exclude`. Read-only: one GET and the read-only traffic-flows POST query.
+async fn unifi_flows(cfg: &Cfg, u: &Unifi, since: u64, until: u64, limit: usize, clients: Option<BTreeSet<String>>) -> Result<Value, String> {
+    let key = secret(&Some(u.api_key_secret.clone()), "UniFi API key", "unifi")?.ok_or("unifi: api_key_secret is empty")?;
+    let root = u.url.trim_end_matches('/');
+    let t = http_h(cfg, &format!("{root}/proxy/network/api/s/{}/rest/networkconf", u.site), None, Some(("x-api-key", key.clone())), "unifi rest/networkconf").await?;
+    let nets: Value = serde_json::from_str(&t).map_err(|e| format!("unifi rest/networkconf: decoding JSON: {e}"))?;
+    let nets = nets.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    let exclude: Vec<Value> = unifi::gateways(&nets).into_iter().map(|(ip, n)| json!({"addr": ip, "reason": format!("gateway of {n}")})).collect();
+    let url = format!("{root}/proxy/network/v2/api/site/{}/traffic-flows", u.site);
+    let size = 2000usize.min(limit.max(1));
+    let mut flows: Vec<Value> = vec![];
+    for page in 0..limit.div_ceil(size).max(1) {
+        let body = json!({ "timestampFrom": since, "timestampTo": until, "pageNumber": page, "pageSize": size }).to_string();
+        let t = http_h(cfg, &url, Some(body), Some(("x-api-key", key.clone())), "unifi traffic-flows").await?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| format!("unifi traffic-flows: decoding JSON: {e}"))?;
+        let data = v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+        let n = data.len();
+        flows.extend(data.iter().filter_map(unifi::flow_row).filter(|r| clients.as_ref().is_none_or(|c| r["client"].as_str().is_some_and(|x| c.contains(x)))));
+        if n < size || !v.get("has_next").and_then(|b| b.as_bool()).unwrap_or(false) || flows.len() >= limit {
+            break;
+        }
+    }
+    flows.truncate(limit);
+    host::gauge("unifi_flows", &[], flows.len() as f64);
+    Ok(json!({ "flows": flows, "exclude": exclude }))
+}
+
 async fn fetch_unifi(cfg: &Cfg, u: &Unifi) -> Result<UnifiSnap, String> {
     let key = secret(&Some(u.api_key_secret.clone()), "UniFi API key", "unifi")?.ok_or("unifi: api_key_secret is empty")?;
     let base = format!("{}/proxy/network/api/s/{}", u.url.trim_end_matches('/'), u.site);
@@ -694,7 +724,8 @@ fn bypass(cfg: &Cfg, acts: &BTreeMap<String, Act>, window_hours: u64) -> Value {
     json!({
         "generated_at": t,
         "window_hours": window_hours,
-        "unifi": cfg.unifi.as_ref().map(|_| json!({
+        "source": cfg.unifi.as_ref().map(|_| json!({
+            "name": UNIFI_SRC,
             "polled_at": snap.as_ref().map(|s| s.polled_at),
             "clients": snap.as_ref().map(|s| s.clients.len()).unwrap_or(0),
             "error": kv::get("unifi:error"),
@@ -1001,7 +1032,18 @@ impl Plugin for Devices {
                     let m: Vec<names::Member> = if st.cfg.unifi.as_ref().is_some_and(|u| !u.groups.is_empty()) { kv_json("unifi:groups").unwrap_or_default() } else { vec![] };
                     json!({ "members": m })
                 }
-                m => return Err(format!("unknown method {m} (list, name, forget, label, bypass, unifi, names, groups)")),
+                // Traffic flows for the host's bypass cross-check (`hooks.flows`).
+                "flows" => {
+                    let v: Value = serde_json::from_str(if params.trim().is_empty() { "{}" } else { &params }).map_err(|e| format!("params: {e}"))?;
+                    let u = st.cfg.unifi.clone().ok_or("flows: no flow source configured (set `unifi`)")?;
+                    let until = v.get("until").and_then(|x| x.as_u64()).unwrap_or(now() * 1000);
+                    let since = v.get("since").and_then(|x| x.as_u64()).unwrap_or(until.saturating_sub(3_600_000));
+                    let limit = v.get("limit").and_then(|x| x.as_u64()).unwrap_or(10_000).clamp(1, 100_000) as usize;
+                    let clients = v.get("clients").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().and_then(canon)).collect());
+                    let cfg = st.cfg.clone();
+                    wstd::runtime::block_on(unifi_flows(&cfg, &u, since, until, limit, clients))?
+                }
+                m => return Err(format!("unknown method {m} (list, name, forget, label, bypass, unifi, names, groups, flows)")),
             };
             Ok(v.to_string())
         })

@@ -69,8 +69,9 @@ pub struct ClientInfo {
     pub group: Option<String>,
     /// The group was assigned to exactly this IP (`/32` / `/128` in its `clients`).
     pub group_exact: bool,
-    /// Where the membership comes from: `config` (a `clients` CIDR) or a dynamic source such as
-    /// `unifi:IoT` (devices plugin, `hooks.rules.groups`). `null` = no group.
+    /// Where the membership comes from: `config` (a `clients` CIDR) or the opaque `source`
+    /// string a `hooks.rules.groups` plugin returned (plugin-defined, default
+    /// `plugin:<name>`; e.g. `kea:lan`, `unifi:IoT`). `null` = no group.
     pub group_source: Option<String>,
     /// Split-horizon view.
     pub view: Option<String>,

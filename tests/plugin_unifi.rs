@@ -233,7 +233,7 @@ async fn devices_unifi_source_records_and_bypass() {
     };
     assert_eq!(kinds("b4:23:a2:00:00:07"), vec!["no_queries"]);
     assert_eq!(kinds("02:f8:90:00:00:03"), vec!["encrypted_dns", "firefox_canary"]);
-    assert!(b["unifi"]["error"].is_null() && b["unifi"]["clients"] == 5, "{b}");
+    assert!(b["source"]["error"].is_null() && b["source"]["clients"] == 5 && b["source"]["name"] == "unifi", "{b}");
 
     // API: same data through /api/v1/bypass shapes is covered in api::tests; here the key
     // only travels in the header and never reaches logs, errors or kv.

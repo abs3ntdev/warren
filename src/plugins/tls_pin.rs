@@ -1,4 +1,4 @@
-//! `wasi:http` TLS for self-signed appliances (UniFi gateways, NAS boxes...).
+//! `wasi:http` TLS for self-signed appliances (router / controller UIs, NAS boxes...).
 //!
 //! `capabilities.tls_pins` (host -> SHA-256 of the leaf certificate DER) or
 //! `capabilities.insecure_tls` (hosts) replace web PKI verification for those hosts only.

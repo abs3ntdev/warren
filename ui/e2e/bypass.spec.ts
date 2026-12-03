@@ -5,8 +5,9 @@ import { test, expect } from './fixtures';
 test('bypass: scored suspects, evidence, filters and toggles', async ({ page, apiCalls }) => {
 	await page.goto('/bypass');
 	await expect(page.getByRole('heading', { level: 1, name: 'Bypass' })).toBeVisible();
-	await expect(page.getByTestId('unifi-status')).toContainText('90 clients');
+	await expect(page.getByTestId('source-status')).toContainText('90 clients');
 	await expect(page.getByTestId('traffic-status')).toContainText('2,707 internet flows');
+	await expect(page.getByTestId('traffic-status')).toContainText('Traffic source: devices');
 	const rows = page.getByRole('table', { name: 'suspects' }).locator('tbody tr');
 	await expect(rows).toHaveCount(3);
 	// Highest score first, with traffic evidence.

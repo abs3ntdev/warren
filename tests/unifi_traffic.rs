@@ -1,6 +1,7 @@
-//! Bypass page traffic-vs-DNS cross-check against a mock UniFi Network controller (HTTPS,
-//! pinned self-signed cert). Asserts warren only reads from the controller. Never talks to a
-//! real controller.
+//! Bypass page traffic-vs-DNS cross-check with the devices plugin's UniFi source as the
+//! `hooks.flows` traffic source, against a mock UniFi Network controller (HTTPS, pinned
+//! self-signed cert, `capabilities.tls_pins`). Asserts the plugin only reads from the
+//! controller. Never talks to a real controller.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use warren::config::Config;
 use warren::server::Server;
 
 mod common;
+use common::wasm::build_plugin;
 use common::*;
 
 const KEY: &str = "mock-unifi-key-0123";
@@ -127,11 +129,12 @@ fn route(m: &str, p: &str) -> (&'static str, Value) {
     match (m, p) {
         ("POST", "/v2/api/site/default/traffic-flows") => ("200 OK", flows()),
         ("GET", "/api/s/default/rest/networkconf") => ("200 OK", networks()),
+        ("GET", "/api/s/default/stat/sta" | "/api/s/default/rest/user") => ("200 OK", json!({"meta": {"rc": "ok"}, "data": []})),
         _ => ("404 Not Found", json!({})),
     }
 }
 
-async fn start(unifi: SocketAddr, pin: &str, up: SocketAddr) -> (std::path::PathBuf, Arc<Server>, String) {
+async fn start(unifi: SocketAddr, pin: &str, up: SocketAddr, wasm: &std::path::Path) -> (std::path::PathBuf, Arc<Server>, String) {
     // SAFETY: test-only env var, set before the server starts.
     unsafe { std::env::set_var("WARREN_UNIFI_E2E_ADMIN", "unifi-e2e-admin") };
     let d = tmpdir("unifi-enforce");
@@ -153,12 +156,19 @@ async fn start(unifi: SocketAddr, pin: &str, up: SocketAddr) -> (std::path::Path
     ],
     "advertise_addresses": ["10.0.0.101", "fd00::101"]
   }},
-  "unifi": {{
-    "url": "https://127.0.0.1:{port}", "api_key": {{ "file": "unifi.key" }}, "tls_pin": "{pin}",
-    "exclude": ["10.0.0.100"], "traffic": {{ "cache_secs": 0 }}
-  }}
+  "bypass": {{ "exclude": ["10.0.0.100"], "traffic": {{ "cache_secs": 0 }} }},
+  "plugins": [{{
+    "name": "devices",
+    "path": "{wasm}",
+    "hooks": {{ "rules": {{ "interval_secs": 3600 }}, "flows": true }},
+    "capabilities": {{ "allow_http": ["127.0.0.1"], "kv": true, "tls_pins": {{ "127.0.0.1:{port}": "{pin}" }} }},
+    "secrets": {{ "unifi_key": {{ "file": "unifi.key" }} }},
+    "limits": {{ "bg_timeout_ms": 5000 }},
+    "config": {{ "ptr": false, "alert": false, "unifi": {{ "url": "https://127.0.0.1:{port}", "api_key_secret": "unifi_key" }} }}
+  }}]
 }}"#,
             d = d.display(),
+            wasm = wasm.display(),
             port = unifi.port(),
         ),
     )
@@ -181,10 +191,11 @@ async fn req(c: &reqwest::Client, m: reqwest::Method, url: &str, tok: &str, body
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bypass_traffic_cross_check_against_mock_unifi() {
+    let wasm = build_plugin("devices");
     let ctl = Arc::new(Mutex::new(Ctl::default()));
     let (addr, pin) = mock_controller(ctl.clone()).await;
     let up = fake_upstream_ips(&["192.0.2.10"]).await;
-    let (d, server, base) = start(addr, &pin, up).await;
+    let (d, server, base) = start(addr, &pin, up, &wasm).await;
     let dns = server.dns_addrs[0];
     // Seed warren's answer cache: hue's destination 192.0.2.10 is "resolved".
     assert_eq!(query_a(dns, "hue.example").await, vec!["192.0.2.10".to_string()]);
@@ -199,6 +210,7 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
     assert_eq!(v["traffic"]["error"], Value::Null, "{v}");
     assert_eq!(v["traffic"]["dns_source"], "cache");
     assert_eq!(v["traffic"]["flows"], 4);
+    assert_eq!(v["traffic"]["sources"], json!(["devices"]));
     let sus = v["suspects"].as_array().unwrap();
     assert_eq!(sus.len(), 1, "{v:#}");
     let s = &sus[0];
@@ -209,7 +221,7 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
     assert!(s["evidence"][0].as_str().unwrap().contains("1.1.1.1:853"), "{s:#}");
     let dismissed = v["dismissed"].as_array().unwrap();
     let node = dismissed.iter().find(|x| x["ip"] == "10.0.0.100").expect("warren node dismissed");
-    assert_eq!(node["excluded"], "unifi.exclude");
+    assert_eq!(node["excluded"], "bypass.exclude");
     assert!(!dismissed.iter().chain(sus).any(|x| x["ip"] == "10.40.0.8" && x["score"].as_u64().unwrap() > 0), "hue resolved via warren");
 
     let flows = |c: &Ctl| c.log.iter().filter(|l| l.contains("traffic-flows")).count();
@@ -223,7 +235,7 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
 }
 
 /// Offline replay of a captured snapshot (never contacts a controller): set
-/// `WARREN_BYPASS_REPLAY=<dir>` with `flows.jsonl` (raw `traffic-flows` rows), `suspects.json`
+/// `WARREN_BYPASS_REPLAY=<dir>` with `flows.jsonl` (generic flow rows), `suspects.json`
 /// (devices plugin `bypass`), `answers.json` (`{client: [answer ips]}`) and optional
 /// `exclude.txt`, then run with `--ignored --nocapture` to print the scored list.
 #[test]
@@ -232,10 +244,11 @@ fn replay_bypass_snapshot() {
     use std::collections::{HashMap, HashSet};
     use std::net::IpAddr;
     use warren::api::bypass::{Suspect, merge, score};
-    use warren::unifi::{DohSet, Excluded, Flow, analyze};
+    use warren::bypass::{DohSet, Excluded, Flow, FlowRow, analyze};
     let Ok(dir) = std::env::var("WARREN_BYPASS_REPLAY") else { return };
     let dir = std::path::PathBuf::from(dir);
-    let flows: Vec<Flow> = std::fs::read_to_string(dir.join("flows.jsonl")).unwrap().lines().filter_map(|l| Flow::parse(&serde_json::from_str(l).ok()?)).collect();
+    // `flows.jsonl`: generic flow rows (devices plugin `flows` reply `.flows[]`, one per line).
+    let flows: Vec<Flow> = std::fs::read_to_string(dir.join("flows.jsonl")).unwrap().lines().filter_map(|l| Flow::from_row(&serde_json::from_str::<FlowRow>(l).ok()?)).collect();
     let sus: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("suspects.json")).unwrap()).unwrap();
     let suspects: Vec<Suspect> = serde_json::from_value(sus["suspects"].clone()).unwrap();
     let ans: HashMap<String, Vec<String>> = serde_json::from_str(&std::fs::read_to_string(dir.join("answers.json")).unwrap()).unwrap();

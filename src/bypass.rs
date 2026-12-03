@@ -1,64 +1,35 @@
-//! Read-only UniFi Network controller access for the bypass page (`GET /api/v1/bypass`):
-//! traffic flows and networks for the traffic-vs-DNS cross-check. Runs on API requests,
-//! never on the DNS path. Only GET (and the read-only `traffic-flows` POST query) is sent.
+//! Vendor-neutral bypass traffic cross-check (`GET /api/v1/bypass`): flows from any plugin that
+//! declares `hooks.flows` (`control("flows")`, see PLUGINS.md "Integrating your router/controller")
+//! are matched against warren's own answers. Runs on API requests, never on the DNS path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::Path;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-/// `unifi`: UniFi Network controller used by the bypass page traffic cross-check (read-only).
-/// Off while `url` is unset.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// `bypass`: traffic-vs-DNS cross-check settings. Flows come from plugins with
+/// `hooks.flows: true`; without one the cross-check is off.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields, default)]
-pub struct UnifiConfig {
-    /// Controller root, e.g. `https://192.168.0.1` (UniFi OS; paths use `/proxy/network`).
-    pub url: Option<String>,
-    pub site: String,
-    /// API key (UniFi Network > Control Plane > Integrations). `file` or `env`, never inline.
-    pub api_key: crate::plugins::config::SecretSource,
-    /// SHA-256 (hex) of the controller's leaf certificate (self-signed gateways).
-    pub tls_pin: Option<String>,
-    /// Accept any controller certificate (prefer `tls_pin`).
-    pub insecure_tls: bool,
-    pub timeout_ms: u64,
+pub struct BypassConfig {
     /// Hosts that are warren itself or other DNS servers (IPs, CIDRs or MACs): never
-    /// suspects. warren's listen / advertise addresses, literal `cluster.peers` and network
-    /// gateways are added automatically.
+    /// suspects. warren's listen / advertise addresses, literal `cluster.peers` and the
+    /// `exclude` entries a flow plugin returns (e.g. network gateways) are added automatically.
     pub exclude: Vec<String>,
     pub traffic: TrafficConfig,
 }
 
-impl Default for UnifiConfig {
-    fn default() -> Self {
-        Self {
-            url: None,
-            site: "default".into(),
-            api_key: Default::default(),
-            tls_pin: None,
-            insecure_tls: false,
-            timeout_ms: 10_000,
-            exclude: vec![],
-            traffic: TrafficConfig::default(),
-        }
-    }
-}
-
-/// Traffic-vs-DNS cross-check (`GET /bypass`): UniFi traffic flows of each client are matched
-/// against warren's recent answers for that client (pg-querylog, plus the answer cache).
+/// Traffic-vs-DNS cross-check (`GET /bypass`): each client's flows (from `hooks.flows` plugins)
+/// are matched against warren's recent answers for that client (pg-querylog, plus the answer cache).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct TrafficConfig {
     pub enabled: bool,
     /// Flows from the last N minutes.
     pub window_mins: u64,
-    /// Upper bound on flows read per analysis (pages of 2000).
+    /// Upper bound on flows read per analysis (passed to plugins as `limit`, applied in total).
     pub max_flows: usize,
     /// Answers given to the client in the last N hours count as "resolved".
     pub dns_lookback_hours: u64,
@@ -67,7 +38,7 @@ pub struct TrafficConfig {
     pub doh_ips: Vec<IpNet>,
     /// Suspects below this score are listed under `dismissed`.
     pub min_score: u32,
-    /// Reuse an analysis for this long (the controller call takes a few seconds).
+    /// Reuse an analysis for this long (a flow source call can take a few seconds).
     pub cache_secs: u64,
 }
 
@@ -102,7 +73,7 @@ impl DohSet {
     }
 }
 
-/// Hosts excluded from detection (`unifi.exclude` + automatic entries).
+/// Hosts excluded from detection (`bypass.exclude` + automatic entries).
 #[derive(Debug, Clone, Default)]
 pub struct Excluded {
     nets: Vec<(IpNet, String)>,
@@ -144,102 +115,74 @@ pub fn norm_mac(s: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP client
+// Flow contract (`control("flows")` of a `hooks.flows` plugin)
 
-pub struct Client {
-    http: reqwest::Client,
-    base: String,
-    site: String,
-    key: String,
+/// Request sent to `control("flows")`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct FlowsRequest {
+    /// Window start, unix milliseconds.
+    pub since: u64,
+    /// Window end, unix milliseconds.
+    pub until: u64,
+    /// Return at most this many flows (newest first).
+    pub limit: usize,
+    /// Only these client IPs, when set (absent = all clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<Vec<String>>,
 }
 
-impl Client {
-    /// `None` when `unifi.url` is unset.
-    pub fn new(cfg: &UnifiConfig, base_dir: &Path) -> Result<Option<Self>> {
-        let Some(url) = cfg.url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else { return Ok(None) };
-        let key = match (&cfg.api_key.file, &cfg.api_key.env) {
-            (Some(f), _) => {
-                let p = if f.is_absolute() { f.clone() } else { base_dir.join(f) };
-                std::fs::read_to_string(&p).with_context(|| format!("unifi.api_key: reading {}", p.display()))?
-            }
-            (None, Some(e)) => std::env::var(e).map_err(|_| anyhow!("unifi.api_key: env {e} is not set"))?,
-            (None, None) => bail!("unifi.api_key: set `file` or `env`"),
-        };
-        let key = key.trim().to_string();
-        if key.is_empty() {
-            bail!("unifi.api_key is empty");
-        }
-        let mut b = reqwest::Client::builder().timeout(Duration::from_millis(cfg.timeout_ms.max(500))).user_agent(concat!("warren/", env!("CARGO_PKG_VERSION")));
-        if let Some(pin) = &cfg.tls_pin {
-            b = b.tls_backend_preconfigured(crate::plugins::tls_pin::client_config(crate::plugins::tls_pin::TlsMode::Pin(pin.clone())));
-        } else if cfg.insecure_tls {
-            b = b.tls_backend_preconfigured(crate::plugins::tls_pin::client_config(crate::plugins::tls_pin::TlsMode::Insecure));
-        }
-        Ok(Some(Self { http: b.build()?, base: url, site: cfg.site.clone(), key }))
-    }
-
-    fn v2(&self, rest: &str) -> String {
-        format!("{}/proxy/network/v2/api/site/{}/{rest}", self.base, self.site)
-    }
-    fn v1(&self, rest: &str) -> String {
-        format!("{}/proxy/network/api/s/{}/{rest}", self.base, self.site)
-    }
-
-    async fn send(&self, method: reqwest::Method, url: &str, body: Option<&Value>) -> Result<Value> {
-        let mut r = self.http.request(method.clone(), url).header("X-API-KEY", &self.key).header("accept", "application/json");
-        if let Some(b) = body {
-            r = r.header("content-type", "application/json").body(b.to_string());
-        }
-        // reqwest errors carry the URL only (the key is a header), so they are safe to show.
-        let resp = r.send().await.map_err(|e| anyhow!("unifi {method} {}: {}", path_of(url), e.without_url()))?;
-        let st = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !st.is_success() {
-            let msg: String = text.chars().take(300).collect();
-            bail!("unifi {method} {}: HTTP {st}: {msg}", path_of(url));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).map_err(|e| anyhow!("unifi {method} {}: invalid JSON: {e}", path_of(url)))
-    }
-
-    async fn get(&self, url: &str) -> Result<Value> {
-        self.send(reqwest::Method::GET, url, None).await
-    }
-
-    /// Outgoing traffic flows in `[from_ms, to_ms]`, newest first, at most `max`.
-    pub async fn flows(&self, from_ms: u64, to_ms: u64, max: usize) -> Result<Vec<Flow>> {
-        let mut out = vec![];
-        let size = 2000usize.min(max.max(1));
-        for page in 0..(max.div_ceil(size)).max(1) {
-            let body = json!({ "timestampFrom": from_ms, "timestampTo": to_ms, "pageNumber": page, "pageSize": size });
-            let v = self.send(reqwest::Method::POST, &self.v2("traffic-flows"), Some(&body)).await?;
-            let data = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
-            let n = data.len();
-            out.extend(data.iter().filter_map(Flow::parse));
-            if n < size || !v.get("has_next").and_then(Value::as_bool).unwrap_or(false) || out.len() >= max {
-                break;
-            }
-        }
-        out.truncate(max);
-        Ok(out)
-    }
-
-    pub async fn networks(&self) -> Result<Vec<Network>> {
-        let v = self.get(&self.v1("rest/networkconf")).await?;
-        Ok(v.get("data").and_then(Value::as_array).map(|a| a.iter().filter_map(Network::parse).collect()).unwrap_or_default())
-    }
+/// Reply of `control("flows")`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct FlowsReply {
+    /// Outgoing internet flows only (LAN-to-LAN and gateway traffic left out).
+    #[serde(default)]
+    pub flows: Vec<FlowRow>,
+    /// Infrastructure the source knows about (gateways, its own resolvers): never suspects.
+    #[serde(default)]
+    pub exclude: Vec<FlowExclude>,
 }
 
-fn path_of(url: &str) -> &str {
-    url.find("/proxy/").map_or(url, |i| &url[i..])
+/// One flow row (wire shape). Unknown fields are ignored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct FlowRow {
+    /// Source (LAN client) IP.
+    pub client: String,
+    pub dst_ip: String,
+    #[serde(default)]
+    pub dst_port: u16,
+    /// `tcp`, `udp`, ... (free text).
+    #[serde(default)]
+    pub proto: String,
+    #[serde(default)]
+    pub bytes: u64,
+    /// Unix milliseconds of the flow (last seen).
+    #[serde(default)]
+    pub ts: u64,
+    /// TLS SNI / DPI hostname, if the source has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    /// More hostnames attached to the flow (DPI), optional.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Client MAC (groups a device's IPv4 + IPv6 flows), optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Client display name, optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Client network / VLAN name, optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Controller data
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct FlowExclude {
+    /// IP, CIDR or MAC.
+    pub addr: String,
+    pub reason: String,
+}
 
-/// One outgoing traffic flow (`v2 traffic-flows`).
+/// One outgoing flow, parsed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flow {
     pub time_ms: u64,
@@ -250,71 +193,39 @@ pub struct Flow {
     pub dst_ip: IpAddr,
     pub dst_port: u16,
     pub protocol: String,
-    pub service: String,
     pub domains: Vec<String>,
     pub bytes: u64,
 }
 
 impl Flow {
-    /// Outgoing flows to the internet only (`direction: outgoing`, destination zone not
-    /// Internal/Gateway).
-    pub fn parse(v: &Value) -> Option<Self> {
-        if v.get("direction").and_then(Value::as_str) != Some("outgoing") {
-            return None;
+    /// `None` for rows with unparsable addresses.
+    pub fn from_row(r: &FlowRow) -> Option<Self> {
+        let ne = |s: &Option<String>| s.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+        let mut domains: Vec<String> = ne(&r.sni).into_iter().collect();
+        for d in &r.domains {
+            if !d.is_empty() && !domains.contains(d) {
+                domains.push(d.clone());
+            }
         }
-        let s = v.get("source")?;
-        let d = v.get("destination")?;
-        if matches!(d.get("zone_name").and_then(Value::as_str), Some("Internal" | "Gateway")) {
-            return None;
-        }
-        let st = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string);
         Some(Self {
-            time_ms: v.get("time").and_then(Value::as_u64).unwrap_or(0),
-            src_ip: st(s, "ip")?.parse().ok()?,
-            src_mac: st(s, "mac").and_then(|m| norm_mac(&m)),
-            src_name: st(s, "client_name").or_else(|| st(s, "host_name")),
-            src_network: st(s, "network_name"),
-            dst_ip: st(d, "ip")?.parse().ok()?,
-            dst_port: d.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
-            protocol: st(v, "protocol").unwrap_or_default(),
-            service: st(v, "service").unwrap_or_default(),
-            domains: d.get("domains").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-            bytes: v.pointer("/traffic_data/bytes_total").and_then(Value::as_u64).unwrap_or(0),
+            time_ms: r.ts,
+            src_ip: canon(r.client.trim().parse().ok()?),
+            src_mac: ne(&r.mac).and_then(|m| norm_mac(&m)),
+            src_name: ne(&r.name),
+            src_network: ne(&r.network),
+            dst_ip: canon(r.dst_ip.trim().parse().ok()?),
+            dst_port: r.dst_port,
+            protocol: r.proto.clone(),
+            domains,
+            bytes: r.bytes,
         })
     }
 }
 
-/// A LAN from `rest/networkconf` (`purpose: corporate|guest`).
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
-pub struct Network {
-    pub id: String,
-    pub name: String,
-    pub vlan: Option<u32>,
-    /// Gateway address and prefix, e.g. `192.168.40.1/24`.
-    pub subnet: Option<String>,
-    /// IPv6 enabled (`ipv6_interface_type` not `none`).
-    pub ipv6: bool,
-}
-
-impl Network {
-    fn parse(v: &Value) -> Option<Self> {
-        let purpose = v.get("purpose").and_then(Value::as_str).unwrap_or("");
-        if !matches!(purpose, "corporate" | "guest") {
-            return None;
-        }
-        Some(Self {
-            id: v.get("_id")?.as_str()?.to_string(),
-            name: v.get("name")?.as_str()?.to_string(),
-            vlan: v.get("vlan").and_then(Value::as_u64).map(|x| x as u32),
-            subnet: v.get("ip_subnet").and_then(Value::as_str).map(str::to_string),
-            ipv6: v.get("ipv6_interface_type").and_then(Value::as_str).is_some_and(|t| t != "none"),
-        })
-    }
-    pub fn gateway(&self) -> Option<IpAddr> {
-        self.subnet.as_deref()?.split('/').next()?.parse().ok()
-    }
-    pub fn net(&self) -> Option<IpNet> {
-        self.subnet.as_deref()?.parse::<IpNet>().ok().map(|n| n.trunc())
+fn canon(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v => v,
     }
 }
 
@@ -362,7 +273,7 @@ pub struct Dest {
     pub port: u16,
     pub flows: u64,
     pub bytes: u64,
-    /// Domains UniFi attached to the flow (DPI/SNI), if any.
+    /// Hostnames the flow source attached (SNI / DPI), if any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
 }
@@ -470,7 +381,6 @@ mod tests {
             dst_ip: dst.parse().unwrap(),
             dst_port: port,
             protocol: "TCP".into(),
-            service: String::new(),
             domains: vec![],
             bytes,
         }

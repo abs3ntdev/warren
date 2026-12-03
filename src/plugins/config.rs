@@ -69,6 +69,11 @@ pub struct HooksConfig {
     pub log: LogHook,
     /// `blocklist-source.fetch` timer and target list (used when the plugin exports it).
     pub blocklist: Option<BlocklistHook>,
+    /// The plugin is a traffic-flow source for the bypass cross-check: `GET /bypass` calls its
+    /// `control("flows")` with `{since, until, limit, clients?}` and expects
+    /// `{"flows": [{client, dst_ip, dst_port, proto, bytes, ts, sni?}], "exclude": [{addr, reason}]}`
+    /// (see PLUGINS.md "Integrating your router/controller"). Request time only, never per query.
+    pub flows: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -121,14 +126,16 @@ pub struct RulesHook {
     /// Ignore the on-disk rule cache at startup when older than this. Unset: no expiry.
     pub cache_max_age_secs: Option<u64>,
     /// Provider name for the rules (Rewrites `source`, views' `providers`, `/health`).
-    /// Default `plugin:<name>`. Must not be a built-in provider or another plugin's.
+    /// Default `plugin:<name>`; any label (e.g. `dhcp`, `unifi`, `opnsense`). Must not be a
+    /// built-in provider or another plugin's.
     pub provider: Option<String>,
     /// Also publish PTR rules (`in-addr.arpa` / `ip6.arpa`) for the plugin's exact A/AAAA
     /// answers. The first rule naming an address owns its PTR; addresses answered by config
     /// `rewrites` get none (explicit config wins).
     pub ptr: bool,
     /// After each successful refresh call the plugin's `control("groups")` and apply the
-    /// returned dynamic group membership (`{"members": [{ip, group, source}]}`). Exact
+    /// returned dynamic group membership (`{"members": [{ip, group, source?}]}`; `source` is an
+    /// opaque plugin-defined label shown in the API, default `plugin:<name>`). Exact
     /// config entries (`/32`, `/128` in a group's `clients`) win; unknown groups are ignored.
     pub groups: bool,
 }
@@ -147,7 +154,7 @@ pub struct CapabilitiesConfig {
     pub allow_http: Vec<String>,
     /// HTTPS hosts (`host` or `host:port`, must also be in `allow_http`) whose certificate is
     /// checked against a pinned SHA-256 of the leaf certificate DER (hex, `:` allowed) instead
-    /// of web PKI. For self-signed appliances, e.g. a UniFi gateway. Get the value with
+    /// of web PKI. For self-signed appliances (routers, controllers, NAS boxes). Get the value with
     /// `openssl s_client -connect host:443 </dev/null | openssl x509 -outform der | sha256sum`.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tls_pins: std::collections::BTreeMap<String, String>,

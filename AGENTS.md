@@ -163,11 +163,15 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 - Built-in blocking sources (`blocking.rs` `configure` / `expand_builtins`, no extra lookup cost): group
   `block_encrypted_dns` adds list `builtin:encrypted-dns` (`src/blocking/encrypted_dns.txt`, also compiled into the
   devices plugin), `blocking.firefox_canary` (default on) adds `use-application-dns.net` to every group's `block`.
-  API `/bypass` (`src/api/bypass.rs`), UI `/bypass`. `src/unifi.rs` (`unifi` config, off without `url`): read-only UniFi
-  controller client (API key from `api_key.file|env`, `tls_pin`) for the traffic-vs-DNS cross-check (`v2
-  traffic-flows` vs pg-querylog `answer_ips` / cache `answer_ips()`, scored suspects with evidence, request-time
-  only, cached `traffic.cache_secs`). Tests: `unifi::tests`, `tests/unifi_traffic.rs` (HTTPS mock controller;
-  ignored `replay_bypass_snapshot` scores a captured snapshot offline).
+  API `/bypass` (`src/api/bypass.rs`), UI `/bypass`. Core is vendor-neutral: `src/bypass.rs` (`bypass` config:
+  `exclude`, `traffic`) holds the flow contract types (`FlowsRequest`/`FlowsReply`/`FlowRow`) and the analysis
+  (flows vs pg-querylog `answer_ips` / cache `answer_ips()`, scored suspects with evidence, request-time only,
+  cached `traffic.cache_secs`). Flows come from every enabled plugin with `hooks.flows: true` via
+  `control("flows")` (devices plugin: UniFi `v2 traffic-flows` + gateways as `exclude`, `plugins/devices/src/unifi.rs`
+  `flow_row`). The old top-level `unifi` key fails validation with a migration hint. Tests: `bypass::tests`,
+  `tests/unifi_traffic.rs` (devices plugin vs HTTPS mock controller; ignored `replay_bypass_snapshot` scores a
+  captured snapshot offline), `tests/plugin_example_leases.rs` (`plugins/example-leases`: names + PTR, groups,
+  flows, list without UniFi). Contract docs: PLUGINS.md "Integrating your router/controller".
 - `host.call-plugin(name, method, params)` (hot.rs `call_plugin`): calls another plugin's `control.call` via
   `PluginManager::callable` (name -> running instance snapshot, updated in `apply`; never take `running` from
   inside a plugin call). Gated by `capabilities.call_plugins` (target -> methods), only when `State2.bg` (set in
@@ -179,7 +183,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   cooldown and `allow_clients`; client names from `devices.list` via `host.call-plugin` once per `rules.refresh`
   (refresh runs in a fresh instance, so it hands names over in kv `names`); control `top`, `summary`, `client`, `stats`; `stats.rs` unit tests run natively with
   `cargo test`, e2e in `tests/insights.rs`).
-  `just plugins` builds all nine (incl. `plugins/config-history`, `plugins/insights`) into `plugins/dist/`.
+  `just plugins` builds all ten (incl. `plugins/config-history`, `plugins/insights`, `plugins/example-leases`) into `plugins/dist/`.
   v0.1 loading stays covered by `tests/plugins/misbehave`.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,

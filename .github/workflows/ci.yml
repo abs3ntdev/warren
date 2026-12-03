@@ -58,6 +58,7 @@ jobs:
             plugins/devices
             plugins/config-history
             plugins/insights
+            plugins/example-leases
             tests/plugins/misbehave
             tests/plugins/hotprobe
       # mold: much faster linking of the many large wasmtime test binaries.
@@ -126,9 +127,10 @@ jobs:
             plugins/devices
             plugins/config-history
             plugins/insights
+            plugins/example-leases
       - run: |
           mkdir -p plugins/dist
-          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history insights; do
+          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history insights example-leases; do
             (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2)
             cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_${p//-/_}.wasm plugins/dist/$p.wasm
           done

@@ -62,10 +62,14 @@ pub struct Config {
     /// Per-client token-bucket rate limit on every DNS listener (UDP, TCP, DoT, DoH, DoQ).
     #[serde(default)]
     pub ratelimit: crate::ratelimit::RateLimitConfig,
-    /// UniFi Network controller (read-only) for the bypass page traffic-vs-DNS cross-check.
+    /// Bypass page traffic-vs-DNS cross-check (flows come from `hooks.flows` plugins).
     /// Never used on the DNS path.
     #[serde(default)]
-    pub unifi: crate::unifi::UnifiConfig,
+    pub bypass: crate::bypass::BypassConfig,
+    /// Removed top-level `unifi` key, kept only to fail validation with a migration hint.
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub unifi: Option<serde_json::Value>,
 }
 
 /// Management API settings.
@@ -918,6 +922,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.unifi.is_some() {
+            bail!(
+                "`unifi` was removed: move `unifi.exclude` and `unifi.traffic` to `bypass.exclude` / `bypass.traffic`, and set `hooks.flows: true` on the plugin that provides traffic flows (the devices plugin with its `unifi` source; see PLUGINS.md \"Integrating your router/controller\")"
+            );
+        }
         let rl = &self.ratelimit;
         if !(rl.qps.is_finite() && rl.qps >= 0.0 && rl.burst.is_finite() && rl.burst >= 1.0) {
             bail!("ratelimit: `qps` must be >= 0 and `burst` >= 1");
@@ -1088,5 +1097,20 @@ mod overlay_tests {
         std::fs::write(d.join("local.jsonc"), r#"{"cluster": {"peers": ["http://mine:1"]}}"#).unwrap();
         assert_eq!(Config::load(&d.join("config.jsonc")).unwrap().cluster.peers, vec!["http://mine:1".to_string()]);
         std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod bypass_migration_tests {
+    use super::Config;
+
+    #[test]
+    fn old_unifi_key_fails_with_migration_hint() {
+        let e = Config::from_jsonc(r#"{ "unifi": { "url": "https://192.168.0.1", "exclude": ["10.0.0.1"] } }"#, "t.jsonc").and_then(|c| c.validate()).unwrap_err();
+        let m = format!("{e:#}");
+        assert!(m.contains("bypass.exclude") && m.contains("hooks.flows"), "{m}");
+        let c = Config::from_jsonc(r#"{ "bypass": { "exclude": ["10.0.0.1"], "traffic": { "min_score": 30 } } }"#, "t.jsonc").unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.bypass.traffic.min_score, 30);
     }
 }

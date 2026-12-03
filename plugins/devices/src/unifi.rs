@@ -216,6 +216,56 @@ fn cidr_contains(cidr: &str, ip: &str) -> bool {
     p == 0 || bits(&net) & (u128::MAX << (128 - p)) == bits(&ip) & (u128::MAX << (128 - p))
 }
 
+// ---------- traffic flows (`flows` control method, host `hooks.flows` contract) ----------
+
+/// One `v2 traffic-flows` row as the host's generic flow row (`client, dst_ip, dst_port, proto,
+/// bytes, ts, sni?` plus optional `mac, name, network, domains`). Outgoing internet flows only
+/// (`direction: outgoing`, destination zone not Internal/Gateway).
+pub fn flow_row(v: &Value) -> Option<Value> {
+    if v.get("direction").and_then(|x| x.as_str()) != Some("outgoing") {
+        return None;
+    }
+    let src = v.get("source")?;
+    let dst = v.get("destination")?;
+    if matches!(dst.get("zone_name").and_then(|x| x.as_str()), Some("Internal" | "Gateway")) {
+        return None;
+    }
+    let client: IpAddr = s(src, "ip")?.parse().ok()?;
+    let dst_ip: IpAddr = s(dst, "ip")?.parse().ok()?;
+    let mac = s(src, "mac").map(|m| m.to_ascii_lowercase());
+    let domains: Vec<String> = dst.get("domains").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let mut row = serde_json::json!({
+        "client": client.to_string(),
+        "dst_ip": dst_ip.to_string(),
+        "dst_port": u(dst, "port").unwrap_or(0),
+        "proto": s(v, "protocol").unwrap_or_default().to_ascii_lowercase(),
+        "bytes": v.pointer("/traffic_data/bytes_total").and_then(|b| b.as_u64()).unwrap_or(0),
+        "ts": u(v, "time").unwrap_or(0),
+    });
+    for (k, x) in [("mac", mac), ("name", s(src, "client_name").or_else(|| s(src, "host_name"))), ("network", s(src, "network_name"))] {
+        if let Some(x) = x {
+            row[k] = Value::String(x);
+        }
+    }
+    if !domains.is_empty() {
+        row["domains"] = serde_json::json!(domains);
+    }
+    Some(row)
+}
+
+/// Gateway addresses of LANs in `rest/networkconf` (`purpose: corporate|guest`), as
+/// `(ip, network name)`: flow-source `exclude` entries.
+pub fn gateways(rows: &[Value]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter(|v| matches!(v.get("purpose").and_then(|p| p.as_str()), Some("corporate" | "guest")))
+        .filter_map(|v| {
+            let name = s(v, "name")?;
+            let ip: IpAddr = s(v, "ip_subnet")?.split('/').next()?.parse().ok()?;
+            Some((ip.to_string(), name))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +326,21 @@ mod tests {
         assert!(ignored(&["cameras".into()], "aa", &[], Some("Cameras")));
         assert!(ignored(&["AA:BB".into()], "aa:bb", &[], None));
         assert!(!ignored(&["10.0.0.0/8".into()], "aa", &["192.168.0.1".into()], None));
+    }
+    #[test]
+    fn flow_rows_and_gateways() {
+        let f = json!({"direction": "outgoing", "time": 5u64, "protocol": "TCP",
+            "source": {"ip": "10.40.0.7", "mac": "B4:23:A2:00:00:07", "client_name": "pioneer", "network_name": "IoT"},
+            "destination": {"ip": "1.1.1.1", "port": 853, "zone_name": "External", "domains": ["one.one.one.one"]},
+            "traffic_data": {"bytes_total": 4000u64}});
+        let r = flow_row(&f).unwrap();
+        assert_eq!(r, json!({"client": "10.40.0.7", "dst_ip": "1.1.1.1", "dst_port": 853, "proto": "tcp", "bytes": 4000, "ts": 5,
+            "mac": "b4:23:a2:00:00:07", "name": "pioneer", "network": "IoT", "domains": ["one.one.one.one"]}));
+        assert!(flow_row(&json!({"direction": "local", "source": {"ip": "10.0.0.1"}, "destination": {"ip": "10.0.0.2"}})).is_none());
+        let mut lan = f.clone();
+        lan["destination"]["zone_name"] = json!("Internal");
+        assert!(flow_row(&lan).is_none());
+        let g = gateways(&[json!({"name": "IoT", "purpose": "corporate", "ip_subnet": "10.40.0.1/24"}), json!({"name": "WAN", "purpose": "wan"})]);
+        assert_eq!(g, vec![("10.40.0.1".to_string(), "IoT".to_string())]);
     }
 }

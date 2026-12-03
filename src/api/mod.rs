@@ -291,8 +291,8 @@ pub struct Group {
     pub config: GroupConfig,
     #[serde(default, skip_deserializing)]
     pub active_schedules: Vec<String>,
-    /// Read-only: clients placed in this group by a plugin (`hooks.rules.groups`, e.g. the
-    /// devices plugin from their UniFi network), not by `clients`. Never written to config.
+    /// Read-only: clients placed in this group by a plugin (`hooks.rules.groups`, e.g. from a
+    /// router's network/VLAN membership), not by `clients`. Never written to config.
     #[serde(default, skip_deserializing)]
     pub dynamic_clients: Vec<DynamicClient>,
 }
@@ -301,7 +301,8 @@ pub struct Group {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DynamicClient {
     pub ip: String,
-    /// e.g. `unifi:IoT`, `unifi:ssid:Guest`, `unifi:vlan:40`.
+    /// Opaque, plugin-defined label from the plugin's `groups` reply (default `plugin:<name>`),
+    /// e.g. `dhcp:iot` or `unifi:vlan:40`. warren never parses it.
     pub source: String,
 }
 
@@ -385,7 +386,7 @@ pub struct Rewrite {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ptr: Option<String>,
     /// Set on a provider rule that never answers because a higher-precedence rule for the same
-    /// name does (e.g. a config rewrite beats a `unifi` name): `provider:pattern` of the winner.
+    /// name does (e.g. a config rewrite beats a plugin's DHCP name): `provider:pattern` of the winner.
     /// Read-only; a name conflict report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowed_by: Option<String>,

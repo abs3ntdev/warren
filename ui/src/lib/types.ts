@@ -94,7 +94,7 @@ export interface Device {
 	first_seen: number | null; // unix seconds
 	last_seen: number | null;
 	queries: number;
-	// Present when the devices plugin has a UniFi source that knows this IP.
+	// Present when the devices plugin's inventory source (e.g. UniFi) knows this IP.
 	vendor?: string | null;
 	network?: string | null;
 	vlan?: number | null;
@@ -508,7 +508,7 @@ export interface BypassSuspect {
 	vendor: string | null;
 	network: string | null;
 	vlan: number | null;
-	/** UniFi presence; null when UniFi does not know the device. */
+	/** Inventory-source presence; null when no source knows the device. */
 	online: boolean | null;
 	queries: number;
 	last_query: number | null;
@@ -517,7 +517,7 @@ export interface BypassSuspect {
 	score: number;
 	evidence: string[];
 	traffic: BypassTraffic | null;
-	/** Set on dismissed entries that are warren hosts, gateways or `unifi.exclude`. */
+	/** Set on dismissed entries that are warren hosts, gateways or `bypass.exclude`. */
 	excluded?: string | null;
 }
 export interface BypassDest {
@@ -551,6 +551,8 @@ export interface BypassTrafficState {
 	window_mins: number;
 	flows: number;
 	devices: number;
+	/** Plugins that supplied flows (`hooks.flows`). */
+	sources?: string[];
 	dns_source: 'querylog' | 'cache';
 	error: string | null;
 }
@@ -565,7 +567,8 @@ export interface BypassResp {
 	detector: string | null;
 	window_hours: number | null;
 	generated_at: number | null;
-	unifi: { polled_at: number | null; clients: number; error: string | null } | null;
+	/** Devices plugin inventory source (name is plugin-defined, e.g. `unifi`). */
+	source: { name?: string; polled_at: number | null; clients: number; error: string | null } | null;
 	suspects: BypassSuspect[];
 	dismissed: BypassSuspect[];
 	traffic: BypassTrafficState | null;

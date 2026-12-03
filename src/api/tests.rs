@@ -617,7 +617,7 @@ async fn bypass_toggles_without_detector() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bypass_without_unifi_has_no_traffic() {
+async fn bypass_without_flow_source_has_no_traffic() {
     let (_d, s) = setup("bypass-traffic").await;
     let (st, v) = call(&s, "GET", "/bypass?refresh=1", Some(READER), None).await;
     assert_eq!(st, 200, "{v}");
@@ -645,9 +645,9 @@ fn bypass_score_quiet_iot_and_excluded() {
         traffic: None,
         excluded: None,
     };
-    let mut ex = crate::unifi::Excluded::default();
+    let mut ex = crate::bypass::Excluded::default();
     ex.add("192.168.0.100", "warren host");
-    // Quiet IoT: UniFi says no queries, but the controller saw no internet flows from it.
+    // Quiet IoT: no queries, and the flow source saw no internet flows from it.
     let mut quiet = mk("192.168.40.5", &["no_queries"]);
     score(&mut quiet, true, 60, &ex);
     assert_eq!(quiet.score, 5, "{:?}", quiet.evidence);
