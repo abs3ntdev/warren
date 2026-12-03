@@ -623,6 +623,7 @@ async fn pg_blocklist_impact_replays_history() {
     assert_eq!((yt["domain"].as_str(), yt["effect"].as_str(), yt["queries"].as_u64(), yt["clients"].as_u64()), (Some("youtube.com"), Some("block"), Some(627), Some(2)), "{yt}");
     assert_eq!(yt["names"], json!(["www.youtube.com", "i.ytimg.youtube.com", "youtube.com"]));
     assert_eq!(yt["groups"], json!(["lan"]));
+    assert_eq!(yt["source"], "candidate:127.0.0.1", "{yt}");
     assert_eq!(r["by_client"][0]["client"], "10.0.0.5");
     assert_eq!(r["by_client"][0]["blocked_queries"], 620);
     assert_eq!(r["warnings"].as_array().unwrap().len(), 1, "{r}");

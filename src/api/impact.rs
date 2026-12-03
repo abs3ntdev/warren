@@ -397,7 +397,16 @@ async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: B
         }
     }
     let label = p.label.clone();
-    let report = sim.take().expect("sim").finish(&names, heavy, &label);
+    let mut report = sim.take().expect("sim").finish(&names, heavy, &label);
+    // Show the candidate list as `candidate:<label>`, not its internal table name.
+    if let Some((name, _)) = &p.fetch {
+        let internal = format!("list:{name}");
+        for d in &mut report.by_domain {
+            if let Some(s) = d.source.as_mut() {
+                *s = s.split(',').map(|x| if x == internal { format!("candidate:{label}") } else { x.to_string() }).collect::<Vec<_>>().join(",");
+            }
+        }
+    }
     Ok(ImpactResult { label, days, since_ms, list_entries, truncated, heavy, report })
 }
 

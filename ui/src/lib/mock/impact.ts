@@ -59,7 +59,7 @@ function report(r: ImpactReq): ImpactResult {
 	const clients = new Map<string, ClientImpact>();
 	for (const [h, e] of hits) {
 		const k = `${h.domain}|${e}`;
-		const d = doms.get(k) ?? { domain: h.domain, effect: e, queries: 0, clients: 0, names: [], rule: e === 'block' ? h.domain : 'ads', source: e === 'block' ? `list:whatif-${lbl}` : 'list:hagezi-pro', groups: [] };
+		const d = doms.get(k) ?? { domain: h.domain, effect: e, queries: 0, clients: 0, names: [], rule: e === 'block' ? h.domain : 'ads', source: e === 'block' ? `candidate:${lbl}` : 'list:hagezi-pro', groups: [] };
 		d.queries += h.queries;
 		d.clients += 1;
 		for (const n of h.names) if (!d.names.includes(n)) d.names.push(n);

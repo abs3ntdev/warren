@@ -103,10 +103,29 @@ pub struct Report {
     pub warnings: Vec<Warning>,
 }
 
-/// Registrable domain of `name` (falls back to the name).
+/// Registrable domain of `name` (eTLD+1 over the ICANN section of the public suffix list, so
+/// `x.googleapis.com` groups under `googleapis.com`; falls back to the name).
 pub fn registrable(name: &str) -> String {
     let n = name.trim_end_matches('.').to_ascii_lowercase();
-    psl::domain_str(&n).map(str::to_string).unwrap_or(n)
+    // Longest suffix of `n` that is itself an ICANN public suffix, then one more label.
+    let mut best: Option<usize> = None;
+    let mut start = Some(0);
+    while let Some(i) = start {
+        let t = &n[i..];
+        if psl::suffix(t.as_bytes()).is_some_and(|s| s.as_bytes() == t.as_bytes() && s.typ() == Some(psl::Type::Icann)) {
+            best = Some(i);
+            break;
+        }
+        start = t.find('.').map(|d| i + d + 1);
+    }
+    match best {
+        Some(0) | None => n,
+        Some(i) => {
+            let head = &n[..i - 1];
+            let from = head.rfind('.').map_or(0, |d| d + 1);
+            n[from..].to_string()
+        }
+    }
 }
 
 /// `1204` -> `1,204`.
@@ -144,6 +163,8 @@ pub struct Sim {
 
 fn blocked(d: &BlockDecision) -> Option<(String, String)> {
     match d {
+        // The matcher reports a group's own block rules as `blocked`.
+        BlockDecision::Blocked { rule, source, group } if source == "blocked" => Some((rule.clone(), format!("group:{group}"))),
         BlockDecision::Blocked { rule, source, .. } => Some((rule.clone(), source.clone())),
         _ => None,
     }
@@ -266,9 +287,9 @@ mod tests {
 
     #[test]
     fn diff_block_and_unblock_with_registrable_domains() {
-        let live = Blocker::new(&cfg(r#""old.example""#));
+        let live = Blocker::new(&cfg(r#""old.example.com""#));
         live.set_list("ads", parse("tracker.ads.test\n", Format::Auto));
-        // Candidate: a new list for lan, and the group rule `old.example` removed.
+        // Candidate: a new list for lan, and the group rule `old.example.com` removed.
         let cand = Blocker::new(&cfg(""));
         cand.copy_lists_from(&live);
         let mut tv = cfg("");
@@ -282,7 +303,7 @@ mod tests {
             pair("10.0.0.5", "i.ytimg.youtube.com", 6),
             pair("10.0.0.6", "youtube.com", 3),
             pair("10.0.1.9", "youtube.com", 50), // kids: list not applied
-            pair("10.0.0.5", "a.old.example", 7),
+            pair("10.0.0.5", "a.old.example.com", 7),
             pair("10.0.0.5", "tracker.ads.test", 9), // blocked on both sides
             pair("10.0.0.5", "ok.ads.test", 9),      // allowed on both sides
             Pair { client: "10.0.0.5".parse().unwrap(), name: "rw.youtube.com".into(), queries: 4, rewritten: 4 },
@@ -298,7 +319,7 @@ mod tests {
         assert_eq!((yt.domain.as_str(), yt.effect, yt.queries, yt.clients), ("youtube.com", Effect::Block, 1213, 2));
         assert_eq!(yt.names, ["www.youtube.com", "i.ytimg.youtube.com", "youtube.com"]);
         assert_eq!(yt.source.as_deref(), Some("list:smarttv"));
-        assert_eq!(r.by_domain[1].domain, "old.example");
+        assert_eq!((r.by_domain[1].domain.as_str(), r.by_domain[1].source.as_deref()), ("example.com", Some("group:lan")));
         assert_eq!(r.warnings.len(), 1);
         assert_eq!(r.warnings[0].message, "smarttv would block youtube.com on Living Room TV, 1,210 queries");
         assert_eq!(r.by_client[0].name.as_deref(), Some("Living Room TV"));
@@ -312,6 +333,10 @@ mod tests {
         assert_eq!(thousands(1204), "1,204");
         assert_eq!(thousands(1234567), "1,234,567");
         assert_eq!(registrable("a.b.example.co.uk."), "example.co.uk");
+        assert_eq!(registrable("voilatile-pa.googleapis.com"), "googleapis.com");
+        assert_eq!(registrable("x.y.github.io"), "github.io");
+        assert_eq!(registrable("co.uk"), "co.uk");
+        assert_eq!(registrable("nas.lan"), "nas.lan");
         assert_eq!(registrable("localhost"), "localhost");
     }
 }

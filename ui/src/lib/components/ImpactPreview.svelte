@@ -156,8 +156,8 @@
 									<td><span class="chip {d.effect === 'block' ? 'bg-block/15 text-block' : 'bg-accent/15 text-accent'}">{d.effect === 'block' ? 'blocked' : 'unblocked'}</span></td>
 									<td class="text-right tabular-nums">{fmtInt(d.queries)}</td>
 									<td class="text-right tabular-nums">{fmtInt(d.clients)}</td>
-									<td class="hidden font-mono text-xs text-muted md:table-cell">{d.rule ?? ''}{d.source ? ` · ${d.source}` : ''}</td>
-									<td class="text-right">{#if d.effect === 'block' && onapply}<button class="text-xs text-accent hover:underline" onclick={() => allow(d.domain)}>allow</button>{/if}</td>
+									<td class="hidden max-w-56 truncate font-mono text-xs text-muted md:table-cell" title={`${d.rule ?? ''} (${d.source ?? ''})`}>{d.rule ?? ''}<div class="truncate">{d.source ?? ''}</div></td>
+									<td class="text-right whitespace-nowrap">{#if d.effect === 'block' && onapply}<button class="text-xs text-accent hover:underline" onclick={() => allow(d.domain)}>allow</button>{/if}</td>
 								</tr>
 							{:else}
 								<tr><td colspan="6" class="text-sm text-muted">Nothing in the last {r.days} days would change.</td></tr>
