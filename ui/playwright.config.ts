@@ -1,12 +1,15 @@
 import { defineConfig, devices } from '@playwright/test';
 import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 
 // Smoke tests against the built app with the in-browser mock API (no warren needed).
 // Locally a system Chromium is used when present; CI installs Playwright's own.
 const exe = process.env.CHROMIUM ?? (!process.env.CI && existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 
-// PW_PORT lets parallel worktrees each run their own preview server.
-const port = Number(process.env.PW_PORT ?? 4173);
+// PW_PORT lets parallel worktrees each run their own preview server. Default: a port derived
+// from this checkout's path, never reused: with a shared fixed port (4173) and
+// reuseExistingServer, a run could silently test another worktree's stale preview build.
+const port = Number(process.env.PW_PORT ?? 20000 + (createHash('sha1').update(import.meta.dirname).digest().readUInt16BE(0) % 10000));
 
 export default defineConfig({
 	testDir: 'e2e',
@@ -26,6 +29,6 @@ export default defineConfig({
 	webServer: {
 		command: `pnpm preview --host 127.0.0.1 --port ${port} --strictPort`,
 		url: `http://127.0.0.1:${port}`,
-		reuseExistingServer: !process.env.CI
+		reuseExistingServer: false
 	}
 });

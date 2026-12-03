@@ -34,6 +34,7 @@ import type {
 	TempRule,
 	Upstreams,
 	UpstreamFailures,
+	RateLimitStatus,
 	View
 } from './types';
 
@@ -132,6 +133,7 @@ export const api = {
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
 	upstreamFailures: (label: string) => request<UpstreamFailures>('GET', `/upstreams/${enc(label)}/failures`),
 	coreStats: (top = 20) => request<CoreStats>('GET', '/stats', { query: { top } }),
+	ratelimit: () => request<RateLimitStatus>('GET', '/ratelimit'),
 	flushCache: () => request<{ flushed: boolean }>('POST', '/cache/flush'),
 
 	// query history (query-log plugin)

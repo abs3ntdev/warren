@@ -49,7 +49,15 @@
     // Race ~1% of queries against every upstream and alert when one diverges
     // (NXDOMAIN / 0.0.0.0 while others answer). `warren upstreams` shows the scoreboard.
     "consistency_sample": 0.01,
+    // Background DNSSEC check: signed names must come back AD=1, dnssec-failed.org SERVFAIL.
+    // Never on the query path; `penalize` (off) raises the score of non-validating upstreams.
+    "dnssec_check": { "enabled": true, "interval_secs": 600, "names": ["isc.org.", "ietf.org."], "bad_names": ["dnssec-failed.org."] },
   },
+  // Per-client token bucket on every listener (UDP/TCP/DoT/DoH/DoQ). Off by default (zero
+  // lookup-cost rule); enable on nodes reachable from the internet or a tailnet. 200 qps /
+  // burst 400 is ~10x a busy client. RFC 1918/loopback/ULA clients are skipped unless
+  // `limit_private`; literal-IP cluster.peers are always exempt.
+  "ratelimit": { "enabled": false, "qps": 200, "burst": 400, "exempt": [], "action": "drop" },
   "cache": {
     "max_entries": 100000,
     "serve_stale_secs": 259200, // 3 days

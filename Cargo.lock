@@ -3467,6 +3467,7 @@ dependencies = [
  "jiff",
  "jsonc-parser",
  "jsonschema",
+ "libc",
  "liblzma",
  "proptest",
  "quick_cache",

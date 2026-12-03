@@ -276,7 +276,8 @@ async fn serve_dot(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver
                             break;
                         }
                         crate::metrics::global().transport(Transport::Dot);
-                        let Some(resp) = resolver.handle_bytes(peer.ip(), &buf).await else { break };
+                        let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer.ip(), &buf, true).await } else { resolver.handle_bytes(peer.ip(), &buf).await };
+                        let Some(resp) = resp else { break };
                         let mut out = (resp.len() as u16).to_be_bytes().to_vec();
                         out.extend_from_slice(&resp);
                         if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
@@ -341,7 +342,8 @@ async fn doh_handle(req: hyper::Request<hyper::body::Incoming>, peer: IpAddr, re
         _ => return doh_resp(http::StatusCode::METHOD_NOT_ALLOWED, "text/plain", b"GET or POST".to_vec(), None),
     };
     crate::metrics::global().transport(Transport::Doh);
-    match resolver.handle_bytes(peer, &query).await {
+    let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer, &query, true).await } else { resolver.handle_bytes(peer, &query).await };
+    match resp {
         Some(resp) => {
             let ttl = min_ttl(&resp);
             doh_resp(http::StatusCode::OK, "application/dns-message", resp, Some(ttl))
@@ -411,7 +413,8 @@ async fn serve_doq(ep: quinn::Endpoint, resolver: Resolver, cfg: Arc<TlsConfig>,
                                 return;
                             }
                             crate::metrics::global().transport(Transport::Doq);
-                            let Some(resp) = resolver.handle_bytes(peer, &buf).await else {
+                            let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer, &buf, true).await } else { resolver.handle_bytes(peer, &buf).await };
+                            let Some(resp) = resp else {
                                 let _ = send.reset(0x2u32.into()); // DOQ_PROTOCOL_ERROR-ish refusal
                                 return;
                             };

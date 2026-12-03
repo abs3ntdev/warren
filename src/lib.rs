@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod pipeline;
 pub mod plugins;
 pub mod providers;
+pub mod ratelimit;
 pub mod rewrite;
 pub mod server;
 pub mod singleflight;

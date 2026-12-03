@@ -53,6 +53,7 @@
 		<div class="card">
 			<div class="flex items-start justify-between gap-2">
 				<div class="min-w-0 font-mono text-sm break-all"><span class="mr-1 text-muted">#{i + 1}</span>{r.upstream}</div>
+				{#if r.dnssec}<span class="chip shrink-0 {r.dnssec.validates ? 'bg-accent/15 text-accent' : r.dnssec.validates === false ? 'bg-block/15 text-block' : 'bg-panel2 text-muted'}" title={r.dnssec.detail}>{r.dnssec.validates ? 'DNSSEC ✓' : r.dnssec.validates === false ? (r.dnssec.regressed ? 'DNSSEC lost' : 'no DNSSEC') : 'DNSSEC ?'}</span>{/if}
 				<span class="chip shrink-0 {r.state === 'closed' ? 'bg-accent/15 text-accent' : r.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{r.state === 'closed' ? 'healthy' : r.state === 'open' ? 'circuit open' : 'half-open probe'}</span>
 			</div>
 			<div class="mt-3">

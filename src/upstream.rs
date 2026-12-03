@@ -1,6 +1,7 @@
 //! Upstream DNS transports (UDP, TCP, DoT) and parallel racing.
 
 pub mod failures;
+pub mod dnssec;
 pub mod score;
 
 use std::collections::HashMap;

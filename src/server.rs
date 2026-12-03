@@ -130,6 +130,7 @@ impl Server {
         tasks.spawn(crate::config_sync::run(server.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
         tasks.spawn(latency_sampler(rx.clone()));
+        tasks.spawn(crate::upstream::dnssec::run(server.resolver.clone(), rx.clone()));
         if cfg.cache.enabled && cfg.cache.persist {
             tasks.spawn(cache_persister(server.clone(), rx.clone()));
         }
@@ -324,6 +325,18 @@ async fn serve_udp(sock: Arc<UdpSocket>, resolver: Resolver, mut stop: watch::Re
                 let data = buf[..n].to_vec();
                 let sock = sock.clone();
                 let resolver = resolver.clone();
+                if resolver.ratelimit().enabled() {
+                    tokio::spawn(async move {
+                        if let Some(mut resp) = resolver.handle_bytes_limited(peer.ip(), &data, false).await {
+                            let max = udp_limit(&data);
+                            if resp.len() > max {
+                                resp = truncate(&resp);
+                            }
+                            let _ = sock.send_to(&resp, peer).await;
+                        }
+                    });
+                    continue;
+                }
                 tokio::spawn(async move {
                     if let Some(mut resp) = resolver.handle_bytes(peer.ip(), &data).await {
                         let max = udp_limit(&data);
@@ -368,7 +381,8 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                             return;
                         }
                         crate::metrics::global().transport(crate::metrics::Transport::Tcp);
-                        let Some(resp) = resolver.handle_bytes(peer.ip(), &buf).await else { return };
+                        let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer.ip(), &buf, true).await } else { resolver.handle_bytes(peer.ip(), &buf).await };
+                        let Some(resp) = resp else { return };
                         let mut out = (resp.len() as u16).to_be_bytes().to_vec();
                         out.extend_from_slice(&resp);
                         if s.write_all(&out).await.is_err() {
