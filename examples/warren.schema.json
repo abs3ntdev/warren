@@ -1692,12 +1692,30 @@
           "default": null,
           "minimum": 0
         },
+        "groups": {
+          "description": "After each successful refresh call the plugin's `control(\"groups\")` and apply the\nreturned dynamic group membership (`{\"members\": [{ip, group, source}]}`). Exact\nconfig entries (`/32`, `/128` in a group's `clients`) win; unknown groups are ignored.",
+          "type": "boolean",
+          "default": false
+        },
         "interval_secs": {
           "description": "Seconds between `refresh` calls.",
           "type": "integer",
           "format": "uint64",
           "default": 60,
           "minimum": 0
+        },
+        "provider": {
+          "description": "Provider name for the rules (Rewrites `source`, views' `providers`, `/health`).\nDefault `plugin:<name>`. Must not be a built-in provider or another plugin's.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ptr": {
+          "description": "Also publish PTR rules (`in-addr.arpa` / `ip6.arpa`) for the plugin's exact A/AAAA\nanswers. The first rule naming an address owns its PTR; addresses answered by config\n`rewrites` get none (explicit config wins).",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false

@@ -26,6 +26,8 @@ export interface ClientInfo {
 	ip: string;
 	group: string | null;
 	group_exact: boolean;
+	/** `config` or a dynamic source like `unifi:IoT`; null without a group. */
+	group_source?: string | null;
 	view: string | null;
 	blocked: boolean;
 	pause: Pause | null;

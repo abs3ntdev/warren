@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use warren_plugin_sdk::host::{self, Level, Priority};
 use warren_plugin_sdk::prelude::*;
 
+mod names;
 mod unifi;
 
 const PTR: u16 = 12;
@@ -65,12 +66,23 @@ const SCHEMA: &str = r#"{
           "type": "object",
           "additionalProperties": false,
           "required": ["suffix"],
-          "description": "Publish <name>.<suffix> A/AAAA rewrites for named UniFi clients (off when absent).",
+          "description": "DHCP name sync: publish <name>.<suffix> A/AAAA rewrites for UniFi clients (alias, hostname, fixed IP, current leases). Set hooks.rules.ptr for PTR records and hooks.rules.provider (e.g. \"unifi\") for the Rewrites source. Off when absent.",
           "properties": {
-            "suffix": { "type": "string", "minLength": 1 },
+            "suffix": { "type": "string", "minLength": 1, "description": "Zone suffix, e.g. lan." },
             "ttl": { "type": "integer", "minimum": 0, "default": 300 },
-            "online_only": { "type": "boolean", "default": false }
+            "online_only": { "type": "boolean", "default": false, "description": "Only clients online at the last poll (and fixed IPs) get names." },
+            "aliases": { "type": "boolean", "default": true, "description": "Also publish the hostname when a UniFi alias is set and differs." },
+            "grace_secs": { "type": "integer", "minimum": 0, "default": 86400, "description": "Keep names of clients that went offline or vanished from UniFi this long, then remove them." },
+            "conflict": { "enum": ["skip", "mac_suffix"], "default": "skip", "description": "Two clients want one name: the owner is the previous owner, else alias over hostname, fixed IP, online, oldest first_seen. skip = others get nothing, mac_suffix = others get <label>-<last 4 MAC hex>. Always reported (`names` method, metric unifi_name_conflicts)." },
+            "reserved": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Labels or full names never generated." },
+            "strip": { "type": "array", "items": { "type": "string" }, "default": ["local", "lan", "localdomain", "home.arpa"], "description": "Domain suffixes removed from hostnames before sanitizing (the zone suffix always is)." }
           }
+        },
+        "groups": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {},
+          "description": "Network-aware groups: UniFi network name, `vlan:<n>` or `ssid:<name>` -> blocking group. Online (and fixed-IP) clients join the group of their current network. Needs hooks.rules.groups: true. Exact config client entries win."
         }
       }
     },
@@ -157,7 +169,9 @@ struct Unifi {
     #[serde(default = "d_known_age")]
     known_max_age_secs: u64,
     #[serde(default)]
-    records: Option<Records>,
+    records: Option<names::NameCfg>,
+    #[serde(default)]
+    groups: BTreeMap<String, String>,
 }
 fn d_site() -> String {
     "default".into()
@@ -166,18 +180,6 @@ fn d_known_age() -> u64 {
     30 * 86_400
 }
 
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct Records {
-    suffix: String,
-    #[serde(default = "d_rec_ttl")]
-    ttl: u32,
-    #[serde(default)]
-    online_only: bool,
-}
-fn d_rec_ttl() -> u32 {
-    300
-}
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -609,21 +611,18 @@ fn store_unifi(snap: &UnifiSnap) -> Result<(), String> {
     kv_put("unifi:clients", snap)
 }
 
-fn unifi_records(r: &Records, snap: &UnifiSnap) -> Vec<Rule> {
-    let suffix = r.suffix.trim_matches('.').to_ascii_lowercase();
-    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut owner: BTreeMap<String, String> = BTreeMap::new();
-    for c in snap.clients.iter().filter(|c| c.online || !r.online_only) {
-        let Some(l) = c.name.as_deref().and_then(unifi::label) else { continue };
-        let name = format!("{l}.{suffix}");
-        // First MAC (sorted) owns a name; later duplicates are skipped, not merged.
-        if owner.entry(name.clone()).or_insert_with(|| c.mac.clone()) != &c.mac {
-            host::counter("unifi_record_conflicts", &[], 1);
-            continue;
-        }
-        by.entry(name).or_default().extend(c.ips.iter().cloned());
+/// DHCP name sync (`unifi.records`): plan names from the last good snapshot, persist the plan
+/// (kv `unifi:names`, grace-period state) and return the A/AAAA rules (primary names first so
+/// the host's PTR derivation picks them).
+fn unifi_records(r: &names::NameCfg, snap: &UnifiSnap) -> Result<Vec<Rule>, String> {
+    let prev: names::NamePlan = kv_json("unifi:names").unwrap_or_default();
+    let plan = names::plan_names(r, &snap.clients, &prev.records, snap.polled_at, now());
+    if plan != prev {
+        kv_put("unifi:names", &plan)?;
     }
-    by.into_iter().filter(|(_, ips)| !ips.is_empty()).map(|(pattern, ips)| Rule { pattern, target: Target::Answer(Answer { ips, ttl: r.ttl }) }).collect()
+    host::gauge("unifi_names", &[], plan.records.len() as f64);
+    host::gauge("unifi_name_conflicts", &[], plan.conflicts.len() as f64);
+    Ok(plan.records.into_iter().map(|n| Rule { pattern: n.name, target: Target::Answer(Answer { ips: n.ips, ttl: r.ttl }) }).collect())
 }
 
 fn unifi_by_ip(snap: &Option<UnifiSnap>) -> BTreeMap<String, &unifi::Client> {
@@ -868,8 +867,16 @@ impl Plugin for Devices {
                 }
             }
             // Records from the last good snapshot (kept while the gateway is unreachable).
-            if let (Some(r), Some(snap)) = (&u.records, kv_json::<UnifiSnap>("unifi:clients")) {
-                rules = unifi_records(r, &snap);
+            let snap = kv_json::<UnifiSnap>("unifi:clients");
+            if let (Some(r), Some(snap)) = (&u.records, &snap) {
+                rules = unifi_records(r, snap)?;
+            }
+            let members = match &snap {
+                Some(s) if !u.groups.is_empty() => names::plan_groups(&u.groups, &s.clients),
+                _ => vec![],
+            };
+            if kv_json::<Vec<names::Member>>("unifi:groups").unwrap_or_default() != members {
+                kv_put("unifi:groups", &members)?;
             }
         }
         for src in &cfg.leases {
@@ -982,7 +989,19 @@ impl Plugin for Devices {
                     json!({ "configured": st.cfg.unifi.is_some(), "polled_at": snap.as_ref().map(|s| s.polled_at), "error": kv::get("unifi:error"),
                             "clients": snap.map(|s| s.clients).unwrap_or_default() })
                 }
-                m => return Err(format!("unknown method {m} (list, name, forget, label, bypass, unifi)")),
+                "names" => {
+                    let plan: names::NamePlan = kv_json("unifi:names").unwrap_or_default();
+                    let suffix = st.cfg.unifi.as_ref().and_then(|u| u.records.as_ref()).map(|r| r.suffix.clone());
+                    json!({ "configured": suffix.is_some(), "suffix": suffix, "records": plan.records, "conflicts": plan.conflicts.iter().map(|c| json!({
+                        "name": c.name, "owner": c.owner, "losers": c.losers.iter().map(|(mac, alt)| json!({"mac": mac, "alternative": alt})).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>() })
+                }
+                // Dynamic group membership for the host (`hooks.rules.groups`).
+                "groups" => {
+                    let m: Vec<names::Member> = if st.cfg.unifi.as_ref().is_some_and(|u| !u.groups.is_empty()) { kv_json("unifi:groups").unwrap_or_default() } else { vec![] };
+                    json!({ "members": m })
+                }
+                m => return Err(format!("unknown method {m} (list, name, forget, label, bypass, unifi, names, groups)")),
             };
             Ok(v.to_string())
         })

@@ -35,7 +35,17 @@ export function pauseFor(c: MockCtx, group: string | null, client: string | null
 
 /** Mock group assignment: exact `/32` wins over the built-in CIDR guess. */
 function groupFor(c: MockCtx, ip: string): string | null {
-	return c.groups.find((g) => g.clients.includes(`${ip}/32`))?.name ?? c.groupOf(ip);
+	return c.groups.find((g) => g.clients.includes(`${ip}/32`))?.name ?? dynamicOf(c, ip)?.group ?? c.groupOf(ip);
+}
+
+/** Dynamic (plugin) membership; exact config entries win. */
+function dynamicOf(c: MockCtx, ip: string): { group: string; source: string } | null {
+	if (c.groups.some((g) => g.clients.includes(`${ip}/32`))) return null;
+	for (const g of c.groups) {
+		const d = g.dynamic_clients?.find((x) => x.ip === ip);
+		if (d) return { group: g.name, source: d.source };
+	}
+	return null;
 }
 
 function info(c: MockCtx, ip: string): ClientInfo {
@@ -44,6 +54,7 @@ function info(c: MockCtx, ip: string): ClientInfo {
 		ip,
 		group,
 		group_exact: c.groups.some((g) => g.clients.includes(`${ip}/32`)),
+		group_source: group ? (dynamicOf(c, ip)?.source ?? 'config') : null,
 		view: ip.startsWith('100.') ? 'tailnet' : 'lan',
 		blocked: c.config.deny.includes(`${ip}/32`),
 		pause: pauseFor(c, null, ip) ?? (group ? pauseFor(c, group, null) : null) ?? pauseFor(c, null, null),

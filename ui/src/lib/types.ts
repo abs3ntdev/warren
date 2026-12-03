@@ -230,6 +230,8 @@ export interface Group {
 	schedules: Schedule[];
 	/** Read-only: schedules currently active (server-computed). */
 	active_schedules?: string[];
+	/** Read-only: clients placed here by a plugin (e.g. devices from their UniFi network), not by `clients`. */
+	dynamic_clients?: { ip: string; source: string }[];
 }
 
 export interface BlockList {
@@ -264,8 +266,12 @@ export interface RefreshResult {
 export interface Rewrite {
 	name: string;
 	answer: string[];
-	action: 'answer' | 'upstream';
+	action: 'answer' | 'upstream' | 'ptr';
 	ttl: number | null;
+	/** PTR target (`action: ptr`, reverse names from plugins with `hooks.rules.ptr`). */
+	ptr?: string | null;
+	/** Provider rule that never answers: `provider:pattern` of the higher-precedence rule for the same name. */
+	shadowed_by?: string | null;
 	/** Provider-sourced rewrites (pangolin, docker, tailscale) are read-only. */
 	source: string;
 	/** Set when suppressed as redundant: `provider:pattern` of the rule answering instead. */

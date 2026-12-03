@@ -268,6 +268,40 @@ struct Inputs {
     meta: BTreeMap<String, ListMeta>,
     groups: Vec<GroupConfig>,
     prune: bool,
+    /// Dynamic membership per provider (plugin name): IP -> (group, source). Compiled into the
+    /// groups' `clients` as host routes, so `group_for` is unchanged (and costs nothing extra
+    /// when empty). Config `/32` (`/128`) entries win over dynamic ones.
+    /// Boxed and lazily created: keeps `Inputs` at its base size (no heap layout change, see
+    /// the cachegrind notes in AGENTS.md) and costs nothing without dynamic membership.
+    #[allow(clippy::box_collection, reason = "one pointer in Inputs; a bare BTreeMap shifted heap layout (+370 instr/lookup in libc malloc under cachegrind)")]
+    dynamic: Option<Box<BTreeMap<String, BTreeMap<IpAddr, DynamicMember>>>>,
+}
+
+/// A client placed in a group by a provider (e.g. the devices plugin from its UniFi network).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct DynamicMember {
+    pub group: String,
+    /// Where the membership comes from, e.g. `unifi:IoT`.
+    pub source: String,
+}
+
+/// Effective dynamic members: config exact entries and unknown groups removed, first provider
+/// (sorted by name) wins an IP.
+fn effective_dynamic(inp: &Inputs) -> BTreeMap<IpAddr, DynamicMember> {
+    let mut out = BTreeMap::new();
+    let Some(dynamic) = inp.dynamic.as_deref().filter(|d| !d.is_empty()) else {
+        return out;
+    };
+    let exact: std::collections::HashSet<IpAddr> =
+        inp.groups.iter().flat_map(|g| g.clients.iter()).filter(|n| n.prefix_len() == n.max_prefix_len()).map(|n| n.addr()).collect();
+    for m in dynamic.values() {
+        for (ip, d) in m {
+            if !exact.contains(ip) && inp.groups.iter().any(|g| g.name == d.group) {
+                out.entry(*ip).or_insert_with(|| d.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Domain blocker. Cheap to clone (shared state); lookups are lock-free.
@@ -356,6 +390,28 @@ impl Blocker {
         let b = Self::default();
         b.inputs.lock().unwrap().prune = false;
         b
+    }
+
+    /// Replace `provider`'s dynamic group membership (empty map withdraws it). Rebuilds only
+    /// when the effective membership changes; the compiled domain table is reused.
+    pub fn set_dynamic(&self, provider: &str, members: BTreeMap<IpAddr, DynamicMember>) {
+        let mut inp = self.inputs.lock().unwrap();
+        let before = effective_dynamic(&inp);
+        if members.is_empty() {
+            if let Some(d) = inp.dynamic.as_mut() {
+                d.remove(provider);
+            }
+        } else {
+            inp.dynamic.get_or_insert_default().insert(provider.to_string(), members);
+        }
+        if effective_dynamic(&inp) != before {
+            self.rebuild(&mut inp, Vec::new(), None);
+        }
+    }
+
+    /// Effective dynamic members (what the compiled groups use), by IP.
+    pub fn dynamic_members(&self) -> BTreeMap<IpAddr, DynamicMember> {
+        effective_dynamic(&self.inputs.lock().unwrap())
     }
 
     pub fn set_groups(&self, groups: &[GroupConfig]) {
@@ -632,12 +688,15 @@ impl Blocker {
             }
         };
         let mut sched_src = nlists + inp.groups.len();
+        let dynamic = effective_dynamic(inp);
         let groups = inp
             .groups
             .iter()
             .enumerate()
             .map(|(gi, g)| {
-                let mut out = view(&g.name, &g.lists, nlists + gi, !g.allow.is_empty(), g.clients.clone(), g.enabled);
+                let mut clients = g.clients.clone();
+                clients.extend(dynamic.iter().filter(|(_, d)| d.group == g.name).map(|(ip, _)| IpNet::from(*ip)));
+                let mut out = view(&g.name, &g.lists, nlists + gi, !g.allow.is_empty(), clients, g.enabled);
                 out.cname = g.cname_inspection;
                 out.ips = IpRanges::new(g.block_ips.iter().copied().chain(g.lists.iter().filter_map(|l| inp.meta.get(l)).flat_map(|m| m.ips.iter().copied())));
                 for s in &g.schedules {
@@ -1039,6 +1098,37 @@ pub async fn refresh_all(blocker: &Blocker, cfg: &BlockingConfig, state_dir: &Pa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dynamic_membership_exact_config_wins_and_unknown_groups_ignored() {
+        use std::collections::BTreeMap;
+        let g = |name: &str, clients: &[&str]| {
+            let mut g = GroupConfig::new(name);
+            g.clients = clients.iter().map(|c| c.parse().unwrap()).collect();
+            g
+        };
+        let b = Blocker::default();
+        b.set_groups(&[g("lan", &["10.0.0.0/24"]), g("iot", &[]), g("kids", &["10.0.0.9/32"])]);
+        let gen0 = b.generation();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let m = |grp: &str| DynamicMember { group: grp.into(), source: "unifi:IoT".into() };
+        let mut members = BTreeMap::new();
+        members.insert(ip("10.0.0.5"), m("iot"));
+        members.insert(ip("10.0.0.9"), m("iot"));
+        members.insert(ip("10.0.0.6"), m("nope"));
+        b.set_dynamic("devices", members.clone());
+        assert_eq!(b.group_for(ip("10.0.0.5")).as_deref(), Some("iot"));
+        assert_eq!(b.group_for(ip("10.0.0.9")).as_deref(), Some("kids"), "exact config entry wins");
+        assert_eq!(b.group_for(ip("10.0.0.6")).as_deref(), Some("lan"), "unknown group ignored");
+        assert_eq!(b.dynamic_members().keys().copied().collect::<Vec<_>>(), vec![ip("10.0.0.5")]);
+        let gen1 = b.generation();
+        assert_ne!(gen0, gen1);
+        b.set_dynamic("devices", members);
+        assert_eq!(b.generation(), gen1, "unchanged membership: no rebuild");
+        b.set_dynamic("devices", BTreeMap::new());
+        assert_eq!(b.group_for(ip("10.0.0.5")).as_deref(), Some("lan"));
+        assert!(b.dynamic_members().is_empty());
+    }
+
     use super::*;
 
     fn lists(b: &Blocker, name: &str, text: &str, f: parse::Format) {

@@ -98,6 +98,13 @@
 						{#each g.active_schedules ?? [] as a (a)}<span class="chip bg-block/15 text-block">● {a} active</span>{/each}
 					</div>
 					<p class="mt-0.5 font-mono text-xs text-muted">{g.clients.join(', ') || 'no clients'} · {memberCount(g)} known devices</p>
+					{#if g.dynamic_clients?.length}
+						<p class="mt-1 flex flex-wrap items-center gap-1 text-xs" data-testid="dynamic-members">
+							<span class="text-muted">+ {g.dynamic_clients.length} by network:</span>
+							{#each g.dynamic_clients.slice(0, 8) as d (d.ip)}<a class="chip bg-purple-500/15 font-mono text-purple-400" href="/clients/{encodeURIComponent(d.ip)}" title="membership source {d.source}">{d.ip} · {d.source}</a>{/each}
+							{#if g.dynamic_clients.length > 8}<span class="text-muted">+{g.dynamic_clients.length - 8} more</span>{/if}
+						</p>
+					{/if}
 				</div>
 				<div class="flex items-center gap-2">
 					<label class="relative inline-flex cursor-pointer items-center" title={g.enabled ? 'enabled' : 'disabled'}>

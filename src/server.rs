@@ -166,6 +166,7 @@ impl Server {
             .set_list_sink(Arc::new(crate::plugins::blocklist::BlockerSink(
                 server.resolver.blocker().clone(),
             )));
+        server.plugins.set_group_sink(server.resolver.blocker().clone());
         // Plugins register after the built-in providers: static > pangolin > docker > plugins.
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;

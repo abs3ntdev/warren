@@ -95,7 +95,9 @@ blocklist, group or temp rule, `upstream` includes forwarders, `other` = ACL dro
 ## Groups
 
 `Group` = config `blocking.groups[]` (`name, clients, enabled, lists, allow, block, services,
-cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [string]` (ignored on write).
+cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [string]` and
+`dynamic_clients: [{ip, source}]` (clients placed in the group by a plugin with `hooks.rules.groups`,
+e.g. `source: "unifi:IoT"`; never written to config; both ignored on write).
 
 | method | path | body | response |
 |---|---|---|---|
@@ -128,8 +130,10 @@ Built on existing state (implementation: `src/api/clients.rs`):
   domain; `*` is the least specific, so an explicit temp block still wins over an unscoped pause.
 
 `Pause = {id, expires_at, forever, group, client}` (`id` is the temp rule id).
-`ClientInfo = {ip, group, group_exact, view, blocked, pause: Pause | null, temp_rules: [TempRule]}`. `pause`
-is the one that applies to the client (its own, else its group's, else the global one).
+`ClientInfo = {ip, group, group_exact, group_source, view, blocked, pause: Pause | null, temp_rules: [TempRule]}`. `pause`
+is the one that applies to the client (its own, else its group's, else the global one). `group_source` is
+`config` (a `clients` CIDR) or the dynamic source (`unifi:<network>`, `unifi:ssid:<ssid>`,
+`unifi:vlan:<n>`), `null` without a group. Exact config entries always win over dynamic membership.
 
 | method | path | body | response |
 |---|---|---|---|
@@ -224,8 +228,12 @@ from the devices plugin. A warning is one client + domain at or above `heavy` qu
 
 ## Rewrites
 
-`Rewrite = {name, answer: [ip], action: answer|upstream, ttl, source}`. `source` is `config` (editable)
-or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`), which is read-only.
+`Rewrite = {name, answer: [ip], action: answer|upstream|ptr, ttl, source, covered_by?, ptr?, shadowed_by?}`.
+`source` is `config` (editable) or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`, or a
+plugin's `hooks.rules.provider` such as `unifi`), which is read-only. `action: ptr` rows are reverse names
+(`in-addr.arpa` / `ip6.arpa`) from plugins with `hooks.rules.ptr`, `ptr` is the target name.
+`shadowed_by` (`provider:pattern`) marks a provider rule that never answers because a higher-precedence
+rule for the same name does (name conflict, e.g. a config rewrite beats a `unifi` name).
 
 | method | path | body | response |
 |---|---|---|---|

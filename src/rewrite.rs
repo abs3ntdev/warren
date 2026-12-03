@@ -41,6 +41,18 @@ pub enum RewriteTarget {
     Upstream,
 }
 
+/// A PTR answer for a reverse name (`in-addr.arpa` / `ip6.arpa`), published by plugins with
+/// `hooks.rules.ptr` ([`reverse_rules`]). Kept out of [`RewriteTarget`] so the lookup hot path
+/// is unchanged: the index holds an `Upstream` placeholder for `pattern` and the PTR target
+/// lives in the cold side table, read only when an upstream rule matched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PtrRule {
+    pub pattern: String,
+    /// Target name, no trailing dot.
+    pub name: String,
+    pub ttl: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RewriteRule {
     /// Pattern as written: `host.example.com` or `*.example.com`.
@@ -137,7 +149,12 @@ pub struct RewriteSink {
 impl RewriteSink {
     /// Replace this provider's rules atomically.
     pub fn publish(&self, rules: Vec<RewriteRule>) {
-        self.store.set(&self.provider, rules);
+        self.store.set(&self.provider, rules, Vec::new());
+    }
+
+    /// Replace this provider's rules and PTR rules atomically.
+    pub fn publish_with_ptr(&self, rules: Vec<RewriteRule>, ptr: Vec<PtrRule>) {
+        self.store.set(&self.provider, rules, ptr);
     }
 }
 
@@ -210,11 +227,13 @@ struct Side {
     suppressed: HashMap<String, Vec<Suppressed>>,
     /// Exact names whose rules are all suppressed (not counted as active rules).
     aliases: usize,
+    /// PTR rules per provider: reverse name -> rule (the index holds an `Upstream` placeholder).
+    ptr: HashMap<String, HashMap<String, PtrRule>>,
 }
 
 impl Default for Side {
     fn default() -> Self {
-        Self { dedupe: true, contexts: vec![(None, None)], suppressed: HashMap::new(), aliases: 0 }
+        Self { dedupe: true, contexts: vec![(None, None)], suppressed: HashMap::new(), aliases: 0, ptr: HashMap::new() }
     }
 }
 
@@ -238,6 +257,40 @@ fn cold_target(r: &RewriteRule, view: Option<&str>) -> Option<(Vec<IpAddr>, u32)
         // Upstream: an empty sentinel distinct from any answer (answers always carry a TTL key).
         (RewriteTarget::Upstream, _) => Some((vec![], u32::MAX)),
     }
+}
+
+/// Reverse name (`in-addr.arpa` / `ip6.arpa`, no trailing dot) of an address.
+pub fn reverse_name(ip: &IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0])
+        }
+        IpAddr::V6(v) => {
+            let mut s = String::with_capacity(73);
+            for b in v.octets().iter().rev() {
+                s.push_str(&format!("{:x}.{:x}.", b & 0xf, b >> 4));
+            }
+            s + "ip6.arpa"
+        }
+    }
+}
+
+/// PTR rules for `rules`' exact A/AAAA answers (`hooks.rules.ptr`): the first rule naming an
+/// address owns its PTR. Addresses in `skip` (claimed by explicit config rewrites) get none.
+pub fn reverse_rules(rules: &[RewriteRule], skip: &std::collections::HashSet<IpAddr>) -> Vec<PtrRule> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in rules.iter().filter(|r| !r.pattern.starts_with("*.") && r.view.is_empty()) {
+        let RewriteTarget::Answer { ips, ttl } = &r.target else { continue };
+        for ip in ips {
+            if skip.contains(ip) || !seen.insert(*ip) {
+                continue;
+            }
+            out.push(PtrRule { pattern: reverse_name(ip), name: r.pattern.clone(), ttl: *ttl });
+        }
+    }
+    out
 }
 
 /// What a lookup would answer, for redundancy checks: `(provider index, pattern, response)`.
@@ -300,7 +353,7 @@ impl Index {
             }
         }
         contexts.push((Some(Arc::from("\0unlisted")), None));
-        let mut names: Vec<String> = self.exact.keys().cloned().collect();
+        let mut names: Vec<String> = self.exact.keys().filter(|n| !side.ptr.values().any(|m| m.contains_key(*n))).cloned().collect();
         names.sort();
         for name in names {
             // Work on a copy: the hot map keeps every rule exactly as base builds it (a redundant
@@ -352,13 +405,49 @@ impl RewriteStore {
         RewriteSink { store: self.clone(), provider: provider.to_string() }
     }
 
-    fn set(&self, provider: &str, rules: Vec<RewriteRule>) {
+    fn set(&self, provider: &str, mut rules: Vec<RewriteRule>, ptr: Vec<PtrRule>) {
         let mut idx = self.inner.write().unwrap();
         if !idx.order.iter().any(|p| p == provider) {
             idx.order.push(provider.to_string());
         }
+        let mut side = self.side.write().unwrap();
+        if ptr.is_empty() {
+            side.ptr.remove(provider);
+        } else {
+            let mut m = HashMap::with_capacity(ptr.len());
+            for p in ptr {
+                let pattern = normalize(&p.pattern);
+                if rules.iter().any(|r| r.pattern == pattern) || m.contains_key(&pattern) {
+                    continue;
+                }
+                rules.push(RewriteRule { pattern: pattern.clone(), target: RewriteTarget::Upstream, view: ViewSpec::default() });
+                m.insert(pattern.clone(), PtrRule { pattern, ..p });
+            }
+            side.ptr.insert(provider.to_string(), m);
+        }
         idx.rules.insert(provider.to_string(), rules);
-        idx.rebuild(&mut self.side.write().unwrap());
+        idx.rebuild(&mut side);
+    }
+
+    /// PTR target for an `Upstream` match of `provider:pattern` (cold: only after an upstream
+    /// rule matched).
+    #[cold]
+    #[inline(never)]
+    pub fn ptr_for(&self, provider: &str, pattern: &str) -> Option<PtrRule> {
+        self.side.read().unwrap().ptr.get(provider)?.get(pattern).cloned()
+    }
+
+    /// Every published PTR rule as `(provider, rule)`, providers in priority order.
+    pub fn all_ptr(&self) -> Vec<(String, PtrRule)> {
+        let idx = self.inner.read().unwrap();
+        let side = self.side.read().unwrap();
+        let mut out = vec![];
+        for p in &idx.order {
+            let mut v: Vec<&PtrRule> = side.ptr.get(p).into_iter().flat_map(|m| m.values()).collect();
+            v.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+            out.extend(v.into_iter().map(|r| (p.clone(), r.clone())));
+        }
+        out
     }
 
     /// Set redundancy suppression and the view contexts it must hold in, then rebuild.
@@ -445,16 +534,19 @@ impl RewriteStore {
     pub fn detached_copy(&self) -> RewriteStore {
         let idx = self.inner.read().unwrap();
         let old = self.side.read().unwrap();
-        let mut side = Side { dedupe: old.dedupe, contexts: old.contexts.iter().map(|(n, p)| (n.clone(), p.clone())).collect(), suppressed: HashMap::new(), aliases: 0 };
+        let mut side = Side { dedupe: old.dedupe, contexts: old.contexts.iter().map(|(n, p)| (n.clone(), p.clone())).collect(), suppressed: HashMap::new(), aliases: 0, ptr: old.ptr.clone() };
         let mut n = Index { order: idx.order.clone(), rules: idx.rules.clone(), ..Default::default() };
         n.rebuild(&mut side);
         RewriteStore { inner: Arc::new(RwLock::new(n)), side: Arc::new(RwLock::new(side)) }
     }
 
-    /// Every published rule as `(provider, rule)`, providers in priority order.
+    /// Every published rule as `(provider, rule)`, providers in priority order (PTR
+    /// placeholders excluded, see [`Self::all_ptr`]).
     pub fn all(&self) -> Vec<(String, RewriteRule)> {
         let idx = self.inner.read().unwrap();
-        idx.order.iter().flat_map(|p| idx.rules.get(p).into_iter().flatten().map(move |r| (p.clone(), r.clone()))).collect()
+        let side = self.side.read().unwrap();
+        let is_ptr = |p: &str, r: &RewriteRule| r.target == RewriteTarget::Upstream && side.ptr.get(p).is_some_and(|m| m.contains_key(&r.pattern));
+        idx.order.iter().flat_map(|p| idx.rules.get(p).into_iter().flatten().filter(move |r| !is_ptr(p, r)).map(move |r| (p.clone(), r.clone()))).collect()
     }
 
     /// Active (indexed) patterns; suppressed rules are not counted.
@@ -522,6 +614,29 @@ mod tests {
             RewriteTarget::Answer { ips, .. } => ips.iter().map(|i| i.to_string()).collect(),
             RewriteTarget::Upstream => vec!["upstream".into()],
         }
+    }
+
+    #[test]
+    fn reverse_rules_first_owner_and_skip() {
+        let rules = vec![rule("a.lan", Some("192.168.0.5")), rule("b.lan", Some("192.168.0.5")), rule("*.w.lan", Some("192.168.0.6")), rule("c.lan", Some("fd00::1")), rule("d.lan", Some("192.168.0.7"))];
+        let skip = ["192.168.0.7".parse().unwrap()].into_iter().collect();
+        let r = reverse_rules(&rules, &skip);
+        let got: Vec<(String, String)> = r.iter().map(|r| (r.pattern.clone(), r.name.clone())).collect();
+        assert_eq!(got, vec![
+            ("5.0.168.192.in-addr.arpa".to_string(), "a.lan".to_string()),
+            ("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa".to_string(), "c.lan".to_string()),
+        ]);
+        let s = RewriteStore::default();
+        s.sink("static").publish(vec![rule("*.168.192.in-addr.arpa", None)]);
+        s.sink("plugin:x").publish_with_ptr(rules.clone(), r);
+        let m = s.lookup("5.0.168.192.in-addr.arpa").unwrap();
+        assert_eq!((m.provider.as_str(), &m.target), ("plugin:x", &RewriteTarget::Upstream));
+        assert_eq!(s.ptr_for("plugin:x", "5.0.168.192.in-addr.arpa").unwrap().name, "a.lan");
+        assert_eq!(s.suppressed_count(), 0, "PTR placeholders are never deduped into the wildcard");
+        assert!(s.all().iter().all(|(_, r)| !r.pattern.ends_with(".arpa") || r.pattern.starts_with("*.")));
+        assert_eq!(s.all_ptr().len(), 2);
+        s.sink("plugin:x").publish(rules);
+        assert!(s.ptr_for("plugin:x", "5.0.168.192.in-addr.arpa").is_none() && s.lookup("5.0.168.192.in-addr.arpa").unwrap().provider == "static");
     }
 
     #[test]

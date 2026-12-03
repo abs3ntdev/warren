@@ -30,9 +30,18 @@ pub struct Client {
     pub online: bool,
     /// UniFi `last_seen` (unix seconds).
     pub last_seen: Option<u64>,
+    /// UniFi `first_seen` (unix seconds), used to keep name ownership stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen: Option<u64>,
     /// tx + rx bytes since connect (wifi or wired counters), active clients only.
     pub bytes: u64,
     pub wired: Option<bool>,
+    /// Fixed (reserved) IPv4 from UniFi (`use_fixedip` + `fixed_ip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_ip: Option<String>,
+    /// SSID (`essid`) of a wireless client at the last poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -73,8 +82,14 @@ fn client(o: &Value, online: bool) -> Option<Client> {
             ips.push(ip);
         }
     };
-    // Active clients: `ip`; known clients: `last_ip` / `fixed_ip`.
+    // Active clients: `ip`; known clients: `last_ip`. `fixed_ip` only while the reservation is
+    // on (`use_fixedip`): UniFi keeps a stale `fixed_ip` (often in another network) after it is
+    // turned off.
+    let fixed = o.get("use_fixedip").and_then(|v| v.as_bool()).unwrap_or(false);
     for k in if online { &["ip", "fixed_ip"][..] } else { &["last_ip", "fixed_ip"][..] } {
+        if *k == "fixed_ip" && !fixed {
+            continue;
+        }
         if let Some(ip) = s(o, k) {
             push(&ip);
         }
@@ -95,8 +110,11 @@ fn client(o: &Value, online: bool) -> Option<Client> {
         ips,
         online,
         last_seen: u(o, "last_seen"),
+        first_seen: u(o, "first_seen"),
         bytes: if online { bytes("tx_bytes", "rx_bytes").max(bytes("wired-tx_bytes", "wired-rx_bytes")) } else { 0 },
         wired: o.get("is_wired").and_then(|v| v.as_bool()),
+        fixed_ip: o.get("use_fixedip").and_then(|v| v.as_bool()).filter(|b| *b).and_then(|_| s(o, "fixed_ip")).and_then(|ip| usable_ip(&ip)),
+        ssid: s(o, "essid"),
         mac,
     })
 }
@@ -119,9 +137,16 @@ pub fn merge(active: &[Value], known: &[Value], now: u64, max_age: u64) -> Vec<C
             if a.vendor.is_none() {
                 a.vendor = k.vendor;
             }
+            if a.fixed_ip.is_none() {
+                a.fixed_ip = k.fixed_ip;
+            }
+            if a.first_seen.is_none() {
+                a.first_seen = k.first_seen;
+            }
             continue;
         }
-        if seen.contains(&k.mac) || k.ips.is_empty() || max_age > 0 && k.last_seen.is_none_or(|t| now.saturating_sub(t) > max_age) {
+        // Fixed-IP clients are kept whatever their age (their address is reserved).
+        if seen.contains(&k.mac) || k.ips.is_empty() || k.fixed_ip.is_none() && max_age > 0 && k.last_seen.is_none_or(|t| now.saturating_sub(t) > max_age) {
             continue;
         }
         out.push(k);
@@ -202,7 +227,7 @@ mod tests {
             {"mac": "68:5e:1c:00:00:01", "hostname": "Lutron-04d04574", "oui": "Texas Instruments", "ip": "192.168.40.235",
              "last_ipv6": ["fe80::6a5e:1cff:fe00:1"], "network": "IoT", "network_id": "8f4f", "vlan": 40,
              "last_seen": 1796262327u64, "uptime": 176799, "is_wired": true, "wired-tx_bytes": 988318092u64, "wired-rx_bytes": 30772234u64,
-             "use_fixedip": false},
+             "use_fixedip": false, "fixed_ip": "192.168.0.235"},
             {"mac": "b4:23:a2:00:00:02", "name": "pioneer ecoasis", "oui": "", "ip": "192.168.40.50", "network": "IoT", "vlan": 40,
              "_ipv6_addresses_by_uap": ["fe80::b623:a2ff:fe00:2", "fd44:1169:b238:eaca:b623:a2ff:fe00:2"],
              "ipv6_addresses": ["fd44:1169:b238:eaca:b623:a2ff:fe00:2"],
@@ -226,7 +251,8 @@ mod tests {
         assert_eq!(lutron.name.as_deref(), Some("Hall dimmer"), "alias from rest/user beats the active hostname");
         assert_eq!(lutron.hostname.as_deref(), Some("Lutron-04d04574"));
         assert_eq!((lutron.vendor.as_deref(), lutron.network.as_deref(), lutron.vlan), (Some("Texas Instruments"), Some("IoT"), Some(40)));
-        assert_eq!(lutron.ips, vec!["192.168.40.235"], "link-local skipped");
+        assert_eq!(lutron.ips, vec!["192.168.40.235"], "link-local and a stale (use_fixedip: false) fixed_ip skipped");
+        assert_eq!(lutron.fixed_ip, None);
         assert!(lutron.online && lutron.bytes == 988318092 + 30772234);
         let p = c.iter().find(|c| c.mac == "b4:23:a2:00:00:02").unwrap();
         assert_eq!(p.ips, vec!["192.168.40.50", "fd44:1169:b238:eaca:b623:a2ff:fe00:2"]);

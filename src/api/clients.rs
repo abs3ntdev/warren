@@ -69,6 +69,9 @@ pub struct ClientInfo {
     pub group: Option<String>,
     /// The group was assigned to exactly this IP (`/32` / `/128` in its `clients`).
     pub group_exact: bool,
+    /// Where the membership comes from: `config` (a `clients` CIDR) or a dynamic source such as
+    /// `unifi:IoT` (devices plugin, `hooks.rules.groups`). `null` = no group.
+    pub group_source: Option<String>,
     /// Split-horizon view.
     pub view: Option<String>,
     /// In `acl.deny`: every query is dropped.
@@ -176,6 +179,8 @@ pub fn client_info(state: &AppState, ip: &str) -> ApiResult<ClientInfo> {
     let cfg = state.cfg();
     let group = r.blocker().group_for(addr);
     let group_exact = group.as_ref().is_some_and(|g| cfg.blocking.groups.iter().any(|x| &x.name == g && x.clients.contains(&host_net(addr))));
+    let dynamic = if group_exact { None } else { r.blocker().dynamic_members().remove(&addr).filter(|d| Some(&d.group) == group.as_ref()) };
+    let group_source = group.as_ref().map(|_| dynamic.map(|d| d.source).unwrap_or_else(|| "config".into()));
     let view = cfg.views.iter().find(|v| v.clients.is_empty() || v.clients.iter().any(|n| n.contains(&addr))).map(|v| v.name.clone());
     let temps = r.temp_rules();
     let pause = temps.pause_for(None, Some(addr)).or_else(|| group.as_deref().and_then(|g| temps.pause_for(Some(g), None))).or_else(|| temps.pause_for(None, None));
@@ -183,6 +188,7 @@ pub fn client_info(state: &AppState, ip: &str) -> ApiResult<ClientInfo> {
         ip: addr.to_string(),
         group,
         group_exact,
+        group_source,
         view,
         blocked: cfg.acl.deny.iter().any(|n| n.contains(&addr)),
         pause: pause.as_ref().map(Pause::from_rule),

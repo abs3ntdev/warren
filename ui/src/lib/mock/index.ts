@@ -313,6 +313,7 @@ export const groups: Group[] = [
 	{
 		name: 'iot',
 		clients: ['192.168.0.31/32', '192.168.0.42/32'],
+		dynamic_clients: [{ ip: '192.168.40.23', source: 'unifi:IoT' }],
 		enabled: true,
 		lists: ['oisd', 'smart-tv'],
 		allow: [],
@@ -354,7 +355,9 @@ let rewritesState: Rewrite[] = [
 	{ name: 'vpn.home.example.com', answer: [], action: 'upstream', ttl: null, source: 'config' },
 	{ name: 'ha.lan', answer: ['192.168.0.82'], action: 'answer', ttl: null, source: 'pangolin' },
 	{ name: 'tower.tail1234.ts.net', answer: ['100.101.7.1'], action: 'answer', ttl: 60, source: 'tailscale' },
-	{ name: 'paperless.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 30, source: 'docker' }
+	{ name: 'paperless.lan', answer: ['192.168.0.80'], action: 'answer', ttl: 30, source: 'docker' },
+	{ name: 'hall-dimmer.lan', answer: ['192.168.40.23'], action: 'answer', ttl: 300, source: 'unifi' },
+	{ name: '23.40.168.192.in-addr.arpa', answer: [], action: 'ptr', ptr: 'hall-dimmer.lan', ttl: 300, source: 'unifi' }
 ];
 const forwardersState = [
 	{ zone: '168.192.in-addr.arpa', servers: ['192.168.0.1'] },

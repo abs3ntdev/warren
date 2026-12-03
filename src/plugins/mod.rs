@@ -118,6 +118,8 @@ pub struct PluginManager {
     configs: std::sync::Mutex<Vec<PluginConfig>>,
     load_errors: std::sync::Mutex<BTreeMap<String, String>>,
     list_sink: std::sync::Mutex<Option<Arc<dyn blocklist::ListSink>>>,
+    /// Where `hooks.rules.groups` plugins publish dynamic group membership.
+    group_sink: std::sync::Mutex<Option<crate::blocking::Blocker>>,
 }
 
 /// Directory relative plugin paths and secret files resolve against.
@@ -143,6 +145,7 @@ impl PluginManager {
             configs: Default::default(),
             load_errors: Default::default(),
             list_sink: Default::default(),
+            group_sink: Default::default(),
         }
     }
 
@@ -154,6 +157,11 @@ impl PluginManager {
     /// Where `blocklist-source` plugins publish their lists (set once the resolver exists).
     pub fn set_list_sink(&self, s: Arc<dyn blocklist::ListSink>) {
         *self.list_sink.lock().unwrap() = Some(s);
+    }
+
+    /// Blocking engine receiving `hooks.rules.groups` membership (set once the resolver exists).
+    pub fn set_group_sink(&self, b: crate::blocking::Blocker) {
+        *self.group_sink.lock().unwrap() = Some(b);
     }
 
     fn list_cache_for(&self, cfg: &PluginConfig) -> blocklist::ListCache {
@@ -178,6 +186,9 @@ impl PluginManager {
         let gone: Vec<String> = running.keys().filter(|n| !wanted.contains_key(n.as_str())).cloned().collect();
         for n in gone {
             if let Some(mut r) = running.remove(&n) {
+                let pname = r.instance.cfg().provider();
+                self.store.sink(&pname).publish(vec![]);
+                self.statuses.remove(&pname);
                 // Abort and wait: a task mid-poll on another worker could otherwise write its
                 // status (e.g. blocklist `failed`) after we remove it below, leaving a stale entry.
                 let tasks: Vec<_> = r.task.take().into_iter().chain(std::mem::take(&mut r.bg)).collect();
@@ -195,18 +206,32 @@ impl PluginManager {
                     self.statuses.remove(&blocklist::status_name(&list));
                 }
             }
-            self.store.sink(&provider_name(&n)).publish(vec![]);
-            self.statuses.remove(&provider_name(&n));
+            if let Some(b) = self.group_sink.lock().unwrap().as_ref() {
+                b.set_dynamic(&n, Default::default());
+            }
             tracing::info!(plugin = %n, "plugin stopped");
         }
 
         for (name, cfg) in wanted {
-            let pname = provider_name(name);
+            let pname = cfg.provider();
             if let Some(r) = running.get(name)
                 && r.instance.cfg() == cfg
                 && file_sha(&cfg.module_path(&self.base_dir, &self.state_dir)).await.as_deref() == Some(r.instance.sha256())
             {
                 continue;
+            }
+            // Provider renamed (or rules hook dropped): withdraw the old provider's rules.
+            if let Some(r) = running.get(name)
+                && r.instance.cfg().provider() != pname
+            {
+                let old = r.instance.cfg().provider();
+                self.store.sink(&old).publish(vec![]);
+                self.statuses.remove(&old);
+            }
+            if !cfg.hooks.rules.as_ref().is_some_and(|r| r.groups)
+                && let Some(b) = self.group_sink.lock().unwrap().as_ref()
+            {
+                b.set_dynamic(name, Default::default());
             }
             let first = !running.contains_key(name);
             let sink = self.store.sink(&pname);
@@ -229,8 +254,9 @@ impl PluginManager {
                 self.statuses.register(&pname);
                 // Cached rules go live before the (possibly slow or failing) first load.
                 if let Some((rules, fetched_at)) = cache.load() {
-                    let n = rules.len();
-                    sink.publish(rules);
+                    let ptrs = if cfg.hooks.rules.as_ref().is_some_and(|r| r.ptr) { ptr_rules(&rules, &self.store) } else { vec![] };
+                    let n = rules.len() + ptrs.len();
+                    sink.publish_with_ptr(rules, ptrs);
                     self.statuses.cached(&pname, n, fetched_at);
                     tracing::info!(plugin = %name, rules = n, "plugin: serving cached snapshot until first refresh");
                 }
@@ -246,7 +272,8 @@ impl PluginManager {
                         if !first || cfg.hooks.rules.is_none() {
                             self.statuses.register(&pname);
                         }
-                        Some(tokio::spawn(run_rules(inst.clone(), sink, cache, self.statuses.clone())))
+                        let groups = self.group_sink.lock().unwrap().clone().filter(|_| cfg.hooks.rules.as_ref().is_some_and(|r| r.groups));
+                        Some(tokio::spawn(run_rules(inst.clone(), sink, cache, self.statuses.clone(), self.store.clone(), groups)))
                     } else {
                         // Hot-only plugin: no rule provider status, withdraw stale rules.
                         sink.publish(vec![]);
@@ -313,7 +340,7 @@ impl PluginManager {
             .into_iter()
             .map(|c| {
                 let r = running.get(&c.name);
-                let provider = provider_name(&c.name);
+                let provider = c.provider();
                 PluginInfo {
                     status: self.statuses.get(&provider),
                     provider,
@@ -383,22 +410,80 @@ async fn file_sha(p: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&b)))
 }
 
-async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: SnapshotCache, statuses: ProviderStatuses) {
+/// `control("groups")` result of a `hooks.rules.groups` plugin.
+#[derive(serde::Deserialize)]
+struct GroupsReply {
+    #[serde(default)]
+    members: Vec<GroupMember>,
+}
+
+#[derive(serde::Deserialize)]
+struct GroupMember {
+    ip: String,
+    group: String,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn parse_groups(plugin: &str, text: &str) -> anyhow::Result<BTreeMap<std::net::IpAddr, crate::blocking::DynamicMember>> {
+    let r: GroupsReply = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("groups: {e}"))?;
+    let mut out = BTreeMap::new();
+    for m in r.members {
+        let Ok(ip) = m.ip.parse::<std::net::IpAddr>() else {
+            tracing::warn!(plugin, ip = %m.ip, "groups: bad ip ignored");
+            continue;
+        };
+        let ip = match ip {
+            std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+            v => v,
+        };
+        out.entry(ip).or_insert(crate::blocking::DynamicMember { group: m.group, source: m.source.unwrap_or_else(|| format!("plugin:{plugin}")) });
+    }
+    Ok(out)
+}
+
+/// Add PTR rules (`hooks.rules.ptr`) for the plugin's A/AAAA answers, skipping addresses that
+/// config `rewrites` answer (explicit config wins).
+fn ptr_rules(rules: &[crate::rewrite::RewriteRule], store: &RewriteStore) -> Vec<crate::rewrite::PtrRule> {
+    let statics: Vec<crate::rewrite::RewriteRule> = store.all().into_iter().filter(|(p, _)| p == crate::rewrite::STATIC_PROVIDER).map(|(_, r)| r).collect();
+    let skip: std::collections::HashSet<std::net::IpAddr> = statics
+        .iter()
+        .flat_map(|r| match &r.target {
+            crate::rewrite::RewriteTarget::Answer { ips, .. } => ips.clone(),
+            _ => vec![],
+        })
+        .collect();
+    // Names a config rewrite claims never get a PTR from the plugin (it would point at a name
+    // that answers something else).
+    let claimed: std::collections::HashSet<&str> = statics.iter().map(|r| r.pattern.as_str()).collect();
+    let owners: Vec<crate::rewrite::RewriteRule> = rules.iter().filter(|r| !claimed.contains(r.pattern.as_str())).cloned().collect();
+    crate::rewrite::reverse_rules(&owners, &skip)
+}
+
+async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: SnapshotCache, statuses: ProviderStatuses, store: RewriteStore, groups: Option<crate::blocking::Blocker>) {
     let name = inst.cfg().name.clone();
-    let pname = provider_name(&name);
+    let pname = inst.cfg().provider();
+    let ptr = inst.cfg().hooks.rules.as_ref().is_some_and(|r| r.ptr);
     let interval = Duration::from_secs(inst.cfg().hooks.rules.as_ref().map(|r| r.interval_secs).unwrap_or(60).max(1));
     loop {
         let started = std::time::Instant::now();
         match inst.refresh().await {
             Ok(rules) => {
-                let n = rules.len();
+                let ptrs = if ptr { ptr_rules(&rules, &store) } else { vec![] };
+                let n = rules.len() + ptrs.len();
                 if let Err(e) = cache.store(&rules) {
                     tracing::warn!(plugin = %name, "writing rule cache {} failed: {e:#}", cache.path().display());
                 }
-                sink.publish(rules);
+                sink.publish_with_ptr(rules, ptrs);
                 statuses.ok(&pname, n);
                 crate::metrics::global().plugin_call(&name, "rules.refresh", "ok", started.elapsed());
                 tracing::debug!(plugin = %name, rules = n, "plugin refresh ok");
+                if let (Some(b), Some(h)) = (&groups, inst.v2()) {
+                    match h.control("groups", "{}").await.and_then(|t| parse_groups(&name, &t)) {
+                        Ok(m) => b.set_dynamic(&name, m),
+                        Err(e) => tracing::warn!(plugin = %name, "dynamic groups: {e:#}"),
+                    }
+                }
             }
             Err(e) => {
                 let msg = format!("{e:#}");

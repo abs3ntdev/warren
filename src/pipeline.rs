@@ -245,6 +245,19 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+/// Answer for a PTR rewrite: the PTR record for PTR/ANY questions, NODATA otherwise.
+#[cold]
+#[inline(never)]
+fn synth_ptr(req: &Message, q: &Query, target: &str, ttl: u32) -> Message {
+    let mut m = response_for(req, ResponseCode::NoError);
+    m.metadata.authoritative = true;
+    match Name::from_ascii(format!("{target}.")) {
+        Ok(n) if q.query_type == RecordType::PTR => m.add_answer(Record::from_rdata(q.name.clone(), ttl, RData::PTR(hickory_proto::rr::rdata::PTR(n)))),
+        _ => m.add_authority(soa_record(&q.name, ttl)),
+    };
+    m
+}
+
 fn soa_record(zone: &Name, ttl: u32) -> Record {
     let soa = SOA::new(
         Name::from_ascii("warren.invalid.").unwrap(),
@@ -563,6 +576,12 @@ impl Resolver {
                     return (Outcome::Respond(resp), trace, pq);
                 }
                 RewriteTarget::Upstream => {
+                    // PTR rules sit in the index as upstream placeholders (cold side table).
+                    if let Some(p) = self.inner.rewrites.ptr_for(&m.provider, &m.rule.pattern) {
+                        let resp = synth_ptr(req, &q, &p.name, p.ttl);
+                        trace.decide(Stage::Rewrite, "answer", Some(format!("{}:{}", m.provider, m.rule.pattern)), Some(format!("PTR {}", p.name)));
+                        return (Outcome::Respond(resp), trace, pq);
+                    }
                     trace.step(Stage::Rewrite, "upstream", Some(format!("{}:{}", m.provider, m.rule.pattern)), None);
                 }
             },

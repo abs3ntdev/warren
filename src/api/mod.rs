@@ -291,6 +291,18 @@ pub struct Group {
     pub config: GroupConfig,
     #[serde(default, skip_deserializing)]
     pub active_schedules: Vec<String>,
+    /// Read-only: clients placed in this group by a plugin (`hooks.rules.groups`, e.g. the
+    /// devices plugin from their UniFi network), not by `clients`. Never written to config.
+    #[serde(default, skip_deserializing)]
+    pub dynamic_clients: Vec<DynamicClient>,
+}
+
+/// A dynamic group member (see [`Group::dynamic_clients`]).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DynamicClient {
+    pub ip: String,
+    /// e.g. `unifi:IoT`, `unifi:ssid:Guest`, `unifi:vlan:40`.
+    pub source: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -368,6 +380,15 @@ pub struct Rewrite {
     /// answers instead (e.g. `static:*.asdf.cafe`). Ignored on write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_by: Option<String>,
+    /// PTR target name (`action: ptr`, reverse names published by plugins with
+    /// `hooks.rules.ptr`). Read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptr: Option<String>,
+    /// Set on a provider rule that never answers because a higher-precedence rule for the same
+    /// name does (e.g. a config rewrite beats a `unifi` name): `provider:pattern` of the winner.
+    /// Read-only; a name conflict report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
 }
 fn answer_action() -> String {
     "answer".into()
@@ -744,7 +765,18 @@ fn active_schedules(g: &GroupConfig) -> Vec<String> {
 }
 
 pub fn groups(state: &AppState) -> Vec<Group> {
-    state.cfg().blocking.groups.into_iter().map(|g| Group { active_schedules: active_schedules(&g), config: g }).collect()
+    let dynamic = state.server.resolver.blocker().dynamic_members();
+    state
+        .cfg()
+        .blocking
+        .groups
+        .into_iter()
+        .map(|g| Group {
+            active_schedules: active_schedules(&g),
+            dynamic_clients: dynamic.iter().filter(|(_, d)| d.group == g.name).map(|(ip, d)| DynamicClient { ip: ip.to_string(), source: d.source.clone() }).collect(),
+            config: g,
+        })
+        .collect()
 }
 
 /// Read config files, apply `f` to produce new files, validate, write, reload with `source`.
@@ -813,7 +845,7 @@ fn set_groups(files: &BTreeMap<String, String>, groups: &[GroupConfig]) -> ApiRe
 
 fn group_out(cfg: &Config, name: &str) -> ApiResult<Group> {
     let g = cfg.blocking.groups.iter().find(|g| g.name == name).cloned().ok_or_else(|| ApiError::not_found(format!("no group {name}")))?;
-    Ok(Group { active_schedules: active_schedules(&g), config: g })
+    Ok(Group { active_schedules: active_schedules(&g), dynamic_clients: vec![], config: g })
 }
 
 pub async fn group_create(state: &AppState, g: Group) -> ApiResult<ApiResponse> {
@@ -1018,18 +1050,31 @@ pub fn rewrites(state: &AppState) -> Vec<Rewrite> {
             ttl: r.ttl,
             source: "config".into(),
             covered_by: covered("static", &r.name),
+            ptr: None,
+            shadowed_by: None,
         })
         .collect();
+    let shadowed = |provider: &str, rule: &crate::rewrite::RewriteRule| {
+        if rule.pattern.starts_with("*.") || !rule.view.is_empty() {
+            return None;
+        }
+        store.lookup(&rule.pattern).filter(|m| m.provider != provider && m.rule.pattern == rule.pattern).map(|m| format!("{}:{}", m.provider, m.rule.pattern))
+    };
     for (provider, rule) in store.all() {
         if provider == "static" {
             continue;
         }
+        let shadowed_by = shadowed(&provider, &rule);
         let (answer, action, ttl) = match rule.target {
             crate::rewrite::RewriteTarget::Answer { ips, ttl } => (ips, "answer", Some(ttl)),
             crate::rewrite::RewriteTarget::Upstream => (vec![], "upstream", None),
         };
         let covered_by = covered(&provider, &rule.pattern);
-        out.push(Rewrite { name: rule.pattern, answer, action: action.into(), ttl, source: provider, covered_by });
+        out.push(Rewrite { name: rule.pattern, answer, action: action.into(), ttl, source: provider, covered_by, ptr: None, shadowed_by });
+    }
+    for (provider, p) in store.all_ptr() {
+        let shadowed_by = store.lookup(&p.pattern).filter(|m| m.provider != provider).map(|m| format!("{}:{}", m.provider, m.rule.pattern));
+        out.push(Rewrite { name: p.pattern, answer: vec![], action: "ptr".into(), ttl: Some(p.ttl), source: provider, covered_by: None, ptr: Some(p.name), shadowed_by });
     }
     out
 }

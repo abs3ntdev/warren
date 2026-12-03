@@ -143,7 +143,21 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   tailscale provider.
   `plugins/devices` (query-log + rules + control: device inventory, PTR/lease/UniFi names, new-device alerts, bypass
   detector; contract in PLUGINS.md `### devices`; tests in `tests/plugin_devices.rs`, `tests/plugin_unifi.rs` (HTTPS
-  mock UniFi with a pinned self-signed cert), native `cargo test` in the crate for `src/unifi.rs`).
+  mock UniFi with a pinned self-signed cert), native `cargo test` in the crate for `src/unifi.rs` and
+  `src/names.rs`). UniFi DHCP name sync (`unifi.records`, `names::plan_names`: alias/hostname/fixed IP,
+  stable owners, conflicts, grace period) and network groups (`unifi.groups`, `plan_groups`).
+  `WARREN_UNIFI_LIVE_DIR=<dir with sta.json, user.json> cargo test live_preview -- --nocapture` previews
+  saved controller responses offline.
+- Host-side `hooks.rules.{provider, ptr, groups}` (any rules plugin): `provider` renames the rule source
+  (e.g. `unifi`; validated unique), `ptr` derives PTR rules (`rewrite::reverse_rules`; config rewrites
+  win), `groups` applies the plugin's `control("groups")` reply via `Blocker::set_dynamic`: members are
+  compiled into the groups' `clients` as host routes (exact config entries win), so `group_for` is
+  unchanged and costs nothing when empty. PTR targets live in a cold side table
+  (`RewriteStore::ptr_for`, answered by `synth_ptr`) behind `Upstream` placeholders, so `RewriteTarget`
+  and the lookup path are unchanged. Cachegrind (instr/lookup vs base 27d92f5): `default` 14,726.00 ->
+  14,725.99, `blocking_group` 22,345.50 -> 22,342.60. Keep new `Blocker` `Inputs` state boxed: a bare
+  map field shifted glibc malloc state (+370 instr/lookup). API: `ClientInfo.group_source`,
+  `Group.dynamic_clients`, `Rewrite.{ptr, shadowed_by}`.
 - `capabilities.tls_pins` / `insecure_tls` (`plugins/tls_pin.rs`): per-host leaf-cert SHA-256 pin or no verification
   for `wasi:http` HTTPS (self-signed appliances); other hosts keep webpki. Handshake signatures are still checked.
 - Built-in blocking sources (`blocking.rs` `configure` / `expand_builtins`, no extra lookup cost): group

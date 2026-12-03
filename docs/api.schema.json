@@ -650,6 +650,13 @@
           "description": "The group was assigned to exactly this IP (`/32` / `/128` in its `clients`).",
           "type": "boolean"
         },
+        "group_source": {
+          "description": "Where the membership comes from: `config` (a `clients` CIDR) or a dynamic source such as\n`unifi:IoT` (devices plugin, `hooks.rules.groups`). `null` = no group.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "ip": {
           "type": "string"
         },
@@ -2558,6 +2565,20 @@
         },
         "name": {
           "type": "string"
+        },
+        "ptr": {
+          "description": "PTR target name (`action: ptr`, reverse names published by plugins with\n`hooks.rules.ptr`). Read-only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shadowed_by": {
+          "description": "Set on a provider rule that never answers because a higher-precedence rule for the same\nname does (e.g. a config rewrite beats a `unifi` name): `provider:pattern` of the winner.\nRead-only; a name conflict report.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "source": {
           "default": "config",

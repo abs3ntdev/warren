@@ -256,3 +256,135 @@ async fn devices_unifi_source_records_and_bypass() {
     assert!(!e.contains(KEY), "{e}");
     assert_eq!(err["clients"].as_array().unwrap().len(), 5, "last good snapshot kept");
 }
+
+/// Config for the name sync + network groups test: `hooks.rules.{provider, ptr, groups}`, a
+/// config rewrite that claims `hall-dimmer.lan` (explicit config wins), an exact group entry
+/// for 127.0.0.3 (wins over its UniFi network) and an `iot` group fed by UniFi.
+fn write_ng_cfg(d: &Path, wasm: &Path, up: SocketAddr, unifi: SocketAddr, pin: &str) -> std::path::PathBuf {
+    let body = format!(
+        r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
+  "acl": {{ "allow": ["127.0.0.0/8"] }},
+  "upstream": {{ "servers": ["udp://{up}"], "timeout_ms": 500 }},
+  "cache": {{ "enabled": false }},
+  "rebinding": {{ "enabled": false }},
+  "api": {{ "tokens": [{{ "name": "root", "role": "admin", "secret": {{ "file": "admin.token" }} }}] }},
+  "rewrites": [ {{ "name": "hall-dimmer.lan", "answer": "10.9.9.9" }} ],
+  "blocking": {{ "groups": [
+    {{ "name": "lo", "clients": ["127.0.0.0/8"] }},
+    {{ "name": "iot", "clients": [], "block": ["iot-blocked.example"] }},
+    {{ "name": "trusted", "clients": ["127.0.0.3/32"] }}
+  ] }},
+  "plugins": [{{
+    "name": "devices",
+    "path": "{wasm}",
+    "hooks": {{ "rules": {{ "interval_secs": 1, "provider": "unifi", "ptr": true, "groups": true }}, "log": {{ "batch_size": 50, "flush_ms": 100, "queue": 1000 }} }},
+    "capabilities": {{ "allow_http": ["127.0.0.1"], "kv": true, "tls_pins": {{ "127.0.0.1:{port}": "{pin}" }} }},
+    "secrets": {{ "unifi_key": {{ "file": "unifi.key" }} }},
+    "limits": {{ "memory_mb": 64, "bg_timeout_ms": 5000 }},
+    "config": {{
+      "ptr": false, "alert": false,
+      "unifi": {{ "url": "https://127.0.0.1:{port}", "api_key_secret": "unifi_key",
+                 "records": {{ "suffix": "lan", "ttl": 60, "grace_secs": 7200 }},
+                 "groups": {{ "IoT": "iot", "Default": "iot", "Cameras": "nosuchgroup" }} }}
+    }}
+  }}]
+}}"#,
+        d = d.display(),
+        wasm = wasm.display(),
+        port = unifi.port(),
+    );
+    let p = d.join("config.jsonc");
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_unifi_names_ptr_and_network_groups() {
+    use warren::api::{ApiRequest, AppState, handle};
+    let wasm = build_plugin("devices");
+    let d = tmpdir("plugin-unifi-ng");
+    std::fs::write(d.join("unifi.key"), format!("{KEY}\n")).unwrap();
+    std::fs::write(d.join("admin.token"), "ng-admin-token\n").unwrap();
+    let reqs = Arc::new(Mutex::new(vec![]));
+    let (unifi, pin) = mock_unifi(reqs.clone()).await;
+    let up = upstream().await;
+    let path = write_ng_cfg(&d, &wasm, up, unifi, &pin);
+    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone())).await.unwrap();
+    let dns = server.dns_addrs[0];
+    let st = AppState::new(server.clone());
+    let api = |path: &str| {
+        let st = st.clone();
+        let r = ApiRequest::new("GET", &format!("/api/v1{path}")).bearer("ng-admin-token");
+        async move { handle(&st, r).await.body.unwrap_or(Value::Null) }
+    };
+
+    // A + AAAA from the alias, the hostname as an extra name, PTR (v4 + v6) to the primary name.
+    let mut ok = false;
+    for _ in 0..100 {
+        let m = query_from("127.0.0.2", dns, "8.0.0.127.in-addr.arpa", RecordType::PTR).await;
+        if m.answers.iter().any(|r| r.data.to_string() == "sensor.lan.") {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "PTR for 127.0.0.8 -> sensor.lan");
+    let a = query_from("127.0.0.2", dns, "pioneer-ecoasis.lan", RecordType::AAAA).await;
+    assert!(a.answers.iter().any(|r| r.data.to_string() == "fd44:1169:b238:eaca::7"), "{a:?}");
+    let v6 = "7.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.a.c.a.e.8.3.2.b.9.6.1.1.4.4.d.f.ip6.arpa";
+    let p6 = query_from("127.0.0.2", dns, &format!("{v6}."), RecordType::PTR).await;
+    assert!(p6.answers.iter().any(|r| r.data.to_string() == "pioneer-ecoasis.lan."), "{p6:?}");
+    let host = query_from("127.0.0.2", dns, "lutron-04d04574.lan", RecordType::A).await;
+    assert!(host.answers.iter().any(|r| r.data.to_string() == "127.0.0.2"), "hostname alias: {host:?}");
+    // Explicit config wins: the config rewrite answers, the unifi rule is reported as shadowed.
+    let hall = query_from("127.0.0.2", dns, "hall-dimmer.lan", RecordType::A).await;
+    assert_eq!(hall.answers.iter().map(|r| r.data.to_string()).collect::<Vec<_>>(), vec!["10.9.9.9"]);
+    let rw = api("/rewrites").await;
+    let rows = rw.as_array().unwrap_or_else(|| panic!("{rw}"));
+    let row = |n: &str| rows.iter().find(|r| r["name"] == n && r["source"] == "unifi").cloned().unwrap_or_else(|| panic!("{n}: {rw}"));
+    assert_eq!(row("hall-dimmer.lan")["shadowed_by"], "static:hall-dimmer.lan");
+    assert_eq!((row("8.0.0.127.in-addr.arpa")["action"].as_str(), row("8.0.0.127.in-addr.arpa")["ptr"].as_str()), (Some("ptr"), Some("sensor.lan")));
+    assert!(row("sensor.lan")["shadowed_by"].is_null());
+    // The PTR of a client whose primary name is claimed by config falls to its next name.
+    let p2 = query_from("127.0.0.2", dns, "2.0.0.127.in-addr.arpa", RecordType::PTR).await;
+    assert_eq!(p2.answers.iter().map(|r| r.data.to_string()).collect::<Vec<_>>(), vec!["lutron-04d04574.lan."]);
+    assert!(rows.iter().all(|r| !r["source"].as_str().unwrap().starts_with("plugin:")), "provider renamed to unifi: {rw}");
+
+    // Network groups: IoT clients (127.0.0.2, .7) join `iot`; 127.0.0.3 has an exact config
+    // entry (wins); Cameras maps to an unknown group (ignored); quiet sensor has no network.
+    let mut info = Value::Null;
+    for _ in 0..100 {
+        info = api("/clients/127.0.0.7").await;
+        if info["group"] == "iot" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!((info["group"].as_str(), info["group_source"].as_str(), info["group_exact"].as_bool()), (Some("iot"), Some("unifi:IoT"), Some(false)), "{info}");
+    let blocked = query_from("127.0.0.7", dns, "x.iot-blocked.example", RecordType::A).await;
+    assert_eq!(blocked.metadata.response_code, ResponseCode::NXDomain, "iot group rules apply");
+    let other = query_from("127.0.0.8", dns, "x.iot-blocked.example", RecordType::A).await;
+    assert_eq!(other.metadata.response_code, ResponseCode::NoError, "sensor stays in lo");
+    let t = api("/clients/127.0.0.3").await;
+    assert_eq!((t["group"].as_str(), t["group_source"].as_str()), (Some("trusted"), Some("config")), "{t}");
+    let lo = api("/clients/127.0.0.8").await;
+    assert_eq!((lo["group"].as_str(), lo["group_source"].as_str()), (Some("lo"), Some("config")));
+    let groups = api("/groups").await;
+    let iot = groups.as_array().unwrap().iter().find(|g| g["name"] == "iot").unwrap().clone();
+    let dyn_ips: Vec<&str> = iot["dynamic_clients"].as_array().unwrap().iter().map(|m| m["ip"].as_str().unwrap()).collect();
+    assert_eq!(dyn_ips, vec!["127.0.0.2", "127.0.0.7", "fd44:1169:b238:eaca::7"], "{iot}");
+    assert!(iot["clients"].as_array().unwrap().is_empty(), "dynamic members never touch config");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("127.0.0.7"));
+    let names = call(&d, "names", Value::Null).await;
+    assert_eq!(names["suffix"], "lan");
+    assert!(names["records"].as_array().unwrap().iter().any(|r| r["name"] == "iphone.lan" && r["kind"] == "hostname"), "{names}");
+
+    // Disabling groups withdraws the dynamic membership.
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace(r#""groups": true"#, r#""groups": false"#)).unwrap();
+    server.reload_with_reason("test").await.unwrap();
+    let back = api("/clients/127.0.0.7").await;
+    assert_eq!((back["group"].as_str(), back["group_source"].as_str()), (Some("lo"), Some("config")), "{back}");
+    let kv = std::fs::read_to_string(d.join("plugins/devices/kv.json")).unwrap();
+    assert!(!kv.contains(KEY));
+}

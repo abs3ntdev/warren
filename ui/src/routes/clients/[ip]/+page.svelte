@@ -73,7 +73,7 @@
 			<dt class="text-muted">Name</dt><dd>{dev?.name ?? '–'}{dev?.source ? ` (${dev.source})` : ''}</dd>
 			<dt class="text-muted">IP</dt><dd class="font-mono">{ip}</dd>
 			<dt class="text-muted">MAC</dt><dd class="font-mono">{dev?.mac ?? 'unknown'}{#if macNote}<span class="ml-2 font-sans text-xs text-muted">{macNote}</span>{/if}</dd>
-			<dt class="text-muted">Group</dt><dd>{info?.group ?? 'none (not filtered)'}{info?.group_exact ? ' · assigned' : info?.group ? ' · by network' : ''}</dd>
+			<dt class="text-muted">Group</dt><dd data-testid="group-source">{info?.group ?? 'none (not filtered)'}{info?.group_exact ? ' · assigned' : info?.group_source && info.group_source !== 'config' ? ` · ${info.group_source}` : info?.group ? ' · by network' : ''}</dd>
 			<dt class="text-muted">View</dt><dd>{info?.view ?? '–'}</dd>
 			<dt class="text-muted">First seen</dt><dd>{fmtAgo(dev?.first_seen)}</dd>
 			<dt class="text-muted">Last seen</dt><dd>{fmtAgo(dev?.last_seen)}</dd>

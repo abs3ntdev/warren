@@ -268,6 +268,11 @@ from `rules.refresh` (use it as a timer). TinyGo components are ~1 MB vs ~100-35
 | `blocklist-source.fetch` | `fetch_blocklist` | timer `hooks.blocklist.interval_secs` | fresh per call |
 | `view-rules.refresh` | (raw WIT) | timer `hooks.rules.interval_secs`, replaces `rules.refresh` when exported | fresh per call |
 
+Host-side `hooks.rules` options for any rules plugin: `provider` (rule source name instead of
+`plugin:<name>`; must not clash with a built-in or another plugin), `ptr` (derive PTR rules for the
+exact A/AAAA answers, config `rewrites` win) and `groups` (after each refresh, apply the plugin's
+`control("groups")` reply `{"members": [{ip, group, source}]}` as dynamic group membership).
+
 `view-rules` is an additive interface in `warren:plugin@0.2.0` (no version bump: existing components never
 import or export it and keep working). Each `view-rule` wraps a normal `rule` plus `views` (scope to client views
 from the `views` config, empty = everyone) and `answers` (per-view IPs, key `default` = fallback). Build it with the
@@ -471,8 +476,8 @@ capability `tls_pins` (`host[:port]` -> SHA-256 of the leaf cert DER) or, less s
 `insecure_tls`. Clients are merged by MAC (UniFi alias > hostname); every non-link-local IPv4/IPv6 gets a
 `lease:<ip>` with source `unifi` (other lease sources win), so `list`/`name`, insights, the query log
 and the client page show UniFi names. `list` rows for UniFi-known IPs add `vendor`, `network`, `vlan`,
-`online`, `seen_by_unifi`, `hostname`, `ips`. Optional `records: {suffix, ttl, online_only}` publishes
-`<label>.<suffix>` A/AAAA rewrites (provider `plugin:devices`; first MAC wins a duplicate label). On failure
+`online`, `seen_by_unifi`, `hostname`, `ips`. Optional `records` publishes
+`<label>.<suffix>` A/AAAA rewrites (DHCP name sync, below). On failure
 the last good snapshot stays (kv `unifi:clients`), the error is in `unifi:error` and `/health`.
 
 ```jsonc
@@ -481,6 +486,45 @@ the last good snapshot stays (kv `unifi:clients`), the error is in `unifi:error`
 "secrets": { "unifi_key": { "file": "secrets/unifi-api-key" } },
 "config": { "unifi": { "url": "https://192.168.0.1", "api_key_secret": "unifi_key", "records": { "suffix": "lan" } },
             "bypass": { "window_hours": 6, "min_bytes": 1048576, "ignore": ["Cameras", "192.168.40.0/24"] } }
+```
+
+**DHCP name sync** (`unifi.records`): every rules tick the plugin turns the UniFi snapshot into
+`<label>.<suffix>` A/AAAA rules. Inputs: UniFi alias (primary name) and hostname (extra name, `aliases:
+false` turns it off), fixed IPs (`use_fixedip` + `fixed_ip`, kept even when offline or old) and current
+addresses (DHCP leases, IPv4 + non-link-local IPv6). Names are sanitized (`strip` domains such as `.local`
+and the zone suffix removed, lowercase, `[a-z0-9-]`, max 63). A name has one stable owner: the previous
+owner, else alias over hostname, fixed IP, online, oldest `first_seen`, MAC. Losers are reported (`names`
+method, gauge `warren_plugin_unifi_name_conflicts`) and get nothing (`conflict: "skip"`) or
+`<label>-<last 4 MAC hex>` (`"mac_suffix"`). Clients that go offline (UniFi `last_seen`) or vanish keep
+their names for `grace_secs` (default 1 day, marked `stale`), unless their IP now belongs to another
+client; `reserved` labels are never generated. Host options on the plugin entry:
+`hooks.rules.provider: "unifi"` (Rewrites `source`, views' `providers`, `/health`), `hooks.rules.ptr:
+true` (PTR rules in `in-addr.arpa` / `ip6.arpa` for each address, owned by the primary name; addresses
+or names claimed by config `rewrites` get none). Explicit config always wins: a config rewrite for the
+same name answers and the unifi row in `GET /rewrites` carries `shadowed_by: "static:<name>"`.
+
+**Network-aware groups** (`unifi.groups` + `hooks.rules.groups: true`): `{"IoT": "iot", "Guests": "guest",
+"vlan:30": "cams", "ssid:Johnston-IOT": "iot"}` maps a UniFi network name, VLAN or SSID (SSID > network >
+VLAN) to a blocking group. Online and fixed-IP clients join the group of their current network. After
+each successful refresh the host calls `control("groups")` and applies the members as host routes in the
+compiled group table (`Blocker::set_dynamic`), so lookups pay nothing extra; an empty map is free. Exact
+config entries (`/32`, `/128` in a group's `clients`) win, unknown groups are ignored, nothing is written
+to config. The source shows as `group_source` (`config` or `unifi:IoT`, `unifi:ssid:..`, `unifi:vlan:..`)
+on `GET /clients/{ip}` and as `dynamic_clients` on `GET /groups` (client page and Groups page in the UI).
+
+```jsonc
+{
+  "name": "devices",
+  "path": "/usr/share/warren/plugins/devices.wasm",
+  "hooks": { "rules": { "interval_secs": 60, "provider": "unifi", "ptr": true, "groups": true } },
+  "capabilities": { "kv": true, "allow_http": ["192.168.0.1"], "tls_pins": { "192.168.0.1": "<sha256>" } },
+  "secrets": { "unifi_key": { "file": "secrets/unifi-api-key" } },
+  "config": { "unifi": {
+    "url": "https://192.168.0.1", "api_key_secret": "unifi_key",
+    "records": { "suffix": "lan", "ttl": 300, "grace_secs": 86400, "conflict": "skip", "reserved": ["gateway"] },
+    "groups": { "IoT": "iot", "Guests": "guest" }
+  } }
+}
 ```
 
 **Bypass detector** (`bypass` method, behind `GET /api/v1/bypass`): from `query-log` the plugin counts
@@ -513,7 +557,9 @@ let n: Named = call_json("devices", "name", &serde_json::json!({ "ip": client })
 | `label` | `{"ip", "name"}` | sets a manual name; empty/missing `name` clears it |
 | `forget` | `{"ip"}` | `{ip, forgotten}`; removes activity, lease, PTR, label and DoH counters |
 | `bypass` | `{"window_hours"?}` | `{generated_at, window_hours, unifi, suspects}` (see docs/API.md "Bypass detector") |
-| `unifi` | none | `{configured, polled_at, error, clients: [{mac, name, hostname, alias, vendor, network, vlan, ips, online, last_seen, bytes, wired}]}` |
+| `unifi` | none | `{configured, polled_at, error, clients: [{mac, name, hostname, alias, vendor, network, vlan, ips, online, last_seen, first_seen, bytes, wired, fixed_ip, ssid}]}` |
+| `names` | none | `{configured, suffix, records: [{name, mac, ips, kind: alias\|hostname\|mac_suffix, present, stale}], conflicts: [{name, owner, losers: [{mac, alternative}]}]}` |
+| `groups` | none | `{members: [{ip, group, source, mac}]}` (what the host applies with `hooks.rules.groups`) |
 
 `source` is `label`, `lease:<source name>`, `unifi` or `ptr`. Times are unix seconds. IPs are canonical
 (`::ffff:a.b.c.d` becomes `a.b.c.d`). kv layout (for debugging; read it via the file, not other

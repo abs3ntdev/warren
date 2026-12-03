@@ -1020,6 +1020,13 @@ impl Config {
                 bail!("plugins: duplicate name {}", p.name);
             }
         }
+        let rule_plugins: Vec<&crate::plugins::PluginConfig> = self.plugins.iter().filter(|p| p.hooks.rules.is_some()).collect();
+        for (i, p) in rule_plugins.iter().enumerate() {
+            let name = p.provider();
+            if ["static", "pangolin", "docker"].contains(&name.as_str()) || rule_plugins[..i].iter().any(|q| q.provider() == name) {
+                bail!("plugin {}: rules provider name {name} is already used", p.name);
+            }
+        }
         Ok(())
     }
 }

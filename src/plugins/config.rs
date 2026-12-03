@@ -120,11 +120,22 @@ pub struct RulesHook {
     pub interval_secs: u64,
     /// Ignore the on-disk rule cache at startup when older than this. Unset: no expiry.
     pub cache_max_age_secs: Option<u64>,
+    /// Provider name for the rules (Rewrites `source`, views' `providers`, `/health`).
+    /// Default `plugin:<name>`. Must not be a built-in provider or another plugin's.
+    pub provider: Option<String>,
+    /// Also publish PTR rules (`in-addr.arpa` / `ip6.arpa`) for the plugin's exact A/AAAA
+    /// answers. The first rule naming an address owns its PTR; addresses answered by config
+    /// `rewrites` get none (explicit config wins).
+    pub ptr: bool,
+    /// After each successful refresh call the plugin's `control("groups")` and apply the
+    /// returned dynamic group membership (`{"members": [{ip, group, source}]}`). Exact
+    /// config entries (`/32`, `/128` in a group's `clients`) win; unknown groups are ignored.
+    pub groups: bool,
 }
 
 impl Default for RulesHook {
     fn default() -> Self {
-        Self { interval_secs: 60, cache_max_age_secs: None }
+        Self { interval_secs: 60, cache_max_age_secs: None, provider: None, ptr: false, groups: false }
     }
 }
 
@@ -205,6 +216,11 @@ impl Default for LimitsConfig {
 }
 
 impl PluginConfig {
+    /// Rewrite provider name of this plugin's rules (`hooks.rules.provider` or `plugin:<name>`).
+    pub fn provider(&self) -> String {
+        self.hooks.rules.as_ref().and_then(|r| r.provider.clone()).unwrap_or_else(|| super::provider_name(&self.name))
+    }
+
     /// File the module is loaded from: `path` (resolved against `base_dir`) or the store
     /// entry for `source`.
     pub fn module_path(&self, base_dir: &std::path::Path, state_dir: &std::path::Path) -> PathBuf {
