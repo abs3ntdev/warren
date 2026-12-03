@@ -350,21 +350,25 @@ async fn pg_querylog_writes_rows_and_prunes() {
     let mut cfg = base(&d, up, json!([p]));
     // `static.test` is health-check noise: tagged system (bit 1) on the drain thread.
     cfg["stats"] = json!({ "system": { "domains": ["static.test"] } });
+    // Detection only (no local answer): leaked names still go upstream and are tagged bit 2.
+    cfg["search_leaks"] = json!({ "suffixes": ["lan"] });
     let server = start(&d, &cfg).await;
     let dns = server.dns_addrs[0];
     query_rcode(dns, "static.test").await.unwrap();
+    query_rcode(dns, "o1.ingest.sentry.io.lan").await.unwrap();
+    query_rcode(dns, "o1.ingest.sentry.io.lan").await.unwrap();
     for i in 0..20 {
         query_rcode(dns, &format!("q{i}.test")).await.unwrap();
     }
     let mut n = 0;
     for _ in 0..200 {
         n = psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap_or(0);
-        if n >= 21 {
+        if n >= 23 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(n >= 21, "rows {n}, plugin stats {:?}", call(&d, "pglog", "stats", Value::Null).await);
+    assert!(n >= 23, "rows {n}, plugin stats {:?}", call(&d, "pglog", "stats", Value::Null).await);
     let row = psql(&pg, "SELECT client, qname, qtype, rcode, array_to_string(answer, ','), decision, latency_us >= 0 FROM qlog WHERE qname = 'static.test'");
     assert_eq!(row, "127.0.0.1|static.test|1|0|10.0.0.1|rewrite:answer|t");
     let row = psql(&pg, "SELECT array_to_string(answer, ','), decision FROM qlog WHERE qname = 'q3.test'");
@@ -376,7 +380,13 @@ async fn pg_querylog_writes_rows_and_prunes() {
     assert_eq!(row, "upstream|allowed|t");
     assert_eq!(psql(&pg, "SELECT result FROM qlog WHERE qname = 'static.test'"), "rewrite");
     assert_eq!(psql(&pg, "SELECT tags FROM qlog WHERE qname = 'static.test'"), "1", "system tag");
-    assert_eq!(psql(&pg, "SELECT count(*) FROM qlog WHERE tags <> 0"), "1", "only the system name is tagged");
+    assert_eq!(psql(&pg, "SELECT count(*) FROM qlog WHERE tags = 1"), "1", "only the system name is tagged system");
+    assert_eq!(psql(&pg, "SELECT count(*) FROM qlog WHERE tags = 2 AND qname = 'o1.ingest.sentry.io.lan'"), "2", "leak tag");
+    let v = call(&d, "pglog", "search_leaks", Value::Null).await.unwrap();
+    assert_eq!((v["total"].as_i64(), v["names"][0]["name"].as_str(), v["names"][0]["count"].as_i64()), (Some(2), Some("o1.ingest.sentry.io.lan"), Some(2)), "{v}");
+    assert_eq!(v["clients"][0]["client"], "127.0.0.1", "{v}");
+    assert_eq!(v["clients"][0]["example"], "o1.ingest.sentry.io.lan", "{v}");
+    psql(&pg, "DELETE FROM qlog WHERE tags = 2");
     let idx = psql(&pg, "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'qlog'");
     for i in ["qlog_ts_id", "qlog_client_ts", "qlog_qname_pat", "qlog_qname_trgm"] {
         assert!(idx.contains(i), "{idx}");

@@ -193,6 +193,11 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   are unchanged). pg-querylog stores `tags`; `stats` excludes system rows unless `include_system`, `search` takes
   `system=include|exclude|only`; `/stats` filters `top_names` at read time; insights skips them. UI toggle
   `app.includeSystem` (localStorage `warren.includeSystem`).
+- Search-domain leaks (`src/search_leak.rs`, `search_leaks {suffixes, answer, negative_ttl}`): `<fqdn with an ICANN
+  public suffix>.<suffix>` (e.g. `sentry.io.lan`) is tagged bit 2 on the drain thread; pg-querylog `search_leaks`,
+  API `/querylog/search-leaks`, UI `/insights/search-leaks`. `answer: true` (opt-in) answers them NXDOMAIN with
+  `negative_ttl` in a cold branch after rewrites (trace `rewrite:nxdomain`, rule `search_leak:<suffix>`); off = one
+  field check per query.
 - Background hooks (`bg.rs`): `query-log` (bounded mpsc per plugin, `LogSinks` fed from `Resolver::handle_bytes`,
   never blocks; drops -> `warren_plugin_log_dropped_total{plugin,reason}`), `events` (global broadcast `bg::bus()`,
   `bg::emit(kind, subject, detail)` from control.rs vrrp, blocking.rs list failure, upstream.rs, server reload,

@@ -33,3 +33,13 @@ test('group blocked answer TTL is editable and sent to the API', async ({ page, 
 	await expect.poll(() => apiCalls.filter((c) => c.method === 'PUT' && c.path.startsWith('/groups/')).at(-1)?.body).toMatchObject({ blocked_ttl: null });
 	await expect(page.getByTestId('blocked-ttl-chip')).toHaveCount(0);
 });
+
+test('search leaks: devices and leaked names from the query log', async ({ page, apiCalls }) => {
+	await page.goto('/insights/search-leaks');
+	await expect(page.getByRole('heading', { level: 1, name: 'Search leaks' })).toBeVisible();
+	await expect(page.getByTestId('leaks-summary')).toContainText('leaked lookups');
+	await expect(page.getByTestId('leak-names')).toContainText('sentry.io.lan');
+	await expect(page.getByTestId('leak-clients').locator('tbody tr')).toHaveCount(2);
+	await expect(page.getByTestId('leak-clients')).toContainText('kids-ipad');
+	expect(apiCalls.some((c) => c.path.startsWith('/querylog/search-leaks'))).toBe(true);
+});

@@ -407,3 +407,21 @@ async fn rewrite_dedupe_suppresses_covered_provider_rules() {
     h.stop().await;
 }
 
+
+/// `search_leaks.answer`: `<public fqdn>.<suffix>` gets a local NXDOMAIN with `negative_ttl`;
+/// real local names under the suffix still go to the forwarder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_leaks_answered_locally_when_enabled() {
+    let h = Harness::start(r#""search_leaks": { "suffixes": ["lan"], "answer": true, "negative_ttl": 7200 },"#).await;
+    let r = h.query("o4507249693229056.ingest.us.sentry.io.lan.").await;
+    assert_eq!(r.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(r.authorities[0].ttl, 7200);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    let v = warren::control::call(&h.socket, "explain", json!({"name": "www.google.com.lan"})).await.unwrap();
+    assert_eq!(v["decided_by"], "rewrite", "{v}");
+    assert!(v["steps"].as_array().unwrap().iter().any(|s| s["rule"] == "search_leak:lan"), "{v}");
+    // A real LAN name is forwarded as before.
+    let r = h.query("printer.lan.").await;
+    assert_eq!(ips(&r), vec!["192.168.0.10".parse::<IpAddr>().unwrap()]);
+    h.stop().await;
+}

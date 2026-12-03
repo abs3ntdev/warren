@@ -656,6 +656,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["querylog", "trends"]) => querylog(state, "trends", q, None).await,
         ("GET", ["querylog", "upstreams"]) => querylog(state, "upstreams", q, None).await,
         ("GET", ["querylog", "new-domains"]) => querylog(state, "new_domains", q, None).await,
+        ("GET", ["querylog", "search-leaks"]) => querylog(state, "search_leaks", q, None).await,
         ("GET", ["insights", "anomalies"]) => plugin_proxy(state, "insights", "anomalies", Value::Object(query_map(q).into_iter().map(|(k, v)| (k, Value::String(v))).collect())).await,
         ("GET", ["devices"]) => plugin_proxy(state, &state.cfg().api.devices_plugin, "list", Value::Null).await,
         ("PUT", ["devices", ip, "label"]) => {
@@ -695,6 +696,7 @@ const READ_METHODS: &[(&str, &str)] = &[
     ("*", "trends"),
     ("*", "upstreams"),
     ("*", "new_domains"),
+    ("*", "search_leaks"),
     ("*", "anomalies"),
 ];
 

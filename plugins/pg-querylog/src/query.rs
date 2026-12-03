@@ -634,3 +634,51 @@ mod tests {
         assert!(parse_cursor("1_x").is_err());
     }
 }
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LeaksReq {
+    since: Option<Time>,
+    until: Option<Time>,
+    client: Option<String>,
+    /// Rows per list (default 50, max 500).
+    limit: Option<u32>,
+}
+
+/// Search-domain leaks (`tags` bit 2, `<public fqdn>.<local suffix>`): per leaked name and per
+/// client over a window (default 24h). Only rows written by hosts with `search_leaks.suffixes`.
+pub fn search_leaks(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Value, String> {
+    let r: LeaksReq = parse_params(params)?;
+    let q = SearchReq { since: Some(default_since(r.since, 24, now_ms)), until: r.until, client: r.client, ..Default::default() };
+    let mut p = Params::default();
+    let w = format!("{} AND (tags & 2) <> 0", where_clause(&mut p, &q)?);
+    let lim = p.push(r.limit.unwrap_or(50).clamp(1, 500).to_string());
+    let names = c
+        .query_params(
+            &format!(
+                "SELECT qname, count(*), count(DISTINCT client), array_to_json((array_agg(DISTINCT host(client)))[1:10])::text, max(rcode)
+                 FROM {table} WHERE {w} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {lim}::bigint"
+            ),
+            &p.0,
+        )?
+        .rows;
+    let clients = c
+        .query_params(
+            &format!(
+                "SELECT host(client), count(*), count(DISTINCT qname), (array_agg(qname ORDER BY ts DESC))[1]
+                 FROM {table} WHERE {w} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {lim}::bigint"
+            ),
+            &p.0,
+        )?
+        .rows;
+    let total: i64 = clients.iter().map(|r| num(r, 1).as_i64().unwrap_or(0)).sum();
+    Ok(json!({
+        "total": total,
+        "names": names.iter().map(|r| json!({
+            "name": text(r, 0), "count": num(r, 1), "clients": num(r, 2),
+            "client_ips": col(r, 3).and_then(|a| serde_json::from_str::<Value>(a).ok()).unwrap_or_else(|| json!([])),
+            "rcode": num(r, 4),
+        })).collect::<Vec<_>>(),
+        "clients": clients.iter().map(|r| json!({ "client": text(r, 0), "count": num(r, 1), "names": num(r, 2), "example": text(r, 3) })).collect::<Vec<_>>(),
+    }))
+}

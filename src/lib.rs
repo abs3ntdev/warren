@@ -16,6 +16,7 @@ pub mod plugins;
 pub mod providers;
 pub mod ratelimit;
 pub mod rewrite;
+pub mod search_leak;
 pub mod server;
 pub mod singleflight;
 pub mod snapshot;

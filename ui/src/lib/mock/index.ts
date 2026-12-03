@@ -133,6 +133,8 @@ function ipFor(name: string): string[] {
 interface StoredRow extends QueryRow {
 	id: number;
 	tsMs: number;
+	/** Mock search-domain leak (tag bit 2). */
+	leak?: boolean;
 }
 
 const rows: StoredRow[] = []; // ascending by (tsMs, id)
@@ -254,6 +256,12 @@ function systemRow(tsMs: number): StoredRow {
 	};
 }
 
+const leakNames = ['o4507249693229056.ingest.us.sentry.io.lan', 'slackb.com.lan', 'www.google.com.lan'];
+function leakRow(tsMs: number, client: string): StoredRow {
+	const r = systemRow(tsMs);
+	r.system = undefined;
+	return { ...r, client, name: leakNames[r.id % leakNames.length], stage: 'forwarder', action: 'nxdomain', rcode: 3, result: 'allowed', answer: [], rule: null, group: groupOf(client), leak: true };
+}
 let seedTick = 0;
 function seedRows() {
 	const end = now();
@@ -266,6 +274,8 @@ function seedRows() {
 		if (t < end) rows.push(makeRow(t));
 		// Health check every ~6th tick, appended after (does not consume the seeded RNG).
 		if (t < end && ++seedTick % 6 === 0) rows.push(systemRow(t));
+		// Search-domain leak every ~9th tick from two devices (deterministic, no RNG).
+		if (t < end && seedTick % 9 === 0) rows.push(leakRow(t, seedTick % 18 === 0 ? '192.168.0.57' : '192.168.0.31'));
 	}
 }
 seedRows();
@@ -505,7 +515,7 @@ function filterRows(p: URLSearchParams): StoredRow[] {
 	);
 }
 
-const strip = ({ id: _i, tsMs: _t, ...r }: StoredRow): QueryRow => r;
+const strip = ({ id: _i, tsMs: _t, leak: _l, ...r }: StoredRow): QueryRow => r;
 
 function top(rs: StoredRow[], key: (r: StoredRow) => string | null, n: number): TopEntry[] {
 	const m = new Map<string | null, number>();
@@ -724,6 +734,28 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path.startsWith('/querylog/') && !querylogOn():
 				return err(404, 'not_found', 'no query-log plugin configured');
+			case path === '/querylog/search-leaks': {
+				const since = Number(p.get('since') ?? now() - 86400_000);
+				const rs = rows.filter((r) => r.tsMs >= since && r.leak && (!p.get('client') || r.client === p.get('client')));
+				const byName = new Map<string, { count: number; ips: Set<string> }>();
+				const byClient = new Map<string, { count: number; names: Set<string>; example: string }>();
+				for (const r of rs) {
+					const n = byName.get(r.name) ?? { count: 0, ips: new Set() };
+					n.count++;
+					n.ips.add(r.client);
+					byName.set(r.name, n);
+					const c = byClient.get(r.client) ?? { count: 0, names: new Set(), example: r.name };
+					c.count++;
+					c.names.add(r.name);
+					c.example = r.name;
+					byClient.set(r.client, c);
+				}
+				return json({
+					total: rs.length,
+					names: [...byName].sort((a, b) => b[1].count - a[1].count).map(([name, v]) => ({ name, count: v.count, clients: v.ips.size, client_ips: [...v.ips].slice(0, 10), rcode: 3 })),
+					clients: [...byClient].sort((a, b) => b[1].count - a[1].count).map(([client, v]) => ({ client, count: v.count, names: v.names.size, example: v.example }))
+				});
+			}
 			case path.startsWith('/querylog/') && analyticsPath(path): {
 				const { handleAnalytics } = await import('./analytics');
 				return json(handleAnalytics(path, p, rows));

@@ -45,7 +45,8 @@ import type {
 	AppleProfileReq,
 	DownloadToken,
 	DeviceCheck,
-	RecentClient
+	RecentClient,
+	SearchLeaks
 } from './types';
 
 export const BASE = '/api/v1';
@@ -158,6 +159,7 @@ export const api = {
 	// query history (query-log plugin)
 	search: (p: SearchParams) => request<SearchResponse>('GET', '/querylog/search', { query: p as Query }),
 	stats: (p: StatsParams) => request<StatsResponse>('GET', '/querylog/stats', { query: p as Query }),
+	searchLeaks: (p: { since?: number; client?: string; limit?: number } = {}) => request<SearchLeaks>('GET', '/querylog/search-leaks', { query: p }),
 	clientSummary: (client: string, since?: number) =>
 		request<ClientSummary>('GET', `/querylog/clients/${enc(client)}`, { query: { since } }),
 	explain: (name: string, qtype: string, client: string) => request<Explain>('GET', '/explain', { query: { name, qtype, client } }),

@@ -343,6 +343,10 @@
   //   "traffic": { "window_mins": 60, "dns_lookback_hours": 24, "min_score": 20 },
   // },
 
+  // --- Search-domain leaks: clients appending their DHCP search domain to failed names
+  // (o123.ingest.sentry.io.lan). Detection is free (log drain); `answer` is opt-in. ---
+  // "search_leaks": { "suffixes": ["lan"], "answer": true, "negative_ttl": 3600 },
+
   // --- System traffic: health checks and the server's own lookups. Tagged on the log drain
   // thread (no query-path cost); the dashboard, top lists and query-log stats hide it by default. ---
   // "stats": {

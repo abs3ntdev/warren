@@ -70,6 +70,10 @@ pub struct Config {
     /// Tagged on the log drain thread, never on the query path.
     #[serde(default, skip_serializing_if = "StatsConfig::is_empty")]
     pub stats: StatsConfig,
+    /// Search-domain leaks (`www.google.com.lan`): detection (query-log tag bit 2, `/querylog/search-leaks`)
+    /// and optional local NXDOMAIN answers.
+    #[serde(default, skip_serializing_if = "crate::search_leak::SearchLeaks::is_empty")]
+    pub search_leaks: crate::search_leak::SearchLeaks,
     /// Deprecated top-level `unifi` key (pre vendor-neutral bypass). Accepted with a warning:
     /// `exclude` / `traffic` map into `bypass` when `bypass` is absent, the rest is ignored.
     #[serde(default, skip_serializing)]

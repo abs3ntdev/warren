@@ -166,6 +166,8 @@ struct Runtime {
     /// `Some(blocking.nxdomain_ttl)` when no group override and no adaptive TTL are set: the
     /// blocked path then reads one field, as before these options existed.
     fixed_blocked_ttl: Option<u32>,
+    /// `search_leaks.answer`: normalized suffixes (None = off: one field check per query).
+    leak_answer: Option<Box<[String]>>,
 }
 
 impl Runtime {
@@ -196,6 +198,8 @@ impl Runtime {
             group_ttls: cfg.blocking.groups.iter().filter_map(|g| Some((g.name.clone(), g.blocked_ttl?))).collect(),
             fixed_blocked_ttl: (cfg.blocking.groups.iter().all(|g| g.blocked_ttl.is_none()) && !cfg.blocking.adaptive_ttl.as_ref().is_some_and(|a| a.enabled))
                 .then_some(cfg.blocking.nxdomain_ttl),
+            leak_answer: (cfg.search_leaks.answer && !cfg.search_leaks.suffixes.is_empty())
+                .then(|| crate::search_leak::normalize_suffixes(&cfg.search_leaks.suffixes).into_boxed_slice()),
         })
     }
 }
@@ -636,6 +640,13 @@ impl Resolver {
             }
         }
 
+        // 3c. Search-domain leaks (`search_leaks.answer`, opt-in).
+        if let Some(sfx) = &rt.leak_answer
+            && let Some(m) = self.leak_answer(req, &q, &name, sfx, rt.cfg.search_leaks.negative_ttl, &mut trace)
+        {
+            return (Outcome::Respond(m), trace, pq);
+        }
+
         // 4. Conditional forwarders.
         let mut servers = &rt.upstreams;
         let mut route = "";
@@ -946,6 +957,15 @@ impl Resolver {
     /// Adaptive TTL counters (`/status`, metrics).
     pub fn adaptive_ttl(&self) -> &crate::blocking::adaptive::Adaptive {
         &self.inner.adaptive
+    }
+
+    /// NXDOMAIN for `<public fqdn>.<search suffix>` without asking a forwarder / upstream.
+    #[cold]
+    #[inline(never)]
+    fn leak_answer(&self, req: &Message, q: &Query, name: &str, sfx: &[String], ttl: u32, trace: &mut Trace) -> Option<Message> {
+        let (fqdn, suffix) = crate::search_leak::leaked(name, sfx)?;
+        trace.decide(Stage::Rewrite, "nxdomain", Some(format!("search_leak:{suffix}")), Some(format!("{fqdn} + search suffix .{suffix}")));
+        Some(self.nxdomain(req, q, ttl))
     }
 
     fn nxdomain(&self, req: &Message, q: &Query, ttl: u32) -> Message {

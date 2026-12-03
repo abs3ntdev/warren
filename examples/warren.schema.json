@@ -177,6 +177,10 @@
         "$ref": "#/$defs/RewriteConfig"
       }
     },
+    "search_leaks": {
+      "description": "Search-domain leaks (`www.google.com.lan`): detection (query-log tag bit 2, `/querylog/search-leaks`)\nand optional local NXDOMAIN answers.",
+      "$ref": "#/$defs/SearchLeaks"
+    },
     "server": {
       "$ref": "#/$defs/ServerConfig",
       "default": {
@@ -2084,6 +2088,31 @@
         "start",
         "end"
       ]
+    },
+    "SearchLeaks": {
+      "description": "`search_leaks` config.",
+      "type": "object",
+      "properties": {
+        "answer": {
+          "description": "Answer leaked names with NXDOMAIN locally (no forwarder / upstream round trip). Off by\ndefault: detection only.",
+          "type": "boolean"
+        },
+        "negative_ttl": {
+          "description": "Negative TTL (SOA minimum) of those NXDOMAIN answers.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3600,
+          "minimum": 0
+        },
+        "suffixes": {
+          "description": "Local search suffixes clients append (e.g. `lan`, `home.arpa`). Empty = detection off.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "SecretSource": {
       "description": "Where a secret comes from: exactly one of `file` or `env`.",

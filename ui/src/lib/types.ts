@@ -608,3 +608,10 @@ export interface BypassSettings {
 	firefox_canary?: boolean;
 	groups?: Record<string, boolean>;
 }
+
+/** `GET /querylog/search-leaks`: `<public fqdn>.<local search suffix>` queries (tag bit 2). */
+export interface SearchLeaks {
+	total: number;
+	names: { name: string; count: number; clients: number; client_ips: string[]; rcode: number | null }[];
+	clients: { client: string; count: number; names: number; example: string }[];
+}

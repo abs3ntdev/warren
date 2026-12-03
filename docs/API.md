@@ -460,6 +460,7 @@ Thin proxies. `404 not_found` if the plugin is not configured.
 | GET | `/querylog/trends?range=7d\|30d\|90d&bucket=day\|week&clients=ip,ip&top` | `trends` (rollups) |
 | GET | `/querylog/upstreams?range=24h\|7d\|30d\|90d&bucket=hour\|day` | `upstreams` (race wins, latency percentiles, failures) |
 | GET | `/querylog/new-domains?client&since&until&result&domain&limit&burst` | `new_domains` (exact first-seen per client) |
+| GET | `/querylog/search-leaks?since&until&client&limit` | `search_leaks`: `{total, names: [{name, count, clients, client_ips, rcode}], clients: [{client, count, names, example}]}` for queries tagged as search-domain leaks (`<public fqdn>.<search_leaks.suffixes>`, tag bit 2) |
 | GET | `/insights/anomalies?client&since_ms&limit` | insights `anomalies` (recent spike / new-domain burst alerts) |
 | GET | `/devices` | devices `list` |
 | PUT | `/devices/{ip}/label` | devices `label {ip, name}` (admin) |

@@ -69,12 +69,16 @@ struct LogShared {
 
 /// Tag bits of `query-log-ext` (`wit/v0.2`): system traffic.
 pub const TAG_SYSTEM: u32 = 1;
+/// Tag bit: `<public fqdn>.<local search suffix>` (search-domain leak).
+pub const TAG_SEARCH_LEAK: u32 = 2;
 
 /// Computes `query-log-ext` tags from config. Runs on the drain thread, never per query.
 #[derive(Default, Clone)]
 pub struct Tagger {
     clients: Vec<ipnet::IpNet>,
     domains: Vec<String>,
+    /// `search_leaks.suffixes` (normalized).
+    leak_suffixes: Vec<String>,
     /// `blocking.adaptive_ttl` counter: fed every blocked record (drain thread only).
     adaptive: Option<Arc<crate::blocking::adaptive::Adaptive>>,
 }
@@ -85,6 +89,7 @@ impl Tagger {
         Self {
             clients: cfg.stats.system.clients.clone(),
             domains: n(&cfg.stats.system.domains),
+            leak_suffixes: crate::search_leak::normalize_suffixes(&cfg.search_leaks.suffixes),
             adaptive: None,
         }
     }
@@ -108,7 +113,7 @@ impl Tagger {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clients.is_empty() && self.domains.is_empty() && self.adaptive.is_none()
+        self.clients.is_empty() && self.domains.is_empty() && self.leak_suffixes.is_empty() && self.adaptive.is_none()
     }
 
     /// `stats.system` match (client CIDR or name suffix).
@@ -120,6 +125,9 @@ impl Tagger {
         let mut t = 0;
         if self.is_system(client, name) {
             t |= TAG_SYSTEM;
+        }
+        if !self.leak_suffixes.is_empty() && crate::search_leak::leaked(name, &self.leak_suffixes).is_some() {
+            t |= TAG_SEARCH_LEAK;
         }
         t
     }
@@ -446,5 +454,9 @@ mod tests {
         assert_eq!(t.tags(ip("192.168.0.5"), "asdf.cafe"), 0);
         assert_eq!(t.tags(ip("192.168.0.5"), "notwarren-health.asdf.cafe"), 0);
         assert!(Tagger::new(&crate::config::Config::default()).is_empty());
+        let cfg = crate::config::Config::from_jsonc(r#"{"search_leaks": {"suffixes": ["lan"]}}"#, "t").unwrap();
+        let t = Tagger::new(&cfg);
+        assert_eq!(t.tags(ip("192.168.0.5"), "o1.ingest.us.sentry.io.lan"), TAG_SEARCH_LEAK);
+        assert_eq!(t.tags(ip("192.168.0.5"), "printer.lan"), 0);
     }
 }
