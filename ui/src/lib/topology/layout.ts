@@ -31,6 +31,10 @@ export interface Routed {
 	lane?: number;
 	/** Fast lanes: distance from the source's right side to the vertical lane. */
 	offset?: number;
+	/** Explicit orthogonal polyline (flow coordinates, source -> target) for feeder edges. */
+	pts?: [number, number][];
+	/** Label anchor for routed edges. */
+	label?: [number, number];
 }
 export interface Layout {
 	nodes: Map<string, Placed>;
@@ -194,12 +198,24 @@ export async function layout(g: Graph): Promise<Layout> {
 	const ROWH = 64 + 14; // tallest feeder + gap
 	const BAND_GAP = 44;
 	const half = SIZE.stage[0] / 2 + GAPX;
+	const TRUNK = 10; // spacing between a family's parallel trunk lines
+	const LORDER = ['udp', 'tcp', 'dot', 'doh', 'doq'];
+	const gorder = new Map(g.nodes.map((n, i) => [n.id, i]));
+	const lrank = (id: string) => {
+		const i = LORDER.indexOf(id.slice(id.indexOf(':') + 1));
+		return i < 0 ? LORDER.length + (gorder.get(id) ?? 0) : i;
+	};
+	/** Side feeders sit in one column stack beside their stage: forward zones right, the rest left. */
+	const sideOf = (n: string): 'l' | 'r' => (kind.get(n) === 'forward' ? 'r' : 'l');
+	const gapFor = (k: number) => GAPX + 16 + k * TRUNK;
 	let y = 20;
 	for (const s of spine) {
 		const st = nodes.get(s)!;
 		const members = fam.get(s)!.sort((a, b) => nodes.get(a)!.x - nodes.get(b)!.x);
 		const where = (n: string) => (kind.get(n) === 'listener' ? 'above' : kind.get(n) === 'upstream' || kind.get(n) === 'sink' ? 'below' : 'side');
-		const groups = { above: members.filter((n) => where(n) === 'above'), side: members.filter((n) => where(n) === 'side'), below: members.filter((n) => where(n) === 'below') };
+		const above = members.filter((n) => where(n) === 'above').sort((a, b) => lrank(a) - lrank(b));
+		const side = members.filter((n) => where(n) === 'side').sort((a, b) => gorder.get(a)! - gorder.get(b)!);
+		const below = members.filter((n) => where(n) === 'below');
 		const rowsOf = (ns: string[]) => Array.from({ length: Math.ceil(ns.length / (PER_SIDE * 2)) }, (_, i) => ns.slice(i * PER_SIDE * 2, (i + 1) * PER_SIDE * 2));
 		const place = (row: string[], cy: number) => {
 			const left = row.filter((_, i) => i % 2 === 0).slice(0, PER_SIDE);
@@ -219,19 +235,36 @@ export async function layout(g: Graph): Promise<Layout> {
 				x += p.w + GAPX;
 			}
 		};
-		for (const row of rowsOf(groups.above)) {
-			place(row, y + ROWH / 2);
-			y += ROWH;
+		// Listeners: one row, centred on the spine, in protocol order. Their drops need a few
+		// staggered bus levels between the row and the stage.
+		if (above.length) {
+			const ws = above.map((n) => nodes.get(n)!.w);
+			let x = col - (ws.reduce((a, b) => a + b, 0) + GAPX * (above.length - 1)) / 2;
+			for (const n of above) {
+				const p = nodes.get(n)!;
+				p.x = x;
+				p.y = y + (ROWH - p.h) / 2;
+				x += p.w + GAPX;
+			}
+			y += ROWH + 16 + Math.ceil(above.length / 2) * TRUNK;
 		}
-		if (groups.above.length) y += 16;
-		const side = rowsOf(groups.side);
-		const sideH = side.length * ROWH;
+		const stacks = { l: side.filter((n) => sideOf(n) === 'l'), r: side.filter((n) => sideOf(n) === 'r') };
+		const sideH = Math.max(stacks.l.length, stacks.r.length) * ROWH;
 		const bandH = Math.max(st.h, sideH);
 		st.y = y + (bandH - st.h) / 2;
-		side.forEach((row, i) => place(row, y + (bandH - sideH) / 2 + i * ROWH + ROWH / 2));
+		for (const sd of ['l', 'r'] as const) {
+			const ns = stacks[sd];
+			const top = y + (bandH - ns.length * ROWH) / 2;
+			const gap = gapFor(ns.length);
+			ns.forEach((n, i) => {
+				const p = nodes.get(n)!;
+				p.x = sd === 'l' ? col - st.w / 2 - gap - p.w : col + st.w / 2 + gap;
+				p.y = top + i * ROWH + (ROWH - p.h) / 2;
+			});
+		}
 		y += bandH;
-		if (groups.below.length) y += 28;
-		for (const row of rowsOf(groups.below)) {
+		if (below.length) y += 28;
+		for (const row of rowsOf(below)) {
 			place(row, y + ROWH / 2);
 			y += ROWH;
 		}
@@ -254,6 +287,7 @@ export async function layout(g: Graph): Promise<Layout> {
 	for (const p of nodes.values()) (minX = Math.min(minX, p.x)), (minY = Math.min(minY, p.y));
 	for (const p of nodes.values()) (p.x -= minX - 20), (p.y -= minY - 20);
 	col -= minX - 20;
+	routeFeeders(g, routes, nodes, kind, spine);
 	// Fast lanes run right of everything between the stage and the answer, so they cross nothing.
 	const right = col + SIZE.stage[0] / 2;
 	const ans = nodes.get('answer');
@@ -274,4 +308,83 @@ export async function layout(g: Graph): Promise<Layout> {
 	}
 	width = Math.max(width, right + Math.max(0, ...[...routes.values()].map((r) => r.offset ?? 0)) + 20);
 	return { nodes, edges: routes, width: width + 20, height: height + 20, key: shapeKey(g) };
+}
+
+/**
+ * Hand-route every feeder family as nested elbows so no two edges of a family cross or overlap and
+ * none passes through a node box:
+ * - listeners (one row above their stage) drop to staggered bus levels and enter the stage top at
+ *   distinct x, outermost on the lowest level;
+ * - side stacks (one column beside the stage) run to their own trunk x and enter the stage side at
+ *   distinct y; nodes above the entry band go down, those below go up, the trunk nearest the stage
+ *   belongs to the node nearest the entry band.
+ */
+export function routeFeeders(g: Graph, routes: Map<string, Routed>, nodes: Map<string, Placed>, kind: Map<string, Kind>, spine: string[]) {
+	const TRUNK = 10;
+	const spineSet = new Set(spine);
+	for (const s of spine) {
+		const st = nodes.get(s)!;
+		const scx = st.x + st.w / 2;
+		// Feeder edges per family slot, oriented feeder -> stage (forward zones are reversed at the end).
+		const feeds: { id: string; n: string; rev: boolean }[] = [];
+		for (const e of g.edges) {
+			const r = routes.get(e.id);
+			if (!r || r.role === 'spine' || r.role === 'fast') continue;
+			const [n, hub, rev] = e.to === s && !spineSet.has(e.from) ? [e.from, e.to, false] : e.from === s && kind.get(e.to) === 'forward' ? [e.to, e.from, true] : [null, null, false];
+			if (!n || !hub || !nodes.has(n)) continue;
+			const k = kind.get(n);
+			if (k === 'listener' || k === 'client' || k === 'source' || k === 'list' || k === 'forward') feeds.push({ id: e.id, n, rev });
+		}
+		const set = (id: string, pts: [number, number][], rev: boolean, label: [number, number]) => {
+			const r = routes.get(id)!;
+			r.pts = rev ? [...pts].reverse() : pts;
+			r.label = label;
+		};
+		// Listeners above.
+		const top = feeds.filter((f) => kind.get(f.n) === 'listener').sort((a, b) => nodes.get(a.n)!.x - nodes.get(b.n)!.x);
+		if (top.length) {
+			const m = top.length;
+			const step = m > 1 ? Math.min(32, (st.w - 40) / (m - 1)) : 0;
+			const rowBottom = Math.max(...top.map((f) => nodes.get(f.n)!.y + nodes.get(f.n)!.h));
+			top.forEach((f, i) => {
+				const p = nodes.get(f.n)!;
+				const sx = p.x + p.w / 2;
+				const ex = scx + (i - (m - 1) / 2) * step;
+				const d = Math.abs(i - (m - 1) / 2);
+				const by = rowBottom + 12 + Math.floor(d) * TRUNK + (d % 1 ? TRUNK / 2 : 0);
+				const pts: [number, number][] = Math.abs(sx - ex) < 1 ? [[sx, p.y + p.h], [ex, st.y]] : [[sx, p.y + p.h], [sx, by], [ex, by], [ex, st.y]];
+				set(f.id, pts, f.rev, [sx, (p.y + p.h + by) / 2]);
+			});
+		}
+		// Side stacks.
+		for (const sd of ['l', 'r'] as const) {
+			const fs = feeds
+				.filter((f) => kind.get(f.n) !== 'listener' && (nodes.get(f.n)!.x + nodes.get(f.n)!.w / 2 < scx) === (sd === 'l'))
+				.sort((a, b) => nodes.get(a.n)!.y - nodes.get(b.n)!.y);
+			const m = fs.length;
+			if (!m) continue;
+			const step = m > 1 ? Math.min(12, (st.h - 16) / (m - 1)) : 0;
+			const sxEdge = sd === 'l' ? st.x : st.x + st.w;
+			const dir = sd === 'l' ? -1 : 1;
+			const ent = fs.map((_, i) => st.y + st.h / 2 + (i - (m - 1) / 2) * step);
+			const cy = fs.map((f) => nodes.get(f.n)!.y + nodes.get(f.n)!.h / 2);
+			// Nested elbows: the node farthest from the entry band takes the trunk nearest the stage
+			// (rank 0), so nearer nodes' horizontals stop short of every farther node's trunk.
+			const rank = new Array<number>(m);
+			const down = fs.map((_, i) => i).filter((i) => cy[i] < ent[i] - 0.5);
+			const up = fs.map((_, i) => i).filter((i) => cy[i] > ent[i] + 0.5);
+			down.forEach((i, k) => (rank[i] = k));
+			up.reverse().forEach((i, k) => (rank[i] = k));
+			fs.forEach((f, i) => {
+				const p = nodes.get(f.n)!;
+				const nx = sd === 'l' ? p.x + p.w : p.x;
+				if (rank[i] === undefined) {
+					set(f.id, [[nx, cy[i]], [sxEdge, cy[i]]], f.rev, [(nx + sxEdge) / 2, cy[i]]);
+					return;
+				}
+				const tx = sxEdge + dir * (16 + rank[i] * TRUNK);
+				set(f.id, [[nx, cy[i]], [tx, cy[i]], [tx, ent[i]], [sxEdge, ent[i]]], f.rev, [(nx + tx) / 2, cy[i]]);
+			});
+		}
+	}
 }

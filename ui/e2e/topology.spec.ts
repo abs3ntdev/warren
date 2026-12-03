@@ -145,6 +145,71 @@ test.describe('topology', () => {
 		}
 	});
 
+	for (const many of [false, true])
+		test(`feeder buses never cross or cut through boxes${many ? ' (busy homelab)' : ''}`, async ({ page, apiCalls: _ }) => {
+			if (many) await page.addInitScript(() => localStorage.setItem('warren.mock.topo.many', '1'));
+			await page.goto('/topology');
+			await expect(page.locator(node('answer'))).toBeAttached();
+			if (many) for (const id of ['grp:src', 'grp:list', 'grp:client', 'grp:fwd', 'grp:listener']) if (await page.locator(node(id)).count()) await page.locator(node(id)).dispatchEvent('click');
+			await expect(page.locator('[data-edge][data-pts]').first()).toBeAttached();
+			// Flow-coordinate rects and routed polylines.
+			const rects = await page.locator('.svelte-flow__node').evaluateAll((ns) =>
+				Object.fromEntries(
+					ns.map((n) => {
+						const [x, y] = (n as HTMLElement).style.transform.match(/translate\(([-\d.]+)px, ([-\d.]+)px/)!.slice(1).map(Number);
+						return [n.getAttribute('data-id')!, [x, y, (n as HTMLElement).offsetWidth, (n as HTMLElement).offsetHeight]];
+					})
+				)
+			);
+			const edges = await page.locator('[data-edge][data-pts]').evaluateAll((es) => es.map((e) => [e.getAttribute('data-edge')!, JSON.parse(e.getAttribute('data-pts')!) as [number, number][]] as const));
+			// Listeners: one row, protocol order.
+			const ls = Object.keys(rects).filter((id) => id.startsWith('listener:'));
+			expect(ls.length).toBeGreaterThan(1);
+			for (const id of ls) expect(rects[id][1]).toBe(rects[ls[0]][1]);
+			const order = ['udp', 'tcp', 'dot', 'doh', 'doq'].filter((p) => rects[`listener:${p}`]);
+			for (let i = 1; i < order.length; i++) expect(rects[`listener:${order[i]}`][0]).toBeGreaterThan(rects[`listener:${order[i - 1]}`][0]);
+			// Blocklists: one side, one contiguous column (no other node between them).
+			const lists = Object.keys(rects).filter((id) => id.startsWith('list:'));
+			const bx = rects.blocking[0] + rects.blocking[2] / 2;
+			const sides = new Set(lists.map((id) => rects[id][0] + rects[id][2] / 2 < bx));
+			expect(sides.size).toBe(1);
+			const ys = lists.map((id) => rects[id][1]).sort((a, b) => a - b);
+			const [top, bot] = [ys[0], ys[ys.length - 1] + rects[lists[0]][3]];
+			for (const [id, [x, y, w, h]] of Object.entries(rects)) {
+				if (id.startsWith('list:') || id === 'blocking') continue;
+				const sameSide = x + w / 2 < bx === [...sides][0];
+				expect(sameSide && y < bot && y + h > top, `${id} interleaved with blocklists`).toBe(false);
+			}
+			// Segments.
+			type Seg = [number, number, number, number];
+			const segs = (pts: [number, number][]) => pts.slice(1).map((p, i) => [pts[i][0], pts[i][1], p[0], p[1]] as Seg);
+			const cross = (a: Seg, b: Seg) => {
+				const [ax0, ax1, ay0, ay1] = [Math.min(a[0], a[2]), Math.max(a[0], a[2]), Math.min(a[1], a[3]), Math.max(a[1], a[3])];
+				const [bx0, bx1, by0, by1] = [Math.min(b[0], b[2]), Math.max(b[0], b[2]), Math.min(b[1], b[3]), Math.max(b[1], b[3])];
+				return ax0 <= bx1 + 0.5 && bx0 <= ax1 + 0.5 && ay0 <= by1 + 0.5 && by0 <= ay1 + 0.5;
+			};
+			const fam = (id: string) => id.split(':')[0];
+			for (let i = 0; i < edges.length; i++)
+				for (let j = i + 1; j < edges.length; j++) {
+					const [ia, pa] = edges[i],
+						[ib, pb] = edges[j];
+					if (fam(ia) !== fam(ib)) continue;
+					const sa = segs(pa),
+						sb = segs(pb);
+					for (const a of sa) for (const b of sb) expect(cross(a, b), `${ia} x ${ib}`).toBe(false);
+				}
+			for (const [id, pts] of edges) {
+				const ends = id.split('>');
+				for (const [nid, [x, y, w, h]] of Object.entries(rects)) {
+					if (ends.includes(nid)) continue;
+					for (const s of segs(pts)) {
+						const hit = Math.min(s[0], s[2]) < x + w - 1 && Math.max(s[0], s[2]) > x + 1 && Math.min(s[1], s[3]) < y + h - 1 && Math.max(s[1], s[3]) > y + 1;
+						expect(hit, `${id} through ${nid}`).toBe(false);
+					}
+				}
+			}
+		});
+
 	test('pan, zoom and fit keep the map usable', async ({ page, apiCalls: _ }) => {
 		await page.goto('/topology');
 		const g = page.locator('[data-testid="topo-svg"] .svelte-flow__viewport');

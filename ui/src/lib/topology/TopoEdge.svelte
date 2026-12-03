@@ -6,8 +6,25 @@
 	const data = $derived(raw as TopoEdgeData);
 
 	const lit = $derived(data.state === 'on');
+	/** Orthogonal polyline with rounded corners (feeder buses routed in layout.ts). */
+	function poly(pts: [number, number][], rad = 8): string {
+		let d = `M${pts[0][0]},${pts[0][1]}`;
+		for (let i = 1; i < pts.length - 1; i++) {
+			const [px, py] = pts[i - 1],
+				[x, y] = pts[i],
+				[nx, ny] = pts[i + 1];
+			const r = Math.min(rad, Math.hypot(x - px, y - py) / 2, Math.hypot(nx - x, ny - y) / 2);
+			const ax = x - Math.sign(x - px) * r,
+				ay = y - Math.sign(y - py) * r;
+			const bx = x + Math.sign(nx - x) * r,
+				by = y + Math.sign(ny - y) * r;
+			d += ` L${ax},${ay} Q${x},${y} ${bx},${by}`;
+		}
+		const last = pts[pts.length - 1];
+		return d + ` L${last[0]},${last[1]}`;
+	}
 	const geo = $derived(
-		getSmoothStepPath({
+		data.r.pts && data.r.pts.length > 1 ? ([poly(data.r.pts), data.r.label?.[0] ?? 0, data.r.label?.[1] ?? 0] as const) : getSmoothStepPath({
 			sourceX,
 			sourceY,
 			targetX,
@@ -24,7 +41,7 @@
 	const op = $derived(data.state === 'dim' ? 0.15 : 1);
 </script>
 
-<g class="transition-opacity duration-200" opacity={op} data-edge={data.e.id} data-role={data.r.role} data-trace={data.trace && lit ? 'on' : undefined}>
+<g data-pts={data.r.pts ? JSON.stringify(data.r.pts) : undefined} class="transition-opacity duration-200" opacity={op} data-edge={data.e.id} data-role={data.r.role} data-trace={data.trace && lit ? 'on' : undefined}>
 	<BaseEdge
 		{id}
 		path={geo[0]}
