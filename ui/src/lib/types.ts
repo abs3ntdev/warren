@@ -493,7 +493,7 @@ export interface RecentClient {
 }
 
 // ---------------------------------------------------------------- bypass detector (GET /bypass)
-export type BypassKind = 'no_queries' | 'encrypted_dns' | 'firefox_canary';
+export type BypassKind = 'no_queries' | 'encrypted_dns' | 'firefox_canary' | 'dot' | 'plain_dns' | 'doh_ip' | 'unresolved';
 export interface BypassReason {
 	kind: BypassKind;
 	detail: string;
@@ -513,6 +513,46 @@ export interface BypassSuspect {
 	queries: number;
 	last_query: number | null;
 	reasons: BypassReason[];
+	/** 0..100, see `evidence`. */
+	score: number;
+	evidence: string[];
+	traffic: BypassTraffic | null;
+	/** Set on dismissed entries that are warren hosts, gateways or `unifi.exclude`. */
+	excluded?: string | null;
+}
+export interface BypassDest {
+	ip: string;
+	port: number;
+	flows: number;
+	bytes: number;
+	domains?: string[];
+}
+export interface BypassTraffic {
+	mac: string | null;
+	ips: string[];
+	name: string | null;
+	network: string | null;
+	flows: number;
+	bytes: number;
+	destinations: number;
+	resolved: number;
+	resolved_elsewhere: number;
+	unresolved: BypassDest[];
+	unresolved_count: number;
+	unresolved_other: number;
+	dot: BypassDest[];
+	plain_dns: BypassDest[];
+	doh: BypassDest[];
+	last_seen_ms: number;
+	upstream_only: boolean;
+}
+export interface BypassTrafficState {
+	generated_at: number;
+	window_mins: number;
+	flows: number;
+	devices: number;
+	dns_source: 'querylog' | 'cache';
+	error: string | null;
 }
 export interface BypassToggles {
 	firefox_canary: boolean;
@@ -527,6 +567,8 @@ export interface BypassResp {
 	generated_at: number | null;
 	unifi: { polled_at: number | null; clients: number; error: string | null } | null;
 	suspects: BypassSuspect[];
+	dismissed: BypassSuspect[];
+	traffic: BypassTrafficState | null;
 	toggles: BypassToggles;
 }
 export interface BypassSettings {

@@ -319,4 +319,13 @@
   //                 "cooldown_secs": 3600, "allow_clients": ["192.168.0.229"] },
   //   },
   // }],
+
+  // --- UniFi controller for the Bypass page traffic cross-check (read-only). ---
+  // "unifi": {
+  //   "url": "https://192.168.0.1",
+  //   "api_key": { "file": "/run/secrets/unifi-api-key" },
+  //   "tls_pin": "<sha256 of the gateway's leaf cert DER>",
+  //   "exclude": ["192.168.0.100", "192.168.0.229"],
+  //   "traffic": { "window_mins": 60, "dns_lookback_hours": 24, "min_score": 20 },
+  // },
 }

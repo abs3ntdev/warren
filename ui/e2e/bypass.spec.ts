@@ -1,25 +1,40 @@
 import { test, expect } from './fixtures';
 
-// Bypass detector page: suspects with reasons (mock in the server's wire shape) and the toggles.
+// Bypass page: scored suspects with traffic evidence (mock in the server's wire shape) and toggles.
 
-test('bypass: suspects, reasons, filters and toggles', async ({ page, apiCalls }) => {
+test('bypass: scored suspects, evidence, filters and toggles', async ({ page, apiCalls }) => {
 	await page.goto('/bypass');
 	await expect(page.getByRole('heading', { level: 1, name: 'Bypass' })).toBeVisible();
 	await expect(page.getByTestId('unifi-status')).toContainText('90 clients');
+	await expect(page.getByTestId('traffic-status')).toContainText('2,707 internet flows');
 	const rows = page.getByRole('table', { name: 'suspects' }).locator('tbody tr');
 	await expect(rows).toHaveCount(3);
-	await expect(rows.filter({ hasText: 'pioneer ecoasis' })).toContainText('No queries here');
-	await expect(rows.filter({ hasText: 'pioneer ecoasis' })).toContainText('VLAN 40');
-	await expect(rows.filter({ hasText: 'kids-ipad' })).toContainText('dns.google');
+	// Highest score first, with traffic evidence.
+	await expect(rows.first()).toContainText('android-tv');
+	await expect(rows.first().getByLabel('score')).toHaveText('100');
+	await expect(rows.first()).toContainText('DoT/DoQ traffic');
+	await rows.first().getByText('Evidence').click();
+	await expect(rows.first().getByRole('list', { name: 'evidence' })).toContainText('8.8.8.8:853');
+	await expect(rows.filter({ hasText: 'kids-ipad' })).toContainText('DoH resolver IP');
 
 	await page.getByRole('button', { name: /^Encrypted DNS lookup/ }).click();
-	await expect(rows).toHaveCount(1);
+	await expect(rows).toHaveCount(2);
 	await page.getByRole('button', { name: /^All/ }).click();
 	await expect(rows).toHaveCount(3);
+
+	// Quiet IoT and warren's own hosts are dismissed, not suspects.
+	await expect(page.getByRole('table', { name: 'dismissed' })).toHaveCount(0);
+	await page.getByRole('button', { name: /dismissed/ }).click();
+	const dis = page.getByRole('table', { name: 'dismissed' }).locator('tbody tr');
+	await expect(dis).toHaveCount(2);
+	await expect(dis.filter({ hasText: 'pioneer ecoasis' })).toContainText('No queries here');
+	await expect(dis.filter({ hasText: 'Raspberry Pi' })).toContainText('excluded: warren listen');
 
 	await page.getByLabel('window').selectOption('24');
 	await expect(page.getByText('in the last 24h')).toBeVisible();
 	expect(apiCalls.some((c) => c.method === 'GET' && c.path.startsWith('/bypass') && c.path.includes('window_hours=24'))).toBe(true);
+	await page.getByRole('button', { name: 'Refresh' }).click();
+	await expect.poll(() => apiCalls.some((c) => c.path.includes('refresh=1'))).toBe(true);
 
 	const lan = page.getByLabel('block encrypted dns for lan');
 	await expect(lan).not.toBeChecked();
@@ -33,6 +48,8 @@ test('bypass: suspects, reasons, filters and toggles', async ({ page, apiCalls }
 	await expect(canary).not.toBeChecked();
 	expect(apiCalls.some((c) => c.method === 'PUT' && (c.body as { firefox_canary?: boolean }).firefox_canary === false)).toBe(true);
 
+	// Read-only page: no enforcement controls.
+	await expect(page.getByRole('button', { name: /Redirect DNS|Block DoT/ })).toHaveCount(0);
 	await rows.filter({ hasText: 'kids-ipad' }).getByRole('link').click();
 	await expect(page).toHaveURL(/\/clients\/192\.168\.0\.57$/);
 });

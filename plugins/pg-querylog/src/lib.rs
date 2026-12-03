@@ -313,6 +313,7 @@ impl Plugin for P {
                 "search" => with_conn(&mut s, |c, cfg| query::search(c, &cfg.table, &params))?,
                 "client_summary" => with_conn(&mut s, |c, cfg| query::client_summary(c, &cfg.table, &params, now))?,
                 "pairs" => with_conn(&mut s, |c, cfg| query::pairs(c, &cfg.table, &params, now))?,
+                "answer_ips" => with_conn(&mut s, |c, cfg| query::answer_ips(c, &cfg.table, &params, now))?,
                 "prune" => serde_json::json!({ "deleted": prune(&mut s)? }),
                 "rollup" => do_rollup(&mut s)?,
                 "trends" => {
@@ -332,7 +333,7 @@ impl Plugin for P {
                     let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
                     serde_json::json!({ "rows": n })
                 }
-                m => return Err(format!("unknown method {m} (search, stats, client_summary, pairs, rule_hits, trends, upstreams, new_domains, status, prune, rollup, count)")),
+                m => return Err(format!("unknown method {m} (search, stats, client_summary, pairs, answer_ips, rule_hits, trends, upstreams, new_domains, status, prune, rollup, count)")),
             };
             Ok(v.to_string())
         })

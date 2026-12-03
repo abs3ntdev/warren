@@ -62,6 +62,10 @@ pub struct Config {
     /// Per-client token-bucket rate limit on every DNS listener (UDP, TCP, DoT, DoH, DoQ).
     #[serde(default)]
     pub ratelimit: crate::ratelimit::RateLimitConfig,
+    /// UniFi Network controller (read-only) for the bypass page traffic-vs-DNS cross-check.
+    /// Never used on the DNS path.
+    #[serde(default)]
+    pub unifi: crate::unifi::UnifiConfig,
 }
 
 /// Management API settings.

@@ -617,6 +617,53 @@ async fn bypass_toggles_without_detector() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn bypass_without_unifi_has_no_traffic() {
+    let (_d, s) = setup("bypass-traffic").await;
+    let (st, v) = call(&s, "GET", "/bypass?refresh=1", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["traffic"].is_null() && v["dismissed"] == json!([]), "{v}");
+    assert_eq!(call(&s, "GET", "/bypass/enforce", Some(READER), None).await.0, 405, "no enforcement API");
+}
+
+#[test]
+fn bypass_score_quiet_iot_and_excluded() {
+    use super::bypass::{Reason, Suspect, score};
+    let mk = |ip: &str, kinds: &[&str]| Suspect {
+        ip: ip.into(),
+        ips: vec![ip.into()],
+        mac: None,
+        name: None,
+        vendor: None,
+        network: None,
+        vlan: None,
+        online: Some(true),
+        queries: 0,
+        last_query: None,
+        reasons: kinds.iter().map(|k| Reason { kind: (*k).into(), detail: "d".into(), count: None, last_seen: None }).collect(),
+        score: 0,
+        evidence: vec![],
+        traffic: None,
+        excluded: None,
+    };
+    let mut ex = crate::unifi::Excluded::default();
+    ex.add("192.168.0.100", "warren host");
+    // Quiet IoT: UniFi says no queries, but the controller saw no internet flows from it.
+    let mut quiet = mk("192.168.40.5", &["no_queries"]);
+    score(&mut quiet, true, 60, &ex);
+    assert_eq!(quiet.score, 5, "{:?}", quiet.evidence);
+    assert!(quiet.evidence[0].contains("quiet"));
+    // Without traffic data the old signal keeps some weight.
+    let mut blind = mk("192.168.40.6", &["no_queries"]);
+    score(&mut blind, false, 60, &ex);
+    assert_eq!(blind.score, 25);
+    // DNS server itself.
+    let mut node = mk("192.168.0.100", &["no_queries", "encrypted_dns"]);
+    score(&mut node, false, 60, &ex);
+    assert_eq!(node.excluded.as_deref(), Some("warren host"));
+    assert!(node.evidence[0].starts_with("excluded"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn blocklist_impact_validation_auth_and_jobs() {
     let (_d, s) = setup("impact").await;
     let body = json!({"rule": {"domain": "youtube.com", "action": "block"}});

@@ -674,7 +674,7 @@ pub async fn login(state: &AppState, r: LoginReq) -> ApiResult<ApiResponse> {
     ok(LoginResp { token, user: p.user, role: p.role, expires_at: p.expires_at.unwrap_or(0) })
 }
 
-fn querylog_plugin(cfg: &Config) -> Option<String> {
+pub(crate) fn querylog_plugin(cfg: &Config) -> Option<String> {
     if let Some(n) = &cfg.api.querylog_plugin {
         return Some(n.clone());
     }

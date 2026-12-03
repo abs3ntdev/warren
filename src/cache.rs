@@ -306,6 +306,11 @@ impl Cache {
         Some((e.stored_at + e.ttl as u64).saturating_sub(now()))
     }
 
+    /// A/AAAA addresses of every cached answer (bypass cross-check; walks the whole cache, API only).
+    pub fn answer_ips(&self) -> std::collections::HashSet<std::net::IpAddr> {
+        self.inner.iter().flat_map(|(_, e)| e.info.ips.to_vec()).collect()
+    }
+
     pub fn clear(&self) {
         self.inner.clear();
     }
