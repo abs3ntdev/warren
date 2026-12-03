@@ -85,6 +85,8 @@ export interface PluginView {
 	kv_bytes: number | null;
 	/** The minimal `plugins[]` entry as written (edit starts from this). */
 	entry: PluginEntry | null;
+	/** Client-side: row came from a server without plugin management (derived fields, no config). */
+	legacy?: boolean;
 }
 
 /** A `plugins[]` config entry (what install / update write). */
@@ -132,8 +134,8 @@ export const HOT_HOOKS = ['request.filter', 'request.resolve', 'request.block', 
 const enc = encodeURIComponent;
 
 export const pluginsApi = {
-	list: () => api.raw<PluginView[]>('GET', '/plugins'),
-	get: (name: string) => api.raw<PluginView>('GET', `/plugins/${enc(name)}`),
+	list: async () => (await api.raw<Partial<PluginView>[]>('GET', '/plugins')).map(normalize),
+	get: async (name: string) => normalize(await api.raw<Partial<PluginView>>('GET', `/plugins/${enc(name)}`)),
 	inspect: (source: string, sha256?: string) => api.raw<Inspected>('POST', '/plugins/inspect', { body: sha256 ? { source, sha256 } : { source } }),
 	install: (plugin: PluginEntry, hash?: string) => api.raw<PluginView>('POST', '/plugins', { body: { plugin, hash } }),
 	update: (name: string, plugin: PluginEntry, hash?: string) => api.raw<PluginView>('PUT', `/plugins/${enc(name)}`, { body: { plugin, hash } }),
@@ -143,6 +145,34 @@ export const pluginsApi = {
 		api.raw<{ removed: string; data_removed: boolean }>('DELETE', `/plugins/${enc(name)}`, { query: { delete_data: deleteData ? 1 : undefined, hash } }),
 	call: (name: string, method: string, params: unknown) => api.raw<unknown>('POST', `/plugins/${enc(name)}/call/${enc(method)}`, { body: params ?? null })
 };
+
+/** Servers before plugin management send plain `plugin info` rows: derive the rest client-side. */
+export function normalize(r: Partial<PluginView>): PluginView {
+	const v = r as PluginView;
+	if (v.state && v.permissions) return v;
+	const exports = v.exports ?? [];
+	const st = v.status?.state;
+	const state: PluginState = !v.enabled ? 'disabled' : v.breaker?.open ? 'breaker_open' : v.load_error || st === 'error' || !v.sha256 ? 'error' : st === 'stale' ? 'degraded' : 'ok';
+	const entry: PluginEntry = { name: v.name, capabilities: v.capabilities, hooks: v.hooks as PluginEntry['hooks'] };
+	return {
+		...v,
+		state,
+		last_error: v.load_error ?? v.status?.last_error ?? null,
+		pinned_sha256: null,
+		digest_ok: true,
+		config_path: null,
+		hooks_allow: null,
+		config: v.config ?? {},
+		secrets: v.secrets ?? {},
+		permissions: permissionsFor(entry, exports, v.filters?.zones ?? []),
+		calls: v.calls ?? [],
+		read_methods: v.read_methods ?? ['list', 'stats', 'status', 'search', 'count', 'client_summary', 'history', 'show', 'diff', 'name', 'events', 'trends', 'upstreams', 'new_domains', 'search_leaks', 'anomalies'],
+		peers: v.peers ?? [],
+		kv_bytes: v.kv_bytes ?? null,
+		entry: v.entry ?? null,
+		legacy: true
+	};
+}
 
 /** Raw `.wasm` upload (not JSON): `POST /plugins/upload`. */
 export async function uploadWasm(file: File): Promise<Inspected> {

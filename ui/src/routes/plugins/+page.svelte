@@ -22,7 +22,9 @@
 		const t = setInterval(load, 10_000);
 		return () => clearInterval(t);
 	});
-	const admin = $derived(!app.readOnly);
+	const legacy = $derived((rows ?? []).some((r) => r.legacy));
+	// Writes need a server with plugin management (older servers only list).
+	const admin = $derived(!app.readOnly && !legacy);
 	const hasPeers = $derived((rows ?? []).some((r) => r.peers.length));
 	const hooksOf = (r: PluginView) => (r.exports.length ? r.exports : (r.hooks_allow ?? []));
 	const short = (s: string | null | undefined) => (s ? s.slice(0, 12) : '–');
@@ -50,7 +52,7 @@
 	let params = $state('{}');
 	let callOut = $state('');
 	let calling = $state(false);
-	const methodAllowed = $derived(admin || (sel?.read_methods ?? []).includes(method));
+	const methodAllowed = $derived(!app.readOnly || (sel?.read_methods ?? []).includes(method));
 	async function callMethod() {
 		if (!sel) return;
 		let p: unknown;
@@ -189,7 +191,8 @@
 </PageHeader>
 
 {#if loadErr}<div class="card mb-4 text-sm text-block">{loadErr}</div>{/if}
-{#if !hasPeers && rows}<p class="mb-3 text-xs text-muted" data-testid="peer-note">Showing this node only (no <code>cluster.peers</code>). Config changes still sync to peers when configured.</p>{/if}
+{#if legacy}<p class="mb-3 rounded bg-warn/10 p-2 text-xs text-warn" data-testid="legacy-note">This server predates plugin management: read-only view (permissions derived from capabilities, no config / call counters / peer status). Upgrade warren to install and manage plugins here.</p>{/if}
+{#if !hasPeers && rows}<p class="mb-3 text-xs text-muted" data-testid="peer-note">Showing this node only (no peer plugin status from this server). Config changes still sync to peers when configured.</p>{/if}
 
 <div class="grid grid-cols-1 gap-3 lg:grid-cols-2" data-testid="plugin-list">
 	{#each rows ?? [] as r (r.name)}
@@ -207,7 +210,7 @@
 			<dl class="mt-3 grid grid-cols-3 gap-2 text-xs [&>div]:min-w-0">
 				<div><dt class="text-muted">sha256</dt><dd class="font-mono" title={r.sha256 ?? r.pinned_sha256 ?? ''}>{short(r.sha256 ?? r.pinned_sha256)}</dd></div>
 				<div><dt class="text-muted">limits</dt><dd class="tabular-nums">{r.limits.memory_mb} MiB · {r.limits.fuel ? `${fmtInt(r.limits.fuel)} fuel` : 'no fuel cap'}</dd></div>
-				<div><dt class="text-muted">calls</dt><dd class="tabular-nums">{fmtInt(totalCalls(r))}{#if totalErrors(r)}<span class="text-block"> · {fmtInt(totalErrors(r))} err</span>{/if}</dd></div>
+				<div><dt class="text-muted">calls</dt><dd class="tabular-nums">{r.legacy ? '–' : fmtInt(totalCalls(r))}{#if totalErrors(r)}<span class="text-block"> · {fmtInt(totalErrors(r))} err</span>{/if}</dd></div>
 			</dl>
 			{#if r.peers.length}
 				<div class="mt-2 flex flex-wrap gap-2 text-xs" data-testid="peers-{r.name}">
@@ -292,7 +295,7 @@
 				</section>
 			{/if}
 
-			<section>
+			{#if !sel.legacy}<section>
 				<h3 class="mb-1 font-medium">Config</h3>
 				<pre class="max-h-48 overflow-auto rounded bg-panel2 p-2 text-xs" data-testid="drawer-config">{JSON.stringify(sel.config, null, 2)}</pre>
 				{#if Object.keys(sel.secrets).length}
@@ -301,14 +304,14 @@
 						{#each Object.entries(sel.secrets) as [k, s] (k)}<li><span class="font-mono">{k}</span> <span class="text-muted">from {s.file ? `file ${s.file}` : `env ${s.env}`}</span></li>{/each}
 					</ul>
 				{/if}
-			</section>
+			</section>{/if}
 
 			{#if sel.exports.includes('control.call')}
 				<section data-testid="call-console">
 					<h3 class="mb-1 font-medium">Call method</h3>
-					{#if !admin}<p class="mb-1 text-xs text-muted">Read role: only {sel.read_methods.slice(0, 6).join(', ')}… are allowed.</p>{/if}
+					{#if app.readOnly}<p class="mb-1 text-xs text-muted">Read role: only {sel.read_methods.slice(0, 6).join(', ')}… are allowed.</p>{/if}
 					<div class="flex flex-wrap gap-2">
-						{#if admin}
+						{#if !app.readOnly}
 							<input class="input w-40 font-mono text-xs" placeholder="method" bind:value={method} data-testid="call-method" />
 						{:else}
 							<select class="input font-mono text-xs" bind:value={method} data-testid="call-method">{#each sel.read_methods as m (m)}<option>{m}</option>{/each}</select>
