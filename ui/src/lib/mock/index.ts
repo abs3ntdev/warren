@@ -586,13 +586,23 @@ export async function handle(req: Request): Promise<Response> {
 	const m = req.method;
 	const body = async <T>() => (await req.json()) as T;
 
-	// Auth mirrors the server: username = token name, password = token value. Any non-empty pair
-	// logs in as admin; a token name of "read" gets the read role (admin routes answer 403).
+	// Auth mirrors the server: local user + password (or token name + token value). Any non-empty
+	// pair logs in as admin; user "read" gets the read role (admin routes answer 403).
+	// `localStorage['warren.mock.oidc'] = '1'` advertises OIDC; its start "redirects" straight
+	// back to `/?oidc=ok` and the hand-off returns user `pid-user` (admin).
+	if (path === '/auth/config' && m === 'GET') {
+		const oidc = localStorage.getItem('warren.mock.oidc') === '1';
+		return json({ password: true, oidc: oidc ? { name: 'Pocket ID', start: '/?oidc=ok' } : null, shared_sessions: true });
+	}
+	if (path === '/auth/oidc/session' && m === 'POST') {
+		if (localStorage.getItem('warren.mock.oidc') !== '1') return err(401, 'unauthorized', 'no pending OIDC login');
+		return json({ token: `mock.admin.${btoa('pid-user')}.${Date.now()}`, user: 'pid-user', role: 'admin', expires_at: nowS() + 43200, method: 'oidc' });
+	}
 	if (path === '/auth/login' && m === 'POST') {
 		const { username, password } = await body<{ username: string; password: string }>();
-		if (!username || !password) return err(401, 'invalid_credentials', 'invalid token name or token');
+		if (!username || !password || password === 'wrong') return err(401, 'invalid_credentials', 'invalid username or password');
 		const role = username === 'read' ? 'read' : 'admin';
-		return json({ token: `mock.${role}.${btoa(username)}.${Date.now()}`, user: username, role, expires_at: nowS() + 43200 });
+		return json({ token: `mock.${role}.${btoa(username)}.${Date.now()}`, user: username, role, expires_at: nowS() + 43200, method: 'password' });
 	}
 	if (/^\/onboarding\/apple\/download\//.test(path)) {
 		const { onboardingMock } = await import('./onboarding');
@@ -604,7 +614,10 @@ export async function handle(req: Request): Promise<Response> {
 	const session = auth.slice(7).split('.');
 	const role = session[1] === 'read' ? 'read' : 'admin';
 	if (path === '/auth/logout' && m === 'POST') return noContent();
-	if (path === '/auth/me') return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: session[0] === 'mock' && session.length >= 4 ? nowS() + 43200 : null });
+	if (path === '/auth/me') {
+		const sess = session[0] === 'mock' && session.length >= 4;
+		return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: sess ? nowS() + 43200 : null, method: sess ? 'password' : 'token' });
+	}
 	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
 
 	if (path.startsWith('/onboarding')) {

@@ -490,7 +490,7 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, api: Option<Arc<c
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
-                let Ok((s, _)) = r else { continue };
+                let Ok((s, peer)) = r else { continue };
                 let handler = handler.clone();
                 let api = api.clone();
                 tokio::spawn(async move {
@@ -499,7 +499,7 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, api: Option<Arc<c
                         let fixed = api.is_none().then(|| handler(req.uri().path(), req.uri().query()));
                         async move {
                             if let Some(api) = api {
-                                return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req).await);
+                                return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req, Some(peer.ip())).await);
                             }
                             let (status, ctype, body) = fixed.expect("set when not api").await;
                             Ok(hyper::Response::builder()

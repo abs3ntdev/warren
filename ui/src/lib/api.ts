@@ -20,6 +20,7 @@ import type {
 	HistoryRev,
 	ListReq,
 	Principal,
+	AuthConfig,
 	RefreshResult,
 	Rewrite,
 	Rollback,
@@ -117,7 +118,7 @@ export async function request<T>(method: string, path: string, opts: { query?: Q
 	if (res.status === 204) return undefined as T;
 	const data = await res.json().catch(() => null);
 	if (!res.ok) {
-		if (res.status === 401 && path !== '/auth/login') {
+		if (res.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/oidc')) {
 			setToken(null);
 			onUnauthorized?.();
 		}
@@ -132,8 +133,11 @@ const enc = encodeURIComponent;
 export const api = {
 	/** Untyped escape hatch for feature modules (e.g. `catalog.ts`) that keep their own types. */
 	raw: <T>(method: string, path: string, opts: { query?: Query; body?: unknown } = {}) => request<T>(method, path, opts),
-	// auth: username = token name, password = token value. Static tokens can also be pasted as a bearer.
+	// auth: local user (or token name + token value). Static tokens can also be used directly as a bearer.
+	authConfig: () => request<AuthConfig>('GET', '/auth/config'),
 	login: (username: string, password: string) => request<Session>('POST', '/auth/login', { body: { username, password } }),
+	/** Pick up the session minted by the OIDC callback (HttpOnly hand-off cookie, one shot). */
+	oidcSession: () => request<Session>('POST', '/auth/oidc/session'),
 	logout: () => request<void>('POST', '/auth/logout'),
 	me: () => request<Principal>('GET', '/auth/me'),
 

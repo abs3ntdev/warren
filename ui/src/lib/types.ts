@@ -333,17 +333,29 @@ export interface Rollback {
 
 export type Role = 'read' | 'admin';
 
+/** How the caller authenticated: static API token, local password, legacy token exchange, OIDC. */
+export type AuthMethod = 'token' | 'password' | 'exchange' | 'oidc';
+
 export interface Session {
 	token: string;
 	user: string;
 	role: Role;
 	expires_at: number;
+	method: AuthMethod;
 }
 
 export interface Principal {
 	user: string;
 	role: Role;
 	expires_at: number | null; // null for static tokens
+	method: AuthMethod;
+}
+
+/** `GET /auth/config` (public): which login options to show. */
+export interface AuthConfig {
+	password: boolean;
+	oidc: { name: string; start: string } | null;
+	shared_sessions: boolean;
 }
 
 /** config-history plugin `history` entry. */

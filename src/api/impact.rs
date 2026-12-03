@@ -318,7 +318,7 @@ pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
             }
         });
     });
-    Ok(ApiResponse { status: 202, body: Some(serde_json::to_value(job).unwrap()), raw: None })
+    Ok(ApiResponse { status: 202, body: Some(serde_json::to_value(job).unwrap()), raw: None, headers: vec![] })
 }
 
 async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: Blocker, cancel: &AtomicBool) -> Result<ImpactResult, String> {

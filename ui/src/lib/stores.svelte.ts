@@ -1,11 +1,12 @@
 import { api, getToken, setToken, onAuthLost } from './api';
-import type { Device, Role } from './types';
+import type { AuthMethod, Device, Role } from './types';
 
 /** Session + small shared caches (device names for IP labels). */
 class AppState {
 	authed = $state(!!getToken());
 	user = $state<string | null>(null);
 	role = $state<Role | null>(null);
+	method = $state<AuthMethod | null>(null);
 	devices = $state<Device[]>([]);
 	toast = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
 	#toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -13,7 +14,7 @@ class AppState {
 	constructor() {
 		onAuthLost(() => {
 			this.authed = false;
-			this.user = this.role = null;
+			this.user = this.role = this.method = null;
 		});
 		// A stored token (session or pasted static token): load its principal.
 		if (this.authed) this.whoami();
@@ -21,14 +22,14 @@ class AppState {
 
 	async whoami() {
 		const p = await api.me().catch(() => null);
-		if (p) [this.user, this.role] = [p.user, p.role];
+		if (p) [this.user, this.role, this.method] = [p.user, p.role, p.method ?? null];
 	}
 	/** Use a static API token directly as the bearer (no session), verified through `/auth/me`. */
 	async useToken(t: string) {
 		setToken(t.trim());
 		try {
 			const p = await api.me();
-			[this.user, this.role] = [p.user, p.role];
+			[this.user, this.role, this.method] = [p.user, p.role, p.method ?? 'token'];
 			this.authed = true;
 		} catch (e) {
 			setToken(null);
@@ -40,17 +41,24 @@ class AppState {
 	}
 
 	async login(u: string, p: string) {
-		const s = await api.login(u, p);
+		this.#session(await api.login(u, p));
+	}
+	/** After the OIDC redirect back to `/?oidc=ok`: exchange the hand-off cookie for the session. */
+	async finishOidc() {
+		this.#session(await api.oidcSession());
+	}
+	#session(s: { token: string; user: string; role: Role; method?: AuthMethod }) {
 		setToken(s.token);
 		this.user = s.user;
 		this.role = s.role;
+		this.method = s.method ?? null;
 		this.authed = true;
 	}
 	async logout() {
 		await api.logout().catch(() => {});
 		setToken(null);
 		this.authed = false;
-		this.user = this.role = null;
+		this.user = this.role = this.method = null;
 	}
 	async loadDevices() {
 		this.devices = await api.devices().catch(() => this.devices);

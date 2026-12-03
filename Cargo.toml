@@ -51,6 +51,9 @@ form_urlencoded = "1"
 cms = { version = "0.2", features = ["std"] }
 ring = "0.17"
 psl = "2"
+openidconnect = { version = "4", default-features = false }
+argon2 = { version = "0.5", features = ["std"] }
+rpassword = "7"
 
 [dev-dependencies]
 criterion = "0.8"
@@ -58,6 +61,7 @@ fst = "0.4"
 plist = "1"
 proptest = "1"
 rcgen = { version = "0.14.10", features = ["x509-parser"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [[bench]]
 name = "blocking"

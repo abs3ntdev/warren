@@ -100,6 +100,91 @@ pub struct ApiConfig {
     /// Plain DNS addresses shown on the "Connect a device" page (e.g. keepalived VIPs). Default: the
     /// non-wildcard `server.listen` IPs.
     pub advertise_addresses: Vec<std::net::IpAddr>,
+    /// Local users for `POST /auth/login` (username + password, argon2id PHC hashes). Manage with
+    /// `warren user add|passwd|remove`. Tokens and users share one namespace for `/auth/login`.
+    pub users: Vec<ApiUser>,
+    /// OpenID Connect login (e.g. Pocket ID): `/auth/oidc/start` + `/auth/oidc/callback`.
+    pub oidc: Option<OidcConfig>,
+    /// Shared secret (`{file}` or `{env}`, at least 32 bytes) that signs session tokens. With the
+    /// same secret on every node a session works through the VIP on either node. Unset: a random
+    /// per-process key (sessions are node-local and end on restart).
+    pub session_secret: Option<crate::plugins::config::SecretSource>,
+    /// Failed `/auth/login` attempts per (client IP, username) before the lockout starts.
+    pub login_max_failures: u32,
+    /// First lockout after `login_max_failures`; doubles per further failure (max 1 h).
+    pub login_lockout_secs: u64,
+    /// Reverse proxies (e.g. Caddy) whose `X-Forwarded-For` is trusted: for requests from these
+    /// addresses the last `X-Forwarded-For` entry is the client IP used for login rate limiting.
+    #[schemars(with = "Vec<String>")]
+    pub trusted_proxies: Vec<IpNet>,
+}
+
+/// Local login user.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApiUser {
+    pub name: String,
+    #[serde(default)]
+    pub role: ApiRole,
+    /// Argon2id PHC string (`$argon2id$v=19$...`), written by `warren user add|passwd`.
+    pub password_hash: String,
+}
+
+/// OpenID Connect relying party settings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// Issuer URL (discovery at `{issuer}/.well-known/openid-configuration`), e.g. `https://pocket.asdf.cafe`.
+    pub issuer: String,
+    pub client_id: String,
+    /// Client secret: `{ "file": "path" }` or `{ "env": "VAR" }`. Unset = public client (PKCE only).
+    #[serde(default)]
+    pub client_secret: Option<crate::plugins::config::SecretSource>,
+    /// Must match the client's registered callback, e.g. `https://warren.asdf.cafe/api/v1/auth/oidc/callback`.
+    pub redirect_url: String,
+    /// Scopes besides `openid` (default `profile`, `email`, `groups`).
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    /// ID token / userinfo claim holding the group list.
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    /// Claim used as the warren user name (`preferred_username`, falls back to `email`, then `sub`).
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+    /// Members of any of these groups get `admin`.
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    /// Members of any of these groups get `read` (unless admin).
+    #[serde(default)]
+    pub read_groups: Vec<String>,
+    /// Role for an allowed user in none of the groups above: `read`, `admin` or `deny` (default `deny`).
+    #[serde(default)]
+    pub default_role: OidcDefaultRole,
+    /// If non-empty, only these user names (or `sub`s) may log in (groups still pick the role).
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    /// Button label in the UI (default `Pocket ID`).
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+fn default_oidc_scopes() -> Vec<String> {
+    vec!["profile".into(), "email".into(), "groups".into()]
+}
+fn default_groups_claim() -> String {
+    "groups".into()
+}
+fn default_username_claim() -> String {
+    "preferred_username".into()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OidcDefaultRole {
+    #[default]
+    Deny,
+    Read,
+    Admin,
 }
 
 impl Default for ApiConfig {
@@ -113,6 +198,12 @@ impl Default for ApiConfig {
             history_plugin: "config-history".into(),
             read_methods: vec![],
             advertise_addresses: vec![],
+            users: vec![],
+            oidc: None,
+            session_secret: None,
+            login_max_failures: 5,
+            login_lockout_secs: 30,
+            trusted_proxies: vec![],
         }
     }
 }
@@ -968,6 +1059,30 @@ impl Config {
             }
             if t.name.is_empty() || !names.insert(&t.name) {
                 bail!("api token names must be non-empty and unique ({:?})", t.name);
+            }
+        }
+        let mut user_names = std::collections::HashSet::new();
+        for u in &self.api.users {
+            if u.name.is_empty() || !user_names.insert(&u.name) {
+                bail!("api user names must be non-empty and unique ({:?})", u.name);
+            }
+            if !u.password_hash.starts_with("$argon2id$") {
+                bail!("api user {}: `password_hash` must be an argon2id PHC string (use `warren user passwd`)", u.name);
+            }
+        }
+        if let Some(s) = &self.api.session_secret
+            && s.file.is_some() == s.env.is_some()
+        {
+            bail!("api.session_secret: set exactly one of `file` or `env`");
+        }
+        if let Some(o) = &self.api.oidc {
+            if o.issuer.is_empty() || o.client_id.is_empty() || o.redirect_url.is_empty() {
+                bail!("api.oidc: `issuer`, `client_id` and `redirect_url` are required");
+            }
+            if let Some(s) = &o.client_secret
+                && s.file.is_some() == s.env.is_some()
+            {
+                bail!("api.oidc.client_secret: set exactly one of `file` or `env`");
             }
         }
         let mut view_names = std::collections::HashSet::new();

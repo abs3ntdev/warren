@@ -130,12 +130,43 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Local management API users (`api.users`, argon2id). Edits the config file in place
+    /// (comments kept); a running server picks it up on `warren reload` / file sync.
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
     /// Report a keepalived VRRP transition (call from keepalived `notify`).
     /// Sends an ntfy alert directly and records the state on the running server.
     NotifyState {
         #[arg(value_parser = ["MASTER", "BACKUP", "FAULT", "STOP"], ignore_case = true)]
         state: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum UserCmd {
+    /// Add a user. The password is read from the terminal (asked twice, not echoed) or, with
+    /// `--password-stdin`, from the first line of stdin.
+    Add {
+        name: String,
+        #[arg(long, value_parser = ["admin", "read"], default_value = "read")]
+        role: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Change a user's password (and optionally role). Existing sessions of the user end.
+    Passwd {
+        name: String,
+        #[arg(long, value_parser = ["admin", "read"])]
+        role: Option<String>,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Remove a user.
+    Remove { name: String },
+    /// List users (name, role).
+    List,
 }
 
 #[derive(clap::Args, Debug)]
@@ -532,6 +563,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .join("\n")
             });
         }
+        Cmd::User { cmd } => user_cmd(&cli, cmd)?,
         Cmd::Config { cmd: ConfigCmd::Apply { file, source } } => {
             let text = if file.as_os_str() == "-" {
                 std::io::read_to_string(std::io::stdin())?
@@ -673,4 +705,64 @@ fn history_diff_text(v: &Value) -> String {
 /// Used by `validate` callers in tests.
 pub fn validate_path(p: &Path) -> Result<Config> {
     Config::load(p).context("validation failed")
+}
+
+/// Read a new password: from stdin (first line) or the tty (twice, no echo).
+fn read_new_password(from_stdin: bool) -> Result<String> {
+    let pw = if from_stdin {
+        let mut l = String::new();
+        std::io::stdin().read_line(&mut l)?;
+        l.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        let a = rpassword::prompt_password("New password: ")?;
+        let b = rpassword::prompt_password("Repeat password: ")?;
+        anyhow::ensure!(a == b, "passwords do not match");
+        a
+    };
+    anyhow::ensure!(pw.chars().count() >= 8, "password must be at least 8 characters");
+    anyhow::ensure!(pw.len() <= 1024, "password too long");
+    Ok(pw)
+}
+
+fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
+    use crate::api::edit::{self, Sel};
+    let path = &cli.config;
+    let (dir, files) = edit::read_sources(path)?;
+    let cfg = edit::validate(&files).context("current config does not validate")?;
+    let exists = |n: &str| cfg.api.users.iter().any(|u| u.name == n);
+    let users = [Sel::Key("api"), Sel::Key("users")];
+    let (out, msg) = match cmd {
+        UserCmd::List => {
+            let v: Vec<Value> = cfg.api.users.iter().map(|u| json!({"name": u.name, "role": u.role})).collect();
+            print(cli.json, &Value::Array(v), |v| {
+                v.as_array().into_iter().flatten().map(|u| format!("{}\t{}", u["name"].as_str().unwrap_or(""), u["role"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")
+            });
+            return Ok(());
+        }
+        UserCmd::Add { name, role, password_stdin } => {
+            anyhow::ensure!(!name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_whitespace), "bad user name {name:?}");
+            anyhow::ensure!(!exists(name), "user {name} already exists (use `warren user passwd`)");
+            anyhow::ensure!(!cfg.api.tokens.iter().any(|t| &t.name == name), "{name} is already an api token name");
+            let hash = crate::api::auth::hash_password(&read_new_password(*password_stdin)?)?;
+            (edit::append_element(&files, &["api"], "users", &json!({"name": name, "role": role, "password_hash": hash}))?, format!("added user {name} ({role})"))
+        }
+        UserCmd::Passwd { name, role, password_stdin } => {
+            anyhow::ensure!(exists(name), "no user {name}");
+            let hash = crate::api::auth::hash_password(&read_new_password(*password_stdin)?)?;
+            let p = [users[0], users[1], Sel::Named("name", name)];
+            let (mut out, _) = edit::set_element_field(&files, &p, "password_hash", &json!(hash))?;
+            if let Some(r) = role {
+                out = edit::set_element_field(&out, &p, "role", &json!(r))?.0;
+            }
+            (out, format!("updated user {name}"))
+        }
+        UserCmd::Remove { name } => {
+            anyhow::ensure!(exists(name), "no user {name}");
+            (edit::remove_element(&files, &[users[0], users[1], Sel::Named("name", name)])?.0, format!("removed user {name}"))
+        }
+    };
+    edit::validate(&out).context("edited config does not validate (nothing written)")?;
+    edit::write_sources(path, dir, &out)?;
+    print(cli.json, &json!({"ok": true, "message": msg}), |_| format!("{msg}; run `warren reload` to apply"));
+    Ok(())
 }

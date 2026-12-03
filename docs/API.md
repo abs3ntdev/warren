@@ -6,7 +6,7 @@ unit-tested in `src/api/tests.rs`). Body shapes are also published as JSON Schem
 (`WARREN_UPDATE_API_SCHEMA=1 cargo test --lib api::tests::schema_lists_types` regenerates it).
 
 Served on `server.http_listen` next to `/health` and `/metrics`. **Disabled** (every route is
-`404`) until at least one token is configured.
+`404`) until at least one token, user or OIDC provider is configured.
 
 ## Configuration
 
@@ -16,7 +16,28 @@ Served on `server.http_listen` next to `/health` and `/metrics`. **Disabled** (e
     { "name": "admin",  "role": "admin", "secret": { "env": "WARREN_API_ADMIN" } },
     { "name": "grafana",                 "secret": { "file": "grafana.token" } }   // role defaults to "read"
   ],
-  "session_ttl_secs": 43200,          // lifetime of /auth/login session tokens
+  "users": [                          // local logins (argon2id); manage with `warren user add|passwd|remove`
+    { "name": "abs3nt", "role": "admin", "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$..." }
+  ],
+  "oidc": {                           // optional SSO, e.g. Pocket ID (see "Pocket ID" below)
+    "issuer": "https://pocket.asdf.cafe",
+    "client_id": "…",
+    "client_secret": { "file": "oidc-client.secret" },
+    "redirect_url": "https://warren.asdf.cafe/api/v1/auth/oidc/callback",
+    "scopes": ["profile", "email", "groups"],   // default; "openid" is always added
+    "groups_claim": "groups",                   // default
+    "username_claim": "preferred_username",     // default (falls back to email, then sub)
+    "admin_groups": ["warren-admins"],
+    "read_groups": ["warren-readers"],
+    "default_role": "deny",                     // deny (default) | read | admin, for users in neither list
+    "allowed_users": [],                        // optional allowlist of user names / subs
+    "display_name": "Pocket ID"                 // button label
+  },
+  "session_secret": { "file": "session.key" },  // >= 32 bytes, same on every node: sessions work on either node
+  "session_ttl_secs": 43200,          // lifetime of session tokens (password, token exchange, OIDC)
+  "login_max_failures": 5,            // failed logins per (client IP, user) before lockout
+  "login_lockout_secs": 30,           // first lockout, doubling per further failure (max 1 h)
+  "trusted_proxies": [],              // e.g. ["192.168.0.229/32"] (Caddy): use its X-Forwarded-For as client IP
   "cors_origins": [],                 // CORS off by default; list origins (or "*") to enable
   "querylog_plugin": null,            // default: plugin named "querylog" or whose path/source mentions pg-querylog
   "devices_plugin": "devices",
@@ -33,11 +54,12 @@ accepted inline. Changing `api` takes effect on reload.
 
 - JSON bodies. Every response is `Cache-Control: no-store` (transport layer).
 - **Auth:** `Authorization: Bearer <token>`. A token is either a configured static token or a session token
-  from `POST /auth/login`. Comparisons are constant time (SHA-256 digests).
+  from `POST /auth/login` / the OIDC flow. Static token comparisons are constant time (SHA-256 digests).
+  See [Authentication](#authentication) for sessions, users, OIDC and lockout.
 - **Roles:** `read` may call every `GET`, `POST /config/diff`, `POST /auth/logout` and allowlisted plugin
   methods. Everything else needs `admin`.
 - **Errors:** non-2xx with `{"error": {"code", "message"}}`. Codes: `unauthorized` (401), `invalid_credentials`
-  (401, login), `forbidden` (403, read token on an admin route), `not_found` (404, also: API disabled, plugin
+  (401, login), `too_many_attempts` (429, login lockout, with `Retry-After`), `forbidden` (403, read token on an admin route), `not_found` (404, also: API disabled, plugin
   not configured), `method_not_allowed` (405), `bad_request` (400, including config validation messages),
   `conflict` (409: duplicate name, stale `hash`, list in use, invalid config on disk), `plugin_error` (502),
   `internal` (500). `204` has no body.
@@ -54,9 +76,95 @@ accepted inline. Changing `api` takes effect on reload.
 
 | method | path | body | response |
 |---|---|---|---|
-| POST | `/auth/login` | `{username, password}` (token name, token value) | `{token, user, role, expires_at}` |
-| POST | `/auth/logout` | none | `204` (revokes a session token) |
-| GET | `/auth/me` | none | `{user, role, expires_at \| null}` (`null` for static tokens) |
+| GET | `/auth/config` | none, **no auth** | `AuthConfig` `{password, oidc: {name, start} \| null, shared_sessions}`: which login options the UI shows |
+| POST | `/auth/login` | `{username, password}`: a local user (`api.users`), or for compatibility a token name + token value | `LoginResp` `{token, user, role, expires_at, method}`. `401 invalid_credentials`, `429 too_many_attempts` (+ `Retry-After`) |
+| GET | `/auth/oidc/start` | none, **no auth**, browser navigation | `302` to the provider, sets the `warren_oidc` flow cookie |
+| GET | `/auth/oidc/callback` | `?code&state` (from the provider), **no auth** | `302 /?oidc=ok` + `warren_handoff` cookie, or `302 /?oidc_error=<code>` (`access_denied`, `state_mismatch`, `expired`, `discovery`, `token_exchange`, `invalid_id_token`, `no_id_token`, `provider_error`, `not_configured`) |
+| POST | `/auth/oidc/session` | none, **no auth** (reads the hand-off cookie; `Origin` must be the UI's) | `LoginResp` once, clears the cookie. `401` without a pending login, `403` cross-origin |
+| POST | `/auth/logout` | none | `204` (revokes a session token on this node and, best effort, on `cluster.peers`) |
+| GET | `/auth/me` | none | `Principal` `{user, role, expires_at \| null, method}` (`expires_at` `null` and `method: "token"` for static tokens; else `password`, `exchange` or `oidc`) |
+
+## Authentication
+
+Three credentials, all sent as `Authorization: Bearer <token>`:
+
+- **Static tokens** (`api.tokens`): for scripts, Grafana and peer sync. Unchanged: never expire, not
+  revocable through the API, compared in constant time.
+- **Local users** (`api.users`): `POST /auth/login` checks the password against an argon2id PHC hash
+  (`argon2` crate, OWASP defaults m=19 MiB, t=2, p=1). Unknown users cost the same (a dummy hash is
+  verified). `warren user add <name> [--role admin|read]`, `warren user passwd <name> [--role ..]`,
+  `warren user remove <name>`, `warren user list` edit the config file in place (comments kept, the whole
+  config is validated before writing) and read the password from the terminal without echo (asked twice)
+  or with `--password-stdin` from the first line of stdin. They never print it. Apply with `warren reload`
+  (or let cluster sync pick up the file). The legacy exchange (`username` = token name, `password` = token
+  value) still works.
+- **OIDC** (`api.oidc`): authorization code flow with PKCE (S256), `state` and `nonce`, provider discovery
+  and ID token validation against the provider's JWKS (signature, `iss`, `aud`, `exp`, `nonce`) through the
+  `openidconnect` crate. Groups come from `groups_claim` in the ID token, else from the userinfo endpoint.
+  Role: any `admin_groups` member is `admin`, else any `read_groups` member is `read`, else
+  `default_role` (`deny` by default). `allowed_users` (names or subs), when set, is checked first.
+
+**Sessions are stateless signed tokens** (`ws1.<payload>.<HMAC-SHA256>`), payload `{user, role, method,
+exp, jti}`. The key is derived (HKDF-SHA256) from `api.session_secret`. Give every node the same secret
+file and a session issued by one node is accepted by the other, so the UI keeps working when the VIP
+moves (and session-authenticated pause sync reaches the peer). Without `session_secret` each process uses
+a random key: sessions are node-local and end on restart (the old behaviour). Password sessions carry a
+fingerprint of the user's current hash, so `warren user passwd` or `remove` ends them on every node.
+Sessions never gain rights: the effective role is the lower of the session's and the user's current role
+(OIDC sessions keep the role from login until they expire). Logout revokes the `jti` on this node and
+forwards the logout to the peers (`?from_peer=1`).
+
+**Why bearer tokens and not a session cookie:** the SPA already sends `Authorization` on every call, the
+same token works for scripts, and the API has no cookie-authenticated routes, so there is no CSRF surface
+on it. Cookies are used only inside the OIDC flow, all `HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc`
+(`Secure` when `redirect_url` is https): `warren_oidc` (10 min) holds the HMAC-signed `state`, `nonce` and
+PKCE verifier (the `state` check in the callback is the CSRF protection of the login itself),
+`warren_handoff` (2 min) carries the new session from the callback redirect to the SPA, which picks it up
+once with `POST /auth/oidc/session`. That POST is refused when `Origin` is not the `redirect_url`'s origin,
+and SameSite=Lax keeps the cookie off cross-site POSTs. The SPA stores the session in `localStorage` as
+before.
+
+**Login rate limiting:** failures are counted per (client IP, lowercased username). After
+`login_max_failures` (5) failures, every further failure locks that pair for `login_lockout_secs` (30 s),
+doubling each time up to 1 h. A locked pair gets `429 too_many_attempts` with `Retry-After`, even with the
+right password. Success resets the pair. Counters are in memory per node. Behind Caddy, list Caddy in
+`api.trusted_proxies` so the last `X-Forwarded-For` entry is used as the client IP.
+
+### Pocket ID
+
+1. In Pocket ID (https://pocket.asdf.cafe) go to **Administration → OIDC Clients → Add OIDC Client**.
+   Name `warren`, callback URL `https://warren.asdf.cafe/api/v1/auth/oidc/callback`, leave **Public
+   client** off (warren keeps a client secret; PKCE is used either way). Optionally set a logo.
+2. Save and copy the **Client ID** and **Client secret** (the secret is shown once).
+3. **Administration → User Groups**: create `warren-admins` (and optionally `warren-readers`), add users.
+   Pocket ID puts the user's group names into the `groups` claim when the `groups` scope is requested
+   (warren requests it by default).
+4. Optionally restrict the client to those groups (**Allowed user groups** on the client), so others are
+   stopped at Pocket ID already.
+5. On each warren node, write the secret and a shared session key next to the config (not in git):
+   `printf %s '<client secret>' > /etc/warren/oidc-client.secret` and the same
+   `openssl rand -hex 32 > /etc/warren/session.key` on both nodes (copy the file, do not generate twice).
+   `chmod 600` both.
+6. Add to the config (shared files, synced to both nodes) and `warren reload`:
+
+```jsonc
+"api": {
+  "session_secret": { "file": "session.key" },
+  "trusted_proxies": ["192.168.0.229/32"],
+  "oidc": {
+    "issuer": "https://pocket.asdf.cafe",
+    "client_id": "<client id>",
+    "client_secret": { "file": "oidc-client.secret" },
+    "redirect_url": "https://warren.asdf.cafe/api/v1/auth/oidc/callback",
+    "admin_groups": ["warren-admins"],
+    "read_groups": ["warren-readers"]
+  }
+}
+```
+
+Passkeys need nothing in warren: they are Pocket ID's login method. Discovery (and the JWKS) is fetched on
+first use and cached for an hour, refetched once when an ID token's key is unknown (key rotation).
+Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has the detail (`oidc callback:`).
 
 ## Status
 
@@ -158,9 +266,10 @@ the returned `groups` (config).
 
 **Peer sync.** `POST`/`DELETE /pause` is mirrored to every `cluster.peers` URL as the same call with
 `?from_peer=1` (which is never forwarded again) and the caller's `Authorization` header, so it works when peers
-share the synced token config. Session tokens are node-local, so a session-authenticated pause reports the
-peer as `ok: false, error: "HTTP 401"` and does not sync; use a static admin token (the UI shows the per-peer
-result). Per-client pauses and one-click temp rules are not mirrored (temp rules are node-local state).
+share the synced token config. Session tokens reach the peer when both nodes share `api.session_secret`
+(OIDC sessions, and password sessions of users present on both). Otherwise sessions are node-local and a
+session-authenticated pause reports the peer as `ok: false, error: "HTTP 401"` and does not sync; use a
+static admin token or set `session_secret` (the UI shows the per-peer result). Per-client pauses and one-click temp rules are not mirrored (temp rules are node-local state).
 
 ## Blocklists
 
@@ -412,8 +521,8 @@ content-type`, `-Max-Age: 600` and `Vary: Origin`. `OPTIONS` preflights are answ
   through `POST /config/apply {files}`.
 - `POST /config/diff` returns `{changed, sections, answers}`. `answers` is the existing answer diff
   (`{checked, changed, differences: [{name, qtype, client, count, current, candidate}]}`) instead of `sample`.
-- `/auth/login`: `username` = token name, `password` = token value. The response adds `role`.
-  `/auth/me` adds `role`.
+- `/auth/login`: local users (`api.users`) or `username` = token name, `password` = token value. The response
+  adds `role` and `method`. `/auth/me` adds `role` and `method`. Added `/auth/config` and `/auth/oidc/*`.
 - `BlockList` adds `source`. `/blocklists` is canonical, with `/lists` kept as an alias.
 - `DELETE /temp-rules/{id}` returns `404` for unknown ids (instead of `{removed: false}`).
 - `/status` is canonical, with `/overview` kept as an alias. It adds `config_hash`, `providers`, `devices`, `history`.

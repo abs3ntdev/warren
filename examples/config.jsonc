@@ -294,6 +294,18 @@
   //   "sync": { "mode": "auto", "debounce_ms": 2000, "watch_files": true }, // auto | manual | off
   // },
   // "api": { "tokens": [ { "name": "peer", "role": "admin", "secret": { "file": "peer.token" } } ] },
+  // Web UI login: local users (`warren user add <name> --role admin`) and/or Pocket ID SSO.
+  // session.key (>= 32 bytes, same file on both nodes) makes sessions valid on either node.
+  // "api": {
+  //   "users": [ { "name": "abs3nt", "role": "admin", "password_hash": "$argon2id$v=19$..." } ],
+  //   "session_secret": { "file": "session.key" },
+  //   "trusted_proxies": ["192.168.0.229/32"],
+  //   "oidc": {
+  //     "issuer": "https://pocket.asdf.cafe", "client_id": "<id>", "client_secret": { "file": "oidc-client.secret" },
+  //     "redirect_url": "https://warren.asdf.cafe/api/v1/auth/oidc/callback",
+  //     "admin_groups": ["warren-admins"], "read_groups": ["warren-readers"]
+  //   }
+  // },
   // With a wildcard listen, list the keepalived VIPs for the "Connect a device" page:
   // "api": { "advertise_addresses": ["192.168.0.101", "fd44:1169:b238:ea01::101"] },
   //
