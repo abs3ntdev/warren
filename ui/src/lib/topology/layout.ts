@@ -1,22 +1,40 @@
-// dagre layout (top to bottom). Node sizes are fixed per kind so the layout is stable between
-// polls; we only re-run dagre when the set of nodes/edges changes, not when numbers change.
+// ELK (layered, DOWN, orthogonal) layout for the topology map. Svelte Flow renders it.
+//
+// - The pipeline spine (SPINE + answer) gets the highest straightness priority so it forms one column,
+//   and is snapped to a shared x afterwards.
+// - Feeders (listeners, client groups, rewrite sources, blocklists) enter a stage from the side
+//   (WEST port). Forward zones hang off the forwarder's EAST port.
+// - Short-circuit answers (stage -> answer, skipping the rest of the spine) are not laid out:
+//   they are drawn on demand (hover, selection, trace) in a lane right of the spine.
+// - Feedback edges (log sinks -> group) are dropped.
+// Node sizes are fixed per kind so the layout is stable between polls; only re-run on shape changes.
 
-import dagre from '@dagrejs/dagre';
-import type { Graph, Kind } from './graph';
+import ELK from 'elkjs/lib/elk-api.js';
+import type { ElkNode, ElkExtendedEdge } from 'elkjs/lib/elk-api';
+import ElkWorker from 'elkjs/lib/elk-worker.min.js?worker';
+import { SPINE, type Graph, type Kind, type TEdge } from './graph';
 
-export interface Pt {
-	x: number;
-	y: number;
-}
 export interface Placed {
+	/** Top-left corner. */
 	x: number;
 	y: number;
 	w: number;
 	h: number;
 }
+export type EdgeRole = 'spine' | 'side' | 'down' | 'fast';
+export type Side = 't' | 'b' | 'l' | 'r';
+export interface Routed {
+	role: EdgeRole;
+	from: Side;
+	to: Side;
+	/** Fast lanes: index (0 = innermost) so nested lanes don't overlap. */
+	lane?: number;
+	/** Fast lanes: distance from the source's right side to the vertical lane. */
+	offset?: number;
+}
 export interface Layout {
 	nodes: Map<string, Placed>;
-	edges: Map<string, Pt[]>;
+	edges: Map<string, Routed>;
 	width: number;
 	height: number;
 	key: string;
@@ -31,67 +49,126 @@ export const SIZE: Record<Kind, [number, number]> = {
 	list: [212, 60],
 	forward: [212, 58],
 	upstream: [232, 64],
-	answer: [190, 74],
+	answer: [212, 74],
 	sink: [214, 62]
 };
 
-/** Edges that only position things (clients sit above listeners). */
-const MINLEN: Record<string, number> = {};
-
 export const shapeKey = (g: Graph) => g.nodes.map((n) => n.id).join('|') + '#' + g.edges.map((e) => e.id).join('|');
 
-export function layout(g: Graph): Layout {
-	const d = new dagre.graphlib.Graph({ multigraph: false });
-	const n = g.nodes.length;
-	// Denser spacing for large graphs keeps 50+ nodes readable without huge canvases.
-	d.setGraph({ rankdir: 'TB', nodesep: n > 40 ? 14 : 22, ranksep: n > 40 ? 40 : 52, edgesep: 8, marginx: 24, marginy: 24 });
-	d.setDefaultEdgeLabel(() => ({}));
-	const kind = new Map(g.nodes.map((x) => [x.id, x.kind]));
-	for (const x of g.nodes) {
-		const [w, h] = SIZE[x.kind];
-		d.setNode(x.id, { width: w, height: h });
+/** Edges that are never drawn. */
+export const dropped = (e: TEdge) => e.from.startsWith('sink:') && e.to === 'group';
+
+const SIDE_FEED: Partial<Record<Kind, true>> = { client: true, source: true, list: true };
+
+let elk: InstanceType<typeof ELK> | null = null;
+function engine() {
+	if (!elk) {
+		try {
+			elk = new ELK({ workerFactory: () => new ElkWorker() });
+		} catch {
+			elk = null;
+		}
 	}
-	for (const e of g.edges) {
-		// Feedback edges (answer -> log sinks -> group) would pull sinks to the left; skip them for ranking.
-		if (e.from.startsWith('sink:') && e.to === 'group') continue;
-		const spine = !e.dashed && kind.get(e.from) === 'stage' && kind.get(e.to) === 'stage';
-		d.setEdge(e.from, e.to, { minlen: MINLEN[kind.get(e.from) ?? ''] ?? 1, weight: spine ? 8 : e.dashed ? 1 : 2 });
-	}
-	dagre.layout(d);
-	const nodes = new Map<string, Placed>();
-	for (const id of d.nodes()) {
-		const v = d.node(id);
-		nodes.set(id, { x: v.x, y: v.y, w: v.width, h: v.height });
-	}
-	const edges = new Map<string, Pt[]>();
-	for (const e of g.edges) {
-		const ed = d.edge(e.from, e.to) as { points?: Pt[] } | undefined;
-		const a = nodes.get(e.from),
-			b = nodes.get(e.to);
-		if (!a || !b) continue;
-		edges.set(e.id, ed?.points?.length ? ed.points : [{ x: a.x, y: a.y + a.h / 2 }, { x: b.x, y: b.y - b.h / 2 }]);
-	}
-	const gr = d.graph();
-	return { nodes, edges, width: gr.width ?? 0, height: gr.height ?? 0, key: shapeKey(g) };
+	return elk!;
 }
 
-/** Smooth path through dagre's control points (Catmull-Rom -> cubic Bézier). */
-export function pathD(p: Pt[]): string {
-	if (p.length < 2) return '';
-	if (p.length === 2) {
-		const [a, b] = p;
-		const my = (a.y + b.y) / 2;
-		return `M${a.x},${a.y} C${a.x},${my} ${b.x},${my} ${b.x},${b.y}`;
+/** Classify every drawn edge: which side it leaves / enters and whether ELK lays it out. */
+export function route(g: Graph): Map<string, Routed> {
+	const kind = new Map(g.nodes.map((n) => [n.id, n.kind]));
+	const ids = new Set(g.nodes.map((n) => n.id));
+	const spine = [...SPINE.filter((s) => ids.has(s)), ...(ids.has('answer') ? ['answer'] : [])];
+	const idx = new Map(spine.map((s, i) => [s, i]));
+	const out = new Map<string, Routed>();
+	const fast: TEdge[] = [];
+	for (const e of g.edges) {
+		if (dropped(e) || !ids.has(e.from) || !ids.has(e.to)) continue;
+		const a = idx.get(e.from),
+			b = idx.get(e.to);
+		if (a !== undefined && b !== undefined) {
+			if (e.to === 'answer' && a + 1 !== b) fast.push(e);
+			else out.set(e.id, { role: 'spine', from: 'b', to: 't' });
+		} else if (b !== undefined && SIDE_FEED[kind.get(e.from)!]) out.set(e.id, { role: 'side', from: 'b', to: 'l' });
+		else if (kind.get(e.to) === 'forward') out.set(e.id, { role: 'side', from: 'r', to: 'l' });
+		else out.set(e.id, { role: 'down', from: 'b', to: 't' });
 	}
-	let s = `M${p[0].x},${p[0].y}`;
-	for (let i = 0; i < p.length - 1; i++) {
-		const p0 = p[i - 1] ?? p[i],
-			p1 = p[i],
-			p2 = p[i + 1],
-			p3 = p[i + 2] ?? p2;
-		const c1 = { x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6 };
-		const c2 = { x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6 };
-		s += ` C${c1.x},${c1.y} ${c2.x},${c2.y} ${p2.x},${p2.y}`;
+	// Lower stages get inner lanes so the elbows nest without crossing.
+	fast.sort((x, y) => idx.get(y.from)! - idx.get(x.from)!);
+	fast.forEach((e, i) => out.set(e.id, { role: 'fast', from: 'r', to: 'r', lane: i }));
+	return out;
+}
+
+export async function layout(g: Graph): Promise<Layout> {
+	const routes = route(g);
+	const port = (id: string, s: Side) => `${id}:${s}`;
+	const SIDE = { t: 'NORTH', b: 'SOUTH', l: 'WEST', r: 'EAST' } as const;
+	const children: ElkNode[] = g.nodes.map((n, order) => {
+		const [w, h] = SIZE[n.kind];
+		return {
+			id: n.id,
+			width: w,
+			height: h,
+			layoutOptions: { 'elk.portConstraints': 'FIXED_SIDE', 'elk.layered.crossingMinimization.positionId': String(order) },
+			ports: (['t', 'b', 'l', 'r'] as Side[]).map((s) => ({ id: port(n.id, s), width: 1, height: 1, layoutOptions: { 'elk.port.side': SIDE[s] } }))
+		};
+	});
+	const edges: ElkExtendedEdge[] = [];
+	for (const e of g.edges) {
+		const r = routes.get(e.id);
+		if (!r || r.role === 'fast') continue;
+		edges.push({
+			id: e.id,
+			sources: [port(e.from, r.from)],
+			targets: [port(e.to, r.to)],
+			layoutOptions: r.role === 'spine' ? { 'elk.layered.priority.straightness': '100', 'elk.layered.priority.direction': '100' } : {}
+		});
 	}
-	return s;
+	const res = await engine().layout({
+		id: 'root',
+		layoutOptions: {
+			'elk.algorithm': 'layered',
+			'elk.direction': 'DOWN',
+			'elk.edgeRouting': 'ORTHOGONAL',
+			'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
+			'elk.layered.nodePlacement.bk.fixedAlignment': 'BALANCED',
+			'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+			'elk.spacing.nodeNode': '28',
+			'elk.layered.spacing.nodeNodeBetweenLayers': '44',
+			'elk.spacing.edgeNode': '20',
+			'elk.spacing.edgeEdge': '12',
+			'elk.padding': '[top=20,left=20,bottom=20,right=20]'
+		},
+		children,
+		edges
+	});
+	const nodes = new Map<string, Placed>();
+	for (const c of res.children ?? []) nodes.set(c.id, { x: c.x ?? 0, y: c.y ?? 0, w: c.width ?? 0, h: c.height ?? 0 });
+
+	// Snap the spine to one column (ELK gets it close; this makes it exact).
+	const spine = [...SPINE, 'answer'].filter((s) => nodes.has(s));
+	const cx = (id: string) => nodes.get(id)!.x + nodes.get(id)!.w / 2;
+	const col = spine.map(cx).sort((a, b) => a - b)[Math.floor(spine.length / 2)] ?? 0;
+	for (const s of spine) {
+		const p = nodes.get(s)!;
+		p.x = col - p.w / 2;
+	}
+	// Fast lanes run right of everything between the stage and the answer, so they cross nothing.
+	const right = col + SIZE.stage[0] / 2;
+	const ans = nodes.get('answer');
+	for (const [id, r] of routes) {
+		if (r.role !== 'fast' || !ans) continue;
+		const src = nodes.get(id.split('>')[0]);
+		if (!src) continue;
+		let edge = right;
+		for (const [nid, p] of nodes) if (!spine.includes(nid) && p.y + p.h > src.y && p.y < ans.y + ans.h) edge = Math.max(edge, p.x + p.w);
+		r.offset = edge - right + 28 + (r.lane ?? 0) * 16;
+	}
+	// Make room right of the spine for the fast lane.
+	let width = 0,
+		height = 0;
+	for (const p of nodes.values()) {
+		width = Math.max(width, p.x + p.w);
+		height = Math.max(height, p.y + p.h);
+	}
+	width = Math.max(width, right + Math.max(0, ...[...routes.values()].map((r) => r.offset ?? 0)) + 20);
+	return { nodes, edges: routes, width: width + 20, height: height + 20, key: shapeKey(g) };
 }

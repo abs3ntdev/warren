@@ -213,7 +213,7 @@
 				{#each [['ok', 'ok'], ['warn', 'degraded'], ['error', 'error'], ['idle', 'idle'], ['off', 'off']] as [h, l] (h)}
 					<span class="flex items-center gap-1"><span class="h-2 w-2 rounded-full {HC[h]}"></span>{l}</span>
 				{/each}
-				<span>· dashed = short-circuit answer · drag to pan, wheel/pinch to zoom</span>
+				<span>· hover or select a node to see its edges and short-circuit answers · drag to pan, wheel/pinch to zoom</span>
 			</div>
 		{:else if !error}
 			<div class="grid h-full place-items-center text-sm text-muted">Loading topology…</div>
