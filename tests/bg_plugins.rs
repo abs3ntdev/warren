@@ -863,3 +863,52 @@ async fn stale_rules_from_pg_querylog() {
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// `blocking.blocked_ttl` (alias of `nxdomain_ttl`), per-group `blocked_ttl` and `adaptive_ttl`
+/// (retry storms counted on the log drain thread, then a longer TTL per client + name).
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_ttl_global_group_and_adaptive() {
+    use hickory_proto::op::{Message, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RecordType};
+    let d = tmpdir("bg-blocked-ttl");
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let mut cfg = base(&d, up, json!([probe(json!({"batch_size": 50, "flush_ms": 20, "queue": 1000}), json!({}))]));
+    cfg["acl"] = json!({ "allow": ["127.0.0.0/8"] });
+    cfg["blocking"] = json!({
+        "blocked_ttl": 120,
+        "adaptive_ttl": { "threshold_per_hour": 3, "ttl": 7200, "max_entries": 256 },
+        "groups": [
+            { "name": "lan", "clients": ["127.0.0.0/8"], "block": ["sentry.io", "slackb.com"] },
+            { "name": "tv", "clients": ["127.0.0.70/32"], "block": ["sentry.io"], "blocked_ttl": 900 },
+        ],
+    });
+    let server = start(&d, &cfg).await;
+    assert_eq!(server.resolver.config().blocking.nxdomain_ttl, 120, "blocked_ttl is an alias");
+    let dns = server.dns_addrs[0];
+    let ask = |src: &'static str, name: &'static str| async move {
+        let sock = tokio::net::UdpSocket::bind(format!("{src}:0")).await.unwrap();
+        let mut req = Message::query();
+        req.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        sock.send_to(&req.to_vec().unwrap(), dns).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.unwrap().unwrap();
+        let m = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+        m.authorities[0].ttl
+    };
+    for _ in 0..4 {
+        assert_eq!(ask("127.0.0.1", "o1.ingest.sentry.io.").await, 120);
+    }
+    // Counted in the background: the storm shows up once the drain thread has seen 4 hits.
+    eventually(|| async { (ask("127.0.0.1", "o1.ingest.sentry.io.").await == 7200).then_some(()) }).await;
+    assert_eq!(ask("127.0.0.1", "slackb.com.").await, 120, "other name");
+    assert_eq!(ask("127.0.0.2", "o1.ingest.sentry.io.").await, 120, "other client");
+    for _ in 0..4 {
+        assert_eq!(ask("127.0.0.70", "sentry.io.").await, 900, "group override");
+    }
+    eventually(|| async { (ask("127.0.0.70", "sentry.io.").await == 7200).then_some(()) }).await;
+    let m = server.render_metrics();
+    assert!(metric(&m, "warren_blocked_ttl_extended_total") >= 2.0, "{m}");
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+}

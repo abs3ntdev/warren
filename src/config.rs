@@ -536,8 +536,15 @@ pub struct ForwarderConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct BlockingConfig {
     pub enabled: bool,
-    /// TTL of the synthetic NXDOMAIN (SOA minimum).
+    /// TTL of the synthetic NXDOMAIN (SOA minimum) for blocked names. Alias `blocked_ttl`.
+    /// Groups can override it (`groups[].blocked_ttl`); `adaptive_ttl` raises it for retry storms.
+    #[serde(alias = "blocked_ttl")]
     pub nxdomain_ttl: u32,
+    /// Longer blocked-answer TTL for a (client, name) pair blocked more than
+    /// `threshold_per_hour` times within an hour (apps that retry a blocked host in a loop).
+    /// Off unless set. Counted off the query path from the query log (needs a query-log plugin).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_ttl: Option<AdaptiveTtl>,
     /// List refresh interval.
     pub refresh_secs: u64,
     /// Named domain lists referenced by groups.
@@ -568,6 +575,7 @@ impl Default for BlockingConfig {
             lists: BTreeMap::new(),
             groups: Vec::new(),
             firefox_canary: true,
+            adaptive_ttl: None,
             services_file: None,
             catalog_file: None,
         }
@@ -706,6 +714,30 @@ pub struct GroupConfig {
     /// in this group cannot bypass warren with their own encrypted resolver.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_encrypted_dns: bool,
+    /// Blocked-answer TTL for this group (default `blocking.nxdomain_ttl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_ttl: Option<u32>,
+}
+
+/// `blocking.adaptive_ttl`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct AdaptiveTtl {
+    #[serde(skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Blocked answers for the same client and name within one hour before the longer TTL applies.
+    pub threshold_per_hour: u32,
+    /// TTL (seconds) once over the threshold.
+    pub ttl: u32,
+    /// Tracked (client, name) pairs (bounded map on the log drain thread; expired, then the
+    /// least-hit pairs are evicted).
+    pub max_entries: usize,
+}
+
+impl Default for AdaptiveTtl {
+    fn default() -> Self {
+        Self { enabled: true, threshold_per_hour: 60, ttl: 3600, max_entries: 65_536 }
+    }
 }
 
 /// A recurring time window that adds blocking to its group while active.
@@ -753,7 +785,7 @@ pub enum Weekday {
 impl GroupConfig {
     /// Group with defaults (enabled, CNAME inspection on, no clients or rules).
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new(), services: Vec::new(), schedules: Vec::new(), block_encrypted_dns: false }
+        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new(), services: Vec::new(), schedules: Vec::new(), block_encrypted_dns: false, blocked_ttl: None }
     }
 }
 

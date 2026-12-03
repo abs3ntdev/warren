@@ -120,6 +120,7 @@
 				{#if g.allow.length}<span class="chip bg-accent/10 text-accent">{g.allow.length} allowed</span>{/if}
 				{#if g.block.length}<span class="chip bg-block/10 text-block">{g.block.length} blocked</span>{/if}
 				{#if g.cname_inspection}<span class="chip bg-panel2 text-muted">CNAME inspection</span>{/if}
+				{#if g.blocked_ttl != null}<span class="chip bg-panel2 text-muted" data-testid="blocked-ttl-chip">blocked TTL {g.blocked_ttl}s</span>{/if}
 			</div>
 			{#if g.schedules.length}
 				<div class="mt-4 border-t border-line pt-3">
@@ -147,7 +148,21 @@
 				<label class="block space-y-1"><span class="label">Always allow</span><TagInput bind:values={edit.allow} placeholder="example.com" /></label>
 				<label class="block space-y-1"><span class="label">Always block</span><TagInput bind:values={edit.block} placeholder="example.com" /></label>
 			</div>
-			<label class="block space-y-1"><span class="label">Block answers in CIDRs</span><TagInput bind:values={edit.block_ips} placeholder="0.0.0.0/8" /></label>
+			<div class="grid gap-3 sm:grid-cols-2">
+				<label class="block space-y-1"><span class="label">Block answers in CIDRs</span><TagInput bind:values={edit.block_ips} placeholder="0.0.0.0/8" /></label>
+				<label class="block space-y-1" title="How long clients cache a blocked answer. Longer = fewer retries of blocked hosts.">
+					<span class="label">Blocked answer TTL (s)</span>
+					<input
+						class="input w-full"
+						type="number"
+						min="0"
+						data-testid="blocked-ttl"
+						placeholder="default"
+						value={edit.blocked_ttl ?? ''}
+						oninput={(e) => edit && (edit.blocked_ttl = e.currentTarget.value === '' ? null : Math.max(0, Math.floor(Number(e.currentTarget.value))))}
+					/>
+				</label>
+			</div>
 
 			<div class="border-t border-line pt-4">
 				<div class="mb-2 flex items-center justify-between">

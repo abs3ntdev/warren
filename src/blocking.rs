@@ -23,6 +23,7 @@ use serde::Serialize;
 use crate::config::{BlockingConfig, GroupConfig, ListConfig};
 use crate::rewrite::normalize;
 
+pub mod adaptive;
 pub mod catalog;
 pub mod fetch;
 pub mod impact;

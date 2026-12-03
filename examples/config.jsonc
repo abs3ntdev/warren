@@ -94,7 +94,9 @@
   ],
   "blocking": {
     "enabled": true,
-    "nxdomain_ttl": 30,
+    "nxdomain_ttl": 30, // alias "blocked_ttl"; per group: "blocked_ttl": 3600
+    // Retry storms: a client blocked on the same name more than 60x/hour gets a 1h TTL.
+    // "adaptive_ttl": { "threshold_per_hour": 60, "ttl": 3600 },
     "refresh_secs": 86400,
     // Default on: NXDOMAIN for Firefox's DoH canary use-application-dns.net in every group.
     // "firefox_canary": true,

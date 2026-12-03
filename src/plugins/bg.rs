@@ -71,10 +71,12 @@ struct LogShared {
 pub const TAG_SYSTEM: u32 = 1;
 
 /// Computes `query-log-ext` tags from config. Runs on the drain thread, never per query.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Tagger {
     clients: Vec<ipnet::IpNet>,
     domains: Vec<String>,
+    /// `blocking.adaptive_ttl` counter: fed every blocked record (drain thread only).
+    adaptive: Option<Arc<crate::blocking::adaptive::Adaptive>>,
 }
 
 impl Tagger {
@@ -83,11 +85,30 @@ impl Tagger {
         Self {
             clients: cfg.stats.system.clients.clone(),
             domains: n(&cfg.stats.system.domains),
+            adaptive: None,
+        }
+    }
+
+    /// Attach the adaptive-TTL counter when `blocking.adaptive_ttl` is enabled.
+    pub fn with_adaptive(mut self, a: &Arc<crate::blocking::adaptive::Adaptive>, cfg: &crate::config::Config) -> Self {
+        if cfg.blocking.adaptive_ttl.as_ref().is_some_and(|a| a.enabled) {
+            self.adaptive = Some(a.clone());
+        }
+        self
+    }
+
+    /// Drain thread: count blocked answers for the adaptive TTL.
+    fn observe(&self, r: &LogRecord) {
+        if let Some(a) = &self.adaptive
+            && matches!(r.stage, Some(crate::pipeline::Stage::Blocking | crate::pipeline::Stage::TempRules))
+            && r.rcode == Some(3)
+        {
+            a.observe(r.client, r.name.as_str(), r.timestamp_ms);
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clients.is_empty() && self.domains.is_empty()
+        self.clients.is_empty() && self.domains.is_empty() && self.adaptive.is_none()
     }
 
     /// `stats.system` match (client CIDR or name suffix).
@@ -290,7 +311,12 @@ fn drain_loop() {
             for _ in 0..RING {
                 let Some(rec) = ring.q.pop() else { break };
                 let Some((targets, tagger)) = sinks.get(&rec.sink).filter(|t| !t.0.is_empty()) else { continue };
-                let tags = if tagger.is_empty() { 0 } else { tagger.tags(rec.client, rec.name.as_str()) };
+                let tags = if tagger.is_empty() {
+                    0
+                } else {
+                    tagger.observe(&rec);
+                    tagger.tags(rec.client, rec.name.as_str())
+                };
                 let ev = to_event(&rec);
                 for s in targets.iter() {
                     if s.tx.try_send((ev.clone(), tags)).is_err() {

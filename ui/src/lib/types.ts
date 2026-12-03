@@ -235,6 +235,8 @@ export interface Group {
 	cname_inspection: boolean;
 	block_ips: string[];
 	schedules: Schedule[];
+	/** Blocked-answer TTL override (seconds); absent = `blocking.nxdomain_ttl`. */
+	blocked_ttl?: number | null;
 	/** Read-only: schedules currently active (server-computed). */
 	active_schedules?: string[];
 	/** Read-only: clients placed here by a plugin (e.g. devices from their UniFi network), not by `clients`. */

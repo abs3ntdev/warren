@@ -19,3 +19,17 @@ test('system traffic is hidden by default and the toggle shows it', async ({ pag
 	await expect.poll(() => apiCalls.some((c) => c.path.startsWith('/querylog/search') && c.path.includes('system=exclude'))).toBe(true);
 	await expect(page.getByTestId('system-chip')).toHaveCount(0);
 });
+
+test('group blocked answer TTL is editable and sent to the API', async ({ page, apiCalls }) => {
+	await page.goto('/groups');
+	await page.getByRole('button', { name: 'Edit' }).first().click();
+	await page.getByTestId('blocked-ttl').fill('3600');
+	await page.getByRole('button', { name: 'Save' }).click();
+	await expect.poll(() => apiCalls.find((c) => c.method === 'PUT' && c.path.startsWith('/groups/'))?.body).toMatchObject({ blocked_ttl: 3600 });
+	await expect(page.getByTestId('blocked-ttl-chip').first()).toContainText('3600s');
+	await page.getByRole('button', { name: 'Edit' }).first().click();
+	await page.getByTestId('blocked-ttl').fill('');
+	await page.getByRole('button', { name: 'Save' }).click();
+	await expect.poll(() => apiCalls.filter((c) => c.method === 'PUT' && c.path.startsWith('/groups/')).at(-1)?.body).toMatchObject({ blocked_ttl: null });
+	await expect(page.getByTestId('blocked-ttl-chip')).toHaveCount(0);
+});

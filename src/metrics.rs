@@ -676,6 +676,13 @@ impl Metrics {
         crate::upstream::dnssec::render(&mut o);
         if let Some(r) = resolver {
             r.ratelimit().render(&mut o);
+            let a = r.adaptive_ttl();
+            head(&mut o, "warren_blocked_ttl_extended_total", "counter", "Blocked answers sent with the longer blocking.adaptive_ttl TTL.");
+            let _ = writeln!(o, "warren_blocked_ttl_extended_total {}", a.extended_total.load(std::sync::atomic::Ordering::Relaxed));
+            if a.enabled() {
+                head(&mut o, "warren_blocked_ttl_hot_pairs", "gauge", "Client/name pairs over blocking.adaptive_ttl.threshold_per_hour in the current hour.");
+                let _ = writeln!(o, "warren_blocked_ttl_hot_pairs {}", a.hot_pairs());
+            }
         }
         head(&mut o, "warren_cache_predictive_prefetch_total", "counter", "Upstream refreshes issued by predictive prefetch.");
         let _ = writeln!(o, "warren_cache_predictive_prefetch_total {}", crate::cache::predict::prefetched_total());

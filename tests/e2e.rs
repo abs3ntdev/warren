@@ -406,3 +406,4 @@ async fn rewrite_dedupe_suppresses_covered_provider_rules() {
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
     h.stop().await;
 }
+

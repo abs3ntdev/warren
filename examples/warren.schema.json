@@ -313,6 +313,37 @@
         "cloudflare"
       ]
     },
+    "AdaptiveTtl": {
+      "description": "`blocking.adaptive_ttl`.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "max_entries": {
+          "description": "Tracked (client, name) pairs (bounded map on the log drain thread; expired, then the\nleast-hit pairs are evicted).",
+          "type": "integer",
+          "format": "uint",
+          "default": 65536,
+          "minimum": 0
+        },
+        "threshold_per_hour": {
+          "description": "Blocked answers for the same client and name within one hour before the longer TTL applies.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        },
+        "ttl": {
+          "description": "TTL (seconds) once over the threshold.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3600,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "AlertsConfig": {
       "type": "object",
       "properties": {
@@ -504,6 +535,17 @@
     "BlockingConfig": {
       "type": "object",
       "properties": {
+        "adaptive_ttl": {
+          "description": "Longer blocked-answer TTL for a (client, name) pair blocked more than\n`threshold_per_hour` times within an hour (apps that retry a blocked host in a loop).\nOff unless set. Counted off the query path from the query log (needs a query-log plugin).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdaptiveTtl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "catalog_file": {
           "description": "Optional JSONC file (same shape as the built-in blocklist catalog) whose providers and\nlists replace or add to the curated catalog by `id`. UI/API only; never used for lookups.",
           "type": [
@@ -536,7 +578,7 @@
           "default": {}
         },
         "nxdomain_ttl": {
-          "description": "TTL of the synthetic NXDOMAIN (SOA minimum).",
+          "description": "TTL of the synthetic NXDOMAIN (SOA minimum) for blocked names. Alias `blocked_ttl`.\nGroups can override it (`groups[].blocked_ttl`); `adaptive_ttl` raises it for retry storms.",
           "type": "integer",
           "format": "uint32",
           "default": 30,
@@ -1053,6 +1095,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "blocked_ttl": {
+          "description": "Blocked-answer TTL for this group (default `blocking.nxdomain_ttl`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "clients": {
           "type": "array",

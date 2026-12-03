@@ -223,6 +223,7 @@ async fn groups_allow_lists_rewrites_edit_config_preserving_comments() {
     let mut lan = g[0].clone();
     lan["block"] = json!(["ads.example", "more.example"]);
     lan["active_schedules"] = json!(["ignored"]);
+    lan["blocked_ttl"] = json!(3600);
     let (st, v) = call(&s, "PUT", "/groups/lan", Some(ADMIN), Some(lan)).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["block"], json!(["ads.example", "more.example"]));
@@ -230,6 +231,8 @@ async fn groups_allow_lists_rewrites_edit_config_preserving_comments() {
     assert!(text.starts_with("// warren test config"), "{text}");
     assert!(text.contains("// static rewrites"), "{text}");
     assert_eq!(s.server.resolver.config().blocking.groups[0].block.len(), 2);
+    assert_eq!(v["blocked_ttl"], 3600, "{v}");
+    assert_eq!(s.server.resolver.config().blocking.groups[0].blocked_ttl, Some(3600));
 
     // Invalid group (unknown list) is rejected, nothing written.
     let before = std::fs::read_to_string(&path).unwrap();

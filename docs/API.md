@@ -203,7 +203,8 @@ blocklist, group or temp rule, `upstream` includes forwarders, `other` = ACL dro
 ## Groups
 
 `Group` = config `blocking.groups[]` (`name, clients, enabled, lists, allow, block, services,
-cname_inspection, block_ips, schedules`) plus read-only `active_schedules: [string]` and
+cname_inspection, block_ips, schedules, blocked_ttl?`; `blocked_ttl` = blocked-answer TTL override in seconds,
+absent/`null` = `blocking.nxdomain_ttl`) plus read-only `active_schedules: [string]` and
 `dynamic_clients: [{ip, source}]` (clients placed in the group by a plugin with `hooks.rules.groups`,
 `source` is the opaque label the plugin returned, default `plugin:<name>`, e.g. `leases:iot` or
 `unifi:IoT`; never written to config; both ignored on write).

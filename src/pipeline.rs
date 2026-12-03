@@ -160,6 +160,12 @@ struct Runtime {
     private_domains: Vec<String>,
     /// Split-horizon views in config order (first match wins).
     views: Vec<crate::config::ViewConfig>,
+    /// Groups with their own `blocked_ttl` (empty unless configured: the blocked path then
+    /// pays one length check).
+    group_ttls: Box<[(String, u32)]>,
+    /// `Some(blocking.nxdomain_ttl)` when no group override and no adaptive TTL are set: the
+    /// blocked path then reads one field, as before these options existed.
+    fixed_blocked_ttl: Option<u32>,
 }
 
 impl Runtime {
@@ -187,6 +193,9 @@ impl Runtime {
             forwarders,
             private_domains: cfg.rebinding.private_domains.iter().map(|d| normalize(d)).collect(),
             views: cfg.views.clone(),
+            group_ttls: cfg.blocking.groups.iter().filter_map(|g| Some((g.name.clone(), g.blocked_ttl?))).collect(),
+            fixed_blocked_ttl: (cfg.blocking.groups.iter().all(|g| g.blocked_ttl.is_none()) && !cfg.blocking.adaptive_ttl.as_ref().is_some_and(|a| a.enabled))
+                .then_some(cfg.blocking.nxdomain_ttl),
         })
     }
 }
@@ -211,6 +220,8 @@ struct Inner {
     hot: crate::plugins::HotSet,
     /// Per-client rate limit (disabled for sandboxes).
     ratelimit: crate::ratelimit::RateLimiter,
+    /// Adaptive blocked-answer TTL (`blocking.adaptive_ttl`; off for sandboxes).
+    adaptive: Arc<crate::blocking::adaptive::Adaptive>,
 }
 
 /// Cheaply clonable handle to the whole resolver.
@@ -310,10 +321,12 @@ impl Resolver {
                 sandbox: false,
                 hot: Default::default(),
                 ratelimit: Default::default(),
+                adaptive: Default::default(),
             }),
         };
         me.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);
-        me.inner.hot.logs.set_tagger(crate::plugins::bg::Tagger::new(cfg));
+        me.inner.adaptive.configure(cfg.blocking.adaptive_ttl.as_ref());
+        me.inner.hot.logs.set_tagger(crate::plugins::bg::Tagger::new(cfg).with_adaptive(&me.inner.adaptive, cfg));
         me.publish_static(cfg);
         Ok(me)
     }
@@ -334,7 +347,8 @@ impl Resolver {
         self.inner.predictor.set_max_names(cfg.cache.predictive.max_names);
         if !self.inner.sandbox {
             self.inner.ratelimit.configure(&cfg.ratelimit, &cfg.cluster.peers);
-            self.inner.hot.logs.set_tagger(crate::plugins::bg::Tagger::new(cfg));
+            self.inner.adaptive.configure(cfg.blocking.adaptive_ttl.as_ref());
+            self.inner.hot.logs.set_tagger(crate::plugins::bg::Tagger::new(cfg).with_adaptive(&self.inner.adaptive, cfg));
         }
         *self.inner.rt.write().unwrap() = Arc::new(rt);
         Ok(())
@@ -403,6 +417,7 @@ impl Resolver {
                 sandbox: true,
                 hot: Default::default(),
                 ratelimit: Default::default(),
+                adaptive: Default::default(),
             }),
         };
         me.publish_static(cfg);
@@ -550,7 +565,7 @@ impl Resolver {
             match r.action {
                 TempAction::Block => {
                     trace.decide(Stage::TempRules, "nxdomain", Some(format!("#{} block {}", r.id, r.domain)), None);
-                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
+                    return (Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)), trace, pq);
                 }
                 TempAction::Allow => {
                     temp_allow = true;
@@ -652,7 +667,7 @@ impl Resolver {
                     }
                     Hot::Ok(B::Block) => {
                         trace.decide(Stage::Plugin, "nxdomain", Some(rule()), group.as_ref().map(|g| format!("group {g}")));
-                        return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, Some(pq.clone()));
+                        return (Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)), trace, Some(pq.clone()));
                     }
                     Hot::Failed { error, policy } => {
                         if let Some(r) = plugin_failed(&mut trace, p.name(), crate::plugins::hot::BLOCK, error, policy, req) {
@@ -675,7 +690,7 @@ impl Resolver {
             match self.inner.blocker.check(group.as_deref(), &name) {
                 BlockDecision::Blocked { rule, source, group } => {
                     trace.decide(Stage::Blocking, "nxdomain", Some(rule), Some(format!("{source} (group {group})")));
-                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
+                    return (Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)), trace, pq);
                 }
                 BlockDecision::Allowed { rule, group } => trace.step(Stage::Blocking, "allow", Some(rule), Some(format!("group {group}"))),
                 BlockDecision::Pass { group } => trace.step(Stage::Blocking, "pass", None, Some(format!("group {group}"))),
@@ -704,7 +719,7 @@ impl Resolver {
             if filter && let Some(b) = self.inner.blocker.check_answer(group.as_deref(), &hit.info, hit.verdict) {
                 trace.step(Stage::Cache, label, None, None);
                 answer_blocked(&mut trace, b);
-                return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
+                return (Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)), trace, pq);
             }
             trace.decide(Stage::Cache, label, None, None);
             let ans = CachedAnswer { hit, id: req.metadata.id, rd: req.metadata.recursion_desired };
@@ -723,7 +738,7 @@ impl Resolver {
                 trace.decided_by = decided;
                 if filter && let Some(b) = self.inner.blocker.check_answer(group.as_deref(), &f.info, f.verdict) {
                     answer_blocked(&mut trace, b);
-                    return (Outcome::Respond(self.nxdomain(req, &q, rt.cfg.blocking.nxdomain_ttl)), trace, pq);
+                    return (Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)), trace, pq);
                 }
                 let up = f.msg;
                 let mut resp = response_for(req, up.metadata.response_code);
@@ -898,6 +913,39 @@ impl Resolver {
             m.add_authority(soa_record(&q.name, ttl));
         }
         m
+    }
+
+    /// NXDOMAIN for a blocked name. TTL: `blocking.nxdomain_ttl`, a group's `blocked_ttl`, raised
+    /// by `adaptive_ttl` for retry storms (group and client from the trace). Out of line so the
+    /// lookup path's code is unchanged; without those options the TTL is one field read.
+    #[inline(never)]
+    fn nxdomain_blocked(&self, req: &Message, q: &Query, rt: &Runtime, trace: &Trace) -> Message {
+        let ttl = match rt.fixed_blocked_ttl {
+            Some(t) => t,
+            None => {
+                let c = match trace.client {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(trace.client),
+                    c => c,
+                };
+                self.blocked_ttl_slow(rt, trace.group.as_deref(), c, &trace.name)
+            }
+        };
+        self.nxdomain(req, q, ttl)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn blocked_ttl_slow(&self, rt: &Runtime, group: Option<&str>, client: IpAddr, name: &str) -> u32 {
+        let base = group.and_then(|g| rt.group_ttls.iter().find(|(n, _)| n == g)).map(|(_, t)| *t).unwrap_or(rt.cfg.blocking.nxdomain_ttl);
+        match rt.cfg.blocking.adaptive_ttl.as_ref().filter(|a| a.enabled && !self.inner.sandbox) {
+            Some(a) => self.inner.adaptive.ttl(client, name, base, a.ttl),
+            None => base,
+        }
+    }
+
+    /// Adaptive TTL counters (`/status`, metrics).
+    pub fn adaptive_ttl(&self) -> &crate::blocking::adaptive::Adaptive {
+        &self.inner.adaptive
     }
 
     fn nxdomain(&self, req: &Message, q: &Query, ttl: u32) -> Message {
