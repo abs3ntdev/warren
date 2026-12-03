@@ -46,7 +46,8 @@ import type {
 	DownloadToken,
 	DeviceCheck,
 	RecentClient,
-	SearchLeaks
+	SearchLeaks,
+	ClientAttribution
 } from './types';
 
 export const BASE = '/api/v1';
@@ -175,6 +176,7 @@ export const api = {
 
 	// devices (devices plugin)
 	devices: () => request<Device[]>('GET', '/devices'),
+	clientAttribution: () => request<Record<string, ClientAttribution>>('GET', '/clients/attribution'),
 	labelDevice: (ip: string, name: string) => request<Device>('PUT', `/devices/${enc(ip)}/label`, { body: { name } }),
 	forgetDevice: (ip: string) => request<unknown>('DELETE', `/devices/${enc(ip)}`),
 	/** Bypass detector: suspects (devices plugin) + encrypted DNS / Firefox canary toggles. */

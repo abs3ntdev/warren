@@ -1,5 +1,5 @@
 import { api, getToken, setToken, onAuthLost } from './api';
-import type { AuthMethod, Device, Role } from './types';
+import type { AuthMethod, ClientAttribution, Device, Role } from './types';
 
 /** Session + small shared caches (device names for IP labels). */
 class AppState {
@@ -8,6 +8,8 @@ class AppState {
 	role = $state<Role | null>(null);
 	method = $state<AuthMethod | null>(null);
 	devices = $state<Device[]>([]);
+	/** Docker client attribution (container / bridge gateway names by IP). */
+	attribution = $state<Record<string, ClientAttribution>>({});
 	toast = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
 	/** Count `stats.system` traffic (health checks, the server itself) in stats and top lists. */
 	includeSystem = $state(typeof localStorage !== 'undefined' && localStorage.getItem('warren.includeSystem') === '1');
@@ -65,6 +67,9 @@ class AppState {
 	async loadDevices() {
 		this.devices = await api.devices().catch(() => this.devices);
 	}
+	async loadAttribution() {
+		this.attribution = await api.clientAttribution().catch(() => this.attribution);
+	}
 	setIncludeSystem(v: boolean) {
 		this.includeSystem = v;
 		try {
@@ -74,7 +79,7 @@ class AppState {
 		}
 	}
 	deviceName(ip: string): string | null {
-		return this.devices.find((d) => d.ip === ip)?.name ?? null;
+		return this.devices.find((d) => d.ip === ip)?.name ?? this.attribution[ip]?.name ?? null;
 	}
 	notify(text: string, kind: 'ok' | 'err' = 'ok') {
 		this.toast = { text, kind };

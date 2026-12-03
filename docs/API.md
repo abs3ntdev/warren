@@ -251,6 +251,7 @@ source uses `unifi:<network>`, `unifi:ssid:<ssid>`, `unifi:vlan:<n>`), `null` wi
 | GET | `/pause` | none | `{pause: Pause \| null, peers: []}` |
 | POST | `/pause` | `{ttl_secs?}` or empty (= until resumed) | `{pause, peers: [{peer, ok, error}]}` |
 | DELETE | `/pause` | none | `{pause: null, peers}` |
+| GET | `/clients/attribution` | none | `{ip: {name, kind: container\|gateway, network, containers?}}` from the docker provider (empty without it). Gateways are bridge NAT IPs: `name` is `docker (bridge <network>)`, `containers` the containers behind it |
 | GET | `/clients/{ip}` | none | `ClientInfo` |
 | PUT | `/clients/{ip}/group` | `{group: string \| null}` (`null` removes the exact assignment) | `ClientInfo` (`404` unknown group) |
 | PUT | `/clients/{ip}/blocked` | `{blocked: bool}` | `ClientInfo` (`409` if a wider `acl.deny` network still covers it) |

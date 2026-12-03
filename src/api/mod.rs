@@ -580,6 +580,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["auth", "me"]) => ok(who),
         ("GET", ["status"]) | ("GET", ["overview"]) => ok(status(state).await),
         ("GET", ["stats"]) => ok(stats(state, from_query(q)?)),
+        ("GET", ["clients", "attribution"]) => ok(crate::providers::docker::attributions().iter().map(|(ip, a)| (ip.to_string(), a.clone())).collect::<BTreeMap<_, _>>()),
         ("GET", ["explain"]) => explain(state, from_query(q)?).await,
         ("GET", ["upstreams"]) => ok(upstreams(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),

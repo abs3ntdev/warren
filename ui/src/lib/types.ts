@@ -615,3 +615,12 @@ export interface SearchLeaks {
 	names: { name: string; count: number; clients: number; client_ips: string[]; rcode: number | null }[];
 	clients: { client: string; count: number; names: number; example: string }[];
 }
+
+/** `GET /clients/attribution`: Docker container / bridge-gateway names by client IP. */
+export interface ClientAttribution {
+	name: string;
+	kind: 'container' | 'gateway';
+	network: string;
+	/** Gateways: containers NATed behind it. */
+	containers?: string[];
+}

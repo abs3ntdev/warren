@@ -63,7 +63,75 @@ pub struct Container {
     pub names: Vec<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub network_settings: NetworkSettings,
 }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetworkSettings {
+    #[serde(default)]
+    pub networks: BTreeMap<String, Endpoint>,
+}
+
+/// One container network attachment (`NetworkSettings.Networks.<name>`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Endpoint {
+    #[serde(rename = "IPAddress", default)]
+    pub ip_address: String,
+    #[serde(rename = "GlobalIPv6Address", default)]
+    pub global_ipv6_address: String,
+    #[serde(default)]
+    pub gateway: String,
+    #[serde(rename = "IPv6Gateway", default)]
+    pub ipv6_gateway: String,
+}
+
+/// Who a client IP is on the Docker host: a container, or a bridge gateway (containers on a
+/// bridge network NAT their DNS through it, so all of them appear as that one IP).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct Attribution {
+    /// Display name: the container name, or `docker (bridge <network>)` for a gateway.
+    pub name: String,
+    /// `container` or `gateway`.
+    pub kind: String,
+    pub network: String,
+    /// For gateways: containers behind it (sorted).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<String>,
+}
+
+/// client IP -> attribution, from all containers (any network).
+pub fn attribution(containers: &[Container]) -> BTreeMap<std::net::IpAddr, Attribution> {
+    let mut m: BTreeMap<std::net::IpAddr, Attribution> = BTreeMap::new();
+    for c in containers {
+        let Some(name) = c.name() else { continue };
+        for (net, ep) in &c.network_settings.networks {
+            for ip in [&ep.ip_address, &ep.global_ipv6_address].into_iter().filter_map(|s| s.parse().ok()) {
+                m.insert(ip, Attribution { name: name.to_string(), kind: "container".into(), network: net.clone(), containers: vec![] });
+            }
+            for gw in [&ep.gateway, &ep.ipv6_gateway].into_iter().filter_map(|s| s.parse::<std::net::IpAddr>().ok()) {
+                let e = m.entry(gw).or_insert_with(|| Attribution { name: format!("docker (bridge {net})"), kind: "gateway".into(), network: net.clone(), containers: vec![] });
+                if e.kind == "gateway" {
+                    e.containers.push(name.to_string());
+                }
+            }
+        }
+    }
+    for a in m.values_mut() {
+        a.containers.sort();
+        a.containers.dedup();
+    }
+    m
+}
+
+/// Latest attribution map published by the docker provider (empty without it).
+pub fn attributions() -> Arc<BTreeMap<std::net::IpAddr, Attribution>> {
+    ATTRIBUTION.load_full()
+}
+
+static ATTRIBUTION: std::sync::LazyLock<arc_swap::ArcSwap<BTreeMap<std::net::IpAddr, Attribution>>> = std::sync::LazyLock::new(Default::default);
 
 impl Container {
     /// DNS label for this container, if valid.
@@ -353,6 +421,14 @@ impl DockerProvider {
         Some(n)
     }
 
+    /// All running containers (any network), for client attribution.
+    pub async fn fetch_all(&self) -> Result<Vec<Container>> {
+        let body = tokio::time::timeout(Duration::from_secs(10), unix_get(&self.cfg.socket, "/containers/json"))
+            .await
+            .context("docker API timeout")??;
+        serde_json::from_str(&body).context("decoding container list")
+    }
+
     pub async fn fetch(&self) -> Result<Vec<Container>> {
         let filter = serde_json::json!({ "network": [self.cfg.network] }).to_string();
         let path = format!("/containers/json?filters={}", urlencode(&filter));
@@ -413,6 +489,10 @@ impl DockerProvider {
                 }
                 sink.publish(rules);
                 self.statuses.ok(NAME, n);
+                match self.fetch_all().await {
+                    Ok(all) => ATTRIBUTION.store(Arc::new(attribution(&all))),
+                    Err(e) => tracing::debug!("docker attribution refresh failed: {e:#}"),
+                }
                 if let Some(out) = &self.cfg.caddy_map_out {
                     let snippet = caddy_map(&hosts);
                     if last_map.as_deref() != Some(snippet.as_str()) {
@@ -515,6 +595,7 @@ mod tests {
             labels: l
                 .map(|l| [(HOST_LABEL.to_string(), l.to_string())].into())
                 .unwrap_or_default(),
+            network_settings: Default::default(),
         };
         assert_eq!(c("Jellyfin", None).host().as_deref(), Some("jellyfin"));
         assert_eq!(c("x", Some("media")).host().as_deref(), Some("media"));
@@ -675,13 +756,32 @@ mod tests {
         // Stream closed -> reconnect with backoff; new stream still drives refreshes.
         until(|| d.events_conns.load(Ordering::SeqCst) >= 2).await;
         tokio::time::sleep(Duration::from_millis(400)).await; // let the catch-up refresh settle
-        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]},{"Names":["/radarr"]}]"#.into();
+        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]},{"Names":["/radarr"],"NetworkSettings":{"Networks":{"shipyard":{"IPAddress":"172.29.0.9","Gateway":"172.29.0.1"}}}}]"#.into();
         d.streams.send(vec![ev("start", "radarr")]).unwrap();
         until(|| store.lookup("radarr.asdf.cafe").is_some()).await;
+        // Refresh also publishes client attribution (from the unfiltered container list).
+        until(|| attributions().get(&"172.29.0.1".parse().unwrap()).is_some_and(|a| a.containers == ["radarr"])).await;
         // Unknown container (no DNS rule) dying does not alert.
         assert!(!alerts.lock().unwrap().iter().any(|k| k.contains("radarr")));
         h.abort();
         let _ = std::fs::remove_file(&d.path);
+    }
+
+    #[test]
+    fn attribution_maps_containers_and_bridge_gateways() {
+        let cs: Vec<Container> = serde_json::from_str(r#"[
+            {"Names":["/sonarr"],"NetworkSettings":{"Networks":{"shipyard":{"IPAddress":"172.19.0.5","Gateway":"172.19.0.1"}}}},
+            {"Names":["/radarr"],"NetworkSettings":{"Networks":{"shipyard":{"IPAddress":"172.19.0.6","Gateway":"172.19.0.1","GlobalIPv6Address":"fd00::6"}}}},
+            {"Names":["/host"],"NetworkSettings":{"Networks":{"host":{"IPAddress":"","Gateway":""}}}}
+        ]"#).unwrap();
+        let m = attribution(&cs);
+        let gw = &m[&"172.19.0.1".parse().unwrap()];
+        assert_eq!(gw.name, "docker (bridge shipyard)");
+        assert_eq!(gw.kind, "gateway");
+        assert_eq!(gw.containers, vec!["radarr", "sonarr"]);
+        assert_eq!(m[&"172.19.0.5".parse().unwrap()].name, "sonarr");
+        assert_eq!(m[&"fd00::6".parse().unwrap()].kind, "container");
+        assert_eq!(m.len(), 4, "host-network container contributes nothing");
     }
 
     #[test]

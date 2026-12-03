@@ -85,7 +85,7 @@ export async function handleClients(c: MockCtx, path: string, m: string, req: Re
 		const peers = query.has('from_peer') ? [] : [{ peer: 'http://dns-b:8053', ok: true, error: null }];
 		return c.json({ pause: pauseFor(c, null, null), peers });
 	}
-	if ((mt = path.match(/^\/clients\/([^/]+)(?:\/(group|blocked|pause))?$/))) {
+	if (path !== '/clients/attribution' && (mt = path.match(/^\/clients\/([^/]+)(?:\/(group|blocked|pause))?$/))) {
 		const ip = decodeURIComponent(mt[1]);
 		if (!validIp(ip)) return c.err(400, 'bad_request', `bad client ip "${ip}"`);
 		const sub = mt[2];

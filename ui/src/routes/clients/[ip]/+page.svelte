@@ -57,7 +57,7 @@
 	const ownPause = $derived(info?.pause && info.pause.client === ip ? info.pause : null);
 </script>
 
-<PageHeader title={dev?.name ?? ip} sub={`${ip}${info?.group ? ` · group ${info.group}` : ''}`}>
+<PageHeader title={dev?.name ?? app.attribution[ip]?.name ?? ip} sub={`${ip}${info?.group ? ` · group ${info.group}` : ''}`}>
 	{#snippet actions()}
 		<a class="btn" href={`/broken?client=${encodeURIComponent(ip)}`}>Site broken?</a>
 		<a class="btn" href={`/querylog?client=${encodeURIComponent(ip)}`}>Query log →</a>
@@ -65,6 +65,13 @@
 </PageHeader>
 
 {#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
+{#if app.attribution[ip]?.kind === 'gateway'}
+	{@const a = app.attribution[ip]}
+	<div class="card mb-4 text-sm" aria-label="docker gateway">
+		Docker bridge gateway for network <span class="font-mono">{a.network}</span>: containers on this bridge without their own DNS route through this IP, so their queries are counted here.
+		{#if a.containers?.length}<div class="mt-1 text-muted">Behind it: {a.containers.join(', ')}</div>{/if}
+	</div>
+{/if}
 
 <div class="grid gap-4 lg:grid-cols-[1fr_1.2fr]">
 	<section class="card" aria-label="identity">

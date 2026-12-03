@@ -713,6 +713,11 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path === '/ratelimit':
 				return json({ enabled: true, qps: 200, burst: 400, action: 'drop', limited_total: 5321, tracked_clients: 14, clients: [{ client: '192.168.0.66', limited: 5300, tokens: 0, limiting: true }, { client: '192.168.0.57', limited: 21, tokens: 380, limiting: false }] });
+			case path === '/clients/attribution':
+				return json({
+					'172.19.0.1': { name: 'docker (bridge shipyard)', kind: 'gateway', network: 'shipyard', containers: ['radarr', 'sonarr'] },
+					'172.19.0.7': { name: 'jellyfin', kind: 'container', network: 'shipyard' }
+				});
 			case path === '/stats': {
 				const n = Math.min(Math.max(Number(p.get('top') ?? 20), 1), 100);
 				const st = rows.filter((r) => r.tsMs > now() - 86400_000 && (p.get('include_system') === 'true' || !r.system));

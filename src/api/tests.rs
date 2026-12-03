@@ -369,6 +369,9 @@ async fn temp_rules_stats_upstreams_plugins() {
         let (_, v) = call(&s, "GET", "/stats?top=5", Some(READER), None).await;
         assert!(names(&v).is_empty(), "client filter: {v}");
     }
+    let (st, v) = call(&s, "GET", "/clients/attribution", Some(READER), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v.is_object(), "{v}");
     let (_, v) = call(&s, "GET", "/upstreams", Some(READER), None).await;
     assert_eq!(v["upstreams"][0]["upstream"], "udp://127.0.0.1:9", "{v}");
     {

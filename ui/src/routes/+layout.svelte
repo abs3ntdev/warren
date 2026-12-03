@@ -40,7 +40,10 @@
 	}
 
 	$effect(() => {
-		if (app.authed) app.loadDevices();
+		if (app.authed) {
+			app.loadDevices();
+			app.loadAttribution();
+		}
 	});
 	// Small cluster-sync indicator (hidden when no peers or the API lacks the route).
 	let sync = $state<SyncStatus | null>(null);

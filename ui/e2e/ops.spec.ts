@@ -43,3 +43,10 @@ test('search leaks: devices and leaked names from the query log', async ({ page,
 	await expect(page.getByTestId('leak-clients')).toContainText('kids-ipad');
 	expect(apiCalls.some((c) => c.path.startsWith('/querylog/search-leaks'))).toBe(true);
 });
+
+test('docker bridge gateway client is attributed', async ({ page, apiCalls }) => {
+	await page.goto('/clients/172.19.0.1');
+	await expect(page.getByRole('heading', { level: 1, name: 'docker (bridge shipyard)' })).toBeVisible();
+	await expect(page.getByLabel('docker gateway')).toContainText('radarr, sonarr');
+	expect(apiCalls.some((c) => c.path === '/clients/attribution')).toBe(true);
+});
