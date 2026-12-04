@@ -36,7 +36,11 @@ fn cfg(extra: &str) -> Option<Config> {
           "$schema": "x"
         }}"#,
         d = dir.display(),
-        blocking = if extra.contains("\"blocking\"") { "" } else { r#""blocking": { "enabled": false },"# },
+        blocking = if extra.contains("\"blocking\"") {
+            ""
+        } else {
+            r#""blocking": { "enabled": false },"#
+        },
     );
     warren::config::parse_jsonc(&text, "bench").ok()
 }
@@ -44,19 +48,39 @@ fn cfg(extra: &str) -> Option<Config> {
 fn variants() -> Vec<(&'static str, &'static str, IpAddr)> {
     vec![
         ("default", "", "192.168.0.50".parse().unwrap()),
-        ("rl_off_public", r#""ratelimit": { "enabled": false },"#, "203.0.113.50".parse().unwrap()),
-        ("rl_on_public", r#""ratelimit": { "enabled": true, "qps": 1000000, "burst": 1000000 },"#, "203.0.113.50".parse().unwrap()),
+        (
+            "rl_off_public",
+            r#""ratelimit": { "enabled": false },"#,
+            "203.0.113.50".parse().unwrap(),
+        ),
+        (
+            "rl_on_public",
+            r#""ratelimit": { "enabled": true, "qps": 1000000, "burst": 1000000 },"#,
+            "203.0.113.50".parse().unwrap(),
+        ),
         // Blocking on with a LAN group (the canary rule lives in the group table on trees that have it).
-        ("blocking_group", r#""blocking": { "groups": [{ "name": "lan", "clients": ["192.168.0.0/16"], "block": ["ads.example"] }] },"#, "192.168.0.50".parse().unwrap()),
+        (
+            "blocking_group",
+            r#""blocking": { "groups": [{ "name": "lan", "clients": ["192.168.0.0/16"], "block": ["ads.example"] }] },"#,
+            "192.168.0.50".parse().unwrap(),
+        ),
         // Same table contents as a base tree: canary rule off (isolates code cost from table size).
-        ("blocking_group_nocanary", r#""blocking": { "firefox_canary": false, "groups": [{ "name": "lan", "clients": ["192.168.0.0/16"], "block": ["ads.example"] }] },"#, "192.168.0.50".parse().unwrap()),
+        (
+            "blocking_group_nocanary",
+            r#""blocking": { "firefox_canary": false, "groups": [{ "name": "lan", "clients": ["192.168.0.0/16"], "block": ["ads.example"] }] },"#,
+            "192.168.0.50".parse().unwrap(),
+        ),
     ]
 }
 
 /// What a UDP listener runs per datagram: `handle_bytes_limited` only when the limiter is on
 /// (decided at spawn), else `handle_bytes`, identical to base trees.
 async fn entry(r: &Resolver, client: IpAddr, q: &[u8]) -> Option<Vec<u8>> {
-    if r.ratelimit().enabled() { r.handle_bytes_limited(client, q, false).await } else { r.handle_bytes(client, q).await }
+    if r.ratelimit().enabled() {
+        r.handle_bytes_limited(client, q, false).await
+    } else {
+        r.handle_bytes(client, q).await
+    }
 }
 
 fn limited(r: &Resolver) -> bool {
@@ -71,7 +95,10 @@ fn req(name: &str) -> Vec<u8> {
 }
 
 fn bench(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let q = req("app.home.test.");
     for (label, extra, client) in variants() {
         let Some(cfg) = cfg(extra) else {
@@ -79,16 +106,28 @@ fn bench(c: &mut Criterion) {
             continue;
         };
         let r = Resolver::new(&cfg).unwrap();
-        c.bench_function(&format!("lookup/rewrite/{label}"), |b| b.iter(|| black_box(rt.block_on(entry(&r, client, black_box(&q))))));
+        c.bench_function(&format!("lookup/rewrite/{label}"), |b| {
+            b.iter(|| black_box(rt.block_on(entry(&r, client, black_box(&q)))))
+        });
     }
 }
 
 /// Instruction-count mode: `WARREN_LOOKUP_ITERS=N lookup <variant>`.
 fn counted(iters: u64, variant: &str) {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     // `blocking_group` resolves a blocked name so the compiled table is on the path.
-    let q = req(if variant.starts_with("blocking_group") { "x.ads.example." } else { "app.home.test." });
-    let (_, extra, client) = variants().into_iter().find(|v| v.0 == variant).expect("unknown variant");
+    let q = req(if variant.starts_with("blocking_group") {
+        "x.ads.example."
+    } else {
+        "app.home.test."
+    });
+    let (_, extra, client) = variants()
+        .into_iter()
+        .find(|v| v.0 == variant)
+        .expect("unknown variant");
     // Base tree has no `ratelimit`: `*_public` variants fall back to its plain config.
     let Some(cfg) = cfg(extra).or_else(|| cfg("")) else {
         println!("unsupported");
@@ -116,7 +155,10 @@ criterion_group!(benches, bench);
 
 fn main() {
     if let Ok(n) = std::env::var("WARREN_LOOKUP_ITERS") {
-        let variant = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_else(|| "default".into());
+        let variant = std::env::args()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .unwrap_or_else(|| "default".into());
         counted(n.parse().unwrap(), &variant);
         return;
     }

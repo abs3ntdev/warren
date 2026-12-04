@@ -15,7 +15,10 @@ pub static PREFETCHED: AtomicU64 = AtomicU64::new(0);
 pub static HITS: AtomicU64 = AtomicU64::new(0);
 
 pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn prefetched_total() -> u64 {
@@ -51,7 +54,10 @@ pub struct Predictor<C> {
 
 impl<C: Clone> Predictor<C> {
     pub fn new(max_names: usize) -> Self {
-        Self { max_names: AtomicUsize::new(max_names.max(1)), inner: Mutex::new(HashMap::new()) }
+        Self {
+            max_names: AtomicUsize::new(max_names.max(1)),
+            inner: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn set_max_names(&self, n: usize) {
@@ -82,7 +88,15 @@ impl<C: Clone> Predictor<C> {
         }
         let mut hours = Box::new([0u16; SLOTS]);
         hours[s] = 1;
-        m.insert(key.to_string(), Entry { hours, total: 1, ctx: ctx(), last_seen: t });
+        m.insert(
+            key.to_string(),
+            Entry {
+                hours,
+                total: 1,
+                ctx: ctx(),
+                last_seen: t,
+            },
+        );
     }
 
     /// Keep the `keep` most queried names; halve survivors so old habits decay.
@@ -132,7 +146,10 @@ pub struct RateLimit {
 impl RateLimit {
     pub fn new(qps: u32) -> Self {
         let qps = qps.max(1) as f64;
-        Self { qps, state: Mutex::new((qps, std::time::Instant::now())) }
+        Self {
+            qps,
+            state: Mutex::new((qps, std::time::Instant::now())),
+        }
     }
 
     pub fn try_take(&self) -> bool {
@@ -173,7 +190,10 @@ mod tests {
         assert!(p.len() <= 6, "bounded to 2x max_names, got {}", p.len());
         assert!(p.get("n9").is_some() && p.get("n0").is_none());
         let c = p.candidates(t, 1, 2);
-        assert_eq!(c.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["n9", "n8"]);
+        assert_eq!(
+            c.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            vec!["n9", "n8"]
+        );
     }
 
     #[test]

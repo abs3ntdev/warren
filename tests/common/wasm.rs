@@ -14,12 +14,21 @@ pub fn build_plugin(name: &str) -> PathBuf {
         "failover-a" => ("plugins/failover-a", "warren_plugin_failover_a.wasm"),
         "misbehave" => ("tests/plugins/misbehave", "warren_plugin_misbehave.wasm"),
         "pg-querylog" => ("plugins/pg-querylog", "warren_plugin_pg_querylog.wasm"),
-        "blocklist-http" => ("plugins/blocklist-http", "warren_plugin_blocklist_http.wasm"),
+        "blocklist-http" => (
+            "plugins/blocklist-http",
+            "warren_plugin_blocklist_http.wasm",
+        ),
         "insights" => ("plugins/insights", "warren_plugin_insights.wasm"),
         "tailscale" => ("plugins/tailscale", "warren_plugin_tailscale.wasm"),
         "devices" => ("plugins/devices", "warren_plugin_devices.wasm"),
-        "config-history" => ("plugins/config-history", "warren_plugin_config_history.wasm"),
-        "example-leases" => ("plugins/example-leases", "warren_plugin_example_leases.wasm"),
+        "config-history" => (
+            "plugins/config-history",
+            "warren_plugin_config_history.wasm",
+        ),
+        "example-leases" => (
+            "plugins/example-leases",
+            "warren_plugin_example_leases.wasm",
+        ),
         "hotprobe" => ("tests/plugins/hotprobe", "warren_plugin_hotprobe.wasm"),
         _ => panic!("unknown plugin {name}"),
     };
@@ -31,17 +40,30 @@ pub fn build_plugin(name: &str) -> PathBuf {
         Path::new(&d).join(format!("{name}.wasm"))
     } else {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
-        let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .args(["build", "--release", "--locked", "--target", "wasm32-wasip2", "--quiet"])
-            .current_dir(&crate_dir)
-            // Don't inherit the host test build's flags / target dir.
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("CARGO_BUILD_TARGET")
-            .status()
-            .expect("running cargo for plugin");
-        assert!(status.success(), "building {dir} for wasm32-wasip2 failed (rustup target add wasm32-wasip2?)");
-        crate_dir.join("target/wasm32-wasip2/release").join(artifact)
+        let status =
+            std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args([
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--target",
+                    "wasm32-wasip2",
+                    "--quiet",
+                ])
+                .current_dir(&crate_dir)
+                // Don't inherit the host test build's flags / target dir.
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET")
+                .status()
+                .expect("running cargo for plugin");
+        assert!(
+            status.success(),
+            "building {dir} for wasm32-wasip2 failed (rustup target add wasm32-wasip2?)"
+        );
+        crate_dir
+            .join("target/wasm32-wasip2/release")
+            .join(artifact)
     };
     g.as_mut().unwrap().insert(name.to_string(), path.clone());
     path

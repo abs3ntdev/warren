@@ -36,7 +36,9 @@ async fn mock(mode: Mode, delay: Duration) -> Mock {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                return;
+            };
             h.fetch_add(1, Ordering::SeqCst);
             let req = Message::from_vec(&buf[..n]).unwrap();
             let dnssec = req.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
@@ -51,10 +53,19 @@ async fn mock(mode: Mode, delay: Duration) -> Mock {
                 resp.metadata.recursion_available = true;
                 let q = req.queries[0].clone();
                 resp.add_query(q.clone());
-                resp.add_answer(Record::from_rdata(q.name.clone(), 120, RData::A(A("203.0.113.7".parse().unwrap()))));
+                resp.add_answer(Record::from_rdata(
+                    q.name.clone(),
+                    120,
+                    RData::A(A("203.0.113.7".parse().unwrap())),
+                ));
                 if dnssec {
                     resp.metadata.authentic_data = true;
-                    let rrsig = RData::Unknown { code: RecordType::RRSIG, rdata: NULL::with(vec![0, 1, 13, 2, 0, 0, 0, 120, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0xaa, 0xbb]) };
+                    let rrsig = RData::Unknown {
+                        code: RecordType::RRSIG,
+                        rdata: NULL::with(vec![
+                            0, 1, 13, 2, 0, 0, 0, 120, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0xaa, 0xbb,
+                        ]),
+                    };
                     resp.add_answer(Record::from_rdata(q.name.clone(), 120, rrsig));
                     let mut e = Edns::new();
                     e.set_dnssec_ok(true);
@@ -95,7 +106,11 @@ fn rand_id() -> u16 {
 }
 
 async fn ask(r: &Resolver, m: &Message) -> Message {
-    r.handle(IpAddr::from([127, 0, 0, 1]), m).await.0.into_message().expect("dropped")
+    r.handle(IpAddr::from([127, 0, 0, 1]), m)
+        .await
+        .0
+        .into_message()
+        .expect("dropped")
 }
 
 async fn fan_out(r: &Resolver, name: &'static str, n: usize) -> Vec<Message> {
@@ -105,7 +120,10 @@ async fn fan_out(r: &Resolver, name: &'static str, n: usize) -> Vec<Message> {
             tokio::spawn(async move {
                 let q = req(name, false);
                 let resp = ask(&r, &q).await;
-                assert_eq!(resp.metadata.id, q.metadata.id, "each waiter gets its own id");
+                assert_eq!(
+                    resp.metadata.id, q.metadata.id,
+                    "each waiter gets its own id"
+                );
                 resp
             })
         })
@@ -123,7 +141,11 @@ async fn concurrent_misses_send_one_upstream_query() {
     let r = resolver(up.addr, 2000, 10);
     let before = warren::metrics::global().upstream_coalesced_total();
     let answers = fan_out(&r, "herd.example.", 50).await;
-    assert_eq!(up.hits.load(Ordering::SeqCst), 1, "exactly one upstream query");
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        1,
+        "exactly one upstream query"
+    );
     for a in &answers {
         assert_eq!(a.metadata.response_code, ResponseCode::NoError);
         let ips: Vec<_> = a.answers.iter().filter_map(|r| r.data.ip_addr()).collect();
@@ -140,8 +162,16 @@ async fn upstream_error_fans_out_to_all_waiters() {
     let up = mock(Mode::Silent, Duration::ZERO).await;
     let r = resolver(up.addr, 300, 10);
     let answers = fan_out(&r, "fail.example.", 50).await;
-    assert_eq!(up.hits.load(Ordering::SeqCst), 1, "exactly one upstream query");
-    assert!(answers.iter().all(|a| a.metadata.response_code == ResponseCode::ServFail));
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        1,
+        "exactly one upstream query"
+    );
+    assert!(
+        answers
+            .iter()
+            .all(|a| a.metadata.response_code == ResponseCode::ServFail)
+    );
     // Flight removed after the error: a retry goes upstream again.
     ask(&r, &req("fail.example.", false)).await;
     assert_eq!(up.hits.load(Ordering::SeqCst), 2);
@@ -157,7 +187,11 @@ async fn prefetch_refresh_runs_once_per_key() {
     let answers = fan_out(&r, "pre.example.", 50).await;
     assert!(answers.iter().all(|a| a.answers.len() == 1));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(up.hits.load(Ordering::SeqCst), 2, "50 prefetch hits trigger one refresh");
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        2,
+        "50 prefetch hits trigger one refresh"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -165,7 +199,11 @@ async fn dnssec_passthrough_and_separate_cache() {
     let up = mock(Mode::Answer, Duration::ZERO).await;
     let r = resolver(up.addr, 2000, 10);
 
-    let has_rrsig = |m: &Message| m.answers.iter().any(|r| r.record_type() == RecordType::RRSIG);
+    let has_rrsig = |m: &Message| {
+        m.answers
+            .iter()
+            .any(|r| r.record_type() == RecordType::RRSIG)
+    };
     let do_bit = |m: &Message| m.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
 
     // Plain query: unchanged behaviour, DO=0 upstream, no RRSIG, no AD.
@@ -182,7 +220,11 @@ async fn dnssec_passthrough_and_separate_cache() {
         let wire = Message::from_vec(&d.to_vec().unwrap()).unwrap();
         assert!(has_rrsig(&wire) && wire.metadata.authentic_data);
     }
-    assert_eq!(*up.saw_do.lock().unwrap(), vec![false, true], "second DO query cached separately");
+    assert_eq!(
+        *up.saw_do.lock().unwrap(),
+        vec![false, true],
+        "second DO query cached separately"
+    );
     // Non-DO client still gets the stripped answer from its own cache entry.
     let plain2 = ask(&r, &req("signed.example.", false)).await;
     assert!(!has_rrsig(&plain2) && !plain2.metadata.authentic_data);
@@ -195,11 +237,20 @@ async fn local_answers_never_carry_ad() {
     let mut cfg = Config::default();
     cfg.upstream.servers = vec![format!("udp://{}", up.addr)];
     cfg.blocking.enabled = false;
-    cfg.rewrites = vec![serde_json::from_value(serde_json::json!({ "name": "*.home.test", "answer": "192.168.0.9" })).unwrap()];
+    cfg.rewrites = vec![
+        serde_json::from_value(
+            serde_json::json!({ "name": "*.home.test", "answer": "192.168.0.9" }),
+        )
+        .unwrap(),
+    ];
     let r = Resolver::new(&cfg).unwrap();
     let m = ask(&r, &req("nas.home.test.", true)).await;
     assert_eq!(m.answers.len(), 1);
     assert!(!m.metadata.authentic_data);
-    assert!(!m.answers.iter().any(|r| r.record_type() == RecordType::RRSIG));
+    assert!(
+        !m.answers
+            .iter()
+            .any(|r| r.record_type() == RecordType::RRSIG)
+    );
     assert_eq!(up.hits.load(Ordering::SeqCst), 0);
 }

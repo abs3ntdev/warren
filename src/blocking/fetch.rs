@@ -18,7 +18,11 @@ pub fn decode(bytes: &[u8], max: usize) -> Result<String> {
     } else if bytes.starts_with(ZSTD) {
         read_capped(zstd::stream::read::Decoder::new(bytes)?, max, "zstd")?
     } else if bytes.starts_with(XZ) {
-        read_capped(liblzma::read::XzDecoder::new_multi_decoder(bytes), max, "xz")?
+        read_capped(
+            liblzma::read::XzDecoder::new_multi_decoder(bytes),
+            max,
+            "xz",
+        )?
     } else {
         if bytes.len() > max {
             bail!("list body is {} bytes, exceeds limit of {max}", bytes.len());
@@ -37,7 +41,9 @@ pub fn decode(bytes: &[u8], max: usize) -> Result<String> {
 
 fn read_capped(r: impl Read, max: usize, what: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    r.take(max as u64 + 1).read_to_end(&mut out).map_err(|e| anyhow::anyhow!("{what} decode failed: {e}"))?;
+    r.take(max as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| anyhow::anyhow!("{what} decode failed: {e}"))?;
     if out.len() > max {
         bail!("decompressed {what} list exceeds limit of {max} bytes");
     }

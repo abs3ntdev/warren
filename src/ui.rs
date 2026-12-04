@@ -17,7 +17,11 @@ struct Assets;
 
 /// Paths owned by the server, never served from the UI bundle.
 pub fn reserved(path: &str) -> bool {
-    path == "/health" || path == "/metrics" || path == "/api" || path.starts_with("/api/") || path.starts_with("/plugins/")
+    path == "/health"
+        || path == "/metrics"
+        || path == "/api"
+        || path.starts_with("/api/")
+        || path.starts_with("/plugins/")
 }
 
 /// True when the binary carries the real UI build (not the placeholder page).
@@ -33,7 +37,9 @@ pub fn serve(method: &http::Method, path: &str) -> hyper::Response<Full<Bytes>> 
             .status(http::StatusCode::METHOD_NOT_ALLOWED)
             .header(http::header::ALLOW, "GET, HEAD")
             .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(b"{\"error\":\"method not allowed\"}")))
+            .body(Full::new(Bytes::from_static(
+                b"{\"error\":\"method not allowed\"}",
+            )))
             .expect("valid response");
     }
     let rel = path.trim_start_matches('/');
@@ -48,22 +54,36 @@ pub fn serve(method: &http::Method, path: &str) -> hyper::Response<Full<Bytes>> 
                 .body(Full::new(Bytes::from_static(b"not found")))
                 .expect("valid response");
         }
-        None => ("index.html".to_string(), Assets::get("index.html").expect("index.html embedded")),
+        None => (
+            "index.html".to_string(),
+            Assets::get("index.html").expect("index.html embedded"),
+        ),
     };
     let ctype = mime_guess::from_path(&name).first_or_octet_stream();
-    let ctype = if ctype.type_() == mime_guess::mime::TEXT || ctype.subtype() == mime_guess::mime::JAVASCRIPT || ctype.subtype() == mime_guess::mime::JSON {
+    let ctype = if ctype.type_() == mime_guess::mime::TEXT
+        || ctype.subtype() == mime_guess::mime::JAVASCRIPT
+        || ctype.subtype() == mime_guess::mime::JSON
+    {
         format!("{}; charset=utf-8", ctype.essence_str())
     } else {
         ctype.essence_str().to_string()
     };
-    let cache = if name.starts_with("_app/immutable/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = if name.starts_with("_app/immutable/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     let etag = format!("\"{}\"", hex::encode(&file.metadata.sha256_hash()[..16]));
     let body = match file.data {
         Cow::Borrowed(b) => Bytes::from_static(b),
         Cow::Owned(v) => Bytes::from(v),
     };
     let len = body.len();
-    let body = if method == http::Method::HEAD { Bytes::new() } else { body };
+    let body = if method == http::Method::HEAD {
+        Bytes::new()
+    } else {
+        body
+    };
     resp.status(http::StatusCode::OK)
         .header(http::header::CONTENT_TYPE, ctype)
         .header(http::header::CACHE_CONTROL, cache)
@@ -95,7 +115,12 @@ fn lookup(rel: &str) -> Option<(String, rust_embed::EmbeddedFile)> {
 /// the SPA shell, so a missing `.js` never comes back as HTML. `/_app/*` is always an asset path.
 /// Route params such as IPs (`/clients/192.168.0.5`) or names (`/devices/nas.lan`) still get the shell.
 fn is_file_like(rel: &str) -> bool {
-    rel.starts_with("_app/") || rel.rsplit('/').next().and_then(|s| s.rsplit_once('.')).is_some_and(|(_, ext)| mime_guess::from_ext(ext).first().is_some())
+    rel.starts_with("_app/")
+        || rel
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.rsplit_once('.'))
+            .is_some_and(|(_, ext)| mime_guess::from_ext(ext).first().is_some())
 }
 
 #[cfg(test)]
@@ -105,19 +130,41 @@ mod tests {
 
     async fn get(path: &str) -> (u16, String, String, String) {
         let r = serve(&http::Method::GET, path);
-        let h = |n| r.headers().get(n).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
-        let (ct, cc) = (h(http::header::CONTENT_TYPE), h(http::header::CACHE_CONTROL));
+        let h = |n| {
+            r.headers()
+                .get(n)
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        };
+        let (ct, cc) = (
+            h(http::header::CONTENT_TYPE),
+            h(http::header::CACHE_CONTROL),
+        );
         let st = r.status().as_u16();
-        let body = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        let body = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
         (st, ct, cc, body)
     }
 
     #[test]
     fn reserved_paths() {
-        for p in ["/api", "/api/v1/status", "/api/other", "/health", "/metrics", "/plugins/x/y"] {
+        for p in [
+            "/api",
+            "/api/v1/status",
+            "/api/other",
+            "/health",
+            "/metrics",
+            "/plugins/x/y",
+        ] {
             assert!(reserved(p), "{p}");
         }
-        for p in ["/", "/querylog", "/_app/immutable/x.js", "/apix", "/healthz"] {
+        for p in [
+            "/",
+            "/querylog",
+            "/_app/immutable/x.js",
+            "/apix",
+            "/healthz",
+        ] {
             assert!(!reserved(p), "{p}");
         }
     }
@@ -145,7 +192,11 @@ mod tests {
     #[tokio::test]
     async fn assets_have_types_and_cache() {
         // Only with the real build embedded (the placeholder has no assets).
-        let Some(js) = Assets::iter().find(|n| n.starts_with("_app/immutable/") && n.ends_with(".js")) else { return };
+        let Some(js) =
+            Assets::iter().find(|n| n.starts_with("_app/immutable/") && n.ends_with(".js"))
+        else {
+            return;
+        };
         let (st, ct, cc, _) = get(&format!("/{js}")).await;
         assert_eq!(st, 200);
         assert_eq!(ct, "text/javascript; charset=utf-8");

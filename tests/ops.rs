@@ -11,9 +11,9 @@ use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::{Value, json};
+use tokio::net::UdpSocket;
 use warren::config::Config;
 use warren::server::Server;
-use tokio::net::UdpSocket;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_warren")
@@ -29,7 +29,10 @@ fn tmpdir(tag: &str) -> PathBuf {
         "warren-ops-{tag}-{}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -44,14 +47,20 @@ async fn fake_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                return;
+            };
             h.fetch_add(1, Ordering::SeqCst);
             let req = Message::from_vec(&buf[..n]).unwrap();
             let mut resp = Message::response(req.metadata.id, OpCode::Query);
             let q = req.queries[0].clone();
             resp.add_query(q.clone());
             if q.query_type == RecordType::A {
-                resp.add_answer(Record::from_rdata(q.name.clone(), 300, RData::A(A("93.184.216.34".parse().unwrap()))));
+                resp.add_answer(Record::from_rdata(
+                    q.name.clone(),
+                    300,
+                    RData::A(A("93.184.216.34".parse().unwrap())),
+                ));
             }
             sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
         }
@@ -107,8 +116,17 @@ impl H {
         if !cfg.exists() {
             std::fs::write(&cfg, config_text(&dir, up, "10.0.0.1")).unwrap();
         }
-        let server = Server::start(Config::load(&cfg).unwrap(), Some(cfg.clone())).await.unwrap();
-        Self { server, socket: dir.join("control.sock"), dir, cfg, hits, up }
+        let server = Server::start(Config::load(&cfg).unwrap(), Some(cfg.clone()))
+            .await
+            .unwrap();
+        Self {
+            server,
+            socket: dir.join("control.sock"),
+            dir,
+            cfg,
+            hits,
+            up,
+        }
     }
 
     async fn query(&self, src: &str, name: &str) -> Message {
@@ -116,20 +134,37 @@ impl H {
         let mut req = Message::query();
         req.metadata.recursion_desired = true;
         req.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        sock.send_to(&req.to_vec().unwrap(), self.server.dns_addrs[0]).await.unwrap();
+        sock.send_to(&req.to_vec().unwrap(), self.server.dns_addrs[0])
+            .await
+            .unwrap();
         let mut buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         Message::from_vec(&buf[..n]).unwrap()
     }
 
     /// Run the real CLI binary against this server.
     async fn cli(&self, args: &[&str]) -> Value {
         let mut cmd = Command::new(bin());
-        cmd.arg("--json").arg("-c").arg(&self.cfg).arg("--socket").arg(&self.socket).args(args);
-        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap()).await.unwrap();
+        cmd.arg("--json")
+            .arg("-c")
+            .arg(&self.cfg)
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(args);
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "cli {args:?} failed: {stdout} {}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bad json from {args:?}: {e}: {stdout}"))
+        assert!(
+            out.status.success(),
+            "cli {args:?} failed: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("bad json from {args:?}: {e}: {stdout}"))
     }
 }
 
@@ -141,19 +176,44 @@ fn ips(m: &Message) -> Vec<IpAddr> {
 fn import_technitium_fixtures_validate() {
     let dir = tmpdir("import");
     let out = dir.join("imported.jsonc");
-    let o = Command::new(bin()).args(["--json", "import-technitium"]).arg(fixtures()).arg("-o").arg(&out).output().unwrap();
+    let o = Command::new(bin())
+        .args(["--json", "import-technitium"])
+        .arg(fixtures())
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 
-    let v = Command::new(bin()).arg("--json").arg("-c").arg(&out).arg("validate").output().unwrap();
-    assert!(v.status.success(), "validate failed: {}", String::from_utf8_lossy(&v.stdout));
+    let v = Command::new(bin())
+        .arg("--json")
+        .arg("-c")
+        .arg(&out)
+        .arg("validate")
+        .output()
+        .unwrap();
+    assert!(
+        v.status.success(),
+        "validate failed: {}",
+        String::from_utf8_lossy(&v.stdout)
+    );
 
     let cfg = Config::load(&out).unwrap();
     // Advanced Blocking: groups, networkGroupMap, lists, allowed, TTL, refresh.
-    let names: Vec<_> = cfg.blocking.groups.iter().map(|g| g.name.as_str()).collect();
+    let names: Vec<_> = cfg
+        .blocking
+        .groups
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect();
     assert_eq!(names, ["default-lan", "guests", "cameras", "iot"]);
     let g = |n: &str| cfg.blocking.groups.iter().find(|g| g.name == n).unwrap();
     assert!(g("default-lan").clients.contains(&"::/0".parse().unwrap()));
-    assert!(g("default-lan").clients.contains(&"0.0.0.0/0".parse().unwrap()));
+    assert!(
+        g("default-lan")
+            .clients
+            .contains(&"0.0.0.0/0".parse().unwrap())
+    );
     assert_eq!(g("iot").clients, vec!["192.168.40.0/24".parse().unwrap()]);
     assert_eq!(g("default-lan").allow, vec!["api.enso.finance"]);
     assert!(g("iot").allow.contains(&"googlevideo.com".to_string()));
@@ -170,11 +230,26 @@ fn import_technitium_fixtures_validate() {
     assert!(cfg.acl.allow.contains(&"127.0.0.1/32".parse().unwrap()));
     assert!(cfg.acl.drop_any);
     // Zones: forwarders for lan + reverse zone, A records for asdf.cafe.
-    let fwd = |z: &str| cfg.forwarders.iter().find(|f| f.zone == z).map(|f| f.servers.clone());
+    let fwd = |z: &str| {
+        cfg.forwarders
+            .iter()
+            .find(|f| f.zone == z)
+            .map(|f| f.servers.clone())
+    };
     assert_eq!(fwd("lan"), Some(vec!["192.168.0.1".to_string()]));
-    assert_eq!(fwd("0.168.192.in-addr.arpa"), Some(vec!["192.168.0.1".to_string()]));
-    let rw = cfg.rewrites.iter().find(|r| r.name == "*.asdf.cafe").expect("wildcard rewrite");
-    assert_eq!(rw.answer.as_ref().unwrap().to_vec(), vec!["192.168.0.229".parse::<IpAddr>().unwrap()]);
+    assert_eq!(
+        fwd("0.168.192.in-addr.arpa"),
+        Some(vec!["192.168.0.1".to_string()])
+    );
+    let rw = cfg
+        .rewrites
+        .iter()
+        .find(|r| r.name == "*.asdf.cafe")
+        .expect("wildcard rewrite");
+    assert_eq!(
+        rw.answer.as_ref().unwrap().to_vec(),
+        vec!["192.168.0.229".parse::<IpAddr>().unwrap()]
+    );
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("// TODO:"));
     assert!(text.starts_with("// Generated"));
@@ -185,20 +260,43 @@ fn import_technitium_fixtures_validate() {
 
 #[test]
 fn schema_file_is_up_to_date() {
-    let committed = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/warren.schema.json")).unwrap();
-    assert_eq!(committed, warren::config::schema_json(), "run `warren schema -o examples/warren.schema.json`");
+    let committed = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/warren.schema.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        committed,
+        warren::config::schema_json(),
+        "run `warren schema -o examples/warren.schema.json`"
+    );
     let v: Value = serde_json::from_str(&committed).unwrap();
     assert_eq!(v["$schema"], "https://json-schema.org/draft/2020-12/schema");
-    assert!(v["properties"]["rewrites"]["description"].as_str().is_some_and(|d| !d.is_empty()));
+    assert!(
+        v["properties"]["rewrites"]["description"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty())
+    );
 }
 
 #[test]
 fn config_errors_name_file_line_and_column() {
     let dir = tmpdir("errs");
-    std::fs::write(dir.join("10-ok.jsonc"), "// fine\n{ \"cache\": { \"min_ttl\": 0, }, }\n").unwrap();
-    std::fs::write(dir.join("20-bad.json"), "{\n  \"server\": {\n    \"bogus\": 1\n  }\n}\n").unwrap();
+    std::fs::write(
+        dir.join("10-ok.jsonc"),
+        "// fine\n{ \"cache\": { \"min_ttl\": 0, }, }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("20-bad.json"),
+        "{\n  \"server\": {\n    \"bogus\": 1\n  }\n}\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("ignored.toml"), "not loaded").unwrap();
-    std::fs::write(dir.join("warren.schema.json"), "{ \"title\": \"schema, not config\" }").unwrap();
+    std::fs::write(
+        dir.join("warren.schema.json"),
+        "{ \"title\": \"schema, not config\" }",
+    )
+    .unwrap();
     let e = format!("{:#}", Config::load(&dir).unwrap_err());
     // Unknown fields are reported at the enclosing object (`"server": {` on line 2).
     assert!(e.contains("20-bad.json:2:") && e.contains("bogus"), "{e}");
@@ -215,7 +313,11 @@ fn import_never_reads_other_apps() {
     let dir = tmpdir("import-secret");
     let apps = dir.join("apps");
     std::fs::create_dir_all(apps.join("Query Logs (Postgres)")).unwrap();
-    std::fs::write(apps.join("Query Logs (Postgres)/dnsApp.config"), r#"{"password":"hunter2"}"#).unwrap();
+    std::fs::write(
+        apps.join("Query Logs (Postgres)/dnsApp.config"),
+        r#"{"password":"hunter2"}"#,
+    )
+    .unwrap();
     let imp = warren::import::import(&dir).unwrap();
     let text = imp.to_jsonc().unwrap();
     assert!(!text.contains("hunter2"));
@@ -226,25 +328,71 @@ fn import_never_reads_other_apps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn temp_rules_cli_expiry_and_persistence() {
     let h = H::start("temp").await;
-    assert_eq!(h.query("127.0.0.1", "yt.example.").await.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(
+        h.query("127.0.0.1", "yt.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NoError
+    );
 
-    let r = h.cli(&["block", "yt.example", "--for", "1h", "--group", "default-lan", "--reason", "focus"]).await;
+    let r = h
+        .cli(&[
+            "block",
+            "yt.example",
+            "--for",
+            "1h",
+            "--group",
+            "default-lan",
+            "--reason",
+            "focus",
+        ])
+        .await;
     let id = r["id"].as_u64().unwrap();
     assert_eq!(r["reason"], "focus");
-    assert_eq!(h.query("127.0.0.1", "www.yt.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(
+        h.query("127.0.0.1", "www.yt.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NXDomain
+    );
     // Other group unaffected.
-    assert_eq!(h.query("127.0.0.40", "www.yt.example.").await.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(
+        h.query("127.0.0.40", "www.yt.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NoError
+    );
 
     // Expiry: a 1-second rule stops applying.
     h.cli(&["block", "short.example", "--for", "1s"]).await;
-    assert_eq!(h.query("127.0.0.1", "short.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(
+        h.query("127.0.0.1", "short.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NXDomain
+    );
     tokio::time::sleep(Duration::from_millis(2100)).await;
-    assert_eq!(h.query("127.0.0.1", "short.example.").await.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(
+        h.query("127.0.0.1", "short.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NoError
+    );
     let list = h.cli(&["temp", "list"]).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
 
     // Unknown group is rejected.
-    let bad = Command::new(bin()).arg("--socket").arg(&h.socket).args(["allow", "x.example", "--group", "nope"]).output().unwrap();
+    let bad = Command::new(bin())
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["allow", "x.example", "--group", "nope"])
+        .output()
+        .unwrap();
     assert!(!bad.status.success());
 
     // Restart: rule survives.
@@ -253,11 +401,29 @@ async fn temp_rules_cli_expiry_and_persistence() {
     let h = H::start_in(dir, up, hits).await;
     let list = h.cli(&["temp", "list"]).await;
     assert_eq!(list[0]["id"].as_u64(), Some(id));
-    assert_eq!(h.query("127.0.0.1", "yt.example.").await.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(
+        h.query("127.0.0.1", "yt.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NXDomain
+    );
 
     h.cli(&["temp", "remove", &id.to_string()]).await;
-    assert_eq!(h.query("127.0.0.1", "yt.example.").await.metadata.response_code, ResponseCode::NoError);
-    assert!(h.cli(&["temp", "list"]).await.as_array().unwrap().is_empty());
+    assert_eq!(
+        h.query("127.0.0.1", "yt.example.")
+            .await
+            .metadata
+            .response_code,
+        ResponseCode::NoError
+    );
+    assert!(
+        h.cli(&["temp", "list"])
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     h.server.shutdown().await;
     std::fs::remove_dir_all(&h.dir).ok();
 }
@@ -266,11 +432,18 @@ async fn temp_rules_cli_expiry_and_persistence() {
 async fn snapshot_rollback_roundtrip() {
     let h = H::start("rollback").await;
     let original = std::fs::read_to_string(&h.cfg).unwrap();
-    assert_eq!(h.cli(&["snapshots"]).await.as_array().unwrap().len(), 1, "start snapshot");
+    assert_eq!(
+        h.cli(&["snapshots"]).await.as_array().unwrap().len(),
+        1,
+        "start snapshot"
+    );
 
     std::fs::write(&h.cfg, config_text(&h.dir, h.up, "10.0.0.2")).unwrap();
     h.cli(&["reload"]).await;
-    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.2".parse::<IpAddr>().unwrap()]);
+    assert_eq!(
+        ips(&h.query("127.0.0.1", "app.test.").await),
+        vec!["10.0.0.2".parse::<IpAddr>().unwrap()]
+    );
     let snaps = h.cli(&["snapshots"]).await;
     let snaps = snaps.as_array().unwrap();
     assert_eq!(snaps.len(), 2);
@@ -281,13 +454,22 @@ async fn snapshot_rollback_roundtrip() {
     let r = h.cli(&["rollback"]).await;
     assert_eq!(r["rolled_back_to"]["id"], first.as_str());
     assert_eq!(std::fs::read_to_string(&h.cfg).unwrap(), original);
-    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(
+        ips(&h.query("127.0.0.1", "app.test.").await),
+        vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+    );
     // The rollback itself is snapshotted, and explicit ids work.
     let snaps = h.cli(&["snapshots"]).await;
     assert!(snaps[0]["reason"].as_str().unwrap().starts_with("rollback"));
-    let second = snaps.as_array().unwrap()[1]["id"].as_str().unwrap().to_string();
+    let second = snaps.as_array().unwrap()[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     h.cli(&["rollback", &second]).await;
-    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.2".parse::<IpAddr>().unwrap()]);
+    assert_eq!(
+        ips(&h.query("127.0.0.1", "app.test.").await),
+        vec!["10.0.0.2".parse::<IpAddr>().unwrap()]
+    );
     h.server.shutdown().await;
     std::fs::remove_dir_all(&h.dir).ok();
 }
@@ -304,8 +486,10 @@ async fn diff_reports_changed_answers_without_side_effects() {
     let cache_before = h.server.resolver.cache().stats().entries;
 
     let cand = h.dir.join("candidate.jsonc");
-    let text = config_text(&h.dir, h.up, "10.0.0.9")
-        .replace(r#""clients": ["127.0.0.0/8"] }"#, r#""clients": ["127.0.0.0/8"], "block": ["public.example"] }"#);
+    let text = config_text(&h.dir, h.up, "10.0.0.9").replace(
+        r#""clients": ["127.0.0.0/8"] }"#,
+        r#""clients": ["127.0.0.0/8"], "block": ["public.example"] }"#,
+    );
     assert!(text.contains("public.example"));
     std::fs::write(&cand, text).unwrap();
 
@@ -323,10 +507,15 @@ async fn diff_reports_changed_answers_without_side_effects() {
     // Names were already cached: no upstream traffic, no cache writes, no extra counting.
     assert_eq!(h.hits.load(Ordering::SeqCst), hits_before);
     assert_eq!(h.server.resolver.cache().stats().entries, cache_before);
-    let top = warren::control::call(&h.socket, "top", json!({"limit": 10})).await.unwrap();
+    let top = warren::control::call(&h.socket, "top", json!({"limit": 10}))
+        .await
+        .unwrap();
     assert_eq!(top[0]["count"], 3);
     // Live server still uses the current config.
-    assert_eq!(ips(&h.query("127.0.0.1", "app.test.").await), vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(
+        ips(&h.query("127.0.0.1", "app.test.").await),
+        vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+    );
     h.server.shutdown().await;
     std::fs::remove_dir_all(&h.dir).ok();
 }

@@ -44,21 +44,69 @@ pub struct TrafficConfig {
 
 impl Default for TrafficConfig {
     fn default() -> Self {
-        Self { enabled: true, window_mins: 60, max_flows: 10_000, dns_lookback_hours: 24, doh_ips: vec![], min_score: 20, cache_secs: 60 }
+        Self {
+            enabled: true,
+            window_mins: 60,
+            max_flows: 10_000,
+            dns_lookback_hours: 24,
+            doh_ips: vec![],
+            min_score: 20,
+            cache_secs: 60,
+        }
     }
 }
 
 /// Well-known public DoH/DoT resolver addresses (443 to these without a matching answer = DoH).
 pub const DOH_IPS: &[&str] = &[
-    "1.1.1.1/32", "1.0.0.1/32", "1.1.1.2/32", "1.0.0.2/32", "1.1.1.3/32", "1.0.0.3/32",
-    "8.8.8.8/32", "8.8.4.4/32", "9.9.9.9/32", "9.9.9.10/32", "9.9.9.11/32", "149.112.112.112/32", "149.112.112.10/32", "149.112.112.11/32",
-    "94.140.14.14/32", "94.140.15.15/32", "94.140.14.140/32", "94.140.14.141/32", "94.140.14.15/32", "94.140.15.16/32",
-    "208.67.222.222/32", "208.67.220.220/32", "208.67.222.123/32", "208.67.220.123/32",
-    "45.90.28.0/24", "45.90.30.0/24", "185.228.168.9/32", "185.228.169.9/32", "76.76.2.0/24", "76.76.10.0/24",
-    "194.242.2.2/32", "193.19.108.2/32", "86.54.11.1/32", "86.54.11.100/32", "77.88.8.8/32", "77.88.8.1/32",
-    "2606:4700:4700::1111/128", "2606:4700:4700::1001/128", "2001:4860:4860::8888/128", "2001:4860:4860::8844/128",
-    "2620:fe::fe/128", "2620:fe::9/128", "2620:fe::10/128", "2a10:50c0::ad1:ff/128", "2a10:50c0::ad2:ff/128",
-    "2620:119:35::35/128", "2620:119:53::53/128", "2a07:a8c0::/32", "2a07:a8c1::/32",
+    "1.1.1.1/32",
+    "1.0.0.1/32",
+    "1.1.1.2/32",
+    "1.0.0.2/32",
+    "1.1.1.3/32",
+    "1.0.0.3/32",
+    "8.8.8.8/32",
+    "8.8.4.4/32",
+    "9.9.9.9/32",
+    "9.9.9.10/32",
+    "9.9.9.11/32",
+    "149.112.112.112/32",
+    "149.112.112.10/32",
+    "149.112.112.11/32",
+    "94.140.14.14/32",
+    "94.140.15.15/32",
+    "94.140.14.140/32",
+    "94.140.14.141/32",
+    "94.140.14.15/32",
+    "94.140.15.16/32",
+    "208.67.222.222/32",
+    "208.67.220.220/32",
+    "208.67.222.123/32",
+    "208.67.220.123/32",
+    "45.90.28.0/24",
+    "45.90.30.0/24",
+    "185.228.168.9/32",
+    "185.228.169.9/32",
+    "76.76.2.0/24",
+    "76.76.10.0/24",
+    "194.242.2.2/32",
+    "193.19.108.2/32",
+    "86.54.11.1/32",
+    "86.54.11.100/32",
+    "77.88.8.8/32",
+    "77.88.8.1/32",
+    "2606:4700:4700::1111/128",
+    "2606:4700:4700::1001/128",
+    "2001:4860:4860::8888/128",
+    "2001:4860:4860::8844/128",
+    "2620:fe::fe/128",
+    "2620:fe::9/128",
+    "2620:fe::10/128",
+    "2a10:50c0::ad1:ff/128",
+    "2a10:50c0::ad2:ff/128",
+    "2620:119:35::35/128",
+    "2620:119:53::53/128",
+    "2a07:a8c0::/32",
+    "2a07:a8c1::/32",
 ];
 
 #[derive(Debug, Clone)]
@@ -66,7 +114,13 @@ pub struct DohSet(Vec<IpNet>);
 
 impl DohSet {
     pub fn new(extra: &[IpNet]) -> Self {
-        Self(DOH_IPS.iter().filter_map(|s| s.parse().ok()).chain(extra.iter().copied()).collect())
+        Self(
+            DOH_IPS
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .chain(extra.iter().copied())
+                .collect(),
+        )
     }
     pub fn contains(&self, ip: &IpAddr) -> bool {
         self.0.iter().any(|n| n.contains(ip))
@@ -82,7 +136,10 @@ pub struct Excluded {
 
 impl Excluded {
     pub fn add_ip(&mut self, ip: IpAddr, why: &str) {
-        if !ip.is_unspecified() && !ip.is_loopback() && !self.nets.iter().any(|(n, _)| n.contains(&ip)) {
+        if !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !self.nets.iter().any(|(n, _)| n.contains(&ip))
+        {
             self.nets.push((IpNet::from(ip), why.into()));
         }
     }
@@ -100,18 +157,39 @@ impl Excluded {
         if let Some(w) = mac.and_then(norm_mac).and_then(|m| self.macs.get(&m)) {
             return Some(w.clone());
         }
-        ips.iter().find_map(|ip| self.nets.iter().find(|(n, _)| n.contains(ip)).map(|(_, w)| w.clone()))
+        ips.iter().find_map(|ip| {
+            self.nets
+                .iter()
+                .find(|(n, _)| n.contains(ip))
+                .map(|(_, w)| w.clone())
+        })
     }
     /// Single host IPs.
     pub fn host_ips(&self) -> Vec<IpAddr> {
-        self.nets.iter().filter(|(n, _)| n.prefix_len() == n.max_prefix_len()).map(|(n, _)| n.addr()).collect()
+        self.nets
+            .iter()
+            .filter(|(n, _)| n.prefix_len() == n.max_prefix_len())
+            .map(|(n, _)| n.addr())
+            .collect()
     }
 }
 
 pub fn norm_mac(s: &str) -> Option<String> {
-    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase();
-    (hex.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-'))
-        .then(|| hex.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap_or("00")).collect::<Vec<_>>().join(":"))
+    let hex: String = s
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (hex.len() == 12
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-'))
+    .then(|| {
+        hex.as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap_or("00"))
+            .collect::<Vec<_>>()
+            .join(":")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -216,7 +294,12 @@ pub struct Flow {
 impl Flow {
     /// `None` for rows with unparsable addresses.
     pub fn from_row(r: &FlowRow) -> Option<Self> {
-        let ne = |s: &Option<String>| s.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+        let ne = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+        };
         let mut domains: Vec<String> = ne(&r.sni).into_iter().collect();
         for d in &r.domains {
             if !d.is_empty() && !domains.contains(d) {
@@ -300,10 +383,19 @@ pub const WEB_PORTS: &[u16] = &[80, 443, 8080, 8443];
 /// Group flows by device (MAC, else source IP) and classify every destination.
 /// `answers(ips)` returns the addresses warren answered to any of the device's IPs;
 /// `global` holds addresses warren answered to anyone.
-pub fn analyze(flows: &[Flow], answers: &dyn Fn(&[IpAddr]) -> HashSet<IpAddr>, global: &HashSet<IpAddr>, warren: &HashSet<IpAddr>, doh: &DohSet) -> Vec<Traffic> {
+pub fn analyze(
+    flows: &[Flow],
+    answers: &dyn Fn(&[IpAddr]) -> HashSet<IpAddr>,
+    global: &HashSet<IpAddr>,
+    warren: &HashSet<IpAddr>,
+    doh: &DohSet,
+) -> Vec<Traffic> {
     let mut by_dev: BTreeMap<String, Vec<&Flow>> = BTreeMap::new();
     for f in flows {
-        by_dev.entry(f.src_mac.clone().unwrap_or_else(|| f.src_ip.to_string())).or_default().push(f);
+        by_dev
+            .entry(f.src_mac.clone().unwrap_or_else(|| f.src_ip.to_string()))
+            .or_default()
+            .push(f);
     }
     let mut out = vec![];
     for fs in by_dev.values() {
@@ -322,7 +414,13 @@ pub fn analyze(flows: &[Flow], answers: &dyn Fn(&[IpAddr]) -> HashSet<IpAddr>, g
             t.flows += 1;
             t.bytes += f.bytes;
             t.last_seen_ms = t.last_seen_ms.max(f.time_ms);
-            let d = dests.entry((f.dst_ip, f.dst_port)).or_insert_with(|| Dest { ip: f.dst_ip.to_string(), port: f.dst_port, flows: 0, bytes: 0, domains: vec![] });
+            let d = dests.entry((f.dst_ip, f.dst_port)).or_insert_with(|| Dest {
+                ip: f.dst_ip.to_string(),
+                port: f.dst_port,
+                flows: 0,
+                bytes: 0,
+                domains: vec![],
+            });
             d.flows += 1;
             d.bytes += f.bytes;
             for dm in &f.domains {
@@ -366,9 +464,12 @@ pub fn analyze(flows: &[Flow], answers: &dyn Fn(&[IpAddr]) -> HashSet<IpAddr>, g
             }
         }
         t.resolved = distinct.iter().filter(|ip| mine.contains(ip)).count();
-        let (elsewhere, none): (Vec<Dest>, Vec<Dest>) = unresolved.into_values().partition(|d| d.ip.parse().is_ok_and(|ip: IpAddr| global.contains(&ip)));
+        let (elsewhere, none): (Vec<Dest>, Vec<Dest>) = unresolved
+            .into_values()
+            .partition(|d| d.ip.parse().is_ok_and(|ip: IpAddr| global.contains(&ip)));
         t.resolved_elsewhere = elsewhere.len();
-        let (mut none, other): (Vec<Dest>, Vec<Dest>) = none.into_iter().partition(|d| WEB_PORTS.contains(&d.port));
+        let (mut none, other): (Vec<Dest>, Vec<Dest>) =
+            none.into_iter().partition(|d| WEB_PORTS.contains(&d.port));
         t.unresolved_other = other.len();
         none.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.ip.cmp(&b.ip)));
         t.unresolved_count = none.len();
@@ -417,17 +518,29 @@ mod tests {
         let mine: HashSet<IpAddr> = ["198.51.100.1".parse().unwrap()].into();
         let global: HashSet<IpAddr> = ["203.0.113.8".parse().unwrap()].into();
         let warren: HashSet<IpAddr> = ["192.168.0.101".parse().unwrap()].into();
-        let t = analyze(&flows, &|_| mine.clone(), &global, &warren, &DohSet::new(&[]));
+        let t = analyze(
+            &flows,
+            &|_| mine.clone(),
+            &global,
+            &warren,
+            &DohSet::new(&[]),
+        );
         assert_eq!(t.len(), 1);
         let t = &t[0];
-        assert_eq!(t.dot.iter().map(|d| d.ip.as_str()).collect::<Vec<_>>(), ["1.1.1.1"]);
+        assert_eq!(
+            t.dot.iter().map(|d| d.ip.as_str()).collect::<Vec<_>>(),
+            ["1.1.1.1"]
+        );
         assert_eq!(t.doh[0].ip, "8.8.8.8");
         assert_eq!(t.plain_dns[0].ip, "9.9.9.9");
         assert_eq!(t.unresolved_count, 1);
         assert_eq!(t.unresolved[0].ip, "203.0.113.7");
         assert_eq!(t.resolved_elsewhere, 1);
         assert_eq!(t.resolved, 1);
-        assert_eq!(t.unresolved_other, 1, "P2P port: reported, not a web destination");
+        assert_eq!(
+            t.unresolved_other, 1,
+            "P2P port: reported, not a web destination"
+        );
         assert_eq!(t.destinations, 8);
     }
 
@@ -435,7 +548,13 @@ mod tests {
     fn doh_ip_answered_by_warren_is_not_doh() {
         let flows = vec![flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "8.8.8.8", 443, 200)];
         let mine: HashSet<IpAddr> = ["8.8.8.8".parse().unwrap()].into();
-        let t = analyze(&flows, &|_| mine.clone(), &HashSet::new(), &HashSet::new(), &DohSet::new(&[]));
+        let t = analyze(
+            &flows,
+            &|_| mine.clone(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &DohSet::new(&[]),
+        );
         assert!(t[0].doh.is_empty());
         assert_eq!(t[0].unresolved_count, 0);
     }
@@ -446,9 +565,18 @@ mod tests {
         e.add("192.168.0.100", "warren host");
         e.add("AA-BB-CC-DD-EE-FF", "listed");
         e.add("10.9.0.0/16", "cidr");
-        assert_eq!(e.why(&["192.168.0.100".parse().unwrap()], None).as_deref(), Some("warren host"));
-        assert_eq!(e.why(&[], Some("aa:bb:cc:dd:ee:ff")).as_deref(), Some("listed"));
-        assert_eq!(e.why(&["10.9.3.3".parse().unwrap()], None).as_deref(), Some("cidr"));
+        assert_eq!(
+            e.why(&["192.168.0.100".parse().unwrap()], None).as_deref(),
+            Some("warren host")
+        );
+        assert_eq!(
+            e.why(&[], Some("aa:bb:cc:dd:ee:ff")).as_deref(),
+            Some("listed")
+        );
+        assert_eq!(
+            e.why(&["10.9.3.3".parse().unwrap()], None).as_deref(),
+            Some("cidr")
+        );
         assert!(e.why(&["10.8.0.1".parse().unwrap()], None).is_none());
         assert_eq!(norm_mac("zz"), None);
     }

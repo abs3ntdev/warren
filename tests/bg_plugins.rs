@@ -35,11 +35,18 @@ fn base(d: &Path, upstream: std::net::SocketAddr, plugins: Value) -> Value {
 
 async fn start(d: &Path, cfg: &Value) -> Arc<Server> {
     let path = write_cfg(d, cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap()
+    Server::start(Config::load(&path).unwrap(), Some(path))
+        .await
+        .unwrap()
 }
 
 async fn call(d: &Path, name: &str, method: &str, params: Value) -> anyhow::Result<Value> {
-    warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": name, "method": method, "params": params})).await
+    warren::control::call(
+        &d.join("control.sock"),
+        "plugins.call",
+        json!({"name": name, "method": method, "params": params}),
+    )
+    .await
 }
 
 /// Poll `f` (async) until it returns Some, up to 10 s.
@@ -54,7 +61,12 @@ async fn eventually<T, F: std::future::Future<Output = Option<T>>>(mut f: impl F
 }
 
 fn metric(m: &str, prefix: &str) -> f64 {
-    m.lines().find_map(|l| l.strip_prefix(prefix).map(|v| v.trim().parse::<f64>().unwrap())).unwrap_or(0.0)
+    m.lines()
+        .find_map(|l| {
+            l.strip_prefix(prefix)
+                .map(|v| v.trim().parse::<f64>().unwrap())
+        })
+        .unwrap_or(0.0)
 }
 
 fn probe(log: Value, config: Value) -> Value {
@@ -71,9 +83,26 @@ fn probe(log: Value, config: Value) -> Value {
 async fn query_log_batches_events_with_decisions() {
     let d = tmpdir("bg-log");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
-    let server = start(&d, &base(&d, up, json!([probe(json!({"batch_size": 3, "flush_ms": 100, "queue": 100}), json!({}))]))).await;
+    let server = start(
+        &d,
+        &base(
+            &d,
+            up,
+            json!([probe(
+                json!({"batch_size": 3, "flush_ms": 100, "queue": 100}),
+                json!({})
+            )]),
+        ),
+    )
+    .await;
     let dns = server.dns_addrs[0];
-    for n in ["static.test", "up1.test", "up2.test", "up3.test", "up4.test"] {
+    for n in [
+        "static.test",
+        "up1.test",
+        "up2.test",
+        "up3.test",
+        "up4.test",
+    ] {
         query_rcode(dns, n).await.unwrap();
     }
     let v = eventually(|| async {
@@ -81,12 +110,33 @@ async fn query_log_batches_events_with_decisions() {
         (v["lines"].as_array().unwrap().len() >= 5).then_some(v)
     })
     .await;
-    let lines: Vec<&str> = v["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
-    assert!(lines.contains(&"static.test 1 0 rewrite:answer 10.0.0.1"), "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("up1.test 1 0 upstream:") && l.ends_with("203.0.113.7")), "{lines:?}");
+    let lines: Vec<&str> = v["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines.contains(&"static.test 1 0 rewrite:answer 10.0.0.1"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("up1.test 1 0 upstream:") && l.ends_with("203.0.113.7")),
+        "{lines:?}"
+    );
     // 5 events with batch_size 3: no batch exceeds 3, at least two batches.
-    let batches: Vec<u64> = v["batches"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap()).collect();
-    assert!(batches.iter().all(|b| *b <= 3) && batches.len() >= 2, "{batches:?}");
+    let batches: Vec<u64> = v["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b.as_u64().unwrap())
+        .collect();
+    assert!(
+        batches.iter().all(|b| *b <= 3) && batches.len() >= 2,
+        "{batches:?}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -96,7 +146,10 @@ async fn query_log_full_queue_drops_without_blocking_and_failures_count() {
     let d = tmpdir("bg-log-drop");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
     // Slow consumer (500 ms per batch of 1) and a queue of 2: a burst must drop, not wait.
-    let p = probe(json!({"batch_size": 1, "flush_ms": 10, "queue": 2}), json!({"log_sleep_ms": 500, "log_fail": true}));
+    let p = probe(
+        json!({"batch_size": 1, "flush_ms": 10, "queue": 2}),
+        json!({"log_sleep_ms": 500, "log_fail": true}),
+    );
     let server = start(&d, &base(&d, up, json!([p]))).await;
     let dns = server.dns_addrs[0];
     let mut slowest = Duration::ZERO;
@@ -108,13 +161,22 @@ async fn query_log_full_queue_drops_without_blocking_and_failures_count() {
         slowest = slowest.max(t.elapsed());
     }
     let m = server.render_metrics();
-    let dropped = metric(&m, r#"warren_plugin_log_dropped_total{plugin="probe",reason="queue_full"}"#);
+    let dropped = metric(
+        &m,
+        r#"warren_plugin_log_dropped_total{plugin="probe",reason="queue_full"}"#,
+    );
     assert!(dropped >= 10.0, "expected drops, got {dropped}\n{m}");
     // No single query waited for the 500 ms consumer.
-    assert!(slowest < Duration::from_millis(400), "query blocked on log consumer: {slowest:?}");
+    assert!(
+        slowest < Duration::from_millis(400),
+        "query blocked on log consumer: {slowest:?}"
+    );
     let failed = eventually(|| async {
         let m = server.render_metrics();
-        let f = metric(&m, r#"warren_plugin_log_dropped_total{plugin="probe",reason="batch_failed"}"#);
+        let f = metric(
+            &m,
+            r#"warren_plugin_log_dropped_total{plugin="probe",reason="batch_failed"}"#,
+        );
         (f >= 1.0).then_some(f)
     })
     .await;
@@ -141,16 +203,38 @@ async fn events_fire_for_reload_vrrp_upstream_and_breaker() {
     for _ in 0..2 {
         let _ = query_rcode(dns, "spin.test").await;
     }
-    warren::control::call(&d.join("control.sock"), "vrrp.state", json!({"state": "master"})).await.unwrap();
+    warren::control::call(
+        &d.join("control.sock"),
+        "vrrp.state",
+        json!({"state": "master"}),
+    )
+    .await
+    .unwrap();
     server.reload_with_reason("test").await.unwrap();
     let ev = eventually(|| async {
         let v = call(&d, "probe", "events", Value::Null).await.ok()?;
-        let s: Vec<String> = v.as_array()?.iter().filter_map(|e| e.as_str().map(String::from)).collect();
-        let want = ["upstream-failed:", "plugin-breaker-open:probe", "vrrp-state:MASTER", "config-reloaded:"];
-        want.iter().all(|w| s.iter().any(|e| e.starts_with(w))).then_some(s)
+        let s: Vec<String> = v
+            .as_array()?
+            .iter()
+            .filter_map(|e| e.as_str().map(String::from))
+            .collect();
+        let want = [
+            "upstream-failed:",
+            "plugin-breaker-open:probe",
+            "vrrp-state:MASTER",
+            "config-reloaded:",
+        ];
+        want.iter()
+            .all(|w| s.iter().any(|e| e.starts_with(w)))
+            .then_some(s)
     })
     .await;
-    assert!(ev.iter().any(|e| e == &format!("upstream-failed:udp://{up}") || e.starts_with("upstream-failed:")), "{ev:?}");
+    assert!(
+        ev.iter()
+            .any(|e| e == &format!("upstream-failed:udp://{up}")
+                || e.starts_with("upstream-failed:")),
+        "{ev:?}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -160,7 +244,9 @@ async fn control_call_round_trips_json_and_errors() {
     let d = tmpdir("bg-control");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
     let server = start(&d, &base(&d, up, json!([probe(json!({}), json!({}))]))).await;
-    let v = call(&d, "probe", "echo", json!({"a": [1, 2], "b": "x"})).await.unwrap();
+    let v = call(&d, "probe", "echo", json!({"a": [1, 2], "b": "x"}))
+        .await
+        .unwrap();
     assert_eq!(v, json!({"a": [1, 2], "b": "x"}));
     let e = call(&d, "probe", "fail", Value::Null).await.unwrap_err();
     assert!(format!("{e:#}").contains("asked to fail"), "{e:#}");
@@ -169,10 +255,22 @@ async fn control_call_round_trips_json_and_errors() {
 
     // Same through the CLI binary.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren"))
-        .args(["--socket", d.join("control.sock").to_str().unwrap(), "plugin", "call", "probe", "echo", r#"{"k":1}"#])
+        .args([
+            "--socket",
+            d.join("control.sock").to_str().unwrap(),
+            "plugin",
+            "call",
+            "probe",
+            "echo",
+            r#"{"k":1}"#,
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v, json!({"k": 1}));
     server.shutdown().await;
@@ -183,17 +281,48 @@ async fn control_call_round_trips_json_and_errors() {
 async fn verify_reports_hooks_and_rejects_bad_files() {
     let d = tmpdir("bg-verify");
     let pg = build_plugin("pg-querylog");
-    let v = warren::plugins::verify(&pg, Some(r#"{"host":"127.0.0.1","db":"x","user":"u"}"#), None).await.unwrap();
+    let v = warren::plugins::verify(
+        &pg,
+        Some(r#"{"host":"127.0.0.1","db":"x","user":"u"}"#),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(v["api"], "0.2.0");
-    let mut ex: Vec<&str> = v["exports"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    let mut ex: Vec<&str> = v["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
     ex.sort();
     // SDK manifest: only declared hooks, not every interface of the `full` world.
-    assert_eq!(ex, ["control.call", "events.on", "log.batch", "rules.refresh"]);
+    assert_eq!(
+        ex,
+        ["control.call", "events.on", "log.batch", "rules.refresh"]
+    );
     // Host names are accepted (resolved via net.resolve at connect); junk is not.
-    warren::plugins::verify(&pg, Some(r#"{"host":"db.example","db":"x","user":"u"}"#), None).await.unwrap();
-    let e = warren::plugins::verify(&pg, Some(r#"{"host":"db example","db":"x","user":"u"}"#), None).await.unwrap_err();
-    assert!(format!("{e:#}").contains("IP literal or a host name"), "{e:#}");
-    let e = warren::plugins::verify(&pg, None, Some(&"0".repeat(64))).await.unwrap_err();
+    warren::plugins::verify(
+        &pg,
+        Some(r#"{"host":"db.example","db":"x","user":"u"}"#),
+        None,
+    )
+    .await
+    .unwrap();
+    let e = warren::plugins::verify(
+        &pg,
+        Some(r#"{"host":"db example","db":"x","user":"u"}"#),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("IP literal or a host name"),
+        "{e:#}"
+    );
+    let e = warren::plugins::verify(&pg, None, Some(&"0".repeat(64)))
+        .await
+        .unwrap_err();
     assert!(format!("{e:#}").contains("sha256 mismatch"), "{e:#}");
     let junk = d.join("junk.wasm");
     std::fs::write(&junk, b"not wasm").unwrap();
@@ -203,10 +332,17 @@ async fn verify_reports_hooks_and_rejects_bad_files() {
 
 #[test]
 fn source_requires_sha256_and_excludes_path() {
-    let p = |v: Value| serde_json::from_value::<warren::plugins::PluginConfig>(v).unwrap().validate();
+    let p = |v: Value| {
+        serde_json::from_value::<warren::plugins::PluginConfig>(v)
+            .unwrap()
+            .validate()
+    };
     let e = p(json!({"name": "x", "source": "ghcr.io/a/b:1"})).unwrap_err();
     assert!(e.to_string().contains("sha256"), "{e}");
-    let e = p(json!({"name": "x", "source": "ghcr.io/a/b:1", "path": "x.wasm", "sha256": "0".repeat(64)})).unwrap_err();
+    let e = p(
+        json!({"name": "x", "source": "ghcr.io/a/b:1", "path": "x.wasm", "sha256": "0".repeat(64)}),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("exactly one"), "{e}");
     assert!(p(json!({"name": "x"})).is_err());
     p(json!({"name": "x", "source": "ghcr.io/a/b:1", "sha256": "0".repeat(64)})).unwrap();
@@ -221,9 +357,13 @@ async fn oci_pull_verifies_digest_and_pin_then_loads_from_store() {
     let reg = fake_registry(wasm.clone()).await;
     let reference = format!("localhost:{}/o/p:1.0", reg.port());
 
-    let e = warren::plugins::oci::pull(&reference, Some(&"1".repeat(64)), &d).await.unwrap_err();
+    let e = warren::plugins::oci::pull(&reference, Some(&"1".repeat(64)), &d)
+        .await
+        .unwrap_err();
     assert!(format!("{e:#}").contains("pin mismatch"), "{e:#}");
-    let (got, path) = warren::plugins::oci::pull(&reference, Some(&sha), &d).await.unwrap();
+    let (got, path) = warren::plugins::oci::pull(&reference, Some(&sha), &d)
+        .await
+        .unwrap();
     assert_eq!(got, sha);
     assert_eq!(path, d.join("plugins/store").join(format!("{sha}.wasm")));
     assert_eq!(std::fs::read(&path).unwrap(), wasm);
@@ -233,8 +373,18 @@ async fn oci_pull_verifies_digest_and_pin_then_loads_from_store() {
     let up = fake_upstream_ips(&["10.1.1.1"]).await;
     let p = json!({"name": "rb", "source": reference, "sha256": sha, "config": {}});
     let server = start(&d2, &base(&d2, up, json!([p]))).await;
-    assert_eq!(query_a(server.dns_addrs[0], "priv.test").await, Vec::<String>::new(), "rebinding plugin from OCI strips private answer");
-    let v = warren::control::call(&d2.join("control.sock"), "plugins.info", json!({"name": "rb"})).await.unwrap();
+    assert_eq!(
+        query_a(server.dns_addrs[0], "priv.test").await,
+        Vec::<String>::new(),
+        "rebinding plugin from OCI strips private answer"
+    );
+    let v = warren::control::call(
+        &d2.join("control.sock"),
+        "plugins.info",
+        json!({"name": "rb"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(v["sha256"], sha);
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
@@ -250,32 +400,82 @@ struct Pg {
 
 impl Drop for Pg {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.name]).output();
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", &self.name])
+            .output();
     }
 }
 
 fn docker_pg() -> Option<Pg> {
-    let ok = std::process::Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]).output().is_ok_and(|o| o.status.success());
+    let ok = std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("SKIPPED pg_querylog_writes_rows_and_prunes: docker is not available (install docker to run the PostgreSQL integration test)");
+        eprintln!(
+            "SKIPPED pg_querylog_writes_rows_and_prunes: docker is not available (install docker to run the PostgreSQL integration test)"
+        );
         return None;
     }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let name = format!("warren-pgtest-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let name = format!(
+        "warren-pgtest-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let out = std::process::Command::new("docker")
-        .args(["run", "-d", "--rm", "--name", &name, "-e", "POSTGRES_PASSWORD=s3cret'pw", "-e", "POSTGRES_USER=warren", "-e", "POSTGRES_DB=dns", "-p", "127.0.0.1::5432", "postgres:17-alpine"])
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "-e",
+            "POSTGRES_PASSWORD=s3cret'pw",
+            "-e",
+            "POSTGRES_USER=warren",
+            "-e",
+            "POSTGRES_DB=dns",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:17-alpine",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "docker run postgres: {}", String::from_utf8_lossy(&out.stderr));
-    let mut pg = Pg { name: name.clone(), port: 0 };
-    let port = std::process::Command::new("docker").args(["port", &name, "5432/tcp"]).output().unwrap();
-    pg.port = String::from_utf8_lossy(&port.stdout).lines().next().and_then(|l| l.rsplit(':').next()).and_then(|p| p.trim().parse().ok()).expect("published port");
+    assert!(
+        out.status.success(),
+        "docker run postgres: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut pg = Pg {
+        name: name.clone(),
+        port: 0,
+    };
+    let port = std::process::Command::new("docker")
+        .args(["port", &name, "5432/tcp"])
+        .output()
+        .unwrap();
+    pg.port = String::from_utf8_lossy(&port.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit(':').next())
+        .and_then(|p| p.trim().parse().ok())
+        .expect("published port");
     Some(pg)
 }
 
 fn psql(pg: &Pg, sql: &str) -> String {
-    let out = std::process::Command::new("docker").args(["exec", &pg.name, "psql", "-U", "warren", "-d", "dns", "-tAc", sql]).output().unwrap();
-    assert!(out.status.success(), "psql {sql}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new("docker")
+        .args([
+            "exec", &pg.name, "psql", "-U", "warren", "-d", "dns", "-tAc", sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "psql {sql}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -284,7 +484,20 @@ async fn pg_querylog_writes_rows_and_prunes() {
     let Some(pg) = docker_pg() else { return };
     // Wait for the server to accept connections (pg_isready inside the container).
     for i in 0..120 {
-        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        let r = std::process::Command::new("docker")
+            .args([
+                "exec",
+                &pg.name,
+                "pg_isready",
+                "-U",
+                "warren",
+                "-d",
+                "dns",
+                "-h",
+                "127.0.0.1",
+            ])
+            .output()
+            .unwrap();
         if r.status.success() {
             break;
         }
@@ -292,8 +505,14 @@ async fn pg_querylog_writes_rows_and_prunes() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     // A v0.2-shaped table with one legacy row: the plugin must migrate it in place.
-    psql(&pg, "CREATE TABLE qlog (ts timestamptz NOT NULL, client inet NOT NULL, qname text NOT NULL, qtype integer NOT NULL, rcode integer, answer text[] NOT NULL DEFAULT '{}', decision text NOT NULL, rule text, client_group text, latency_us integer NOT NULL)");
-    psql(&pg, "INSERT INTO qlog VALUES (now() - interval '1 hour', '10.9.9.9', 'legacy.ads.test', 1, 3, '{}', 'blocking:nxdomain', 'oisd', 'kids', 42)");
+    psql(
+        &pg,
+        "CREATE TABLE qlog (ts timestamptz NOT NULL, client inet NOT NULL, qname text NOT NULL, qtype integer NOT NULL, rcode integer, answer text[] NOT NULL DEFAULT '{}', decision text NOT NULL, rule text, client_group text, latency_us integer NOT NULL)",
+    );
+    psql(
+        &pg,
+        "INSERT INTO qlog VALUES (now() - interval '1 hour', '10.9.9.9', 'legacy.ads.test', 1, 3, '{}', 'blocking:nxdomain', 'oisd', 'kids', 42)",
+    );
     let d = tmpdir("bg-pg");
     std::fs::write(d.join("pgpass"), "s3cret'pw\n").unwrap();
     let up = fake_upstream_ips(&["203.0.113.7", "203.0.113.8"]).await;
@@ -321,33 +540,93 @@ async fn pg_querylog_writes_rows_and_prunes() {
     }
     let mut n = 0;
     for _ in 0..200 {
-        n = psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap_or(0);
+        n = psql(&pg, "SELECT count(*) FROM qlog")
+            .parse::<u64>()
+            .unwrap_or(0);
         if n >= 23 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(n >= 23, "rows {n}, plugin stats {:?}", call(&d, "pglog", "stats", Value::Null).await);
-    let row = psql(&pg, "SELECT client, qname, qtype, rcode, array_to_string(answer, ','), decision, latency_us >= 0 FROM qlog WHERE qname = 'static.test'");
+    assert!(
+        n >= 23,
+        "rows {n}, plugin stats {:?}",
+        call(&d, "pglog", "stats", Value::Null).await
+    );
+    let row = psql(
+        &pg,
+        "SELECT client, qname, qtype, rcode, array_to_string(answer, ','), decision, latency_us >= 0 FROM qlog WHERE qname = 'static.test'",
+    );
     assert_eq!(row, "127.0.0.1|static.test|1|0|10.0.0.1|rewrite:answer|t");
-    let row = psql(&pg, "SELECT array_to_string(answer, ','), decision FROM qlog WHERE qname = 'q3.test'");
-    assert!(row.starts_with("203.0.113.7,203.0.113.8|upstream:"), "{row}");
+    let row = psql(
+        &pg,
+        "SELECT array_to_string(answer, ','), decision FROM qlog WHERE qname = 'q3.test'",
+    );
+    assert!(
+        row.starts_with("203.0.113.7,203.0.113.8|upstream:"),
+        "{row}"
+    );
 
     // Migration: legacy row backfilled; new columns populated for new rows.
-    assert_eq!(psql(&pg, "SELECT stage, action, result, id IS NOT NULL FROM qlog WHERE qname = 'legacy.ads.test'"), "blocking|nxdomain|blocked|t");
-    let row = psql(&pg, "SELECT stage, result, upstream IS NOT NULL FROM qlog WHERE qname = 'q3.test'");
+    assert_eq!(
+        psql(
+            &pg,
+            "SELECT stage, action, result, id IS NOT NULL FROM qlog WHERE qname = 'legacy.ads.test'"
+        ),
+        "blocking|nxdomain|blocked|t"
+    );
+    let row = psql(
+        &pg,
+        "SELECT stage, result, upstream IS NOT NULL FROM qlog WHERE qname = 'q3.test'",
+    );
     assert_eq!(row, "upstream|allowed|t");
-    assert_eq!(psql(&pg, "SELECT result FROM qlog WHERE qname = 'static.test'"), "rewrite");
-    assert_eq!(psql(&pg, "SELECT tags FROM qlog WHERE qname = 'static.test'"), "1", "system tag");
-    assert_eq!(psql(&pg, "SELECT count(*) FROM qlog WHERE tags = 1"), "1", "only the system name is tagged system");
-    assert_eq!(psql(&pg, "SELECT count(*) FROM qlog WHERE tags = 2 AND qname = 'o1.ingest.sentry.io.lan'"), "2", "leak tag");
-    let v = call(&d, "pglog", "search_leaks", Value::Null).await.unwrap();
-    assert_eq!((v["total"].as_i64(), v["names"][0]["name"].as_str(), v["names"][0]["count"].as_i64()), (Some(2), Some("o1.ingest.sentry.io.lan"), Some(2)), "{v}");
+    assert_eq!(
+        psql(&pg, "SELECT result FROM qlog WHERE qname = 'static.test'"),
+        "rewrite"
+    );
+    assert_eq!(
+        psql(&pg, "SELECT tags FROM qlog WHERE qname = 'static.test'"),
+        "1",
+        "system tag"
+    );
+    assert_eq!(
+        psql(&pg, "SELECT count(*) FROM qlog WHERE tags = 1"),
+        "1",
+        "only the system name is tagged system"
+    );
+    assert_eq!(
+        psql(
+            &pg,
+            "SELECT count(*) FROM qlog WHERE tags = 2 AND qname = 'o1.ingest.sentry.io.lan'"
+        ),
+        "2",
+        "leak tag"
+    );
+    let v = call(&d, "pglog", "search_leaks", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            v["total"].as_i64(),
+            v["names"][0]["name"].as_str(),
+            v["names"][0]["count"].as_i64()
+        ),
+        (Some(2), Some("o1.ingest.sentry.io.lan"), Some(2)),
+        "{v}"
+    );
     assert_eq!(v["clients"][0]["client"], "127.0.0.1", "{v}");
     assert_eq!(v["clients"][0]["example"], "o1.ingest.sentry.io.lan", "{v}");
     psql(&pg, "DELETE FROM qlog WHERE tags = 2");
-    let idx = psql(&pg, "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'qlog'");
-    for i in ["qlog_ts_id", "qlog_client_ts", "qlog_qname_pat", "qlog_qname_trgm"] {
+    let idx = psql(
+        &pg,
+        "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'qlog'",
+    );
+    for i in [
+        "qlog_ts_id",
+        "qlog_client_ts",
+        "qlog_qname_pat",
+        "qlog_qname_trgm",
+    ] {
         assert!(idx.contains(i), "{idx}");
     }
     // Synthetic rows across clients / groups / results (the test server runs without a cache).
@@ -365,31 +644,100 @@ async fn pg_querylog_writes_rows_and_prunes() {
         let d = d.clone();
         async move { call(&d, "pglog", "search", p).await.unwrap() }
     };
-    let names = |v: &Value| v["rows"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let names = |v: &Value| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
     // Result filter + suffix domain (excludes notads.test, includes the apex and subdomains).
     let v = search(json!({"result": "blocked", "domain": "*.ads.test"})).await;
-    assert_eq!(names(&v), ["x.tracker.ads.test", "tracker.ads.test", "legacy.ads.test"], "{v}");
+    assert_eq!(
+        names(&v),
+        ["x.tracker.ads.test", "tracker.ads.test", "legacy.ads.test"],
+        "{v}"
+    );
     let r = &v["rows"][2];
-    assert_eq!((r["client"].as_str(), r["stage"].as_str(), r["action"].as_str(), r["group"].as_str(), r["duration_us"].as_i64()), (Some("10.9.9.9"), Some("blocking"), Some("nxdomain"), Some("kids"), Some(42)), "{r}");
+    assert_eq!(
+        (
+            r["client"].as_str(),
+            r["stage"].as_str(),
+            r["action"].as_str(),
+            r["group"].as_str(),
+            r["duration_us"].as_i64()
+        ),
+        (
+            Some("10.9.9.9"),
+            Some("blocking"),
+            Some("nxdomain"),
+            Some("kids"),
+            Some(42)
+        ),
+        "{r}"
+    );
     assert!(v["next_cursor"].is_null());
     let v = search(json!({"domain": "ads.test", "domain_match": "suffix", "qtype": 28})).await;
     assert_eq!(names(&v), ["x.tracker.ads.test"]);
     // Substring with LIKE metacharacters and quotes is literal, not a pattern / injection.
-    assert_eq!(names(&search(json!({"domain": "s_100%"})).await), ["it's_100%.test"]);
-    assert_eq!(names(&search(json!({"domain": "%"})).await), ["it's_100%.test"]);
+    assert_eq!(
+        names(&search(json!({"domain": "s_100%"})).await),
+        ["it's_100%.test"]
+    );
+    assert_eq!(
+        names(&search(json!({"domain": "%"})).await),
+        ["it's_100%.test"]
+    );
     assert!(names(&search(json!({"domain": "'; DROP TABLE qlog; --"})).await).is_empty());
     // Client, group, error, cached, time window.
-    assert_eq!(names(&search(json!({"client": "10.0.0.6"})).await), ["it's_100%.test"]);
-    assert_eq!(search(json!({"group": "kids"})).await["rows"].as_array().unwrap().len(), 4);
-    assert_eq!(names(&search(json!({"result": "error"})).await), ["notads.test"]);
+    assert_eq!(
+        names(&search(json!({"client": "10.0.0.6"})).await),
+        ["it's_100%.test"]
+    );
+    assert_eq!(
+        search(json!({"group": "kids"})).await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        names(&search(json!({"result": "error"})).await),
+        ["notads.test"]
+    );
     let v = search(json!({"result": "cached"})).await;
-    assert_eq!((v["rows"][0]["name"].as_str(), v["rows"][0]["stage"].as_str()), (Some("q7.test"), Some("cache")), "{v}");
+    assert_eq!(
+        (
+            v["rows"][0]["name"].as_str(),
+            v["rows"][0]["stage"].as_str()
+        ),
+        (Some("q7.test"), Some("cache")),
+        "{v}"
+    );
     let v = search(json!({"result": "allowed", "domain": "q3.test"})).await;
     let r = &v["rows"][0];
-    assert!(r["upstream"].is_string() && r["answer"] == json!(["203.0.113.7", "203.0.113.8"]) && r["rcode"] == 0, "{r}");
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    assert_eq!(names(&search(json!({"until": now - 30 * 60_000})).await), ["legacy.ads.test"]);
-    assert_eq!(search(json!({"since": now - 30 * 60_000, "until": now - 5 * 60_000})).await["rows"].as_array().unwrap().len(), 5);
+    assert!(
+        r["upstream"].is_string()
+            && r["answer"] == json!(["203.0.113.7", "203.0.113.8"])
+            && r["rcode"] == 0,
+        "{r}"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert_eq!(
+        names(&search(json!({"until": now - 30 * 60_000})).await),
+        ["legacy.ads.test"]
+    );
+    assert_eq!(
+        search(json!({"since": now - 30 * 60_000, "until": now - 5 * 60_000})).await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
     // Keyset pagination: pages are disjoint, ordered and cover everything.
     let total: usize = psql(&pg, "SELECT count(*) FROM qlog").parse().unwrap();
     let (mut seen, mut cursor, mut pages) = (Vec::new(), Value::Null, 0);
@@ -401,7 +749,12 @@ async fn pg_querylog_writes_rows_and_prunes() {
         let v = search(p).await;
         let rows = v["rows"].as_array().unwrap();
         assert!(rows.len() <= 4);
-        seen.extend(rows.iter().map(|r| (r["ts"].as_str().unwrap().to_string(), r["name"].as_str().unwrap().to_string())));
+        seen.extend(rows.iter().map(|r| {
+            (
+                r["ts"].as_str().unwrap().to_string(),
+                r["name"].as_str().unwrap().to_string(),
+            )
+        }));
         pages += 1;
         cursor = v["next_cursor"].clone();
         if cursor.is_null() {
@@ -415,52 +768,171 @@ async fn pg_querylog_writes_rows_and_prunes() {
     uniq.dedup();
     assert_eq!(uniq.len(), total, "duplicate rows across pages");
     // Validation errors.
-    assert!(call(&d, "pglog", "search", json!({"result": "nope"})).await.is_err());
-    assert!(call(&d, "pglog", "search", json!({"cursor": "garbage"})).await.is_err());
-    assert!(call(&d, "pglog", "search", json!({"bogus": 1})).await.is_err());
-    assert_eq!(search(json!({"limit": 5000})).await["rows"].as_array().unwrap().len(), total.min(1000));
+    assert!(
+        call(&d, "pglog", "search", json!({"result": "nope"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        call(&d, "pglog", "search", json!({"cursor": "garbage"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        call(&d, "pglog", "search", json!({"bogus": 1}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        search(json!({"limit": 5000})).await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        total.min(1000)
+    );
 
     // system filter on search.
-    assert_eq!(names(&search(json!({"system": "only"})).await), ["static.test"]);
-    assert!(!names(&search(json!({"system": "exclude", "limit": 1000})).await).contains(&"static.test".to_string()));
-    assert_eq!(search(json!({"system": "only"})).await["rows"][0]["system"], true);
-    assert!(call(&d, "pglog", "search", json!({"system": "maybe"})).await.is_err());
+    assert_eq!(
+        names(&search(json!({"system": "only"})).await),
+        ["static.test"]
+    );
+    assert!(
+        !names(&search(json!({"system": "exclude", "limit": 1000})).await)
+            .contains(&"static.test".to_string())
+    );
+    assert_eq!(
+        search(json!({"system": "only"})).await["rows"][0]["system"],
+        true
+    );
+    assert!(
+        call(&d, "pglog", "search", json!({"system": "maybe"}))
+            .await
+            .is_err()
+    );
 
     // stats: buckets + top lists. System rows are excluded by default and counted in `system_hidden`.
-    let v = call(&d, "pglog", "stats", json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3})).await.unwrap();
-    assert_eq!(v["totals"]["total"].as_u64().unwrap() as usize, total - 1, "{v}");
+    let v = call(
+        &d,
+        "pglog",
+        "stats",
+        json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        v["totals"]["total"].as_u64().unwrap() as usize,
+        total - 1,
+        "{v}"
+    );
     assert_eq!(v["totals"]["system_hidden"], 1, "{v}");
-    assert!(!v["top_domains"].as_array().unwrap().iter().any(|r| r["key"] == "static.test"), "{v}");
-    let v = call(&d, "pglog", "stats", json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3, "include_system": true})).await.unwrap();
-    assert_eq!(v["totals"]["total"].as_u64().unwrap() as usize, total, "{v}");
+    assert!(
+        !v["top_domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"] == "static.test"),
+        "{v}"
+    );
+    let v = call(
+        &d,
+        "pglog",
+        "stats",
+        json!({"since": now - 2 * 3_600_000, "bucket": "1m", "top": 3, "include_system": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        v["totals"]["total"].as_u64().unwrap() as usize,
+        total,
+        "{v}"
+    );
     assert_eq!(v["totals"]["system_hidden"], 0, "{v}");
     assert_eq!(v["totals"]["blocked"], 3, "{v}");
     assert_eq!(v["totals"]["error"], 1, "{v}");
     assert!(v["totals"]["cached"].as_u64().unwrap() >= 1, "{v}");
     let series = v["series"].as_array().unwrap();
-    assert!(series.len() >= 3 && series.iter().all(|b| b["t"].as_i64().unwrap() % 60_000 == 0), "{v}");
-    assert_eq!(series.iter().map(|b| b["total"].as_u64().unwrap()).sum::<u64>() as usize, total);
+    assert!(
+        series.len() >= 3
+            && series
+                .iter()
+                .all(|b| b["t"].as_i64().unwrap() % 60_000 == 0),
+        "{v}"
+    );
+    assert_eq!(
+        series
+            .iter()
+            .map(|b| b["total"].as_u64().unwrap())
+            .sum::<u64>() as usize,
+        total
+    );
     assert_eq!(v["top_clients"][0]["key"], "127.0.0.1", "{v}");
     assert_eq!(v["top_blocked"].as_array().unwrap().len(), 3);
     assert_eq!(v["top_domains"].as_array().unwrap().len(), 3);
-    assert!(v["inserted"].as_u64().unwrap() >= 21, "status counters merged: {v}");
-    let v = call(&d, "pglog", "stats", json!({"bucket": "1h"})).await.unwrap();
+    assert!(
+        v["inserted"].as_u64().unwrap() >= 21,
+        "status counters merged: {v}"
+    );
+    let v = call(&d, "pglog", "stats", json!({"bucket": "1h"}))
+        .await
+        .unwrap();
     assert_eq!(v["bucket_secs"], 3600);
-    assert!(call(&d, "pglog", "stats", json!({"bucket": "7m"})).await.is_err());
+    assert!(
+        call(&d, "pglog", "stats", json!({"bucket": "7m"}))
+            .await
+            .is_err()
+    );
 
     // client_summary.
-    let v = call(&d, "pglog", "client_summary", json!({"client": "10.0.0.5", "since": now - 3_600_000})).await.unwrap();
-    assert_eq!((v["total"].as_i64(), v["blocked"].as_i64(), v["error"].as_i64(), v["distinct_domains"].as_i64()), (Some(3), Some(2), Some(1), Some(3)), "{v}");
+    let v = call(
+        &d,
+        "pglog",
+        "client_summary",
+        json!({"client": "10.0.0.5", "since": now - 3_600_000}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            v["total"].as_i64(),
+            v["blocked"].as_i64(),
+            v["error"].as_i64(),
+            v["distinct_domains"].as_i64()
+        ),
+        (Some(3), Some(2), Some(1), Some(3)),
+        "{v}"
+    );
     assert_eq!(v["groups"][0]["key"], "kids", "{v}");
-    assert!(call(&d, "pglog", "client_summary", json!({"client": "not-an-ip"})).await.is_err());
+    assert!(
+        call(
+            &d,
+            "pglog",
+            "client_summary",
+            json!({"client": "not-an-ip"})
+        )
+        .await
+        .is_err()
+    );
 
     // Retention: backdate 5 rows, prune via control.call.
-    psql(&pg, "UPDATE qlog SET ts = now() - interval '30 days' WHERE qname IN ('q0.test','q1.test','q2.test','q3.test','q4.test')");
+    psql(
+        &pg,
+        "UPDATE qlog SET ts = now() - interval '30 days' WHERE qname IN ('q0.test','q1.test','q2.test','q3.test','q4.test')",
+    );
     let v = call(&d, "pglog", "prune", Value::Null).await.unwrap();
     assert_eq!(v["deleted"], 5, "{v}");
     let v = call(&d, "pglog", "status", Value::Null).await.unwrap();
-    assert!(v["inserted"].as_u64().unwrap() >= 21 && v["failed"] == 0, "{v}");
-    assert_eq!(call(&d, "pglog", "count", Value::Null).await.unwrap()["rows"].as_u64().unwrap(), psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap());
+    assert!(
+        v["inserted"].as_u64().unwrap() >= 21 && v["failed"] == 0,
+        "{v}"
+    );
+    assert_eq!(
+        call(&d, "pglog", "count", Value::Null).await.unwrap()["rows"]
+            .as_u64()
+            .unwrap(),
+        psql(&pg, "SELECT count(*) FROM qlog")
+            .parse::<u64>()
+            .unwrap()
+    );
 
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
@@ -472,11 +944,16 @@ async fn serve_text(body: &'static str) -> std::net::SocketAddr {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
                 read_request(&mut s).await;
-                let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let r = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 let _ = s.write_all(r.as_bytes()).await;
             });
         }
@@ -492,7 +969,20 @@ async fn pg_blocklist_impact_replays_history() {
     use warren::api::{ApiRequest, AppState, handle};
     let Some(pg) = docker_pg() else { return };
     for i in 0..120 {
-        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        let r = std::process::Command::new("docker")
+            .args([
+                "exec",
+                &pg.name,
+                "pg_isready",
+                "-U",
+                "warren",
+                "-d",
+                "dns",
+                "-h",
+                "127.0.0.1",
+            ])
+            .output()
+            .unwrap();
         if r.status.success() {
             break;
         }
@@ -549,23 +1039,43 @@ async fn pg_blocklist_impact_replays_history() {
     add(3, "10.0.0.5", "tracker.ads.test", 5, "blocked");
     add(3, "10.0.0.5", "nas.youtube.com", 4, "rewrite");
     add(24 * 10, "10.0.0.5", "ads.smarttv.test", 99, "allowed");
-    psql(&pg, &format!("INSERT INTO iql (ts, client, qname, qtype, rcode, decision, client_group, latency_us, stage, action, result) VALUES {}", values.join(",")));
+    psql(
+        &pg,
+        &format!(
+            "INSERT INTO iql (ts, client, qname, qtype, rcode, decision, client_group, latency_us, stage, action, result) VALUES {}",
+            values.join(",")
+        ),
+    );
 
     // pairs: distinct (client, qname) in the window with counts, keyset pages.
-    let p = call(&d, "querylog", "pairs", json!({"limit": 3})).await.unwrap();
+    let p = call(&d, "querylog", "pairs", json!({"limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(p["total"], 7, "{p}");
     let mut rows: Vec<Value> = p["rows"].as_array().unwrap().clone();
     let mut cur = p["next_cursor"].clone();
     while !cur.is_null() {
-        let p = call(&d, "querylog", "pairs", json!({"limit": 3, "cursor": cur})).await.unwrap();
+        let p = call(&d, "querylog", "pairs", json!({"limit": 3, "cursor": cur}))
+            .await
+            .unwrap();
         assert!(p["total"].is_null());
         rows.extend(p["rows"].as_array().unwrap().iter().cloned());
         cur = p["next_cursor"].clone();
     }
     assert_eq!(rows.len(), 7);
-    assert!(rows.contains(&json!(["10.0.0.5", "www.youtube.com", 600, 0, 0])), "{rows:?}");
-    assert!(rows.contains(&json!(["10.0.0.5", "nas.youtube.com", 4, 0, 4])), "{rows:?}");
-    assert!(call(&d, "querylog", "pairs", json!({"cursor": "nope"})).await.is_err());
+    assert!(
+        rows.contains(&json!(["10.0.0.5", "www.youtube.com", 600, 0, 0])),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&json!(["10.0.0.5", "nas.youtube.com", 4, 0, 4])),
+        "{rows:?}"
+    );
+    assert!(
+        call(&d, "querylog", "pairs", json!({"cursor": "nope"}))
+            .await
+            .is_err()
+    );
 
     let api = |method: &str, path: &str, body: Option<Value>| {
         let mut r = ApiRequest::new(method, &format!("/api/v1{path}")).bearer("impact-admin-token");
@@ -600,26 +1110,67 @@ async fn pg_blocklist_impact_replays_history() {
     let url = format!("http://{list}/smarttv.txt");
     let j = run(json!({"url": url, "groups": ["lan"], "heavy": 500})).await;
     let r = &j["result"];
-    assert_eq!((r["list_entries"].as_u64(), r["days"].as_u64(), r["truncated"].as_bool()), (Some(2), Some(7), Some(false)), "{j}");
+    assert_eq!(
+        (
+            r["list_entries"].as_u64(),
+            r["days"].as_u64(),
+            r["truncated"].as_bool()
+        ),
+        (Some(2), Some(7), Some(false)),
+        "{j}"
+    );
     assert_eq!(j["progress"]["pairs_total"], 7, "{j}");
     assert_eq!(j["progress"]["pairs_done"], 7, "{j}");
     assert_eq!(r["pairs_scanned"], 6, "rewrite-only pair skipped: {r}");
-    assert_eq!(r["newly_blocked"], json!({"queries": 627, "pairs": 3, "clients": 2, "domains": 1}), "{r}");
+    assert_eq!(
+        r["newly_blocked"],
+        json!({"queries": 627, "pairs": 3, "clients": 2, "domains": 1}),
+        "{r}"
+    );
     assert_eq!(r["newly_unblocked"]["queries"], 0);
     let yt = &r["by_domain"][0];
-    assert_eq!((yt["domain"].as_str(), yt["effect"].as_str(), yt["queries"].as_u64(), yt["clients"].as_u64()), (Some("youtube.com"), Some("block"), Some(627), Some(2)), "{yt}");
-    assert_eq!(yt["names"], json!(["www.youtube.com", "i.ytimg.youtube.com", "youtube.com"]));
+    assert_eq!(
+        (
+            yt["domain"].as_str(),
+            yt["effect"].as_str(),
+            yt["queries"].as_u64(),
+            yt["clients"].as_u64()
+        ),
+        (Some("youtube.com"), Some("block"), Some(627), Some(2)),
+        "{yt}"
+    );
+    assert_eq!(
+        yt["names"],
+        json!(["www.youtube.com", "i.ytimg.youtube.com", "youtube.com"])
+    );
     assert_eq!(yt["groups"], json!(["lan"]));
     assert_eq!(yt["source"], "candidate:127.0.0.1", "{yt}");
     assert_eq!(r["by_client"][0]["client"], "10.0.0.5");
     assert_eq!(r["by_client"][0]["blocked_queries"], 620);
     assert_eq!(r["warnings"].as_array().unwrap().len(), 1, "{r}");
-    assert_eq!(r["warnings"][0]["message"], "127.0.0.1 would block youtube.com on 10.0.0.5, 620 queries");
+    assert_eq!(
+        r["warnings"][0]["message"],
+        "127.0.0.1 would block youtube.com on 10.0.0.5, 620 queries"
+    );
 
     // Same request again: served from the cache. `fresh` reruns.
-    let (code, again) = api("POST", "/blocklists/impact", Some(json!({"url": url, "groups": ["lan"], "heavy": 500}))).await;
-    assert_eq!((code, again["cached"].as_bool(), again["id"].as_str()), (200, Some(true), j["id"].as_str()), "{again}");
-    let (code, fresh) = api("POST", "/blocklists/impact", Some(json!({"url": url, "groups": ["lan"], "heavy": 500, "fresh": true}))).await;
+    let (code, again) = api(
+        "POST",
+        "/blocklists/impact",
+        Some(json!({"url": url, "groups": ["lan"], "heavy": 500})),
+    )
+    .await;
+    assert_eq!(
+        (code, again["cached"].as_bool(), again["id"].as_str()),
+        (200, Some(true), j["id"].as_str()),
+        "{again}"
+    );
+    let (code, fresh) = api(
+        "POST",
+        "/blocklists/impact",
+        Some(json!({"url": url, "groups": ["lan"], "heavy": 500, "fresh": true})),
+    )
+    .await;
     assert_eq!(code, 202);
     assert_ne!(fresh["id"], j["id"]);
 
@@ -641,14 +1192,29 @@ async fn pg_blocklist_impact_replays_history() {
     assert_eq!(j["result"]["newly_unblocked"]["queries"], 9, "{j}");
 
     // Cancel: a fresh job is cancelled immediately and stays cancelled.
-    let (_, job) = api("POST", "/blocklists/impact", Some(json!({"remove_list": "ads", "days": 2, "fresh": true}))).await;
+    let (_, job) = api(
+        "POST",
+        "/blocklists/impact",
+        Some(json!({"remove_list": "ads", "days": 2, "fresh": true})),
+    )
+    .await;
     let id = job["id"].as_str().unwrap();
     let (code, c) = api("DELETE", &format!("/blocklists/impact/{id}"), None).await;
     assert_eq!((code, c["state"].as_str()), (200, Some("cancelled")), "{c}");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(api("GET", &format!("/blocklists/impact/{id}"), None).await.1["state"], "cancelled");
+    assert_eq!(
+        api("GET", &format!("/blocklists/impact/{id}"), None)
+            .await
+            .1["state"],
+        "cancelled"
+    );
     let (_, list) = api("GET", "/blocklists/impact", None).await;
-    assert!(list.as_array().unwrap().iter().all(|j| j.get("result").is_none()));
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j.get("result").is_none())
+    );
 
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
@@ -661,7 +1227,20 @@ async fn pg_blocklist_impact_replays_history() {
 async fn pg_querylog_connects_by_hostname_and_reconnects() {
     let Some(pg) = docker_pg() else { return };
     for i in 0..120 {
-        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        let r = std::process::Command::new("docker")
+            .args([
+                "exec",
+                &pg.name,
+                "pg_isready",
+                "-U",
+                "warren",
+                "-d",
+                "dns",
+                "-h",
+                "127.0.0.1",
+            ])
+            .output()
+            .unwrap();
         if r.status.success() {
             break;
         }
@@ -687,12 +1266,18 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
     let denied = plugin("pgdenied", "localhost", &format!("127.0.0.1:{}", pg.port));
     let server = start(&d, &base(&d, up, json!([ok, denied]))).await;
     let dns = server.dns_addrs[0];
-    let rows = |t: &str| psql(&pg, &format!("SELECT count(*) FROM {t}")).parse::<u64>().unwrap_or(0);
+    let rows = |t: &str| {
+        psql(&pg, &format!("SELECT count(*) FROM {t}"))
+            .parse::<u64>()
+            .unwrap_or(0)
+    };
     let wait_rows = |want: u64| {
         let pg = &pg;
         async move {
             for _ in 0..200 {
-                if psql(pg, "SELECT to_regclass('pghost') IS NOT NULL") == "t" && rows("pghost") >= want {
+                if psql(pg, "SELECT to_regclass('pghost') IS NOT NULL") == "t"
+                    && rows("pghost") >= want
+                {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -705,7 +1290,10 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
     }
     wait_rows(5).await;
     // Kill the plugin's backend: the next batch fails its write, reconnects (resolving again).
-    psql(&pg, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dns' AND pid <> pg_backend_pid()");
+    psql(
+        &pg,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dns' AND pid <> pg_backend_pid()",
+    );
     for i in 5..10 {
         query_rcode(dns, &format!("h{i}.test")).await.unwrap();
     }
@@ -718,7 +1306,13 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
     assert!(v["inserted"].as_u64().unwrap() >= 10, "{v}");
     let v = call(&d, "pgdenied", "status", Value::Null).await.unwrap();
     assert_eq!(v["inserted"], 0, "{v}");
-    assert!(v["last_error"].as_str().unwrap_or_default().contains("not in capabilities.allow_net"), "{v}");
+    assert!(
+        v["last_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not in capabilities.allow_net"),
+        "{v}"
+    );
     assert_eq!(psql(&pg, "SELECT to_regclass('pgdenied') IS NULL"), "t");
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
@@ -729,7 +1323,9 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
 #[tokio::test(flavor = "multi_thread")]
 async fn go_sdk_blocklist_example_blocks_and_answers_control() {
     let Ok(path) = std::env::var("WARREN_TEST_GO_PLUGIN") else {
-        eprintln!("SKIPPED go_sdk_blocklist_example: set WARREN_TEST_GO_PLUGIN to a TinyGo-built sdk/go/examples/blocklist .wasm");
+        eprintln!(
+            "SKIPPED go_sdk_blocklist_example: set WARREN_TEST_GO_PLUGIN to a TinyGo-built sdk/go/examples/blocklist .wasm"
+        );
         return;
     };
     let d = tmpdir("bg-go");
@@ -737,13 +1333,19 @@ async fn go_sdk_blocklist_example_blocks_and_answers_control() {
     let p = json!({"name": "goblock", "path": path, "config": {"zones": ["ads.test"]}});
     let server = start(&d, &base(&d, up, json!([p]))).await;
     let dns = server.dns_addrs[0];
-    assert_eq!(query_rcode(dns, "x.ads.test").await.unwrap().0, "Non-Existent Domain");
+    assert_eq!(
+        query_rcode(dns, "x.ads.test").await.unwrap().0,
+        "Non-Existent Domain"
+    );
     assert_eq!(query_rcode(dns, "fine.test").await.unwrap().0, "No Error");
     // control.call runs on the background instance: it sees config, not hot-instance state.
     let v = call(&d, "goblock", "stats", Value::Null).await.unwrap();
     assert_eq!(v["zones"], json!(["ads.test"]), "{v}");
     let m = server.render_metrics();
-    assert!(m.contains(r#"warren_plugin_blocked_total{plugin="goblock"} 1"#), "{m}");
+    assert!(
+        m.contains(r#"warren_plugin_blocked_total{plugin="goblock"} 1"#),
+        "{m}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -753,7 +1355,20 @@ async fn go_sdk_blocklist_example_blocks_and_answers_control() {
 async fn stale_rules_from_pg_querylog() {
     let Some(pg) = docker_pg() else { return };
     for i in 0..120 {
-        let r = std::process::Command::new("docker").args(["exec", &pg.name, "pg_isready", "-U", "warren", "-d", "dns", "-h", "127.0.0.1"]).output().unwrap();
+        let r = std::process::Command::new("docker")
+            .args([
+                "exec",
+                &pg.name,
+                "pg_isready",
+                "-U",
+                "warren",
+                "-d",
+                "dns",
+                "-h",
+                "127.0.0.1",
+            ])
+            .output()
+            .unwrap();
         if r.status.success() {
             break;
         }
@@ -787,7 +1402,9 @@ async fn stale_rules_from_pg_querylog() {
     // next prune) still in the table for this test.
     let mut n = 0;
     for _ in 0..200 {
-        n = psql(&pg, "SELECT count(*) FROM qlog").parse::<u64>().unwrap_or(0);
+        n = psql(&pg, "SELECT count(*) FROM qlog")
+            .parse::<u64>()
+            .unwrap_or(0);
         if n >= 4 {
             break;
         }
@@ -801,7 +1418,12 @@ async fn stale_rules_from_pg_querylog() {
         let state = state.clone();
         let q = q.to_string();
         async move {
-            let r = warren::api::handle(&state, warren::api::ApiRequest::new("GET", &format!("/api/v1/rules/stale{q}")).bearer("stale-admin-token")).await;
+            let r = warren::api::handle(
+                &state,
+                warren::api::ApiRequest::new("GET", &format!("/api/v1/rules/stale{q}"))
+                    .bearer("stale-admin-token"),
+            )
+            .await;
             assert_eq!(r.status, 200, "{:?}", r.body);
             r.body.unwrap()
         }
@@ -810,7 +1432,15 @@ async fn stale_rules_from_pg_querylog() {
     assert_eq!(v["checked"], 7, "{v}");
     assert_eq!(v["retention_days"], 30);
     assert_eq!(v["querylog_plugin"], "pglog");
-    let by = |name: &str| v["rules"].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap_or_else(|| panic!("{name} missing: {v}"));
+    let by = |name: &str| {
+        v["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} missing: {v}"))
+    };
     let st = |name: &str| by(name)["status"].as_str().unwrap().to_string();
     assert_eq!(st("static.test"), "active");
     assert_eq!(by("static.test")["hits"], 1);
@@ -820,13 +1450,24 @@ async fn stale_rules_from_pg_querylog() {
     assert_eq!(st("corp.test"), "active", "{}", by("corp.test"));
     assert_eq!(st("ok.test"), "active", "{}", by("ok.test"));
     assert_eq!(st("old.test"), "stale");
-    assert_eq!((by("old.test")["hits"].as_u64(), by("old.test")["hits_in_window"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(
+        (
+            by("old.test")["hits"].as_u64(),
+            by("old.test")["hits_in_window"].as_u64()
+        ),
+        (Some(1), Some(0))
+    );
     assert_eq!(st("unused.test"), "never_matched_within_retention");
     assert!(by("unused.test")["last_hit_ms"].is_null());
     assert_eq!(st("never.test"), "never_matched_within_retention");
     // Default view: only unused rules, oldest first; a short window keeps everything active.
     let v = get("").await;
-    let names: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> = v["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["unused.test", "never.test", "old.test"], "{v}");
     assert_eq!(get("?days=60").await["rules"].as_array().unwrap().len(), 2);
     server.shutdown().await;
@@ -841,7 +1482,14 @@ async fn blocked_ttl_global_group_and_adaptive() {
     use hickory_proto::rr::{Name, RecordType};
     let d = tmpdir("bg-blocked-ttl");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
-    let mut cfg = base(&d, up, json!([probe(json!({"batch_size": 50, "flush_ms": 20, "queue": 1000}), json!({}))]));
+    let mut cfg = base(
+        &d,
+        up,
+        json!([probe(
+            json!({"batch_size": 50, "flush_ms": 20, "queue": 1000}),
+            json!({})
+        )]),
+    );
     cfg["acl"] = json!({ "allow": ["127.0.0.0/8"] });
     cfg["blocking"] = json!({
         "blocked_ttl": 120,
@@ -852,15 +1500,24 @@ async fn blocked_ttl_global_group_and_adaptive() {
         ],
     });
     let server = start(&d, &cfg).await;
-    assert_eq!(server.resolver.config().blocking.nxdomain_ttl, 120, "blocked_ttl is an alias");
+    assert_eq!(
+        server.resolver.config().blocking.nxdomain_ttl,
+        120,
+        "blocked_ttl is an alias"
+    );
     let dns = server.dns_addrs[0];
     let ask = |src: &'static str, name: &'static str| async move {
-        let sock = tokio::net::UdpSocket::bind(format!("{src}:0")).await.unwrap();
+        let sock = tokio::net::UdpSocket::bind(format!("{src}:0"))
+            .await
+            .unwrap();
         let mut req = Message::query();
         req.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
         sock.send_to(&req.to_vec().unwrap(), dns).await.unwrap();
         let mut buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         let m = Message::from_vec(&buf[..n]).unwrap();
         assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
         m.authorities[0].ttl
@@ -869,15 +1526,23 @@ async fn blocked_ttl_global_group_and_adaptive() {
         assert_eq!(ask("127.0.0.1", "o1.ingest.sentry.io.").await, 120);
     }
     // Counted in the background: the storm shows up once the drain thread has seen 4 hits.
-    eventually(|| async { (ask("127.0.0.1", "o1.ingest.sentry.io.").await == 7200).then_some(()) }).await;
+    eventually(|| async { (ask("127.0.0.1", "o1.ingest.sentry.io.").await == 7200).then_some(()) })
+        .await;
     assert_eq!(ask("127.0.0.1", "slackb.com.").await, 120, "other name");
-    assert_eq!(ask("127.0.0.2", "o1.ingest.sentry.io.").await, 120, "other client");
+    assert_eq!(
+        ask("127.0.0.2", "o1.ingest.sentry.io.").await,
+        120,
+        "other client"
+    );
     for _ in 0..4 {
         assert_eq!(ask("127.0.0.70", "sentry.io.").await, 900, "group override");
     }
     eventually(|| async { (ask("127.0.0.70", "sentry.io.").await == 7200).then_some(()) }).await;
     let m = server.render_metrics();
-    assert!(metric(&m, "warren_blocked_ttl_extended_total") >= 2.0, "{m}");
+    assert!(
+        metric(&m, "warren_blocked_ttl_extended_total") >= 2.0,
+        "{m}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }

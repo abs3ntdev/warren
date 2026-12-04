@@ -15,7 +15,13 @@ use crate::server::Server;
 #[command(name = "warren", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("WARREN_GIT_SHA"), ")"), about = "Split-horizon DNS server")]
 pub struct Cli {
     /// Config file or directory of *.jsonc / *.json files.
-    #[arg(short, long, global = true, env = "WARREN_CONFIG", default_value = "/etc/warren")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "WARREN_CONFIG",
+        default_value = "/etc/warren"
+    )]
     pub config: PathBuf,
     /// Control socket (defaults to `server.control_socket` from config).
     #[arg(long, global = true, env = "WARREN_SOCKET")]
@@ -212,7 +218,11 @@ pub enum PluginCmd {
         state_dir: Option<PathBuf>,
     },
     /// Call a running plugin's `control.call` hook. `params` is JSON (default `null`).
-    Call { name: String, method: String, params: Option<String> },
+    Call {
+        name: String,
+        method: String,
+        params: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -249,11 +259,18 @@ fn human_temp(v: &Value) -> String {
     if rules.is_empty() {
         return "no temporary rules".into();
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     rules
         .iter()
         .map(|r| {
-            let left = r.get("expires_at").and_then(|x| x.as_u64()).unwrap_or(0).saturating_sub(now);
+            let left = r
+                .get("expires_at")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_sub(now);
             format!(
                 "#{:<4} {:<5} {:<30} group={:<12} expires in {}m{}",
                 r.get("id").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -261,7 +278,10 @@ fn human_temp(v: &Value) -> String {
                 r.get("domain").and_then(|x| x.as_str()).unwrap_or(""),
                 r.get("group").and_then(|x| x.as_str()).unwrap_or("*"),
                 left.div_ceil(60),
-                r.get("reason").and_then(|x| x.as_str()).map(|s| format!("  ({s})")).unwrap_or_default(),
+                r.get("reason")
+                    .and_then(|x| x.as_str())
+                    .map(|s| format!("  ({s})"))
+                    .unwrap_or_default(),
             )
         })
         .collect::<Vec<_>>()
@@ -272,7 +292,9 @@ fn socket_path(cli: &Cli) -> PathBuf {
     if let Some(s) = &cli.socket {
         return s.clone();
     }
-    Config::load(&cli.config).map(|c| c.server.control_socket).unwrap_or_else(|_| config::ServerConfig::default().control_socket)
+    Config::load(&cli.config)
+        .map(|c| c.server.control_socket)
+        .unwrap_or_else(|_| config::ServerConfig::default().control_socket)
 }
 
 fn blocklist_stats_text(v: &Value) -> String {
@@ -280,14 +302,39 @@ fn blocklist_stats_text(v: &Value) -> String {
     let mib = |k: &str| n(k) / 1048576.0;
     let mut o = format!(
         "raw {} unique {} pruned {} stored {}\ntable {:.1} MiB  arena {:.1} MiB  masks {} B ({} masks)  build {:.0} ms\n",
-        v["raw_total"], v["unique"], v["pruned"], v["stored"], mib("table_bytes"), mib("arena_bytes"), v["mask_bytes"], v["masks"], n("build_ms")
+        v["raw_total"],
+        v["unique"],
+        v["pruned"],
+        v["stored"],
+        mib("table_bytes"),
+        mib("arena_bytes"),
+        v["mask_bytes"],
+        v["masks"],
+        n("build_ms")
     );
-    o += &format!("{:<28} {:>10} {:>10} {:>10} {:>8}  {:<10} skipped\n", "list", "raw", "entries", "unique", "regexes", "format");
+    o += &format!(
+        "{:<28} {:>10} {:>10} {:>10} {:>8}  {:<10} skipped\n",
+        "list", "raw", "entries", "unique", "regexes", "format"
+    );
     for l in v["lists"].as_array().into_iter().flatten() {
-        let skipped = l["skipped"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let skipped = l["skipped"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
         o += &format!(
             "{:<28} {:>10} {:>10} {:>10} {:>8}  {:<10} {}\n",
-            l["name"].as_str().unwrap_or(""), l["raw"], l["entries"], l["unique"], l["regexes"], l["format"].as_str().unwrap_or(""), skipped
+            l["name"].as_str().unwrap_or(""),
+            l["raw"],
+            l["entries"],
+            l["unique"],
+            l["regexes"],
+            l["format"].as_str().unwrap_or(""),
+            skipped
         );
     }
     o.trim_end().to_string()
@@ -306,11 +353,21 @@ fn human_upstreams(v: &Value) -> String {
         "strategy: {}   divergences: {}\n{:<40} {:<9} {:>8} {:>9} {:>6} {:>6} {:>6} {:>8} {:>5}\n",
         v["strategy"].as_str().unwrap_or("-"),
         v["divergence_total"],
-        "UPSTREAM", "STATE", "SCORE", "LAT_MS", "ERR%", "TMO%", "DIV%", "QUERIES", "EJECT"
+        "UPSTREAM",
+        "STATE",
+        "SCORE",
+        "LAT_MS",
+        "ERR%",
+        "TMO%",
+        "DIV%",
+        "QUERIES",
+        "EJECT"
     );
     for r in v["upstreams"].as_array().into_iter().flatten() {
         let f = |k: &str| r[k].as_f64().unwrap_or(0.0);
-        let lat = r["latency_ms"].as_f64().map_or("-".to_string(), |l| format!("{l:.1}"));
+        let lat = r["latency_ms"]
+            .as_f64()
+            .map_or("-".to_string(), |l| format!("{l:.1}"));
         out.push_str(&format!(
             "{:<40} {:<9} {:>8.1} {:>9} {:>6.1} {:>6.1} {:>6.1} {:>8} {:>5}\n",
             r["upstream"].as_str().unwrap_or("-"),
@@ -336,12 +393,28 @@ fn human_explain(v: &Value) -> String {
         s("client"),
         v.get("group").and_then(|g| g.as_str()).unwrap_or("none")
     );
-    for step in v.get("steps").and_then(|x| x.as_array()).into_iter().flatten() {
+    for step in v
+        .get("steps")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+    {
         let f = |k: &str| step.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        out += &format!("  {:<11} {:<13} {} {}\n", f("stage"), f("decision"), f("rule"), f("detail"));
+        out += &format!(
+            "  {:<11} {:<13} {} {}\n",
+            f("stage"),
+            f("decision"),
+            f("rule"),
+            f("detail")
+        );
     }
     out += &format!("decided by: {}  rcode: {}\n", s("decided_by"), s("rcode"));
-    for a in v.get("answers").and_then(|x| x.as_array()).into_iter().flatten() {
+    for a in v
+        .get("answers")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+    {
         out += &format!("  {}\n", a.as_str().unwrap_or(""));
     }
     out.trim_end().to_string()
@@ -349,11 +422,37 @@ fn human_explain(v: &Value) -> String {
 
 /// Add `verdict` and, for blocks, a `suggestion` command to an explain result.
 fn with_suggestion(mut v: Value) -> Value {
-    let decided = v.get("decided_by").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let step = v.get("steps").and_then(|s| s.as_array()).and_then(|s| s.iter().rev().find(|st| st.get("stage").and_then(|x| x.as_str()) == Some(&decided))).cloned();
-    let decision = step.as_ref().and_then(|s| s.get("decision")).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let rule = step.as_ref().and_then(|s| s.get("rule")).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let decided = v
+        .get("decided_by")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let step = v
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .and_then(|s| {
+            s.iter()
+                .rev()
+                .find(|st| st.get("stage").and_then(|x| x.as_str()) == Some(&decided))
+        })
+        .cloned();
+    let decision = step
+        .as_ref()
+        .and_then(|s| s.get("decision"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let rule = step
+        .as_ref()
+        .and_then(|s| s.get("rule"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let group = v.get("group").and_then(|x| x.as_str()).map(String::from);
     let blocked = decided == "blocking" || (decided == "temp_rules" && decision == "nxdomain");
     let verdict = match (decided.as_str(), decision.as_str()) {
@@ -363,20 +462,33 @@ fn with_suggestion(mut v: Value) -> Value {
         ("temp_rules", "nxdomain") => format!("BLOCKED by temporary rule {rule}"),
         ("acl", _) => "DROPPED by the ACL (client not allowed or query refused)".to_string(),
         ("", _) => "no decision".to_string(),
-        (st, d) => format!("{d} via {st}{}", if rule.is_empty() { String::new() } else { format!(" ({rule})") }),
+        (st, d) => format!(
+            "{d} via {st}{}",
+            if rule.is_empty() {
+                String::new()
+            } else {
+                format!(" ({rule})")
+            }
+        ),
     };
     if let Some(o) = v.as_object_mut() {
         o.insert("verdict".into(), json!(verdict));
         if blocked {
             let g = group.map(|g| format!(" --group {g}")).unwrap_or_default();
-            o.insert("suggestion".into(), json!(format!("warren allow {name} --for 1h{g}")));
+            o.insert(
+                "suggestion".into(),
+                json!(format!("warren allow {name} --for 1h{g}")),
+            );
         }
     }
     v
 }
 
 fn human_why(v: &Value) -> String {
-    let mut out = format!("{}\n", v.get("verdict").and_then(|x| x.as_str()).unwrap_or(""));
+    let mut out = format!(
+        "{}\n",
+        v.get("verdict").and_then(|x| x.as_str()).unwrap_or("")
+    );
     out += &human_explain(v);
     if let Some(s) = v.get("suggestion").and_then(|x| x.as_str()) {
         out += &format!("\n\nto unblock for an hour:\n  {s}");
@@ -385,20 +497,49 @@ fn human_why(v: &Value) -> String {
 }
 
 fn human_top(v: &Value, blocked: bool) -> String {
-    let since = v.get("since_minutes").and_then(|x| x.as_u64()).unwrap_or(60);
-    let mut out = format!("last {since} min{}\n", if blocked { ", by blocked queries" } else { "" });
-    let rows = v.get("clients").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let since = v
+        .get("since_minutes")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(60);
+    let mut out = format!(
+        "last {since} min{}\n",
+        if blocked { ", by blocked queries" } else { "" }
+    );
+    let rows = v
+        .get("clients")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
     if rows.is_empty() {
         return out + "  (no queries recorded yet)";
     }
     for r in rows {
         let s = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let n = |k: &str| r.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let who = if s("name").is_empty() { s("client").to_string() } else { format!("{} ({})", s("name"), s("client")) };
-        out += &format!("{who}: {} queries, {} blocked, {} new | {}/min, {} new/min\n", n("queries"), n("blocked"), n("new_domains"), n("qpm"), n("new_per_min"));
-        let list = if blocked { "top_blocked" } else { "top_domains" };
+        let who = if s("name").is_empty() {
+            s("client").to_string()
+        } else {
+            format!("{} ({})", s("name"), s("client"))
+        };
+        out += &format!(
+            "{who}: {} queries, {} blocked, {} new | {}/min, {} new/min\n",
+            n("queries"),
+            n("blocked"),
+            n("new_domains"),
+            n("qpm"),
+            n("new_per_min")
+        );
+        let list = if blocked {
+            "top_blocked"
+        } else {
+            "top_domains"
+        };
         for d in r.get(list).and_then(|x| x.as_array()).into_iter().flatten() {
-            out += &format!("  {:>7}  {}\n", d.get(1).and_then(|x| x.as_u64()).unwrap_or(0), d.get(0).and_then(|x| x.as_str()).unwrap_or(""));
+            out += &format!(
+                "  {:>7}  {}\n",
+                d.get(1).and_then(|x| x.as_u64()).unwrap_or(0),
+                d.get(0).and_then(|x| x.as_str()).unwrap_or("")
+            );
         }
     }
     out.trim_end().to_string()
@@ -445,22 +586,56 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Schema { output: None } => print!("{}", config::schema_json()),
         Cmd::Schema { output: Some(o) } => {
-            std::fs::write(o, config::schema_json()).with_context(|| format!("writing {}", o.display()))?;
-            print(cli.json, &json!({"output": o}), |_| format!("wrote {}", o.display()));
+            std::fs::write(o, config::schema_json())
+                .with_context(|| format!("writing {}", o.display()))?;
+            print(cli.json, &json!({"output": o}), |_| {
+                format!("wrote {}", o.display())
+            });
         }
-        Cmd::Explain { name, client, qtype } => {
-            let v = control::call(&socket_path(&cli), "explain", json!({"name": name, "client": client, "qtype": qtype})).await?;
+        Cmd::Explain {
+            name,
+            client,
+            qtype,
+        } => {
+            let v = control::call(
+                &socket_path(&cli),
+                "explain",
+                json!({"name": name, "client": client, "qtype": qtype}),
+            )
+            .await?;
             print(cli.json, &v, human_explain);
         }
-        Cmd::Why { name, client, qtype } => {
-            let v = control::call(&socket_path(&cli), "explain", json!({"name": name, "client": client, "qtype": qtype})).await?;
+        Cmd::Why {
+            name,
+            client,
+            qtype,
+        } => {
+            let v = control::call(
+                &socket_path(&cli),
+                "explain",
+                json!({"name": name, "client": client, "qtype": qtype}),
+            )
+            .await?;
             print(cli.json, &with_suggestion(v), human_why);
         }
-        Cmd::Top { client, blocked, since, limit, plugin } => {
-            let params = json!({"client": client, "blocked": blocked, "since": since, "limit": limit});
-            let v = control::call(&socket_path(&cli), "plugins.call", json!({"name": plugin, "method": "top", "params": params}))
-                .await
-                .with_context(|| format!("`warren top` needs the `{plugin}` plugin (plugins/insights) configured"))?;
+        Cmd::Top {
+            client,
+            blocked,
+            since,
+            limit,
+            plugin,
+        } => {
+            let params =
+                json!({"client": client, "blocked": blocked, "since": since, "limit": limit});
+            let v = control::call(
+                &socket_path(&cli),
+                "plugins.call",
+                json!({"name": plugin, "method": "top", "params": params}),
+            )
+            .await
+            .with_context(|| {
+                format!("`warren top` needs the `{plugin}` plugin (plugins/insights) configured")
+            })?;
             print(cli.json, &v, |v| human_top(v, *blocked));
         }
         Cmd::Reload => {
@@ -470,16 +645,33 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::NotifyState { state } => {
             let state = state.to_uppercase();
             let cfg = Config::load(&cli.config).ok();
-            let recorded = control::call(&socket_path(&cli), "vrrp.state", json!({"state": state})).await.is_ok();
+            let recorded = control::call(&socket_path(&cli), "vrrp.state", json!({"state": state}))
+                .await
+                .is_ok();
             let mut alerted = false;
             if let Some(n) = cfg.as_ref().and_then(|c| c.alerts.ntfy.clone()) {
-                let prio = if state == "MASTER" { crate::alerts::Priority::High } else { crate::alerts::Priority::Urgent };
-                let msg = format!("keepalived: this node is now {state}{}", if recorded { "" } else { " (warren server not reachable)" });
-                crate::alerts::Alerter::new(n).send(&format!("VRRP {state}"), &msg, prio, &["rotating_light"]).await?;
+                let prio = if state == "MASTER" {
+                    crate::alerts::Priority::High
+                } else {
+                    crate::alerts::Priority::Urgent
+                };
+                let msg = format!(
+                    "keepalived: this node is now {state}{}",
+                    if recorded {
+                        ""
+                    } else {
+                        " (warren server not reachable)"
+                    }
+                );
+                crate::alerts::Alerter::new(n)
+                    .send(&format!("VRRP {state}"), &msg, prio, &["rotating_light"])
+                    .await?;
                 alerted = true;
             }
             let v = json!({"state": state, "recorded": recorded, "alerted": alerted});
-            print(cli.json, &v, |_| format!("{state}: recorded={recorded} alerted={alerted}"));
+            print(cli.json, &v, |_| {
+                format!("{state}: recorded={recorded} alerted={alerted}")
+            });
         }
         Cmd::ImportTechnitium { dir, output } => {
             let imp = crate::import::import(dir)?;
@@ -489,13 +681,19 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(o) => {
                     std::fs::write(o, &text).with_context(|| format!("writing {}", o.display()))?;
                     let v = json!({"output": o, "todos": imp.todos});
-                    print(cli.json, &v, |_| format!("wrote {} ({} TODOs)", o.display(), imp.todos.len()));
+                    print(cli.json, &v, |_| {
+                        format!("wrote {} ({} TODOs)", o.display(), imp.todos.len())
+                    });
                 }
                 None => print!("{text}"),
             }
         }
         Cmd::Allow(a) | Cmd::Block(a) => {
-            let action = if matches!(cli.cmd, Cmd::Allow(_)) { "allow" } else { "block" };
+            let action = if matches!(cli.cmd, Cmd::Allow(_)) {
+                "allow"
+            } else {
+                "block"
+            };
             let ttl = crate::temp_rules::parse_duration(&a.duration)?;
             let v = control::call(
                 &socket_path(&cli),
@@ -509,12 +707,19 @@ async fn run(cli: Cli) -> Result<()> {
             let v = control::call(&socket_path(&cli), "temp.list", Value::Null).await?;
             print(cli.json, &v, human_temp);
         }
-        Cmd::Temp { cmd: TempCmd::Remove { id } } => {
+        Cmd::Temp {
+            cmd: TempCmd::Remove { id },
+        } => {
             let v = control::call(&socket_path(&cli), "temp.remove", json!({"id": id})).await?;
-            anyhow::ensure!(v.get("removed").and_then(|x| x.as_bool()) == Some(true), "no temporary rule #{id}");
+            anyhow::ensure!(
+                v.get("removed").and_then(|x| x.as_bool()) == Some(true),
+                "no temporary rule #{id}"
+            );
             print(cli.json, &v, |_| format!("removed #{id}"));
         }
-        Cmd::Blocklist { cmd: BlocklistCmd::Stats } => {
+        Cmd::Blocklist {
+            cmd: BlocklistCmd::Stats,
+        } => {
             let v = control::call(&socket_path(&cli), "blocklist.stats", Value::Null).await?;
             print(cli.json, &v, blocklist_stats_text);
         }
@@ -524,24 +729,53 @@ async fn run(cli: Cli) -> Result<()> {
                 v.as_array()
                     .into_iter()
                     .flatten()
-                    .map(|s| format!("{}  {}", s["id"].as_str().unwrap_or(""), s["reason"].as_str().unwrap_or("")))
+                    .map(|s| {
+                        format!(
+                            "{}  {}",
+                            s["id"].as_str().unwrap_or(""),
+                            s["reason"].as_str().unwrap_or("")
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             });
         }
         Cmd::Rollback { id: Some(id) } if !looks_like_snapshot_id(id) => {
             let v = history_call(&cli, "show", json!({"rev": id})).await?;
-            let reason = format!("rollback to {} ({})", v["rev"], v["id"].as_str().unwrap_or("?"));
-            let r = control::call(&socket_path(&cli), "config.apply", json!({"files": v["files"], "dir": v["dir"], "source": reason})).await?;
-            let out = json!({"rolled_back_to": v["rev"], "id": v["id"], "config_hash": r["config_hash"]});
+            let reason = format!(
+                "rollback to {} ({})",
+                v["rev"],
+                v["id"].as_str().unwrap_or("?")
+            );
+            let r = control::call(
+                &socket_path(&cli),
+                "config.apply",
+                json!({"files": v["files"], "dir": v["dir"], "source": reason}),
+            )
+            .await?;
+            let out =
+                json!({"rolled_back_to": v["rev"], "id": v["id"], "config_hash": r["config_hash"]});
             print(cli.json, &out, |_| reason.clone());
         }
         Cmd::Rollback { id } => {
-            let v = control::call(&socket_path(&cli), "snapshots.rollback", json!({"id": id})).await?;
-            print(cli.json, &v, |v| format!("rolled back to {}", v["rolled_back_to"]["id"].as_str().unwrap_or("?")));
+            let v =
+                control::call(&socket_path(&cli), "snapshots.rollback", json!({"id": id})).await?;
+            print(cli.json, &v, |v| {
+                format!(
+                    "rolled back to {}",
+                    v["rolled_back_to"]["id"].as_str().unwrap_or("?")
+                )
+            });
         }
-        Cmd::Diff { candidate, rev2, .. } if rev2.is_some() || !Path::new(candidate).exists() => {
-            let v = history_call(&cli, "diff", json!({"from": candidate, "to": rev2.as_deref().unwrap_or("HEAD")})).await?;
+        Cmd::Diff {
+            candidate, rev2, ..
+        } if rev2.is_some() || !Path::new(candidate).exists() => {
+            let v = history_call(
+                &cli,
+                "diff",
+                json!({"from": candidate, "to": rev2.as_deref().unwrap_or("HEAD")}),
+            )
+            .await?;
             print(cli.json, &v, history_diff_text);
         }
         Cmd::History { n } => {
@@ -555,7 +789,12 @@ async fn run(cli: Cli) -> Result<()> {
                             "{:>4}  {}  {}  {}",
                             e["rev"],
                             e["id"].as_str().unwrap_or(""),
-                            humantime::format_rfc3339_seconds(std::time::UNIX_EPOCH + std::time::Duration::from_millis(e["time_ms"].as_u64().unwrap_or(0))),
+                            humantime::format_rfc3339_seconds(
+                                std::time::UNIX_EPOCH
+                                    + std::time::Duration::from_millis(
+                                        e["time_ms"].as_u64().unwrap_or(0)
+                                    )
+                            ),
                             e["source"].as_str().unwrap_or(""),
                         )
                     })
@@ -564,30 +803,58 @@ async fn run(cli: Cli) -> Result<()> {
             });
         }
         Cmd::User { cmd } => user_cmd(&cli, cmd)?,
-        Cmd::Config { cmd: ConfigCmd::Apply { file, source } } => {
+        Cmd::Config {
+            cmd: ConfigCmd::Apply { file, source },
+        } => {
             let text = if file.as_os_str() == "-" {
                 std::io::read_to_string(std::io::stdin())?
             } else {
-                std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
+                std::fs::read_to_string(file)
+                    .with_context(|| format!("reading {}", file.display()))?
             };
-            Config::from_jsonc(&text, &file.display().to_string()).context("config does not validate")?;
+            Config::from_jsonc(&text, &file.display().to_string())
+                .context("config does not validate")?;
             // Single-file target: keep the config file's own name; directory target: use the input's name.
             let name = if cli.config.is_dir() {
-                file.file_name().filter(|_| file.as_os_str() != "-").map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "warren.jsonc".into())
+                file.file_name()
+                    .filter(|_| file.as_os_str() != "-")
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "warren.jsonc".into())
             } else {
-                cli.config.file_name().context("config path has no file name")?.to_string_lossy().into_owned()
+                cli.config
+                    .file_name()
+                    .context("config path has no file name")?
+                    .to_string_lossy()
+                    .into_owned()
             };
-            let v = control::call(&socket_path(&cli), "config.apply", json!({"files": {name: text}, "source": source})).await?;
-            print(cli.json, &v, |v| format!("applied ({source}), config_hash {}", v["config_hash"].as_str().unwrap_or("?")));
+            let v = control::call(
+                &socket_path(&cli),
+                "config.apply",
+                json!({"files": {name: text}, "source": source}),
+            )
+            .await?;
+            print(cli.json, &v, |v| {
+                format!(
+                    "applied ({source}), config_hash {}",
+                    v["config_hash"].as_str().unwrap_or("?")
+                )
+            });
         }
         Cmd::Diff { candidate, top, .. } => {
             let candidate = Path::new(candidate);
             let cand = Config::load(candidate).context("candidate config invalid")?;
             let text = serde_json::to_string(&cand)?;
-            let v = control::call(&socket_path(&cli), "diff", json!({"config": text, "limit": top})).await?;
+            let v = control::call(
+                &socket_path(&cli),
+                "diff",
+                json!({"config": text, "limit": top}),
+            )
+            .await?;
             print(true, &v, |_| String::new());
         }
-        Cmd::Plugin { cmd: PluginCmd::List } => {
+        Cmd::Plugin {
+            cmd: PluginCmd::List,
+        } => {
             let v = control::call(&socket_path(&cli), "plugins.list", Value::Null).await?;
             print(cli.json, &v, |v| {
                 v.as_array()
@@ -598,48 +865,103 @@ async fn run(cli: Cli) -> Result<()> {
                         format!(
                             "{:<20} {:<8} rules={:<5} sha256={}{}",
                             p["name"].as_str().unwrap_or(""),
-                            if p["enabled"] == true { st["state"].as_str().unwrap_or("-") } else { "disabled" },
+                            if p["enabled"] == true {
+                                st["state"].as_str().unwrap_or("-")
+                            } else {
+                                "disabled"
+                            },
                             st["rules"].as_u64().unwrap_or(0),
-                            p["sha256"].as_str().map(|s| &s[..12.min(s.len())]).unwrap_or("-"),
-                            p["load_error"].as_str().map(|e| format!("  load_error: {e}")).unwrap_or_default(),
+                            p["sha256"]
+                                .as_str()
+                                .map(|s| &s[..12.min(s.len())])
+                                .unwrap_or("-"),
+                            p["load_error"]
+                                .as_str()
+                                .map(|e| format!("  load_error: {e}"))
+                                .unwrap_or_default(),
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
             });
         }
-        Cmd::Plugin { cmd: PluginCmd::Info { name } } => {
-            let v = control::call(&socket_path(&cli), "plugins.info", json!({"name": name})).await?;
+        Cmd::Plugin {
+            cmd: PluginCmd::Info { name },
+        } => {
+            let v =
+                control::call(&socket_path(&cli), "plugins.info", json!({"name": name})).await?;
             print(true, &v, |_| String::new());
         }
-        Cmd::Plugin { cmd: PluginCmd::Verify { path, plugin_config, sha256 } } => {
-            let v = crate::plugins::verify(path, plugin_config.as_deref(), sha256.as_deref()).await?;
+        Cmd::Plugin {
+            cmd:
+                PluginCmd::Verify {
+                    path,
+                    plugin_config,
+                    sha256,
+                },
+        } => {
+            let v =
+                crate::plugins::verify(path, plugin_config.as_deref(), sha256.as_deref()).await?;
             print(cli.json, &v, |v| {
                 format!(
                     "ok: {}\napi:     {}\nsha256:  {}\nhooks:   {}\nfilters: {}",
                     path.display(),
                     v["api"].as_str().unwrap_or(""),
                     v["sha256"].as_str().unwrap_or(""),
-                    v["exports"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                    v["exports"]
+                        .as_array()
+                        .map(|a| a
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default(),
                     v["filters"],
                 )
             });
         }
-        Cmd::Plugin { cmd: PluginCmd::Pull { reference, sha256, state_dir } } => {
+        Cmd::Plugin {
+            cmd:
+                PluginCmd::Pull {
+                    reference,
+                    sha256,
+                    state_dir,
+                },
+        } => {
             let state_dir = match state_dir {
                 Some(s) => s.clone(),
-                None => Config::load(&cli.config).map(|c| c.server.state_dir).unwrap_or_else(|_| config::ServerConfig::default().state_dir),
+                None => Config::load(&cli.config)
+                    .map(|c| c.server.state_dir)
+                    .unwrap_or_else(|_| config::ServerConfig::default().state_dir),
             };
-            let (sha, path) = crate::plugins::oci::pull(reference, sha256.as_deref(), &state_dir).await?;
+            let (sha, path) =
+                crate::plugins::oci::pull(reference, sha256.as_deref(), &state_dir).await?;
             let v = json!({"source": reference, "sha256": sha, "path": path});
-            print(cli.json, &v, |_| format!("stored {}\nconfig: \"source\": \"{reference}\", \"sha256\": \"{sha}\"", path.display()));
+            print(cli.json, &v, |_| {
+                format!(
+                    "stored {}\nconfig: \"source\": \"{reference}\", \"sha256\": \"{sha}\"",
+                    path.display()
+                )
+            });
         }
-        Cmd::Plugin { cmd: PluginCmd::Call { name, method, params } } => {
+        Cmd::Plugin {
+            cmd:
+                PluginCmd::Call {
+                    name,
+                    method,
+                    params,
+                },
+        } => {
             let params: Value = match params {
                 Some(p) => serde_json::from_str(p).context("params must be JSON")?,
                 None => Value::Null,
             };
-            let v = control::call(&socket_path(&cli), "plugins.call", json!({"name": name, "method": method, "params": params})).await?;
+            let v = control::call(
+                &socket_path(&cli),
+                "plugins.call",
+                json!({"name": name, "method": method, "params": params}),
+            )
+            .await?;
             print(true, &v, |_| String::new());
         }
         Cmd::Upstreams => {
@@ -656,7 +978,9 @@ async fn run(cli: Cli) -> Result<()> {
 
 pub async fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
@@ -677,23 +1001,44 @@ pub async fn main() -> ExitCode {
 /// Plugin name serving history (`WARREN_HISTORY_PLUGIN`, default `config-history`).
 async fn history_call(cli: &Cli, method: &str, params: Value) -> Result<Value> {
     let name = std::env::var("WARREN_HISTORY_PLUGIN").unwrap_or_else(|_| "config-history".into());
-    control::call(&socket_path(cli), "plugins.call", json!({"name": name, "method": method, "params": params}))
-        .await
-        .with_context(|| format!("config history (is the `{name}` plugin loaded?)"))
+    control::call(
+        &socket_path(cli),
+        "plugins.call",
+        json!({"name": name, "method": method, "params": params}),
+    )
+    .await
+    .with_context(|| format!("config history (is the `{name}` plugin loaded?)"))
 }
 
 /// Built-in snapshot ids are `<unix_millis>-<hash>`.
 fn looks_like_snapshot_id(id: &str) -> bool {
-    id.split_once('-').is_some_and(|(ms, _)| ms.len() >= 12 && ms.bytes().all(|b| b.is_ascii_digit()))
+    id.split_once('-')
+        .is_some_and(|(ms, _)| ms.len() >= 12 && ms.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn history_diff_text(v: &Value) -> String {
     let rev = |e: &Value| format!("rev {} ({})", e["rev"], e["id"].as_str().unwrap_or("?"));
     let changes = v["changes"].as_array().cloned().unwrap_or_default();
-    let mut o = format!("{} -> {}: {} change(s)", rev(&v["from"]), rev(&v["to"]), changes.len());
+    let mut o = format!(
+        "{} -> {}: {} change(s)",
+        rev(&v["from"]),
+        rev(&v["to"]),
+        changes.len()
+    );
     for c in &changes {
-        let f = |x: &Value| if x.is_null() { "-".to_string() } else { x.to_string() };
-        o += &format!("\n  {}: {} -> {}", c["path"].as_str().unwrap_or(""), f(&c["old"]), f(&c["new"]));
+        let f = |x: &Value| {
+            if x.is_null() {
+                "-".to_string()
+            } else {
+                x.to_string()
+            }
+        };
+        o += &format!(
+            "\n  {}: {} -> {}",
+            c["path"].as_str().unwrap_or(""),
+            f(&c["old"]),
+            f(&c["new"])
+        );
     }
     if let Some(t) = v["text"].as_str().filter(|t| !t.is_empty()) {
         o += "\n\n";
@@ -719,7 +1064,10 @@ fn read_new_password(from_stdin: bool) -> Result<String> {
         anyhow::ensure!(a == b, "passwords do not match");
         a
     };
-    anyhow::ensure!(pw.chars().count() >= 8, "password must be at least 8 characters");
+    anyhow::ensure!(
+        pw.chars().count() >= 8,
+        "password must be at least 8 characters"
+    );
     anyhow::ensure!(pw.len() <= 1024, "password too long");
     Ok(pw)
 }
@@ -733,20 +1081,61 @@ fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
     let users = [Sel::Key("api"), Sel::Key("users")];
     let (out, msg) = match cmd {
         UserCmd::List => {
-            let v: Vec<Value> = cfg.api.users.iter().map(|u| json!({"name": u.name, "role": u.role})).collect();
+            let v: Vec<Value> = cfg
+                .api
+                .users
+                .iter()
+                .map(|u| json!({"name": u.name, "role": u.role}))
+                .collect();
             print(cli.json, &Value::Array(v), |v| {
-                v.as_array().into_iter().flatten().map(|u| format!("{}\t{}", u["name"].as_str().unwrap_or(""), u["role"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|u| {
+                        format!(
+                            "{}\t{}",
+                            u["name"].as_str().unwrap_or(""),
+                            u["role"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             });
             return Ok(());
         }
-        UserCmd::Add { name, role, password_stdin } => {
-            anyhow::ensure!(!name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_whitespace), "bad user name {name:?}");
-            anyhow::ensure!(!exists(name), "user {name} already exists (use `warren user passwd`)");
-            anyhow::ensure!(!cfg.api.tokens.iter().any(|t| &t.name == name), "{name} is already an api token name");
+        UserCmd::Add {
+            name,
+            role,
+            password_stdin,
+        } => {
+            anyhow::ensure!(
+                !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_whitespace),
+                "bad user name {name:?}"
+            );
+            anyhow::ensure!(
+                !exists(name),
+                "user {name} already exists (use `warren user passwd`)"
+            );
+            anyhow::ensure!(
+                !cfg.api.tokens.iter().any(|t| &t.name == name),
+                "{name} is already an api token name"
+            );
             let hash = crate::api::auth::hash_password(&read_new_password(*password_stdin)?)?;
-            (edit::append_element(&files, &["api"], "users", &json!({"name": name, "role": role, "password_hash": hash}))?, format!("added user {name} ({role})"))
+            (
+                edit::append_element(
+                    &files,
+                    &["api"],
+                    "users",
+                    &json!({"name": name, "role": role, "password_hash": hash}),
+                )?,
+                format!("added user {name} ({role})"),
+            )
         }
-        UserCmd::Passwd { name, role, password_stdin } => {
+        UserCmd::Passwd {
+            name,
+            role,
+            password_stdin,
+        } => {
             anyhow::ensure!(exists(name), "no user {name}");
             let hash = crate::api::auth::hash_password(&read_new_password(*password_stdin)?)?;
             let p = [users[0], users[1], Sel::Named("name", name)];
@@ -758,11 +1147,16 @@ fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
         }
         UserCmd::Remove { name } => {
             anyhow::ensure!(exists(name), "no user {name}");
-            (edit::remove_element(&files, &[users[0], users[1], Sel::Named("name", name)])?.0, format!("removed user {name}"))
+            (
+                edit::remove_element(&files, &[users[0], users[1], Sel::Named("name", name)])?.0,
+                format!("removed user {name}"),
+            )
         }
     };
     edit::validate(&out).context("edited config does not validate (nothing written)")?;
     edit::write_sources(path, dir, &out)?;
-    print(cli.json, &json!({"ok": true, "message": msg}), |_| format!("{msg}; run `warren reload` to apply"));
+    print(cli.json, &json!({"ok": true, "message": msg}), |_| {
+        format!("{msg}; run `warren reload` to apply")
+    });
     Ok(())
 }

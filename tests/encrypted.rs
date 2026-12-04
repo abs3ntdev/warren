@@ -54,11 +54,13 @@ async fn start(tls_acl: &str) -> Tls {
 }
 
 fn client_cfg(roots: &rustls::RootCertStore, alpn: &[&[u8]]) -> rustls::ClientConfig {
-    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth();
     c.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     c
 }
@@ -71,13 +73,25 @@ fn query(name: &str) -> Message {
 }
 
 fn a_records(m: &Message) -> Vec<String> {
-    m.answers.iter().filter_map(|r| if let RData::A(a) = &r.data { Some(a.0.to_string()) } else { None }).collect()
+    m.answers
+        .iter()
+        .filter_map(|r| {
+            if let RData::A(a) = &r.data {
+                Some(a.0.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 async fn dot(roots: &rustls::RootCertStore, addr: SocketAddr, names: &[&str]) -> Vec<Message> {
     let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg(roots, &[b"dot"])));
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let mut s = conn.connect("dns.test".try_into().unwrap(), tcp).await.unwrap();
+    let mut s = conn
+        .connect("dns.test".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
     let mut out = vec![];
     // Several queries pipelined on one connection.
     for n in names {
@@ -86,7 +100,10 @@ async fn dot(roots: &rustls::RootCertStore, addr: SocketAddr, names: &[&str]) ->
         s.write_all(&q).await.unwrap();
     }
     for _ in names {
-        let len = tokio::time::timeout(Duration::from_secs(3), s.read_u16()).await.unwrap().unwrap();
+        let len = tokio::time::timeout(Duration::from_secs(3), s.read_u16())
+            .await
+            .unwrap()
+            .unwrap();
         let mut b = vec![0u8; len as usize];
         s.read_exact(&mut b).await.unwrap();
         out.push(Message::from_vec(&b).unwrap());
@@ -94,12 +111,22 @@ async fn dot(roots: &rustls::RootCertStore, addr: SocketAddr, names: &[&str]) ->
     out
 }
 
-async fn doh_h2_post(roots: &rustls::RootCertStore, addr: SocketAddr, name: &str) -> (http::StatusCode, Option<String>, Message) {
+async fn doh_h2_post(
+    roots: &rustls::RootCertStore,
+    addr: SocketAddr,
+    name: &str,
+) -> (http::StatusCode, Option<String>, Message) {
     let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg(roots, &[b"h2"])));
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let tls = conn.connect("dns.test".try_into().unwrap(), tcp).await.unwrap();
+    let tls = conn
+        .connect("dns.test".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-    let (mut send, c) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await.unwrap();
+    let (mut send, c) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
     tokio::spawn(c);
     let req = hyper::Request::post("https://dns.test/dns-query")
         .header("content-type", "application/dns-message")
@@ -109,18 +136,33 @@ async fn doh_h2_post(roots: &rustls::RootCertStore, addr: SocketAddr, name: &str
     let resp = send.send_request(req).await.unwrap();
     assert_eq!(resp.version(), http::Version::HTTP_2);
     let status = resp.status();
-    let cc = resp.headers().get("cache-control").map(|v| v.to_str().unwrap().to_string());
+    let cc = resp
+        .headers()
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_string());
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     (status, cc, Message::from_vec(&body).unwrap())
 }
 
-async fn doh_h1_get(roots: &rustls::RootCertStore, addr: SocketAddr, path_query: &str) -> (http::StatusCode, Bytes) {
+async fn doh_h1_get(
+    roots: &rustls::RootCertStore,
+    addr: SocketAddr,
+    path_query: &str,
+) -> (http::StatusCode, Bytes) {
     let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg(roots, &[b"http/1.1"])));
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let tls = conn.connect("dns.test".try_into().unwrap(), tcp).await.unwrap();
-    let (mut send, c) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let tls = conn
+        .connect("dns.test".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut send, c) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
     tokio::spawn(c);
-    let req = hyper::Request::get(path_query).header("host", "dns.test").body(Full::new(Bytes::new())).unwrap();
+    let req = hyper::Request::get(path_query)
+        .header("host", "dns.test")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
     let resp = send.send_request(req).await.unwrap();
     let status = resp.status();
     (status, resp.into_body().collect().await.unwrap().to_bytes())
@@ -140,10 +182,15 @@ async fn doq(roots: &rustls::RootCertStore, addr: SocketAddr, names: &[&str]) ->
         let mut q = query(n);
         q.metadata.id = 0;
         let q = q.to_vec().unwrap();
-        send.write_all(&(q.len() as u16).to_be_bytes()).await.unwrap();
+        send.write_all(&(q.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
         send.write_all(&q).await.unwrap();
         send.finish().unwrap();
-        let b = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(65537)).await.unwrap().unwrap();
+        let b = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(65537))
+            .await
+            .unwrap()
+            .unwrap();
         let len = u16::from_be_bytes([b[0], b[1]]) as usize;
         assert_eq!(len, b.len() - 2);
         out.push(Message::from_vec(&b[2..]).unwrap());
@@ -160,17 +207,24 @@ async fn dot_doh_doq_round_trips() {
     let r = dot(&t.roots, b.dot[0], &["a.example.", "blocked.test."]).await;
     assert_eq!(a_records(&r[0]), vec!["203.0.113.7"]);
     // Blocking group chosen by the real peer IP (127.0.0.1 -> lan).
-    assert!(a_records(&r[1]).iter().all(|ip| ip == "0.0.0.0") || r[1].metadata.response_code == ResponseCode::NXDomain);
+    assert!(
+        a_records(&r[1]).iter().all(|ip| ip == "0.0.0.0")
+            || r[1].metadata.response_code == ResponseCode::NXDomain
+    );
 
     let (status, cc, m) = doh_h2_post(&t.roots, b.doh[0], "b.example.").await;
     assert_eq!(status, http::StatusCode::OK);
     assert!(cc.unwrap().starts_with("max-age="));
     assert_eq!(a_records(&m), vec!["203.0.113.7"]);
 
-    let q = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(query("c.example.").to_vec().unwrap());
+    let q = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(query("c.example.").to_vec().unwrap());
     let (status, body) = doh_h1_get(&t.roots, b.doh[0], &format!("/dns-query?dns={q}")).await;
     assert_eq!(status, http::StatusCode::OK);
-    assert_eq!(a_records(&Message::from_vec(&body).unwrap()), vec!["203.0.113.7"]);
+    assert_eq!(
+        a_records(&Message::from_vec(&body).unwrap()),
+        vec!["203.0.113.7"]
+    );
     let (status, _) = doh_h1_get(&t.roots, b.doh[0], "/dns-query").await;
     assert_eq!(status, http::StatusCode::BAD_REQUEST);
     let (status, _) = doh_h1_get(&t.roots, b.doh[0], "/nope").await;
@@ -182,7 +236,10 @@ async fn dot_doh_doq_round_trips() {
 
     let m = t.server.render_metrics();
     for p in ["dot", "doh", "doq"] {
-        let line = m.lines().find(|l| l.starts_with(&format!("warren_client_requests_total{{protocol=\"{p}\"}}"))).unwrap();
+        let line = m
+            .lines()
+            .find(|l| l.starts_with(&format!("warren_client_requests_total{{protocol=\"{p}\"}}")))
+            .unwrap();
         let n: u64 = line.rsplit(' ').next().unwrap().parse().unwrap();
         assert!(n >= 2, "{line}");
     }
@@ -196,7 +253,11 @@ async fn tls_listener_acl_drops_outsiders() {
     let b = t.server.tls_addrs.clone();
     let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg(&t.roots, &[b"dot"])));
     let tcp = tokio::net::TcpStream::connect(b.dot[0]).await.unwrap();
-    assert!(conn.connect("dns.test".try_into().unwrap(), tcp).await.is_err());
+    assert!(
+        conn.connect("dns.test".try_into().unwrap(), tcp)
+            .await
+            .is_err()
+    );
     t.server.shutdown().await;
     let _ = std::fs::remove_dir_all(&t.dir);
 }

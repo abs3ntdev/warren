@@ -44,7 +44,10 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
     if path.exists() {
         // Refuse to steal a live socket from another instance.
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            anyhow::bail!("control socket {} is in use by a running server", path.display());
+            anyhow::bail!(
+                "control socket {} is in use by a running server",
+                path.display()
+            );
         }
         std::fs::remove_file(path)?;
     }
@@ -70,9 +73,13 @@ async fn handle_conn(s: UnixStream, server: Arc<Server>) {
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(req) => match dispatch(&server, &req.method, req.params).await {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": req.id, "result": result}),
-                Err(e) => json!({"jsonrpc": "2.0", "id": req.id, "error": {"code": -32000, "message": format!("{e:#}")}}),
+                Err(e) => {
+                    json!({"jsonrpc": "2.0", "id": req.id, "error": {"code": -32000, "message": format!("{e:#}")}})
+                }
             },
-            Err(e) => json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}}),
+            Err(e) => {
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}})
+            }
         };
         let mut out = resp.to_string();
         out.push('\n');
@@ -102,26 +109,52 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             "temp_rules": r.temp_rules().list().len(),
         }),
         "reload" => {
-            server.reload_with_reason(param(&p, "reason").unwrap_or("reload")).await?;
+            server
+                .reload_with_reason(param(&p, "reason").unwrap_or("reload"))
+                .await?;
             json!({"reloaded": true})
         }
         "config.apply" => {
-            let files: std::collections::BTreeMap<String, String> =
-                serde_json::from_value(p.get("files").cloned().context("missing files {name: text}")?).context("files must map names to text")?;
+            let files: std::collections::BTreeMap<String, String> = serde_json::from_value(
+                p.get("files")
+                    .cloned()
+                    .context("missing files {name: text}")?,
+            )
+            .context("files must map names to text")?;
             anyhow::ensure!(!files.is_empty(), "files is empty");
             for n in files.keys() {
-                anyhow::ensure!(!n.contains(['/', '\\']) && !n.starts_with('.') && crate::config::CONFIG_EXTENSIONS.iter().any(|e| n.ends_with(&format!(".{e}"))), "bad config file name {n:?}");
+                anyhow::ensure!(
+                    !n.contains(['/', '\\'])
+                        && !n.starts_with('.')
+                        && crate::config::CONFIG_EXTENSIONS
+                            .iter()
+                            .any(|e| n.ends_with(&format!(".{e}"))),
+                    "bad config file name {n:?}"
+                );
             }
-            let path = server.config_path.as_ref().context("server started without a config path")?;
+            let path = server
+                .config_path
+                .as_ref()
+                .context("server started without a config path")?;
             // Default: match the config path's shape.
-            let dir = p.get("dir").and_then(Value::as_bool).unwrap_or_else(|| path.is_dir());
+            let dir = p
+                .get("dir")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| path.is_dir());
             let source = param(&p, "source").unwrap_or("apply");
             json!({"applied": true, "config_hash": server.apply_config(dir, files, source).await?})
         }
         "explain" => {
             let name = param(&p, "name").context("missing name")?;
-            let qtype: RecordType = param(&p, "qtype").unwrap_or("A").to_uppercase().parse().map_err(|e| anyhow!("bad qtype: {e}"))?;
-            let client: IpAddr = param(&p, "client").unwrap_or("127.0.0.1").parse().context("bad client ip")?;
+            let qtype: RecordType = param(&p, "qtype")
+                .unwrap_or("A")
+                .to_uppercase()
+                .parse()
+                .map_err(|e| anyhow!("bad qtype: {e}"))?;
+            let client: IpAddr = param(&p, "client")
+                .unwrap_or("127.0.0.1")
+                .parse()
+                .context("bad client ip")?;
             serde_json::to_value(r.explain(name, qtype, client).await?)?
         }
         "cache.flush" => {
@@ -129,7 +162,14 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             json!({"flushed": true})
         }
         "upstreams" => {
-            let labels: Vec<String> = r.config().upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
+            let labels: Vec<String> = r
+                .config()
+                .upstream
+                .servers
+                .iter()
+                .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
+                .map(|u| u.label())
+                .collect();
             json!({
                 "strategy": r.config().upstream.strategy,
                 "divergence_total": crate::upstream::score::board().divergence_total(),
@@ -140,11 +180,16 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         "blocklist.stats" => serde_json::to_value(&*r.blocker().stats())?,
         "lists.refresh" => {
             let cfg = r.config();
-            let res = blocking::refresh_all(r.blocker(), &cfg.blocking, &cfg.server.state_dir).await;
-            json!(res.into_iter().map(|(n, x)| match x {
-                Ok(c) => json!({"name": n, "entries": c}),
-                Err(e) => json!({"name": n, "error": format!("{e:#}")}),
-            }).collect::<Vec<_>>())
+            let res =
+                blocking::refresh_all(r.blocker(), &cfg.blocking, &cfg.server.state_dir).await;
+            json!(
+                res.into_iter()
+                    .map(|(n, x)| match x {
+                        Ok(c) => json!({"name": n, "entries": c}),
+                        Err(e) => json!({"name": n, "error": format!("{e:#}")}),
+                    })
+                    .collect::<Vec<_>>()
+            )
         }
         "rewrites.lookup" => {
             let name = crate::rewrite::normalize(param(&p, "name").context("missing name")?);
@@ -152,14 +197,27 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         }
         "temp.add" => {
             let domain = param(&p, "domain").context("missing domain")?;
-            let action: TempAction = serde_json::from_value(p.get("action").cloned().context("missing action")?)?;
-            let ttl = p.get("ttl_secs").and_then(|v| v.as_u64()).context("missing ttl_secs")?;
+            let action: TempAction =
+                serde_json::from_value(p.get("action").cloned().context("missing action")?)?;
+            let ttl = p
+                .get("ttl_secs")
+                .and_then(|v| v.as_u64())
+                .context("missing ttl_secs")?;
             let group = param(&p, "group").map(String::from);
             if let Some(g) = &group {
-                anyhow::ensure!(r.config().blocking.groups.iter().any(|x| &x.name == g), "unknown group {g}");
+                anyhow::ensure!(
+                    r.config().blocking.groups.iter().any(|x| &x.name == g),
+                    "unknown group {g}"
+                );
             }
             let reason = param(&p, "reason").map(String::from);
-            serde_json::to_value(r.temp_rules().add_with_reason(domain, action, group, Duration::from_secs(ttl), reason))?
+            serde_json::to_value(r.temp_rules().add_with_reason(
+                domain,
+                action,
+                group,
+                Duration::from_secs(ttl),
+                reason,
+            ))?
         }
         "temp.list" => serde_json::to_value(r.temp_rules().list())?,
         "temp.remove" => {
@@ -168,17 +226,27 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         }
         "vrrp.state" => {
             let state = param(&p, "state").context("missing state")?.to_uppercase();
-            crate::metrics::global().vrrp_state_persist(&state, &crate::server::Server::vrrp_file(&r.config()));
-            crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::VrrpState, state.clone(), "");
+            crate::metrics::global()
+                .vrrp_state_persist(&state, &crate::server::Server::vrrp_file(&r.config()));
+            crate::plugins::bg::emit(
+                crate::plugins::hot::ex::events::EventKind::VrrpState,
+                state.clone(),
+                "",
+            );
             json!({"state": state})
         }
         "snapshots.list" => serde_json::to_value(server.snapshots().list()?)?,
         "snapshots.rollback" => {
-            let path = server.config_path.as_ref().context("server started without a config path")?;
+            let path = server
+                .config_path
+                .as_ref()
+                .context("server started without a config path")?;
             let current = crate::cluster::config_hash(&r.config());
             let snap = server.snapshots().target(param(&p, "id"), &current)?;
             snap.restore(path)?;
-            server.reload_with_reason(&format!("rollback to {}", snap.meta.id)).await?;
+            server
+                .reload_with_reason(&format!("rollback to {}", snap.meta.id))
+                .await?;
             json!({"rolled_back_to": snap.meta, "config_hash": crate::cluster::config_hash(&r.config())})
         }
         "plugins.list" => {
@@ -190,7 +258,13 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         }
         "plugins.info" => {
             let name = param(&p, "name").context("missing name")?;
-            let info = server.plugins.info().await.into_iter().find(|i| i.name == name).with_context(|| format!("no plugin named {name}"))?;
+            let info = server
+                .plugins
+                .info()
+                .await
+                .into_iter()
+                .find(|i| i.name == name)
+                .with_context(|| format!("no plugin named {name}"))?;
             serde_json::to_value(info)?
         }
         "plugins.call" => {
@@ -201,12 +275,17 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
                 Some(v) => v.to_string(),
             };
             let out = server.plugins.call(name, m, &params).await?;
-            serde_json::from_str(&out).with_context(|| format!("plugin {name} returned invalid JSON: {out}"))?
+            serde_json::from_str(&out)
+                .with_context(|| format!("plugin {name} returned invalid JSON: {out}"))?
         }
-        "top" => serde_json::to_value(r.top_names().top(p.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize))?,
+        "top" => serde_json::to_value(
+            r.top_names()
+                .top(p.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize),
+        )?,
         "diff" => {
             let text = param(&p, "config").context("missing config (JSONC text)")?;
-            let cand = crate::config::Config::from_jsonc(text, "candidate").context("candidate config invalid")?;
+            let cand = crate::config::Config::from_jsonc(text, "candidate")
+                .context("candidate config invalid")?;
             let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
             serde_json::to_value(crate::snapshot::diff(r, &cand, limit).await?)?
         }
@@ -216,14 +295,23 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
 
 /// Client side: one request, one response.
 pub async fn call(socket: &Path, method: &str, params: Value) -> Result<Value> {
-    let s = UnixStream::connect(socket).await.with_context(|| format!("connecting to {}", socket.display()))?;
+    let s = UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("connecting to {}", socket.display()))?;
     let (r, mut w) = s.into_split();
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     w.write_all(format!("{req}\n").as_bytes()).await?;
-    let line = BufReader::new(r).lines().next_line().await?.context("control socket closed")?;
+    let line = BufReader::new(r)
+        .lines()
+        .next_line()
+        .await?
+        .context("control socket closed")?;
     let v: Value = serde_json::from_str(&line)?;
     if let Some(e) = v.get("error") {
-        anyhow::bail!("{}", e.get("message").and_then(|m| m.as_str()).unwrap_or("error"));
+        anyhow::bail!(
+            "{}",
+            e.get("message").and_then(|m| m.as_str()).unwrap_or("error")
+        );
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }

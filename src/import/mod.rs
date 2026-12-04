@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{
-    AclConfig, BlockingConfig, Config, ForwarderConfig, GroupConfig, ListConfig, OneOrMany, RebindingConfig, RewriteConfig,
+    AclConfig, BlockingConfig, Config, ForwarderConfig, GroupConfig, ListConfig, OneOrMany,
+    RebindingConfig, RewriteConfig,
 };
 use zone::ZoneRecord;
 
@@ -143,7 +144,13 @@ fn list_name(url: &str, taken: &BTreeMap<String, ListConfig>) -> String {
     let stem = stem.trim_end_matches("-onlydomains");
     let mut slug: String = stem
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .trim_matches('-')
         .to_string();
@@ -155,7 +162,10 @@ fn list_name(url: &str, taken: &BTreeMap<String, ListConfig>) -> String {
     }
     let mut name = slug.clone();
     let mut i = 2;
-    while taken.get(&name).is_some_and(|l| l.url.as_deref() != Some(url)) {
+    while taken
+        .get(&name)
+        .is_some_and(|l| l.url.as_deref() != Some(url))
+    {
         name = format!("{slug}-{i}");
         i += 1;
     }
@@ -168,21 +178,30 @@ fn read_app<T: for<'de> Deserialize<'de>>(dir: &Path, app: &str) -> Result<Optio
         return Ok(None);
     }
     let s = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-    Ok(Some(serde_json::from_str(&s).with_context(|| format!("parsing {}", p.display()))?))
+    Ok(Some(
+        serde_json::from_str(&s).with_context(|| format!("parsing {}", p.display()))?,
+    ))
 }
 
 fn import_blocking(a: AdvBlocking, out: &mut Import) {
     let b = &mut out.config.blocking;
-    *b = BlockingConfig { enabled: a.enable_blocking, ..BlockingConfig::default() };
+    *b = BlockingConfig {
+        enabled: a.enable_blocking,
+        ..BlockingConfig::default()
+    };
     if let Some(ttl) = a.blocking_answer_ttl {
         b.nxdomain_ttl = ttl;
     }
-    let secs = a.block_list_url_update_interval_hours.unwrap_or(0) * 3600 + a.block_list_url_update_interval_minutes.unwrap_or(0) * 60;
+    let secs = a.block_list_url_update_interval_hours.unwrap_or(0) * 3600
+        + a.block_list_url_update_interval_minutes.unwrap_or(0) * 60;
     if secs > 0 {
         b.refresh_secs = secs;
     }
     if !a.local_end_point_group_map.is_empty() {
-        out.todos.push(format!("localEndPointGroupMap not supported: {:?}", a.local_end_point_group_map));
+        out.todos.push(format!(
+            "localEndPointGroupMap not supported: {:?}",
+            a.local_end_point_group_map
+        ));
     }
     let mut clients: BTreeMap<String, Vec<IpNet>> = BTreeMap::new();
     for (net, group) in &a.network_group_map {
@@ -193,14 +212,19 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
                     v.push(n);
                 }
             }
-            None => out.todos.push(format!("networkGroupMap: cannot parse network {net:?} (group {group})")),
+            None => out.todos.push(format!(
+                "networkGroupMap: cannot parse network {net:?} (group {group})"
+            )),
         }
     }
     for g in a.groups {
         let mut lists = vec![];
         for u in &g.block_list_urls {
             let Some(url) = url_of(u) else {
-                out.todos.push(format!("group {}: unrecognized blockListUrls entry {u}", g.name));
+                out.todos.push(format!(
+                    "group {}: unrecognized blockListUrls entry {u}",
+                    g.name
+                ));
                 continue;
             };
             let name = list_name(&url, &b.lists);
@@ -220,15 +244,28 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
             }
         }
         let unsupported = [
-            ("allowListUrls", g.allow_list_urls.iter().filter_map(url_of).collect::<Vec<_>>()),
-            ("regexAllowListUrls", g.regex_allow_list_urls.iter().filter_map(url_of).collect()),
-            ("regexBlockListUrls", g.regex_block_list_urls.iter().filter_map(url_of).collect()),
+            (
+                "allowListUrls",
+                g.allow_list_urls
+                    .iter()
+                    .filter_map(url_of)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "regexAllowListUrls",
+                g.regex_allow_list_urls.iter().filter_map(url_of).collect(),
+            ),
+            (
+                "regexBlockListUrls",
+                g.regex_block_list_urls.iter().filter_map(url_of).collect(),
+            ),
             ("allowedRegex", g.allowed_regex.clone()),
             ("blockedRegex", g.blocked_regex.clone()),
         ];
         for (k, v) in unsupported {
             if !v.is_empty() {
-                out.todos.push(format!("group {}: {k} not supported: {v:?}", g.name));
+                out.todos
+                    .push(format!("group {}: {k} not supported: {v:?}", g.name));
             }
         }
         if !g.block_as_nx_domain {
@@ -239,46 +276,87 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
         }
         let c = clients.remove(&g.name).unwrap_or_default();
         if c.is_empty() {
-            out.todos.push(format!("group {}: no networkGroupMap entry, group has no clients", g.name));
+            out.todos.push(format!(
+                "group {}: no networkGroupMap entry, group has no clients",
+                g.name
+            ));
         }
         b.groups.push(GroupConfig {
             name: g.name,
             clients: c,
             enabled: g.enable_blocking,
             lists,
-            allow: g.allowed.iter().map(|d| crate::rewrite::normalize(d)).collect(),
-            block: g.blocked.iter().map(|d| crate::rewrite::normalize(d)).collect(),
+            allow: g
+                .allowed
+                .iter()
+                .map(|d| crate::rewrite::normalize(d))
+                .collect(),
+            block: g
+                .blocked
+                .iter()
+                .map(|d| crate::rewrite::normalize(d))
+                .collect(),
             ..GroupConfig::new("")
         });
     }
     for (g, nets) in clients {
-        out.todos.push(format!("networkGroupMap references unknown group {g} ({nets:?})"));
+        out.todos.push(format!(
+            "networkGroupMap references unknown group {g} ({nets:?})"
+        ));
     }
 }
 
 fn import_rebinding(r: Rebinding, out: &mut Import) {
     out.config.rebinding = RebindingConfig {
         enabled: r.enable_protection,
-        private_domains: r.private_domains.iter().map(|d| crate::rewrite::normalize(d)).collect(),
+        private_domains: r
+            .private_domains
+            .iter()
+            .map(|d| crate::rewrite::normalize(d))
+            .collect(),
     };
     // Our private-range set is built in; flag differences.
-    let builtin = ["10.0.0.0/8", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10", "100.64.0.0/10"];
-    let extra: Vec<_> = r.private_networks.iter().filter(|n| !builtin.contains(&n.as_str())).collect();
+    let builtin = [
+        "10.0.0.0/8",
+        "127.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+        "100.64.0.0/10",
+    ];
+    let extra: Vec<_> = r
+        .private_networks
+        .iter()
+        .filter(|n| !builtin.contains(&n.as_str()))
+        .collect();
     if !extra.is_empty() {
-        out.todos.push(format!("rebinding privateNetworks not covered by built-in ranges: {extra:?}"));
+        out.todos.push(format!(
+            "rebinding privateNetworks not covered by built-in ranges: {extra:?}"
+        ));
     }
     if !r.bypass_networks.is_empty() {
-        out.todos.push(format!("rebinding bypassNetworks not supported: {:?}", r.bypass_networks));
+        out.todos.push(format!(
+            "rebinding bypassNetworks not supported: {:?}",
+            r.bypass_networks
+        ));
     }
 }
 
 fn import_drop(d: DropRequests, out: &mut Import) {
-    let mut acl = AclConfig { allow: vec![], drop_any: false, deny: vec![] };
+    let mut acl = AclConfig {
+        allow: vec![],
+        drop_any: false,
+        deny: vec![],
+    };
     if d.enable_blocking {
         for n in &d.allowed_networks {
             match parse_net(n) {
                 Some(n) => acl.allow.push(n),
-                None => out.todos.push(format!("Drop Requests: cannot parse allowedNetworks entry {n:?}")),
+                None => out.todos.push(format!(
+                    "Drop Requests: cannot parse allowedNetworks entry {n:?}"
+                )),
             }
         }
         for q in &d.blocked_questions {
@@ -287,18 +365,24 @@ fn import_drop(d: DropRequests, out: &mut Import) {
             if ty.eq_ignore_ascii_case("ANY") && only_type {
                 acl.drop_any = true;
             } else {
-                out.todos.push(format!("Drop Requests: blockedQuestions entry not supported: {q}"));
+                out.todos.push(format!(
+                    "Drop Requests: blockedQuestions entry not supported: {q}"
+                ));
             }
         }
         if !d.blocked_networks.is_empty() {
-            out.todos.push(format!("Drop Requests: blockedNetworks not supported: {:?}", d.blocked_networks));
+            out.todos.push(format!(
+                "Drop Requests: blockedNetworks not supported: {:?}",
+                d.blocked_networks
+            ));
         }
         if !d.drop_malformed_requests {
             out.todos.push("Drop Requests: dropMalformedRequests=false, warren always drops malformed requests".into());
         }
     }
     if acl.allow.is_empty() {
-        out.todos.push("Drop Requests: no allowedNetworks, keeping warren default ACL".into());
+        out.todos
+            .push("Drop Requests: no allowedNetworks, keeping warren default ACL".into());
         acl.allow = AclConfig::default().allow;
     }
     out.config.acl = acl;
@@ -309,30 +393,55 @@ fn import_zones(dir: &Path, out: &mut Import) -> Result<()> {
     if !zdir.is_dir() {
         return Ok(());
     }
-    let mut files: Vec<_> = std::fs::read_dir(&zdir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "zone")).collect();
+    let mut files: Vec<_> = std::fs::read_dir(&zdir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "zone"))
+        .collect();
     files.sort();
     for f in files {
         let bytes = std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
         let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let zone = zone::zone_name(&bytes, stem);
         let recs = zone::extract(&bytes, &zone);
-        let fwd: BTreeSet<String> = recs.iter().filter_map(|r| match r { ZoneRecord::Fwd { name, server } if *name == zone => Some(server.clone()), _ => None }).collect();
+        let fwd: BTreeSet<String> = recs
+            .iter()
+            .filter_map(|r| match r {
+                ZoneRecord::Fwd { name, server } if *name == zone => Some(server.clone()),
+                _ => None,
+            })
+            .collect();
         if !fwd.is_empty() {
-            out.config.forwarders.push(ForwarderConfig { zone: zone.clone(), servers: fwd.into_iter().collect() });
+            out.config.forwarders.push(ForwarderConfig {
+                zone: zone.clone(),
+                servers: fwd.into_iter().collect(),
+            });
             continue;
         }
         let mut answers: BTreeMap<String, (Vec<IpAddr>, u32)> = BTreeMap::new();
         for r in &recs {
             match r {
-                ZoneRecord::A { name, ip, ttl } => push_ip(&mut answers, name, IpAddr::V4(*ip), *ttl),
-                ZoneRecord::Aaaa { name, ip, ttl } => push_ip(&mut answers, name, IpAddr::V6(*ip), *ttl),
-                ZoneRecord::Cname { name, target } => out.todos.push(format!("zone {zone}: CNAME {name} -> {target} not imported")),
-                ZoneRecord::Ptr { name, target } => out.todos.push(format!("zone {zone}: PTR {name} -> {target} not imported")),
-                ZoneRecord::Fwd { name, server } => out.todos.push(format!("zone {zone}: forwarder for {name} -> {server} not imported")),
+                ZoneRecord::A { name, ip, ttl } => {
+                    push_ip(&mut answers, name, IpAddr::V4(*ip), *ttl)
+                }
+                ZoneRecord::Aaaa { name, ip, ttl } => {
+                    push_ip(&mut answers, name, IpAddr::V6(*ip), *ttl)
+                }
+                ZoneRecord::Cname { name, target } => out.todos.push(format!(
+                    "zone {zone}: CNAME {name} -> {target} not imported"
+                )),
+                ZoneRecord::Ptr { name, target } => out
+                    .todos
+                    .push(format!("zone {zone}: PTR {name} -> {target} not imported")),
+                ZoneRecord::Fwd { name, server } => out.todos.push(format!(
+                    "zone {zone}: forwarder for {name} -> {server} not imported"
+                )),
             }
         }
         if answers.is_empty() {
-            out.todos.push(format!("zone {zone}: no A/AAAA records or forwarders recovered from {}; recreate manually", f.display()));
+            out.todos.push(format!(
+                "zone {zone}: no A/AAAA records or forwarders recovered from {}; recreate manually",
+                f.display()
+            ));
             continue;
         }
         out.todos.push(format!(
@@ -340,13 +449,20 @@ fn import_zones(dir: &Path, out: &mut Import) -> Result<()> {
             answers.len()
         ));
         for (name, (ips, ttl)) in answers {
-            let private = ips.iter().filter(|ip| crate::pipeline::is_private_ip(**ip)).count();
+            let private = ips
+                .iter()
+                .filter(|ip| crate::pipeline::is_private_ip(**ip))
+                .count();
             if private > 0 && private < ips.len() {
                 out.todos.push(format!("zone {zone}: {name} mixes private and public addresses {ips:?} (zone file may hold several record versions); check"));
             }
             out.config.rewrites.push(RewriteConfig {
                 name,
-                answer: Some(if ips.len() == 1 { OneOrMany::One(ips[0]) } else { OneOrMany::Many(ips) }),
+                answer: Some(if ips.len() == 1 {
+                    OneOrMany::One(ips[0])
+                } else {
+                    OneOrMany::Many(ips)
+                }),
                 action: None,
                 ttl: Some(ttl),
                 answers: None,
@@ -387,20 +503,28 @@ pub fn import(dir: &Path) -> Result<Import> {
             .collect();
         skipped.sort();
         for s in skipped {
-            out.todos.push(format!("app {s:?} not imported (not read: may contain secrets)"));
+            out.todos.push(format!(
+                "app {s:?} not imported (not read: may contain secrets)"
+            ));
         }
     }
     import_zones(dir, &mut out)?;
-    out.config.validate().context("imported config failed validation")?;
+    out.config
+        .validate()
+        .context("imported config failed validation")?;
     Ok(out)
 }
 
 impl Import {
     /// Render JSONC with a header and `// TODO:` comments, `$schema` first.
     pub fn to_jsonc(&self) -> Result<String> {
-        let mut header = vec!["Generated by `warren import-technitium`. Review the TODOs below.".to_string()];
+        let mut header =
+            vec!["Generated by `warren import-technitium`. Review the TODOs below.".to_string()];
         for t in &self.todos {
-            let clean: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let clean: String = t
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
             header.push(format!("TODO: {clean}"));
         }
         crate::config::to_jsonc(&self.config, &header)
@@ -421,9 +545,18 @@ mod tests {
     fn list_names() {
         let m = BTreeMap::new();
         assert_eq!(
-            list_name("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt", &m),
+            list_name(
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt",
+                &m
+            ),
             "hagezi-pro-plus"
         );
-        assert_eq!(list_name("https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/refs/heads/master/SmartTV.txt", &m), "smarttv");
+        assert_eq!(
+            list_name(
+                "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/refs/heads/master/SmartTV.txt",
+                &m
+            ),
+            "smarttv"
+        );
     }
 }

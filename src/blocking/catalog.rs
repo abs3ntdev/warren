@@ -102,12 +102,17 @@ impl Catalog {
     pub fn parse(text: &str, name: &str) -> Result<Self> {
         let mut c: Catalog = crate::config::parse_jsonc(text, name)?;
         c.fill_defaults();
-        c.validate().with_context(|| format!("{name}: invalid catalog"))?;
+        c.validate()
+            .with_context(|| format!("{name}: invalid catalog"))?;
         Ok(c)
     }
 
     fn fill_defaults(&mut self) {
-        let p: BTreeMap<String, Provider> = self.providers.iter().map(|p| (p.id.clone(), p.clone())).collect();
+        let p: BTreeMap<String, Provider> = self
+            .providers
+            .iter()
+            .map(|p| (p.id.clone(), p.clone()))
+            .collect();
         for e in &mut self.lists {
             if let Some(p) = p.get(&e.provider) {
                 e.homepage.get_or_insert_with(|| p.homepage.clone());
@@ -120,18 +125,43 @@ impl Catalog {
     pub fn validate(&self) -> Result<()> {
         let mut pids = BTreeSet::new();
         for p in &self.providers {
-            ensure!(!p.id.is_empty() && pids.insert(p.id.as_str()), "duplicate or empty provider id {:?}", p.id);
-            ensure!(p.homepage.starts_with("https://"), "provider {}: homepage must be https", p.id);
+            ensure!(
+                !p.id.is_empty() && pids.insert(p.id.as_str()),
+                "duplicate or empty provider id {:?}",
+                p.id
+            );
+            ensure!(
+                p.homepage.starts_with("https://"),
+                "provider {}: homepage must be https",
+                p.id
+            );
         }
         let mut ids = BTreeSet::new();
         let mut keys: BTreeMap<String, &str> = BTreeMap::new();
         for e in &self.lists {
-            ensure!(valid_id(&e.id), "bad list id {:?} (lowercase letters, digits, '-')", e.id);
+            ensure!(
+                valid_id(&e.id),
+                "bad list id {:?} (lowercase letters, digits, '-')",
+                e.id
+            );
             ensure!(ids.insert(e.id.as_str()), "duplicate list id {}", e.id);
-            ensure!(pids.contains(e.provider.as_str()), "list {}: unknown provider {}", e.id, e.provider);
-            ensure!(!e.name.is_empty() && !e.group.is_empty(), "list {}: name and group are required", e.id);
+            ensure!(
+                pids.contains(e.provider.as_str()),
+                "list {}: unknown provider {}",
+                e.id,
+                e.provider
+            );
+            ensure!(
+                !e.name.is_empty() && !e.group.is_empty(),
+                "list {}: name and group are required",
+                e.id
+            );
             for u in e.all_urls() {
-                ensure!(u.starts_with("https://") && u.len() > 8, "list {}: url must be https: {u}", e.id);
+                ensure!(
+                    u.starts_with("https://") && u.len() > 8,
+                    "list {}: url must be https: {u}",
+                    e.id
+                );
                 if let Some(other) = keys.insert(url_key(u), &e.id) {
                     bail!("list {}: url {u} already used by {other}", e.id);
                 }
@@ -140,7 +170,11 @@ impl Catalog {
         for e in &self.lists {
             for i in &e.includes {
                 ensure!(i != &e.id, "list {} includes itself", e.id);
-                ensure!(ids.contains(i.as_str()), "list {}: includes unknown id {i}", e.id);
+                ensure!(
+                    ids.contains(i.as_str()),
+                    "list {}: includes unknown id {i}",
+                    e.id
+                );
             }
         }
         Ok(())
@@ -153,7 +187,9 @@ impl Catalog {
     /// Catalog id whose url (any format) matches `url`.
     pub fn match_url(&self, url: &str) -> Option<&Entry> {
         let k = url_key(url);
-        self.lists.iter().find(|e| e.all_urls().any(|u| url_key(u) == k))
+        self.lists
+            .iter()
+            .find(|e| e.all_urls().any(|u| url_key(u) == k))
     }
 
     /// Transitive closure of `includes` for `id` (excluding `id`).
@@ -195,7 +231,9 @@ impl Catalog {
 }
 
 fn valid_id(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Comparable form of a list URL: scheme dropped, host lowercased, trailing `/` removed,
@@ -208,27 +246,46 @@ pub fn url_key(url: &str) -> String {
     let host = host.to_ascii_lowercase();
     let path = path.trim_end_matches('/');
     let seg: Vec<&str> = path.split('/').collect();
-    let gh = |o: &str, r: &str, rest: &[&str]| format!("gh/{}/{}/{}", o.to_ascii_lowercase(), r.to_ascii_lowercase(), rest.join("/"));
+    let gh = |o: &str, r: &str, rest: &[&str]| {
+        format!(
+            "gh/{}/{}/{}",
+            o.to_ascii_lowercase(),
+            r.to_ascii_lowercase(),
+            rest.join("/")
+        )
+    };
     match host.as_str() {
         "raw.githubusercontent.com" if seg.len() >= 4 => {
-            let rest = if seg[2] == "refs" && seg.len() >= 6 && seg[3] == "heads" { &seg[5..] } else { &seg[3..] };
+            let rest = if seg[2] == "refs" && seg.len() >= 6 && seg[3] == "heads" {
+                &seg[5..]
+            } else {
+                &seg[3..]
+            };
             gh(seg[0], seg[1], rest)
         }
         "cdn.jsdelivr.net" if seg.len() >= 4 && seg[0] == "gh" => {
             let repo = seg[2].split('@').next().unwrap_or(seg[2]);
             gh(seg[1], repo, &seg[3..])
         }
-        h if h.ends_with(".github.io") && seg.len() >= 2 => gh(h.trim_end_matches(".github.io"), seg[0], &seg[1..]),
+        h if h.ends_with(".github.io") && seg.len() >= 2 => {
+            gh(h.trim_end_matches(".github.io"), seg[0], &seg[1..])
+        }
         _ => format!("{host}/{path}"),
     }
 }
 
-static BUILTIN: LazyLock<Arc<Catalog>> = LazyLock::new(|| Arc::new(Catalog::parse(DATA, "catalog.jsonc").expect("embedded catalog.jsonc is valid")));
+static BUILTIN: LazyLock<Arc<Catalog>> = LazyLock::new(|| {
+    Arc::new(Catalog::parse(DATA, "catalog.jsonc").expect("embedded catalog.jsonc is valid"))
+});
 static OVERRIDE: RwLock<Option<Arc<Catalog>>> = RwLock::new(None);
 
 /// The active catalog (embedded, or embedded + `blocking.catalog_file`).
 pub fn get() -> Arc<Catalog> {
-    OVERRIDE.read().unwrap().clone().unwrap_or_else(|| BUILTIN.clone())
+    OVERRIDE
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| BUILTIN.clone())
 }
 
 /// Install `path` over the embedded catalog (`None` restores it). The merged result is validated.
@@ -242,7 +299,8 @@ pub fn set_override(path: Option<&Path>) -> Result<()> {
     let mut c = (**BUILTIN).clone();
     c.merge(user);
     c.fill_defaults();
-    c.validate().with_context(|| format!("{}: invalid catalog", p.display()))?;
+    c.validate()
+        .with_context(|| format!("{}: invalid catalog", p.display()))?;
     *OVERRIDE.write().unwrap() = Some(Arc::new(c));
     Ok(())
 }
@@ -256,15 +314,56 @@ mod tests {
         let c = Catalog::parse(DATA, "catalog.jsonc").unwrap();
         assert_eq!(c.providers[0].id, "hagezi", "hagezi first");
         for id in [
-            "hagezi-light", "hagezi-normal", "hagezi-pro", "hagezi-pro-plus", "hagezi-ultimate", "hagezi-tif", "hagezi-tif-medium", "hagezi-tif-mini",
-            "hagezi-fake", "hagezi-popupads", "hagezi-bypass", "hagezi-doh", "hagezi-nosafesearch", "hagezi-dyndns", "hagezi-hoster", "hagezi-spam-tlds",
-            "hagezi-nsfw", "hagezi-gambling", "hagezi-social", "hagezi-anti-piracy", "hagezi-native-amazon", "hagezi-native-apple", "hagezi-native-samsung",
-            "hagezi-native-xiaomi", "hagezi-native-tiktok", "hagezi-native-winoffice", "hagezi-native-lgwebos", "hagezi-native-vivo", "hagezi-native-oppo-realme",
-            "hagezi-native-roku", "hagezi-native-huawei", "oisd-small", "oisd-big", "oisd-nsfw", "1hosts-lite", "1hosts-xtra", "stevenblack-unified",
-            "adguard-dns", "easylist", "easyprivacy", "urlhaus", "phishing-army", "firebog-kadhosts", "blp-ads",
+            "hagezi-light",
+            "hagezi-normal",
+            "hagezi-pro",
+            "hagezi-pro-plus",
+            "hagezi-ultimate",
+            "hagezi-tif",
+            "hagezi-tif-medium",
+            "hagezi-tif-mini",
+            "hagezi-fake",
+            "hagezi-popupads",
+            "hagezi-bypass",
+            "hagezi-doh",
+            "hagezi-nosafesearch",
+            "hagezi-dyndns",
+            "hagezi-hoster",
+            "hagezi-spam-tlds",
+            "hagezi-nsfw",
+            "hagezi-gambling",
+            "hagezi-social",
+            "hagezi-anti-piracy",
+            "hagezi-native-amazon",
+            "hagezi-native-apple",
+            "hagezi-native-samsung",
+            "hagezi-native-xiaomi",
+            "hagezi-native-tiktok",
+            "hagezi-native-winoffice",
+            "hagezi-native-lgwebos",
+            "hagezi-native-vivo",
+            "hagezi-native-oppo-realme",
+            "hagezi-native-roku",
+            "hagezi-native-huawei",
+            "oisd-small",
+            "oisd-big",
+            "oisd-nsfw",
+            "1hosts-lite",
+            "1hosts-xtra",
+            "stevenblack-unified",
+            "adguard-dns",
+            "easylist",
+            "easyprivacy",
+            "urlhaus",
+            "phishing-army",
+            "firebog-kadhosts",
+            "blp-ads",
         ] {
             let e = c.get(id).unwrap_or_else(|| panic!("missing {id}"));
-            assert!(e.entries > 0 && e.homepage.is_some() && e.license.is_some(), "{id}");
+            assert!(
+                e.entries > 0 && e.homepage.is_some() && e.license.is_some(),
+                "{id}"
+            );
         }
         // every entry is https and includes resolve (validate() already checks; assert explicitly)
         for e in &c.lists {
@@ -274,24 +373,80 @@ mod tests {
             }
         }
         assert!(c.included_by("hagezi-pro-plus").contains("hagezi-pro"));
-        assert!(c.included_by("hagezi-ultimate").contains("hagezi-normal"), "transitive");
-        assert!(c.get("hagezi-pro").unwrap().recommended && c.get("hagezi-tif").unwrap().recommended);
+        assert!(
+            c.included_by("hagezi-ultimate").contains("hagezi-normal"),
+            "transitive"
+        );
+        assert!(
+            c.get("hagezi-pro").unwrap().recommended && c.get("hagezi-tif").unwrap().recommended
+        );
     }
 
     #[test]
     fn validation_rejects_bad_catalogs() {
-        let base = |lists: &str| format!(r#"{{"version":1,"providers":[{{"id":"p","name":"P","homepage":"https://p","license":"MIT"}}],"lists":[{lists}]}}"#);
-        let e = |id: &str, url: &str, inc: &str| format!(r#"{{"id":"{id}","name":"n","provider":"p","group":"g","description":"d","entries":1,"url":"{url}","includes":[{inc}]}}"#);
+        let base = |lists: &str| {
+            format!(
+                r#"{{"version":1,"providers":[{{"id":"p","name":"P","homepage":"https://p","license":"MIT"}}],"lists":[{lists}]}}"#
+            )
+        };
+        let e = |id: &str, url: &str, inc: &str| {
+            format!(
+                r#"{{"id":"{id}","name":"n","provider":"p","group":"g","description":"d","entries":1,"url":"{url}","includes":[{inc}]}}"#
+            )
+        };
         assert!(Catalog::parse(&base(&e("a", "https://x/a", "")), "t").is_ok());
-        let dup = format!("{},{}", e("a", "https://x/a", ""), e("a", "https://x/b", ""));
-        assert!(Catalog::parse(&base(&dup), "t").unwrap_err().to_string().contains("invalid"));
-        assert!(format!("{:#}", Catalog::parse(&base(&dup), "t").unwrap_err()).contains("duplicate list id"));
-        assert!(format!("{:#}", Catalog::parse(&base(&e("a", "http://x/a", "")), "t").unwrap_err()).contains("https"));
-        assert!(format!("{:#}", Catalog::parse(&base(&e("a", "https://x/a", r#""zz""#)), "t").unwrap_err()).contains("unknown id zz"));
-        assert!(format!("{:#}", Catalog::parse(&base(&e("a", "https://x/a", r#""a""#)), "t").unwrap_err()).contains("itself"));
-        assert!(format!("{:#}", Catalog::parse(&base(&e("A b", "https://x/a", "")), "t").unwrap_err()).contains("bad list id"));
-        let same_url = format!("{},{}", e("a", "https://x/a", ""), e("b", "https://x/a/", ""));
-        assert!(format!("{:#}", Catalog::parse(&base(&same_url), "t").unwrap_err()).contains("already used"));
+        let dup = format!(
+            "{},{}",
+            e("a", "https://x/a", ""),
+            e("a", "https://x/b", "")
+        );
+        assert!(
+            Catalog::parse(&base(&dup), "t")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid")
+        );
+        assert!(
+            format!("{:#}", Catalog::parse(&base(&dup), "t").unwrap_err())
+                .contains("duplicate list id")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                Catalog::parse(&base(&e("a", "http://x/a", "")), "t").unwrap_err()
+            )
+            .contains("https")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                Catalog::parse(&base(&e("a", "https://x/a", r#""zz""#)), "t").unwrap_err()
+            )
+            .contains("unknown id zz")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                Catalog::parse(&base(&e("a", "https://x/a", r#""a""#)), "t").unwrap_err()
+            )
+            .contains("itself")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                Catalog::parse(&base(&e("A b", "https://x/a", "")), "t").unwrap_err()
+            )
+            .contains("bad list id")
+        );
+        let same_url = format!(
+            "{},{}",
+            e("a", "https://x/a", ""),
+            e("b", "https://x/a/", "")
+        );
+        assert!(
+            format!("{:#}", Catalog::parse(&base(&same_url), "t").unwrap_err())
+                .contains("already used")
+        );
     }
 
     #[test]
@@ -299,14 +454,35 @@ mod tests {
         let c = get();
         // what Tower runs (2026-12-02)
         for (u, id) in [
-            ("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt", "hagezi-pro-plus"),
-            ("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif-onlydomains.txt", "hagezi-tif"),
-            ("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/hoster-onlydomains.txt", "hagezi-hoster"),
-            ("https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/refs/heads/master/SmartTV.txt", "perflyst-smarttv"),
+            (
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt",
+                "hagezi-pro-plus",
+            ),
+            (
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif-onlydomains.txt",
+                "hagezi-tif",
+            ),
+            (
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/hoster-onlydomains.txt",
+                "hagezi-hoster",
+            ),
+            (
+                "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/refs/heads/master/SmartTV.txt",
+                "perflyst-smarttv",
+            ),
             // mirrors / other formats
-            ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.txt", "hagezi-pro"),
-            ("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@main/adblock/pro.plus.txt", "hagezi-pro-plus"),
-            ("https://perflyst.github.io/PiHoleBlocklist/SmartTV.txt", "perflyst-smarttv"),
+            (
+                "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.txt",
+                "hagezi-pro",
+            ),
+            (
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@main/adblock/pro.plus.txt",
+                "hagezi-pro-plus",
+            ),
+            (
+                "https://perflyst.github.io/PiHoleBlocklist/SmartTV.txt",
+                "perflyst-smarttv",
+            ),
             ("HTTPS://BIG.OISD.NL/", "oisd-big"),
         ] {
             assert_eq!(c.match_url(u).map(|e| e.id.as_str()), Some(id), "{u}");
@@ -320,7 +496,10 @@ mod tests {
         std::fs::write(&p, r#"// mine
 { "lists": [ { "id": "my-list", "name": "Mine", "provider": "hagezi", "group": "Custom", "description": "x", "entries": 5, "url": "https://example.com/l.txt", "includes": ["hagezi-pro"] } ] }"#).unwrap();
         set_override(Some(&p)).unwrap();
-        assert_eq!(get().get("my-list").unwrap().license.as_deref(), Some("GPL-3.0"));
+        assert_eq!(
+            get().get("my-list").unwrap().license.as_deref(),
+            Some("GPL-3.0")
+        );
         assert!(get().get("hagezi-pro").is_some());
         std::fs::write(&p, r#"{ "lists": [ { "id": "bad", "name": "B", "provider": "nope", "group": "g", "description": "", "entries": 1, "url": "https://e/x", "includes": [] } ] }"#).unwrap();
         assert!(set_override(Some(&p)).is_err());

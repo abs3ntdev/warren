@@ -30,13 +30,18 @@ fn bench(c: &mut Criterion) {
         "bench",
     )
     .unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let r = rt.block_on(async { Resolver::new(&cfg).unwrap() });
     let client: IpAddr = "192.168.0.5".parse().unwrap();
     let mut g = c.benchmark_group("pipeline");
     for (label, name) in [("rewrite_hit", "nas.lan."), ("blocked", "x.ads.example.")] {
         let q = query(name);
-        g.bench_function(label, |b| b.iter(|| rt.block_on(async { black_box(r.handle(client, &q).await) })));
+        g.bench_function(label, |b| {
+            b.iter(|| rt.block_on(async { black_box(r.handle(client, &q).await) }))
+        });
     }
     g.finish();
 }

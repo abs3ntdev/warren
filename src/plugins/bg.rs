@@ -14,9 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc};
 
+use super::hot::HotPlugin;
 use super::hot::ex::events::{Event, EventKind};
 use super::hot::ex::query_log::QueryEvent;
-use super::hot::HotPlugin;
 
 /// Runtime for background plugin work (query-log dispatch and batches), so WASM batch
 /// processing never occupies the workers that serve DNS. Two threads, built on first use.
@@ -33,7 +33,10 @@ pub(crate) fn bg_runtime() -> &'static tokio::runtime::Handle {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Senders for every plugin exporting `query-log` (swapped on reload).
@@ -85,7 +88,12 @@ pub struct Tagger {
 
 impl Tagger {
     pub fn new(cfg: &crate::config::Config) -> Self {
-        let n = |v: &[String]| v.iter().map(|d| crate::rewrite::normalize(d)).filter(|d| !d.is_empty()).collect();
+        let n = |v: &[String]| {
+            v.iter()
+                .map(|d| crate::rewrite::normalize(d))
+                .filter(|d| !d.is_empty())
+                .collect()
+        };
         Self {
             clients: cfg.stats.system.clients.clone(),
             domains: n(&cfg.stats.system.domains),
@@ -95,8 +103,17 @@ impl Tagger {
     }
 
     /// Attach the adaptive-TTL counter when `blocking.adaptive_ttl` is enabled.
-    pub fn with_adaptive(mut self, a: &Arc<crate::blocking::adaptive::Adaptive>, cfg: &crate::config::Config) -> Self {
-        if cfg.blocking.adaptive_ttl.as_ref().is_some_and(|a| a.enabled) {
+    pub fn with_adaptive(
+        mut self,
+        a: &Arc<crate::blocking::adaptive::Adaptive>,
+        cfg: &crate::config::Config,
+    ) -> Self {
+        if cfg
+            .blocking
+            .adaptive_ttl
+            .as_ref()
+            .is_some_and(|a| a.enabled)
+        {
             self.adaptive = Some(a.clone());
         }
         self
@@ -105,7 +122,10 @@ impl Tagger {
     /// Drain thread: count blocked answers for the adaptive TTL.
     fn observe(&self, r: &LogRecord) {
         if let Some(a) = &self.adaptive
-            && matches!(r.stage, Some(crate::pipeline::Stage::Blocking | crate::pipeline::Stage::TempRules))
+            && matches!(
+                r.stage,
+                Some(crate::pipeline::Stage::Blocking | crate::pipeline::Stage::TempRules)
+            )
             && r.rcode == Some(3)
         {
             a.observe(r.client, r.name.as_str(), r.timestamp_ms);
@@ -113,12 +133,19 @@ impl Tagger {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clients.is_empty() && self.domains.is_empty() && self.leak_suffixes.is_empty() && self.adaptive.is_none()
+        self.clients.is_empty()
+            && self.domains.is_empty()
+            && self.leak_suffixes.is_empty()
+            && self.adaptive.is_none()
     }
 
     /// `stats.system` match (client CIDR or name suffix).
     pub fn is_system(&self, client: std::net::IpAddr, name: &str) -> bool {
-        self.clients.iter().any(|n| n.contains(&client)) || self.domains.iter().any(|d| crate::rewrite::in_zone(name, d))
+        self.clients.iter().any(|n| n.contains(&client))
+            || self
+                .domains
+                .iter()
+                .any(|d| crate::rewrite::in_zone(name, d))
     }
 
     pub fn tags(&self, client: std::net::IpAddr, name: &str) -> u32 {
@@ -126,7 +153,9 @@ impl Tagger {
         if self.is_system(client, name) {
             t |= TAG_SYSTEM;
         }
-        if !self.leak_suffixes.is_empty() && crate::search_leak::leaked(name, &self.leak_suffixes).is_some() {
+        if !self.leak_suffixes.is_empty()
+            && crate::search_leak::leaked(name, &self.leak_suffixes).is_some()
+        {
             t |= TAG_SEARCH_LEAK;
         }
         t
@@ -178,8 +207,15 @@ pub struct LogRecord {
 impl LogRecord {
     /// Build from the pipeline result (answers: first 8 A/AAAA addresses).
     #[inline]
-    pub fn new(trace: &crate::pipeline::Trace, out: &crate::pipeline::Outcome, qtype: u16, latency_us: u32) -> Self {
-        let decided = trace.decided_by.and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d));
+    pub fn new(
+        trace: &crate::pipeline::Trace,
+        out: &crate::pipeline::Outcome,
+        qtype: u16,
+        latency_us: u32,
+    ) -> Self {
+        let decided = trace
+            .decided_by
+            .and_then(|d| trace.steps.iter().rev().find(|s| s.stage == d));
         let mut answers = [std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED); 8];
         let mut answers_n = 0u8;
         let rcode = out.view().map(|m| {
@@ -221,7 +257,8 @@ fn rings() -> &'static Mutex<Vec<Arc<Ring>>> {
 
 /// Live `LogSinks` by id, for routing drained records (several servers can share a process in tests).
 fn registry() -> &'static Mutex<std::collections::HashMap<u32, std::sync::Weak<LogShared>>> {
-    static R: LazyLock<Mutex<std::collections::HashMap<u32, std::sync::Weak<LogShared>>>> = LazyLock::new(Default::default);
+    static R: LazyLock<Mutex<std::collections::HashMap<u32, std::sync::Weak<LogShared>>>> =
+        LazyLock::new(Default::default);
     &R
 }
 
@@ -267,7 +304,10 @@ impl LogSinks {
         let active = !v.is_empty();
         self.0.sinks.store(Arc::new(v));
         if active {
-            registry().lock().unwrap().insert(self.0.id, Arc::downgrade(&self.0));
+            registry()
+                .lock()
+                .unwrap()
+                .insert(self.0.id, Arc::downgrade(&self.0));
             start_drainer();
         }
         self.0.active.store(active, Ordering::Relaxed);
@@ -285,7 +325,10 @@ impl Drop for LogShared {
 fn start_drainer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        std::thread::Builder::new().name("warren-log-drain".into()).spawn(drain_loop).expect("spawn log drain thread");
+        std::thread::Builder::new()
+            .name("warren-log-drain".into())
+            .spawn(drain_loop)
+            .expect("spawn log drain thread");
     });
 }
 
@@ -299,7 +342,8 @@ fn drain_loop() {
         }
         nice(19);
     }
-    let mut sinks: std::collections::HashMap<u32, (Arc<Vec<LogSink>>, Arc<Tagger>)> = Default::default();
+    let mut sinks: std::collections::HashMap<u32, (Arc<Vec<LogSink>>, Arc<Tagger>)> =
+        Default::default();
     loop {
         std::thread::sleep(Duration::from_millis(5));
         sinks.clear();
@@ -318,7 +362,10 @@ fn drain_loop() {
             // Bounded per pass so one busy ring cannot starve the others.
             for _ in 0..RING {
                 let Some(rec) = ring.q.pop() else { break };
-                let Some((targets, tagger)) = sinks.get(&rec.sink).filter(|t| !t.0.is_empty()) else { continue };
+                let Some((targets, tagger)) = sinks.get(&rec.sink).filter(|t| !t.0.is_empty())
+                else {
+                    continue;
+                };
                 let tags = if tagger.is_empty() {
                     0
                 } else {
@@ -338,14 +385,20 @@ fn drain_loop() {
 }
 
 fn to_event(r: &LogRecord) -> QueryEvent {
-    let stage = r.stage.map(crate::pipeline::Stage::as_str).unwrap_or("none");
+    let stage = r
+        .stage
+        .map(crate::pipeline::Stage::as_str)
+        .unwrap_or("none");
     QueryEvent {
         timestamp_ms: r.timestamp_ms,
         client: r.client.to_string(),
         name: r.name.as_str().to_string(),
         qtype: r.qtype,
         rcode: r.rcode,
-        answers: r.answers[..r.answers_n as usize].iter().map(|a| a.to_string()).collect(),
+        answers: r.answers[..r.answers_n as usize]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
         decision: format!("{stage}:{}", r.decision.as_str()),
         rule: r.rule.map(|x| x.as_str().to_string()),
         group: r.group.map(|x| x.as_str().to_string()),
@@ -360,12 +413,27 @@ pub struct LogSink {
     dropped: Arc<AtomicU64>,
 }
 
-pub(crate) fn start_log(p: Arc<crate::plugins::runtime::Loaded>, hot: &HotPlugin, state_dir: &std::path::Path) -> (LogSink, tokio::task::JoinHandle<()>) {
+pub(crate) fn start_log(
+    p: Arc<crate::plugins::runtime::Loaded>,
+    hot: &HotPlugin,
+    state_dir: &std::path::Path,
+) -> (LogSink, tokio::task::JoinHandle<()>) {
     let cfg = hot.cfg.hooks.log.clone();
     let (tx, mut rx) = mpsc::channel::<(QueryEvent, u32)>(cfg.queue);
-    let sink = LogSink { plugin: hot.cfg.name.clone(), tx, dropped: Default::default() };
+    let sink = LogSink {
+        plugin: hot.cfg.name.clone(),
+        tx,
+        dropped: Default::default(),
+    };
     let mut spool = (cfg.spool_max_mb > 0).then(|| {
-        super::spool::Spool::open(&hot.cfg.name, state_dir.join("plugins").join(&hot.cfg.name).join("log-spool.jsonl"), cfg.spool_max_mb << 20)
+        super::spool::Spool::open(
+            &hot.cfg.name,
+            state_dir
+                .join("plugins")
+                .join(&hot.cfg.name)
+                .join("log-spool.jsonl"),
+            cfg.spool_max_mb << 20,
+        )
     });
     let task = bg_runtime().spawn(async move {
         let Some(hot) = p.v2() else { return };
@@ -451,15 +519,23 @@ pub fn emit(kind: EventKind, subject: impl Into<String>, detail: impl Into<Strin
     }
     let subject = subject.into();
     if kind == EventKind::UpstreamFailed {
-        static LAST: LazyLock<Mutex<std::collections::HashMap<String, u64>>> = LazyLock::new(Default::default);
+        static LAST: LazyLock<Mutex<std::collections::HashMap<String, u64>>> =
+            LazyLock::new(Default::default);
         let now = now_ms();
         let mut m = LAST.lock().unwrap();
-        if m.get(&subject).is_some_and(|t| now.saturating_sub(*t) < 10_000) {
+        if m.get(&subject)
+            .is_some_and(|t| now.saturating_sub(*t) < 10_000)
+        {
             return;
         }
         m.insert(subject.clone(), now);
     }
-    let _ = b.send(Event { kind, subject, detail: detail.into(), timestamp_ms: now_ms() });
+    let _ = b.send(Event {
+        kind,
+        subject,
+        detail: detail.into(),
+        timestamp_ms: now_ms(),
+    });
 }
 
 pub(crate) fn start_events(p: Arc<crate::plugins::runtime::Loaded>) -> tokio::task::JoinHandle<()> {
@@ -493,14 +569,25 @@ mod tests {
         let t = Tagger::new(&cfg);
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         assert_eq!(t.tags(ip("127.0.0.1"), "example.com"), TAG_SYSTEM);
-        assert_eq!(t.tags(ip("192.168.0.5"), "warren-health.asdf.cafe"), TAG_SYSTEM);
-        assert_eq!(t.tags(ip("192.168.0.5"), "x.warren-health.asdf.cafe"), TAG_SYSTEM);
+        assert_eq!(
+            t.tags(ip("192.168.0.5"), "warren-health.asdf.cafe"),
+            TAG_SYSTEM
+        );
+        assert_eq!(
+            t.tags(ip("192.168.0.5"), "x.warren-health.asdf.cafe"),
+            TAG_SYSTEM
+        );
         assert_eq!(t.tags(ip("192.168.0.5"), "asdf.cafe"), 0);
         assert_eq!(t.tags(ip("192.168.0.5"), "notwarren-health.asdf.cafe"), 0);
         assert!(Tagger::new(&crate::config::Config::default()).is_empty());
-        let cfg = crate::config::Config::from_jsonc(r#"{"search_leaks": {"suffixes": ["lan"]}}"#, "t").unwrap();
+        let cfg =
+            crate::config::Config::from_jsonc(r#"{"search_leaks": {"suffixes": ["lan"]}}"#, "t")
+                .unwrap();
         let t = Tagger::new(&cfg);
-        assert_eq!(t.tags(ip("192.168.0.5"), "o1.ingest.us.sentry.io.lan"), TAG_SEARCH_LEAK);
+        assert_eq!(
+            t.tags(ip("192.168.0.5"), "o1.ingest.us.sentry.io.lan"),
+            TAG_SEARCH_LEAK
+        );
         assert_eq!(t.tags(ip("192.168.0.5"), "printer.lan"), 0);
     }
 }

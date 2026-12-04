@@ -106,20 +106,30 @@ pub fn is_lan(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let n = u128::from(v6);
             let top = (n >> 112) as u16;
-            n == 1 || (top & 0xfe00) == 0xfc00 || (top & 0xffc0) == 0xfe80 || ((n >> 32) == 0xffff && lan_v4(n as u32))
+            n == 1
+                || (top & 0xfe00) == 0xfc00
+                || (top & 0xffc0) == 0xfe80
+                || ((n >> 32) == 0xffff && lan_v4(n as u32))
         }
     }
 }
 
 #[inline]
 fn lan_v4(a: u32) -> bool {
-    (a >> 24) == 10 || (a >> 24) == 127 || (a >> 20) == 0xac1 || (a >> 16) == 0xc0a8 || (a >> 16) == 0xa9fe
+    (a >> 24) == 10
+        || (a >> 24) == 127
+        || (a >> 20) == 0xac1
+        || (a >> 16) == 0xc0a8
+        || (a >> 16) == 0xa9fe
 }
 
 /// Coarse monotonic milliseconds (CLOCK_MONOTONIC_COARSE: no syscall, ~1-4 ms resolution).
 #[inline]
 fn now_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: valid out-pointer; COARSE clocks are always available on Linux.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
     // +1 so a real tick is never 0 (0 = "never").
@@ -173,7 +183,13 @@ impl Default for RateLimiter {
         Self {
             enabled: AtomicBool::new(false),
             limit_private: AtomicBool::new(false),
-            params: ArcSwap::from_pointee(Params { rate_per_ms: 0, burst: UNIT, exempt: vec![], action: RateLimitAction::Drop, qps: 0.0 }),
+            params: ArcSwap::from_pointee(Params {
+                rate_per_ms: 0,
+                burst: UNIT,
+                exempt: vec![],
+                action: RateLimitAction::Drop,
+                qps: 0.0,
+            }),
             slots: ArcSwap::from_pointee(Box::new([])),
             limited_total: AtomicU64::new(0),
             evicted_total: AtomicU64::new(0),
@@ -196,7 +212,9 @@ pub fn peer_ips(peers: &[String]) -> Vec<IpAddr> {
             if let Some(v6) = host.strip_prefix('[') {
                 return v6.split(']').next()?.parse().ok();
             }
-            host.parse().ok().or_else(|| host.rsplit_once(':')?.0.parse().ok())
+            host.parse()
+                .ok()
+                .or_else(|| host.rsplit_once(':')?.0.parse().ok())
         })
         .collect()
 }
@@ -227,11 +245,17 @@ impl RateLimiter {
             action: cfg.action,
             qps: cfg.qps,
         }));
-        let size = if on { cfg.max_clients.max(PROBES).next_power_of_two() } else { 0 };
+        let size = if on {
+            cfg.max_clients.max(PROBES).next_power_of_two()
+        } else {
+            0
+        };
         if self.slots.load().len() != size {
-            self.slots.store(Arc::new((0..size).map(|_| Slot::default()).collect()));
+            self.slots
+                .store(Arc::new((0..size).map(|_| Slot::default()).collect()));
         }
-        self.limit_private.store(cfg.limit_private, Ordering::Relaxed);
+        self.limit_private
+            .store(cfg.limit_private, Ordering::Relaxed);
         self.enabled.store(on, Ordering::Release);
     }
 
@@ -262,7 +286,8 @@ impl RateLimiter {
         let slots = self.slots.load();
         let mask = slots.len() - 1;
         let bits = ip_bits(client);
-        let h = ((bits as u64) ^ ((bits >> 64) as u64) ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h =
+            ((bits as u64) ^ ((bits >> 64) as u64) ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let key = (h ^ (h >> 29)) | 1;
         let base = (h >> 40) as usize;
         let mut slot = None;
@@ -274,7 +299,11 @@ impl RateLimiter {
                 slot = Some(s);
                 break;
             }
-            if k == 0 && s.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if k == 0
+                && s.key
+                    .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
                 self.init(s, client, p, now);
                 slot = Some(s);
                 break;
@@ -302,8 +331,15 @@ impl RateLimiter {
             let tokens = ((cur >> 32) + elapsed * p.rate_per_ms).min(p.burst);
             // Only advance the tick when time passed, so sub-ms refill is not lost.
             let tick = if elapsed > 0 { now } else { cur };
-            let (next, ok) = if tokens >= UNIT { (pack(tokens - UNIT, tick), true) } else { (pack(tokens, tick), false) };
-            match s.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            let (next, ok) = if tokens >= UNIT {
+                (pack(tokens - UNIT, tick), true)
+            } else {
+                (pack(tokens, tick), false)
+            };
+            match s
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
                 Ok(_) if ok => return None,
                 Ok(_) => break,
                 Err(x) => cur = x,
@@ -332,7 +368,11 @@ impl RateLimiter {
     }
 
     pub fn tracked(&self) -> usize {
-        self.slots.load().iter().filter(|s| s.key.load(Ordering::Relaxed) != 0).count()
+        self.slots
+            .load()
+            .iter()
+            .filter(|s| s.key.load(Ordering::Relaxed) != 0)
+            .count()
     }
 
     /// Clients with at least one limited query, most limited first.
@@ -348,9 +388,13 @@ impl RateLimiter {
             .iter()
             .filter(|s| s.key.load(Ordering::Relaxed) != 0 && s.limited.load(Ordering::Relaxed) > 0)
             .map(|s| {
-                let bits = ((s.ip[0].load(Ordering::Relaxed) as u128) << 64) | s.ip[1].load(Ordering::Relaxed) as u128;
+                let bits = ((s.ip[0].load(Ordering::Relaxed) as u128) << 64)
+                    | s.ip[1].load(Ordering::Relaxed) as u128;
                 let v6 = std::net::Ipv6Addr::from(bits);
-                let client = v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6));
+                let client = v6
+                    .to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(v6));
                 let st = s.state.load(Ordering::Relaxed);
                 let elapsed = (now as u32).wrapping_sub(st as u32) as u64;
                 let tokens = ((st >> 32) + elapsed * p.rate_per_ms).min(p.burst);
@@ -358,7 +402,8 @@ impl RateLimiter {
                     client,
                     limited: s.limited.load(Ordering::Relaxed),
                     tokens: tokens as f64 / UNIT as f64,
-                    limiting: now.saturating_sub(s.last_limited.load(Ordering::Relaxed)) < LIMITING_MS,
+                    limiting: now.saturating_sub(s.last_limited.load(Ordering::Relaxed))
+                        < LIMITING_MS,
                 }
             })
             .collect();
@@ -386,12 +431,31 @@ impl RateLimiter {
     /// Prometheus text. Per-client series are capped at the top 20 (bounded cardinality).
     pub fn render(&self, o: &mut String) {
         use std::fmt::Write;
-        let _ = writeln!(o, "# HELP warren_ratelimit_enabled 1 if per-client rate limiting is on.\n# TYPE warren_ratelimit_enabled gauge\nwarren_ratelimit_enabled {}", self.enabled() as u8);
-        let _ = writeln!(o, "# HELP warren_ratelimit_limited_total Queries rejected by the per-client rate limit.\n# TYPE warren_ratelimit_limited_total counter\nwarren_ratelimit_limited_total {}", self.limited_total());
-        let _ = writeln!(o, "# HELP warren_ratelimit_tracked_clients Clients with a live token bucket.\n# TYPE warren_ratelimit_tracked_clients gauge\nwarren_ratelimit_tracked_clients {}", self.tracked());
-        let _ = writeln!(o, "# HELP warren_ratelimit_client_limited_total Limited queries per client (top 20 clients).\n# TYPE warren_ratelimit_client_limited_total counter");
+        let _ = writeln!(
+            o,
+            "# HELP warren_ratelimit_enabled 1 if per-client rate limiting is on.\n# TYPE warren_ratelimit_enabled gauge\nwarren_ratelimit_enabled {}",
+            self.enabled() as u8
+        );
+        let _ = writeln!(
+            o,
+            "# HELP warren_ratelimit_limited_total Queries rejected by the per-client rate limit.\n# TYPE warren_ratelimit_limited_total counter\nwarren_ratelimit_limited_total {}",
+            self.limited_total()
+        );
+        let _ = writeln!(
+            o,
+            "# HELP warren_ratelimit_tracked_clients Clients with a live token bucket.\n# TYPE warren_ratelimit_tracked_clients gauge\nwarren_ratelimit_tracked_clients {}",
+            self.tracked()
+        );
+        let _ = writeln!(
+            o,
+            "# HELP warren_ratelimit_client_limited_total Limited queries per client (top 20 clients).\n# TYPE warren_ratelimit_client_limited_total counter"
+        );
         for c in self.top(20) {
-            let _ = writeln!(o, "warren_ratelimit_client_limited_total{{client=\"{}\"}} {}", c.client, c.limited);
+            let _ = writeln!(
+                o,
+                "warren_ratelimit_client_limited_total{{client=\"{}\"}} {}",
+                c.client, c.limited
+            );
         }
     }
 }
@@ -423,7 +487,16 @@ mod tests {
 
     fn lim(qps: f64, burst: f64, max: usize) -> RateLimiter {
         let r = RateLimiter::default();
-        r.configure(&RateLimitConfig { enabled: true, qps, burst, max_clients: max, ..Default::default() }, &[]);
+        r.configure(
+            &RateLimitConfig {
+                enabled: true,
+                qps,
+                burst,
+                max_clients: max,
+                ..Default::default()
+            },
+            &[],
+        );
         r
     }
     fn ip(s: &str) -> IpAddr {
@@ -452,15 +525,25 @@ mod tests {
         assert!(at(&r, c, 100 * S).is_some());
         assert_eq!(r.limited_total(), 3);
         let top = r.top_at(10, 100 * S);
-        assert_eq!((top[0].client, top[0].limited, top[0].limiting), (ip(c), 3, true));
-        assert!(!r.top_at(10, 100 * S + LIMITING_MS).first().unwrap().limiting);
+        assert_eq!(
+            (top[0].client, top[0].limited, top[0].limiting),
+            (ip(c), 3, true)
+        );
+        assert!(
+            !r.top_at(10, 100 * S + LIMITING_MS)
+                .first()
+                .unwrap()
+                .limiting
+        );
     }
 
     #[test]
     fn sustained_rate_matches_qps() {
         let r = lim(100.0, 10.0, 1000);
         // 1000 qps offered (1 per ms) for 2 s: ~burst + 2 * qps admitted.
-        let ok = (0..2000u64).filter(|i| at(&r, "198.51.100.1", S + i).is_none()).count();
+        let ok = (0..2000u64)
+            .filter(|i| at(&r, "198.51.100.1", S + i).is_none())
+            .count();
         assert!((205..=212).contains(&ok), "{ok}");
     }
 
@@ -488,10 +571,28 @@ mod tests {
 
     #[test]
     fn lan_ranges_skip_unless_limit_private() {
-        for c in ["10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.9", "127.0.0.1", "169.254.1.1", "::1", "fd00::5", "fe80::1", "::ffff:192.168.1.1"] {
+        for c in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.0.9",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fd00::5",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+        ] {
             assert!(is_lan(ip(c)), "{c}");
         }
-        for c in ["100.64.0.1", "172.32.0.1", "8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8", "11.0.0.1"] {
+        for c in [
+            "100.64.0.1",
+            "172.32.0.1",
+            "8.8.8.8",
+            "2001:db8::1",
+            "::ffff:8.8.8.8",
+            "11.0.0.1",
+        ] {
             assert!(!is_lan(ip(c)), "{c}");
         }
         let r = lim(1.0, 1.0, 64);
@@ -502,7 +603,16 @@ mod tests {
         // Tailnet is limited.
         assert_eq!(r.check(ip("100.64.0.7")), None);
         assert!(r.check(ip("100.64.0.7")).is_some());
-        r.configure(&RateLimitConfig { enabled: true, qps: 1.0, burst: 1.0, limit_private: true, ..Default::default() }, &[]);
+        r.configure(
+            &RateLimitConfig {
+                enabled: true,
+                qps: 1.0,
+                burst: 1.0,
+                limit_private: true,
+                ..Default::default()
+            },
+            &[],
+        );
         assert_eq!(r.check(ip("192.168.0.9")), None);
         assert!(r.check(ip("192.168.0.9")).is_some());
     }
@@ -510,8 +620,21 @@ mod tests {
     #[test]
     fn exemptions_custom_and_peers() {
         let r = RateLimiter::default();
-        let cfg = RateLimitConfig { enabled: true, qps: 1.0, burst: 1.0, exempt: vec!["198.51.100.0/24".parse().unwrap()], ..Default::default() };
-        r.configure(&cfg, &["http://100.64.0.2:8053".into(), "http://dietpi:8053".into(), "http://[2001:db8::2]:8053".into()]);
+        let cfg = RateLimitConfig {
+            enabled: true,
+            qps: 1.0,
+            burst: 1.0,
+            exempt: vec!["198.51.100.0/24".parse().unwrap()],
+            ..Default::default()
+        };
+        r.configure(
+            &cfg,
+            &[
+                "http://100.64.0.2:8053".into(),
+                "http://dietpi:8053".into(),
+                "http://[2001:db8::2]:8053".into(),
+            ],
+        );
         for c in ["198.51.100.4", "100.64.0.2", "2001:db8::2"] {
             for _ in 0..50 {
                 assert_eq!(r.check(ip(c)), None, "{c}");
@@ -540,9 +663,16 @@ mod tests {
         assert!(at(&r, "203.0.113.1", 10 * S).is_some());
         for i in 0..200u32 {
             let p = r.params.load();
-            r.take(&p, IpAddr::from(std::net::Ipv4Addr::from(0x0c00_0000 + i)), 10 * S);
+            r.take(
+                &p,
+                IpAddr::from(std::net::Ipv4Addr::from(0x0c00_0000 + i)),
+                10 * S,
+            );
         }
-        assert!(at(&r, "203.0.113.1", 10 * S).is_some(), "still limited (bucket kept)");
+        assert!(
+            at(&r, "203.0.113.1", 10 * S).is_some(),
+            "still limited (bucket kept)"
+        );
     }
 
     #[test]
@@ -567,7 +697,15 @@ mod tests {
     #[test]
     fn disabled_is_a_noop() {
         let r = RateLimiter::default();
-        r.configure(&RateLimitConfig { enabled: false, qps: 1.0, burst: 1.0, ..Default::default() }, &[]);
+        r.configure(
+            &RateLimitConfig {
+                enabled: false,
+                qps: 1.0,
+                burst: 1.0,
+                ..Default::default()
+            },
+            &[],
+        );
         for _ in 0..100 {
             assert_eq!(r.check(ip("203.0.113.1")), None);
         }
@@ -578,11 +716,17 @@ mod tests {
     fn responses_per_action() {
         let mut q = Message::query();
         q.metadata.id = 77;
-        q.add_query(hickory_proto::op::Query::query("a.test.".parse().unwrap(), hickory_proto::rr::RecordType::A));
+        q.add_query(hickory_proto::op::Query::query(
+            "a.test.".parse().unwrap(),
+            hickory_proto::rr::RecordType::A,
+        ));
         let w = q.to_vec().unwrap();
         assert!(respond(RateLimitAction::Drop, &w, false).is_none());
         let r = Message::from_vec(&respond(RateLimitAction::Refused, &w, false).unwrap()).unwrap();
-        assert_eq!((r.metadata.id, r.metadata.response_code), (77, ResponseCode::Refused));
+        assert_eq!(
+            (r.metadata.id, r.metadata.response_code),
+            (77, ResponseCode::Refused)
+        );
         let t = Message::from_vec(&respond(RateLimitAction::Truncate, &w, false).unwrap()).unwrap();
         assert!(t.metadata.truncation && t.answers.is_empty() && t.queries.len() == 1);
         let s = Message::from_vec(&respond(RateLimitAction::Truncate, &w, true).unwrap()).unwrap();

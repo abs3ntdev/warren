@@ -43,14 +43,19 @@ async fn list_server(fail: Arc<AtomicBool>) -> SocketAddr {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             let fail = fail.clone();
             tokio::spawn(async move {
                 let req = read_request(&mut s).await;
                 let resp = if fail.load(Ordering::SeqCst) {
                     http_resp("500 Internal Server Error", "")
                 } else if req.starts_with("GET /list.txt") {
-                    http_resp("200 OK", "# test list\n0.0.0.0 ads.test\n0.0.0.0 tracker.test\n||adblock.test^\n")
+                    http_resp(
+                        "200 OK",
+                        "# test list\n0.0.0.0 ads.test\n0.0.0.0 tracker.test\n||adblock.test^\n",
+                    )
                 } else {
                     http_resp("404 Not Found", "")
                 };
@@ -72,7 +77,9 @@ fn plugin(list_addr: SocketAddr, interval: u64) -> Value {
 }
 
 async fn start(path: &Path) -> Arc<Server> {
-    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf())).await.unwrap()
+    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
+        .await
+        .unwrap()
 }
 
 async fn nx(dns: SocketAddr, name: &str) -> bool {
@@ -87,7 +94,10 @@ where
 {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while !f().await {
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for: {what}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {what}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
@@ -98,25 +108,50 @@ async fn plugin_list_blocks_for_groups_caches_and_keeps_last_on_failure() {
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
     let fail = Arc::new(AtomicBool::new(false));
     let lists = list_server(fail.clone()).await;
-    let path = write_cfg(&d, &cfg(&d, up, json!([plugin(lists, 1)]), json!(["remote-ads"])));
+    let path = write_cfg(
+        &d,
+        &cfg(&d, up, json!([plugin(lists, 1)]), json!(["remote-ads"])),
+    );
     let server = start(&path).await;
     let dns = server.dns_addrs[0];
 
     // First fetch: raw hosts/adblock text + static entry, referenced by group "lan".
     poll_until("first list fetch blocks ads.test", || nx(dns, "ads.test")).await;
-    for n in ["ads.test", "sub.tracker.test", "adblock.test", "static-block.test"] {
+    for n in [
+        "ads.test",
+        "sub.tracker.test",
+        "adblock.test",
+        "static-block.test",
+    ] {
         assert!(nx(dns, n).await, "{n} should be blocked");
     }
     assert_eq!(query_rcode(dns, "fine.test").await.unwrap().0, "No Error");
-    let e = server.resolver.explain("ads.test", hickory_proto::rr::RecordType::A, "127.0.0.1".parse().unwrap()).await.unwrap();
-    assert!(serde_json::to_string(&e).unwrap().contains("list:remote-ads"), "{e:?}");
+    let e = server
+        .resolver
+        .explain(
+            "ads.test",
+            hickory_proto::rr::RecordType::A,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(&e)
+            .unwrap()
+            .contains("list:remote-ads"),
+        "{e:?}"
+    );
     let st = server.providers.get("blocklist:remote-ads").unwrap();
     assert_eq!((st.state.as_str(), st.rules), ("ok", 4), "{st:?}");
 
     // Fetch failure keeps the last list (state stale).
     fail.store(true, Ordering::SeqCst);
     let st2 = server.providers.clone();
-    wait_for(|| st2.get("blocklist:remote-ads").is_some_and(|s| s.state == "stale")).await;
+    wait_for(|| {
+        st2.get("blocklist:remote-ads")
+            .is_some_and(|s| s.state == "stale")
+    })
+    .await;
     assert!(nx(dns, "ads.test").await, "last good list kept");
     server.shutdown().await;
 
@@ -125,13 +160,24 @@ async fn plugin_list_blocks_for_groups_caches_and_keeps_last_on_failure() {
     let dns = server.dns_addrs[0];
     poll_until("cached list served at startup", || nx(dns, "tracker.test")).await;
     let st4 = server.providers.clone();
-    wait_for(|| st4.get("blocklist:remote-ads").is_some_and(|s| s.cached_at_unix.is_some())).await;
+    wait_for(|| {
+        st4.get("blocklist:remote-ads")
+            .is_some_and(|s| s.cached_at_unix.is_some())
+    })
+    .await;
 
     // Removing the plugin withdraws the list (group references it no more either).
-    std::fs::write(&path, serde_json::to_string(&cfg(&d, up, json!([]), json!([]))).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_string(&cfg(&d, up, json!([]), json!([]))).unwrap(),
+    )
+    .unwrap();
     server.reload_with_reason("test").await.unwrap();
     // Withdrawal may complete asynchronously after reload returns: poll instead of asserting once.
-    poll_until("ads.test unblocked after plugin removal", || async { !nx(dns, "ads.test").await }).await;
+    poll_until("ads.test unblocked after plugin removal", || async {
+        !nx(dns, "ads.test").await
+    })
+    .await;
     let st5 = server.providers.clone();
     wait_for(|| st5.get("blocklist:remote-ads").is_none()).await;
     server.shutdown().await;
@@ -146,7 +192,10 @@ fn groups_may_reference_plugin_lists_only_when_a_plugin_provides_them() {
     Config::load(&write_cfg(&d, &ok)).unwrap();
     let bad = cfg(&d, up, json!([]), json!(["remote-ads"]));
     let e = Config::load(&write_cfg(&d, &bad)).unwrap_err();
-    assert!(format!("{e:#}").contains("unknown list remote-ads"), "{e:#}");
+    assert!(
+        format!("{e:#}").contains("unknown list remote-ads"),
+        "{e:#}"
+    );
     let mut zero = plugin(up, 0);
     zero["hooks"]["blocklist"]["interval_secs"] = json!(0);
     assert!(Config::load(&write_cfg(&d, &cfg(&d, up, json!([zero]), json!([])))).is_err());
@@ -155,7 +204,9 @@ fn groups_may_reference_plugin_lists_only_when_a_plugin_provides_them() {
 
 #[tokio::test]
 async fn verify_lists_blocklist_hook() {
-    let v = warren::plugins::verify(&build_plugin("blocklist-http"), None, None).await.unwrap();
+    let v = warren::plugins::verify(&build_plugin("blocklist-http"), None, None)
+        .await
+        .unwrap();
     assert_eq!(v["exports"], json!(["blocklist.fetch"]));
 }
 
@@ -163,7 +214,9 @@ async fn verify_lists_blocklist_hook() {
 #[tokio::test(flavor = "multi_thread")]
 async fn go_sdk_blocklist_source() {
     let Ok(go) = std::env::var("WARREN_TEST_GO_PLUGIN") else {
-        eprintln!("SKIPPED go_sdk_blocklist_source: set WARREN_TEST_GO_PLUGIN to a TinyGo-built sdk/go/examples/blocklist .wasm");
+        eprintln!(
+            "SKIPPED go_sdk_blocklist_source: set WARREN_TEST_GO_PLUGIN to a TinyGo-built sdk/go/examples/blocklist .wasm"
+        );
         return;
     };
     let d = tmpdir("bl-go");

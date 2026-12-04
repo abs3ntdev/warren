@@ -86,13 +86,23 @@ impl PangolinProvider {
             .timeout(Duration::from_millis(cfg.timeout_ms.max(500)))
             .build()
             .unwrap_or_default();
-        Self { cfg, statuses, http, cache: None }
+        Self {
+            cfg,
+            statuses,
+            http,
+            cache: None,
+        }
     }
 
     /// Enable the on-disk snapshot cache under `state_dir/providers/`.
     pub fn with_cache(mut self, state_dir: &std::path::Path) -> Self {
         let h = key_hash(&[self.cfg.endpoint.trim_end_matches('/'), &self.cfg.org_id]);
-        self.cache = Some(SnapshotCache::new(state_dir, NAME, h, self.cfg.cache_max_age_secs));
+        self.cache = Some(SnapshotCache::new(
+            state_dir,
+            NAME,
+            h,
+            self.cfg.cache_max_age_secs,
+        ));
         self
     }
 
@@ -102,14 +112,20 @@ impl PangolinProvider {
         let n = rules.len();
         sink.publish(rules);
         self.statuses.cached(NAME, n, fetched_at);
-        tracing::info!(rules = n, fetched_at, "pangolin: serving cached snapshot until first live fetch");
+        tracing::info!(
+            rules = n,
+            fetched_at,
+            "pangolin: serving cached snapshot until first live fetch"
+        );
         Some(n)
     }
 
     fn api_key(&self) -> Result<String> {
         let key = match &self.cfg.api_key_file {
-            Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading api_key_file {}", f.display()))?,
-            None => std::env::var(&self.cfg.api_key_env).with_context(|| format!("env {} not set", self.cfg.api_key_env))?,
+            Some(f) => std::fs::read_to_string(f)
+                .with_context(|| format!("reading api_key_file {}", f.display()))?,
+            None => std::env::var(&self.cfg.api_key_env)
+                .with_context(|| format!("env {} not set", self.cfg.api_key_env))?,
         };
         let key = key.trim().to_string();
         if key.is_empty() {
@@ -123,15 +139,30 @@ impl PangolinProvider {
         let base = self.cfg.endpoint.trim_end_matches('/');
         let mut out = vec![];
         for page in 1.. {
-            let url = format!("{base}/v1/org/{}/resources?pageSize={PAGE_SIZE}&page={page}", self.cfg.org_id);
-            let resp = self.http.get(&url).bearer_auth(&key).send().await.context("pangolin request")?;
+            let url = format!(
+                "{base}/v1/org/{}/resources?pageSize={PAGE_SIZE}&page={page}",
+                self.cfg.org_id
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&key)
+                .send()
+                .await
+                .context("pangolin request")?;
             let status = resp.status();
             let body = resp.text().await?;
             if !status.is_success() {
-                bail!("pangolin HTTP {status}: {}", body.chars().take(200).collect::<String>());
+                bail!(
+                    "pangolin HTTP {status}: {}",
+                    body.chars().take(200).collect::<String>()
+                );
             }
-            let env: Envelope = serde_json::from_str(&body).context("decoding pangolin response")?;
-            let data = env.data.with_context(|| format!("pangolin: no data ({})", env.message))?;
+            let env: Envelope =
+                serde_json::from_str(&body).context("decoding pangolin response")?;
+            let data = env
+                .data
+                .with_context(|| format!("pangolin: no data ({})", env.message))?;
             let n = data.resources.len();
             out.extend(data.resources);
             let total = data.pagination.map(|p| p.total).unwrap_or(0);
@@ -147,7 +178,14 @@ impl PangolinProvider {
         let local: Vec<String> = self.cfg.sites.iter().map(|s| s.to_lowercase()).collect();
         let mut map: BTreeMap<String, bool> = BTreeMap::new();
         for r in resources.iter().filter(|r| r.enabled) {
-            let Some(d) = r.full_domain.as_deref().map(normalize).filter(|d| !d.is_empty()) else { continue };
+            let Some(d) = r
+                .full_domain
+                .as_deref()
+                .map(normalize)
+                .filter(|d| !d.is_empty())
+            else {
+                continue;
+            };
             let is_local = r
                 .sites
                 .iter()
@@ -160,7 +198,10 @@ impl PangolinProvider {
             .map(|(pattern, is_local)| RewriteRule {
                 pattern,
                 target: if is_local {
-                    RewriteTarget::Answer { ips: self.cfg.local_answer.clone(), ttl: self.cfg.ttl }
+                    RewriteTarget::Answer {
+                        ips: self.cfg.local_answer.clone(),
+                        ttl: self.cfg.ttl,
+                    }
                 } else {
                     RewriteTarget::Upstream
                 },
@@ -178,7 +219,10 @@ impl PangolinProvider {
                 if let Some(c) = &self.cache
                     && let Err(e) = c.store(&rules)
                 {
-                    tracing::warn!("pangolin: writing snapshot cache {} failed: {e:#}", c.path().display());
+                    tracing::warn!(
+                        "pangolin: writing snapshot cache {} failed: {e:#}",
+                        c.path().display()
+                    );
                 }
                 sink.publish(rules);
                 self.statuses.ok(NAME, n);

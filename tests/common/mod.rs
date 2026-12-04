@@ -17,7 +17,11 @@ use tokio::net::{TcpListener, UdpSocket};
 
 pub fn tmpdir(tag: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let d = std::env::temp_dir().join(format!("warren-prov-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!(
+        "warren-prov-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -37,7 +41,10 @@ pub async fn read_request<S: AsyncReadExt + Unpin>(s: &mut S) -> String {
 }
 
 pub fn http_resp(status: &str, body: &str) -> String {
-    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// Mock Pangolin: two pages of resources; `fail` toggles HTTP 503. Checks bearer auth.
@@ -46,12 +53,17 @@ pub async fn mock_pangolin(fail: Arc<AtomicBool>) -> SocketAddr {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             let fail = fail.clone();
             tokio::spawn(async move {
                 let req = read_request(&mut s).await;
                 let line = req.lines().next().unwrap_or_default().to_string();
-                let resp = if !req.to_lowercase().contains("authorization: bearer test-key") {
+                let resp = if !req
+                    .to_lowercase()
+                    .contains("authorization: bearer test-key")
+                {
                     http_resp("401 Unauthorized", r#"{"message":"bad key"}"#)
                 } else if fail.load(Ordering::SeqCst) {
                     http_resp("503 Service Unavailable", r#"{"message":"boom"}"#)
@@ -88,12 +100,18 @@ pub async fn fake_upstream() -> SocketAddr {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                return;
+            };
             let req = Message::from_vec(&buf[..n]).unwrap();
             let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
             let q = req.queries[0].clone();
             resp.add_query(q.clone());
-            resp.add_answer(hickory_proto::rr::Record::from_rdata(q.name.clone(), 60, RData::A(hickory_proto::rr::rdata::A("203.0.113.7".parse().unwrap()))));
+            resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                q.name.clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A("203.0.113.7".parse().unwrap())),
+            ));
             sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
         }
     });
@@ -107,7 +125,10 @@ pub async fn query_a(server: SocketAddr, name: &str) -> Vec<String> {
     req.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
     sock.send_to(&req.to_vec().unwrap(), server).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.unwrap().unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
     Message::from_vec(&buf[..n])
         .unwrap()
         .answers
@@ -136,16 +157,21 @@ pub async fn mock_pangolin_down() -> SocketAddr {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             tokio::spawn(async move {
                 read_request(&mut s).await;
-                let _ = s.write_all(http_resp("503 Service Unavailable", r#"{"message":"down"}"#).as_bytes()).await;
+                let _ = s
+                    .write_all(
+                        http_resp("503 Service Unavailable", r#"{"message":"down"}"#).as_bytes(),
+                    )
+                    .await;
             });
         }
     });
     addr
 }
-
 
 /// Full response for `name`/`qtype` (None = no reply within 3 s, i.e. dropped).
 pub async fn query(server: SocketAddr, name: &str, qtype: RecordType) -> Option<Message> {
@@ -155,7 +181,10 @@ pub async fn query(server: SocketAddr, name: &str, qtype: RecordType) -> Option<
     req.add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
     sock.send_to(&req.to_vec().unwrap(), server).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.ok()?.ok()?;
+    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
     Some(Message::from_vec(&buf[..n]).unwrap())
 }
 
@@ -180,14 +209,20 @@ pub async fn fake_upstream_ips(ips: &'static [&'static str]) -> SocketAddr {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                return;
+            };
             let req = Message::from_vec(&buf[..n]).unwrap();
             let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
             let q = req.queries[0].clone();
             resp.add_query(q.clone());
             if q.query_type == RecordType::A {
                 for ip in ips {
-                    resp.add_answer(hickory_proto::rr::Record::from_rdata(q.name.clone(), 60, RData::A(hickory_proto::rr::rdata::A(ip.parse().unwrap()))));
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::A(hickory_proto::rr::rdata::A(ip.parse().unwrap())),
+                    ));
                 }
             }
             sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
@@ -217,7 +252,9 @@ pub async fn fake_registry(blob: Vec<u8>) -> std::net::SocketAddr {
             tokio::spawn(async move {
                 let req = read_request(&mut s).await;
                 let line = req.lines().next().unwrap_or("").to_string();
-                let authed = req.to_ascii_lowercase().contains("authorization: bearer tok");
+                let authed = req
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer tok");
                 let resp: Vec<u8> = if line.starts_with("GET /token") {
                     http_resp("200 OK", r#"{"token":"tok"}"#).into_bytes()
                 } else if !authed {
@@ -225,7 +262,11 @@ pub async fn fake_registry(blob: Vec<u8>) -> std::net::SocketAddr {
                 } else if line.starts_with("GET /v2/o/p/manifests/1.0") {
                     http_resp("200 OK", &manifest).into_bytes()
                 } else if line.starts_with(&format!("GET /v2/o/p/blobs/{digest}")) {
-                    let mut v = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", blob.len()).into_bytes();
+                    let mut v = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        blob.len()
+                    )
+                    .into_bytes();
                     v.extend_from_slice(&blob);
                     v
                 } else {
@@ -237,4 +278,3 @@ pub async fn fake_registry(blob: Vec<u8>) -> std::net::SocketAddr {
     });
     addr
 }
-

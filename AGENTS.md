@@ -5,12 +5,13 @@ warren (formerly splitdns) is a Rust DNS server (replacing Technitium) managed b
 ## Build and test
 
 ```sh
+cargo fmt --all -- --check
 cargo build
 cargo clippy --all-targets -- -D warnings
 cargo test                      # unit + e2e (tests/e2e.rs starts real servers on random ports)
 ```
 
-All three must pass before committing. Use conventional commits (`feat:`, `fix:`, `test:`, `docs:`...).
+All four must pass before committing. Formatting-only sweeps belong in a separate mechanical commit. Use conventional commits (`feat:`, `fix:`, `test:`, `docs:`...).
 
 E2E tests use fake UDP upstreams on 127.0.0.1 and never touch the network. Keep it that way. Exception:
 `tests/bg_plugins.rs::pg_querylog_writes_rows_and_prunes` starts `postgres:17-alpine` via docker (prints SKIPPED

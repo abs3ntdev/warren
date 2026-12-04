@@ -24,9 +24,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::hmac;
@@ -115,7 +115,10 @@ pub fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 pub(crate) fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub(crate) fn random_hex(n: usize) -> String {
@@ -128,10 +131,18 @@ pub(crate) fn random_hex(n: usize) -> String {
 pub(crate) fn read_secret(s: &SecretSource, base_dir: &Path, what: &str) -> Option<String> {
     let v = match (&s.file, &s.env) {
         (Some(f), _) => {
-            let p = if f.is_absolute() { f.clone() } else { base_dir.join(f) };
-            std::fs::read_to_string(&p).map_err(|e| tracing::warn!("{what}: reading {}: {e}", p.display())).ok()
+            let p = if f.is_absolute() {
+                f.clone()
+            } else {
+                base_dir.join(f)
+            };
+            std::fs::read_to_string(&p)
+                .map_err(|e| tracing::warn!("{what}: reading {}: {e}", p.display()))
+                .ok()
         }
-        (None, Some(e)) => std::env::var(e).map_err(|_| tracing::warn!("{what}: env {e} is not set")).ok(),
+        (None, Some(e)) => std::env::var(e)
+            .map_err(|_| tracing::warn!("{what}: env {e} is not set"))
+            .ok(),
         (None, None) => None,
     };
     let v = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -143,9 +154,18 @@ pub(crate) fn read_secret(s: &SecretSource, base_dir: &Path, what: &str) -> Opti
 
 impl Keys {
     fn derive(secret: &[u8], shared: bool) -> Self {
-        let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"warren-session-v1").extract(secret);
-        let k = |info: &'static [u8]| -> hmac::Key { prk.expand(&[info], hmac::HMAC_SHA256).expect("hkdf length").into() };
-        Self { session: k(b"session"), flow: k(b"oidc-flow"), shared }
+        let prk =
+            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"warren-session-v1").extract(secret);
+        let k = |info: &'static [u8]| -> hmac::Key {
+            prk.expand(&[info], hmac::HMAC_SHA256)
+                .expect("hkdf length")
+                .into()
+        };
+        Self {
+            session: k(b"session"),
+            flow: k(b"oidc-flow"),
+            shared,
+        }
     }
 
     /// Random per-process key, shared by every `Auth` rebuilt in this process (config reloads
@@ -170,7 +190,12 @@ impl Keys {
     pub fn open(&self, flow: bool, s: &str) -> Option<Vec<u8>> {
         let (p, t) = s.rsplit_once('.')?;
         let tag = B64.decode(t).ok()?;
-        hmac::verify(if flow { &self.flow } else { &self.session }, p.as_bytes(), &tag).ok()?;
+        hmac::verify(
+            if flow { &self.flow } else { &self.session },
+            p.as_bytes(),
+            &tag,
+        )
+        .ok()?;
         B64.decode(p).ok()
     }
 }
@@ -184,12 +209,19 @@ fn revoked() -> &'static Mutex<HashMap<String, u64>> {
 /// Argon2id (OWASP default parameters: m=19 MiB, t=2, p=1) PHC string for `password`.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
-    Ok(Argon2::default().hash_password(password.as_bytes(), &salt).map_err(|e| anyhow::anyhow!("hashing: {e}"))?.to_string())
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("hashing: {e}"))?
+        .to_string())
 }
 
 /// Verify `password` against a PHC string (any argon2 variant/params the string names).
 pub fn verify_password(hash: &str, password: &str) -> bool {
-    PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+    PasswordHash::new(hash).is_ok_and(|h| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &h)
+            .is_ok()
+    })
 }
 
 /// Hash compared against for unknown users so the response time does not reveal whether a
@@ -210,19 +242,41 @@ impl Auth {
         let mut tokens = vec![];
         for t in &cfg.tokens {
             if let Some(v) = read_secret(&t.secret, base_dir, &format!("api token {}", t.name)) {
-                tokens.push(Static { name: t.name.clone(), role: t.role, digest: digest(&v) });
+                tokens.push(Static {
+                    name: t.name.clone(),
+                    role: t.role,
+                    digest: digest(&v),
+                });
             }
         }
-        let users = cfg.users.iter().map(|u| User { name: u.name.clone(), role: u.role, hash: u.password_hash.clone(), pv: pv(&u.password_hash) }).collect();
-        let keys = match cfg.session_secret.as_ref().and_then(|s| read_secret(s, base_dir, "api.session_secret")) {
+        let users = cfg
+            .users
+            .iter()
+            .map(|u| User {
+                name: u.name.clone(),
+                role: u.role,
+                hash: u.password_hash.clone(),
+                pv: pv(&u.password_hash),
+            })
+            .collect();
+        let keys = match cfg
+            .session_secret
+            .as_ref()
+            .and_then(|s| read_secret(s, base_dir, "api.session_secret"))
+        {
             Some(s) if s.len() >= 32 => Keys::derive(s.as_bytes(), true),
             Some(_) => {
-                tracing::warn!("api.session_secret is shorter than 32 bytes, using a random node-local key");
+                tracing::warn!(
+                    "api.session_secret is shorter than 32 bytes, using a random node-local key"
+                );
                 Keys::process()
             }
             None => Keys::process(),
         };
-        let oidc = cfg.oidc.as_ref().and_then(|o| super::oidc::Oidc::new(o, base_dir).map(std::sync::Arc::new));
+        let oidc = cfg
+            .oidc
+            .as_ref()
+            .and_then(|o| super::oidc::Oidc::new(o, base_dir).map(std::sync::Arc::new));
         Self {
             tokens,
             users,
@@ -263,7 +317,12 @@ impl Auth {
         let tok = bearer(header)?;
         let d = digest(tok);
         if let Some(t) = self.static_match(&d) {
-            return Some(Principal { user: t.name.clone(), role: t.role, expires_at: None, method: AuthMethod::Token });
+            return Some(Principal {
+                user: t.name.clone(),
+                role: t.role,
+                expires_at: None,
+                method: AuthMethod::Token,
+            });
         }
         let c = self.session_claims(tok)?;
         // Sessions derived from config credentials die with them.
@@ -272,10 +331,20 @@ impl Auth {
                 let u = self.users.iter().find(|u| u.name == c.u)?;
                 (c.pv.as_deref() == Some(u.pv.as_str())).then_some(u.role.min_with(c.r))?
             }
-            AuthMethod::Exchange => self.tokens.iter().find(|t| t.name == c.u)?.role.min_with(c.r),
+            AuthMethod::Exchange => self
+                .tokens
+                .iter()
+                .find(|t| t.name == c.u)?
+                .role
+                .min_with(c.r),
             AuthMethod::Oidc | AuthMethod::Token => c.r,
         };
-        Some(Principal { user: c.u, role, expires_at: Some(c.exp), method: c.m })
+        Some(Principal {
+            user: c.u,
+            role,
+            expires_at: Some(c.exp),
+            method: c.m,
+        })
     }
 
     fn session_claims(&self, tok: &str) -> Option<Claims> {
@@ -293,10 +362,36 @@ impl Auth {
     /// Mint a signed session token.
     pub fn issue(&self, user: &str, role: ApiRole, method: AuthMethod) -> (String, Principal) {
         let exp = now_unix() + self.ttl.as_secs();
-        let pv = (method == AuthMethod::Password).then(|| self.users.iter().find(|u| u.name == user).map(|u| u.pv.clone())).flatten();
-        let c = Claims { u: user.into(), r: role, m: method, exp, jti: random_hex(16), pv };
-        let tok = format!("ws1.{}", self.keys.seal(false, &serde_json::to_vec(&c).expect("claims serialize")));
-        (tok, Principal { user: user.into(), role, expires_at: Some(exp), method })
+        let pv = (method == AuthMethod::Password)
+            .then(|| {
+                self.users
+                    .iter()
+                    .find(|u| u.name == user)
+                    .map(|u| u.pv.clone())
+            })
+            .flatten();
+        let c = Claims {
+            u: user.into(),
+            r: role,
+            m: method,
+            exp,
+            jti: random_hex(16),
+            pv,
+        };
+        let tok = format!(
+            "ws1.{}",
+            self.keys
+                .seal(false, &serde_json::to_vec(&c).expect("claims serialize"))
+        );
+        (
+            tok,
+            Principal {
+                user: user.into(),
+                role,
+                expires_at: Some(exp),
+                method,
+            },
+        )
     }
 
     /// Check `username` + `password`: a local user (argon2id) or, for compatibility, a static
@@ -305,7 +400,10 @@ impl Auth {
         if let Some(u) = self.users.iter().find(|u| u.name == username) {
             return verify_password(&u.hash, password).then_some((u.role, AuthMethod::Password));
         }
-        if let Some(t) = self.static_match(&digest(password)).filter(|t| t.name == username) {
+        if let Some(t) = self
+            .static_match(&digest(password))
+            .filter(|t| t.name == username)
+        {
             return Some((t.role, AuthMethod::Exchange));
         }
         // Same work for unknown users.
@@ -315,7 +413,9 @@ impl Auth {
 
     /// Revoke a session token on this node. Returns its `jti` (static tokens cannot be revoked).
     pub fn logout(&self, header: Option<&str>) -> bool {
-        let Some(c) = bearer(header).and_then(|t| self.session_claims(t)) else { return false };
+        let Some(c) = bearer(header).and_then(|t| self.session_claims(t)) else {
+            return false;
+        };
         revoked().lock().unwrap().insert(c.jti, c.exp);
         true
     }
@@ -323,7 +423,10 @@ impl Auth {
 
 fn bearer(header: Option<&str>) -> Option<&str> {
     let h = header?;
-    let t = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer "))?.trim();
+    let t = h
+        .strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))?
+        .trim();
     (!t.is_empty()).then_some(t)
 }
 
@@ -333,7 +436,11 @@ trait RoleExt {
 impl RoleExt for ApiRole {
     /// The lesser of two roles (a session never gains rights when config changes).
     fn min_with(self, o: ApiRole) -> ApiRole {
-        if self == ApiRole::Admin && o == ApiRole::Admin { ApiRole::Admin } else { ApiRole::Read }
+        if self == ApiRole::Admin && o == ApiRole::Admin {
+            ApiRole::Admin
+        } else {
+            ApiRole::Read
+        }
     }
 }
 
@@ -378,15 +485,29 @@ impl LoginLimiter {
     }
 
     /// Record a failure; returns the lockout now in force (if any).
-    pub fn fail(&self, ip: Option<IpAddr>, user: &str, max: u32, base: Duration, now: Instant) -> Option<Duration> {
+    pub fn fail(
+        &self,
+        ip: Option<IpAddr>,
+        user: &str,
+        max: u32,
+        base: Duration,
+        now: Instant,
+    ) -> Option<Duration> {
         let mut m = self.m.lock().unwrap();
         if m.len() >= MAX_KEYS {
-            m.retain(|_, a| now.saturating_duration_since(a.last) < MAX_LOCK || a.locked_until.is_some_and(|t| t > now));
+            m.retain(|_, a| {
+                now.saturating_duration_since(a.last) < MAX_LOCK
+                    || a.locked_until.is_some_and(|t| t > now)
+            });
             if m.len() >= MAX_KEYS {
                 m.retain(|_, a| a.locked_until.is_some_and(|t| t > now));
             }
         }
-        let a = m.entry(Self::key(ip, user)).or_insert(Attempts { failures: 0, locked_until: None, last: now });
+        let a = m.entry(Self::key(ip, user)).or_insert(Attempts {
+            failures: 0,
+            locked_until: None,
+            last: now,
+        });
         // Old failures (idle > 1 h) start over.
         if now.saturating_duration_since(a.last) > MAX_LOCK {
             a.failures = 0;
@@ -396,7 +517,9 @@ impl LoginLimiter {
         if a.failures < max {
             return None;
         }
-        let d = base.saturating_mul(1u32 << (a.failures - max).min(16)).min(MAX_LOCK);
+        let d = base
+            .saturating_mul(1u32 << (a.failures - max).min(16))
+            .min(MAX_LOCK);
         a.locked_until = Some(now + d);
         Some(d)
     }
@@ -416,7 +539,14 @@ mod tests {
         unsafe { std::env::set_var("WARREN_AUTH_UNIT_TOK", "static-token-value") };
         ApiConfig {
             users,
-            tokens: vec![ApiToken { name: "bot".into(), role: ApiRole::Admin, secret: SecretSource { env: Some("WARREN_AUTH_UNIT_TOK".into()), file: None } }],
+            tokens: vec![ApiToken {
+                name: "bot".into(),
+                role: ApiRole::Admin,
+                secret: SecretSource {
+                    env: Some("WARREN_AUTH_UNIT_TOK".into()),
+                    file: None,
+                },
+            }],
             ..Default::default()
         }
     }
@@ -434,13 +564,29 @@ mod tests {
     #[test]
     fn login_sessions_and_invalidation() {
         let h = hash_password("pw1").unwrap();
-        let a = Auth::new(&cfg(vec![ApiUser { name: "alice".into(), role: ApiRole::Admin, password_hash: h.clone() }]), Path::new("."));
-        assert_eq!(a.verify_login("alice", "pw1"), Some((ApiRole::Admin, AuthMethod::Password)));
+        let a = Auth::new(
+            &cfg(vec![ApiUser {
+                name: "alice".into(),
+                role: ApiRole::Admin,
+                password_hash: h.clone(),
+            }]),
+            Path::new("."),
+        );
+        assert_eq!(
+            a.verify_login("alice", "pw1"),
+            Some((ApiRole::Admin, AuthMethod::Password))
+        );
         assert_eq!(a.verify_login("alice", "nope"), None);
         assert_eq!(a.verify_login("nobody", "pw1"), None);
         // Legacy exchange still works; static token still works directly.
-        assert_eq!(a.verify_login("bot", "static-token-value"), Some((ApiRole::Admin, AuthMethod::Exchange)));
-        assert_eq!(a.check(Some("Bearer static-token-value")).unwrap().method, AuthMethod::Token);
+        assert_eq!(
+            a.verify_login("bot", "static-token-value"),
+            Some((ApiRole::Admin, AuthMethod::Exchange))
+        );
+        assert_eq!(
+            a.check(Some("Bearer static-token-value")).unwrap().method,
+            AuthMethod::Token
+        );
 
         let (tok, p) = a.issue("alice", ApiRole::Admin, AuthMethod::Password);
         assert!(tok.starts_with("ws1."));
@@ -450,11 +596,28 @@ mod tests {
         bad.replace_range(5..6, if &tok[5..6] == "A" { "B" } else { "A" });
         assert_eq!(a.check(Some(&format!("Bearer {bad}"))), None);
         // A password change (new hash) invalidates existing sessions.
-        let a2 = Auth::new(&cfg(vec![ApiUser { name: "alice".into(), role: ApiRole::Admin, password_hash: hash_password("pw2").unwrap() }]), Path::new("."));
+        let a2 = Auth::new(
+            &cfg(vec![ApiUser {
+                name: "alice".into(),
+                role: ApiRole::Admin,
+                password_hash: hash_password("pw2").unwrap(),
+            }]),
+            Path::new("."),
+        );
         assert_eq!(a2.check(Some(&format!("Bearer {tok}"))), None);
         // A demoted user's session drops to read.
-        let a3 = Auth::new(&cfg(vec![ApiUser { name: "alice".into(), role: ApiRole::Read, password_hash: h }]), Path::new("."));
-        assert_eq!(a3.check(Some(&format!("Bearer {tok}"))).unwrap().role, ApiRole::Read);
+        let a3 = Auth::new(
+            &cfg(vec![ApiUser {
+                name: "alice".into(),
+                role: ApiRole::Read,
+                password_hash: h,
+            }]),
+            Path::new("."),
+        );
+        assert_eq!(
+            a3.check(Some(&format!("Bearer {tok}"))).unwrap().role,
+            ApiRole::Read
+        );
         // Logout revokes.
         assert!(a.logout(Some(&format!("Bearer {tok}"))));
         assert_eq!(a.check(Some(&format!("Bearer {tok}"))), None);
@@ -467,14 +630,23 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("s.key"), "0123456789abcdef0123456789abcdef-shared\n").unwrap();
         let mut c = cfg(vec![]);
-        c.session_secret = Some(SecretSource { file: Some("s.key".into()), env: None });
+        c.session_secret = Some(SecretSource {
+            file: Some("s.key".into()),
+            env: None,
+        });
         let (n1, n2) = (Auth::new(&c, &d), Auth::new(&c, &d));
         assert!(n1.keys.shared);
         let (tok, _) = n1.issue("pid-user", ApiRole::Read, AuthMethod::Oidc);
-        assert_eq!(n2.check(Some(&format!("Bearer {tok}"))).unwrap().user, "pid-user");
+        assert_eq!(
+            n2.check(Some(&format!("Bearer {tok}"))).unwrap().user,
+            "pid-user"
+        );
         // A node with another secret rejects it.
         std::fs::write(d.join("s.key"), "another-secret-another-secret-another").unwrap();
-        assert_eq!(Auth::new(&c, &d).check(Some(&format!("Bearer {tok}"))), None);
+        assert_eq!(
+            Auth::new(&c, &d).check(Some(&format!("Bearer {tok}"))),
+            None
+        );
         std::fs::remove_dir_all(d).ok();
     }
 
@@ -489,9 +661,15 @@ mod tests {
         }
         assert!(l.check(ip, "alice", t0).is_ok());
         assert_eq!(l.fail(ip, "alice", 5, base, t0), Some(base));
-        assert_eq!(l.check(ip, "ALICE", t0 + Duration::from_secs(10)), Err(Duration::from_secs(20)));
+        assert_eq!(
+            l.check(ip, "ALICE", t0 + Duration::from_secs(10)),
+            Err(Duration::from_secs(20))
+        );
         // Another IP or user is unaffected.
-        assert!(l.check(Some("192.0.2.2".parse().unwrap()), "alice", t0).is_ok());
+        assert!(
+            l.check(Some("192.0.2.2".parse().unwrap()), "alice", t0)
+                .is_ok()
+        );
         assert!(l.check(ip, "bob", t0).is_ok());
         // Doubling per further failure, capped at 1 h.
         let t1 = t0 + Duration::from_secs(31);

@@ -70,11 +70,21 @@ pub fn metrics() -> &'static Mutex<PluginMetrics> {
 }
 
 fn metric_ident(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' }).collect()
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn series(prefix: &str, plugin: &str, name: &str, labels: &[(String, String)]) -> String {
@@ -122,13 +132,20 @@ pub struct PluginEnv {
 
 impl WasiView for State {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
 impl WasiHttpView for State {
     fn http(&mut self) -> WasiHttpCtxView<'_> {
-        WasiHttpCtxView { ctx: &mut self.http, table: &mut self.table, hooks: &mut self.hooks }
+        WasiHttpCtxView {
+            ctx: &mut self.http,
+            table: &mut self.table,
+            hooks: &mut self.hooks,
+        }
     }
 }
 
@@ -145,19 +162,31 @@ pub(crate) struct AllowList {
 
 impl AllowList {
     fn allows(&self, uri: &http::Uri) -> bool {
-        let Some(a) = uri.authority() else { return false };
-        let host = a.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let Some(a) = uri.authority() else {
+            return false;
+        };
+        let host = a
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         let with_port = a.port_u16().map(|p| format!("{host}:{p}"));
         self.hosts.iter().any(|e| {
             let e = e.to_ascii_lowercase();
-            e == host && a.port().is_none() || e == host && !e.contains(':') || Some(&e) == with_port.as_ref()
+            e == host && a.port().is_none()
+                || e == host && !e.contains(':')
+                || Some(&e) == with_port.as_ref()
         })
     }
 }
 
 impl AllowList {
     pub(crate) fn new(hosts: Arc<Vec<String>>) -> Self {
-        Self { hosts, tls: Default::default(), denied: Default::default() }
+        Self {
+            hosts,
+            tls: Default::default(),
+            denied: Default::default(),
+        }
     }
 
     /// From plugin capabilities (`allow_http`, `tls_pins`, `insecure_tls`).
@@ -168,14 +197,25 @@ impl AllowList {
             tls.insert(h.to_ascii_lowercase(), TlsMode::Insecure);
         }
         for (h, pin) in &c.tls_pins {
-            tls.insert(h.to_ascii_lowercase(), TlsMode::Pin(pin.replace(':', "").to_ascii_lowercase()));
+            tls.insert(
+                h.to_ascii_lowercase(),
+                TlsMode::Pin(pin.replace(':', "").to_ascii_lowercase()),
+            );
         }
-        Self { hosts: Arc::new(c.allow_http.clone()), tls: Arc::new(tls), denied: Default::default() }
+        Self {
+            hosts: Arc::new(c.allow_http.clone()),
+            tls: Arc::new(tls),
+            denied: Default::default(),
+        }
     }
 
     /// Fresh per-store copy (own `denied` list, shared config).
     pub(crate) fn fresh(&self) -> Self {
-        Self { hosts: self.hosts.clone(), tls: self.tls.clone(), denied: Default::default() }
+        Self {
+            hosts: self.hosts.clone(),
+            tls: self.tls.clone(),
+            denied: Default::default(),
+        }
     }
 
     fn tls_mode(&self, uri: &http::Uri) -> Option<super::tls_pin::TlsMode> {
@@ -183,9 +223,16 @@ impl AllowList {
             return None;
         }
         let a = uri.authority()?;
-        let host = a.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let host = a
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         let with_port = format!("{host}:{}", a.port_u16().unwrap_or(443));
-        self.tls.get(&with_port).or_else(|| self.tls.get(&host)).cloned()
+        self.tls
+            .get(&with_port)
+            .or_else(|| self.tls.get(&host))
+            .cloned()
     }
 }
 
@@ -206,9 +253,16 @@ pub(crate) fn record_gauge(plugin: &str, name: &str, labels: &[(String, String)]
 }
 
 /// Validate plugin `config` against the plugin's own JSON Schema.
-pub(crate) fn validate_config(schema: &serde_json::Value, config: &serde_json::Value) -> Result<()> {
-    let validator = jsonschema::validator_for(schema).map_err(|e| anyhow!("plugin config-schema is invalid: {e}"))?;
-    let errs: Vec<String> = validator.iter_errors(config).map(|e| format!("{}: {e}", e.instance_path())).collect();
+pub(crate) fn validate_config(
+    schema: &serde_json::Value,
+    config: &serde_json::Value,
+) -> Result<()> {
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|e| anyhow!("plugin config-schema is invalid: {e}"))?;
+    let errs: Vec<String> = validator
+        .iter_errors(config)
+        .map(|e| format!("{}: {e}", e.instance_path()))
+        .collect();
     if !errs.is_empty() {
         bail!("config does not match plugin schema: {}", errs.join("; "));
     }
@@ -220,12 +274,18 @@ impl WasiHttpHooks for AllowList {
         &mut self,
         request: http::Request<wasmtime_wasi_http::WasiBody>,
         options: Option<wasmtime_wasi_http::RequestOptions>,
-        fut: Box<dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send>,
+        fut: Box<
+            dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send,
+        >,
     ) -> Box<
         dyn Future<
                 Output = wasmtime_wasi_http::Result<(
                     http::Response<wasmtime_wasi_http::WasiBody>,
-                    Box<dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send>,
+                    Box<
+                        dyn Future<
+                                Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>,
+                            > + Send,
+                    >,
                 )>,
             > + Send,
     > {
@@ -234,7 +294,13 @@ impl WasiHttpHooks for AllowList {
             tracing::warn!(target: "warren::plugin", uri = %request.uri(), "plugin http request denied (not in allow_http)");
             let mut d = self.denied.lock().unwrap();
             if d.len() < 8 {
-                d.push(request.uri().authority().map(|a| a.to_string()).unwrap_or_default());
+                d.push(
+                    request
+                        .uri()
+                        .authority()
+                        .map(|a| a.to_string())
+                        .unwrap_or_default(),
+                );
             }
             return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
         }
@@ -244,7 +310,10 @@ impl WasiHttpHooks for AllowList {
         Box::new(async move {
             use http_body_util::BodyExt;
             let (res, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
-            Ok((res.map(BodyExt::boxed_unsync), Box::new(io) as Box<dyn Future<Output = _> + Send>))
+            Ok((
+                res.map(BodyExt::boxed_unsync),
+                Box::new(io) as Box<dyn Future<Output = _> + Send>,
+            ))
         })
     }
 }
@@ -283,7 +352,10 @@ impl PluginEnv {
             name: cfg.name.clone(),
             secrets: cfg.secrets.clone(),
             base_dir: base_dir.to_path_buf(),
-            kv_file: cfg.capabilities.kv.then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
+            kv_file: cfg
+                .capabilities
+                .kv
+                .then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
             kv: Mutex::new(None),
         }
     }
@@ -292,7 +364,11 @@ impl PluginEnv {
         let s = self.secrets.get(name)?;
         let v = match (&s.file, &s.env) {
             (Some(f), _) => {
-                let p = if f.is_absolute() { f.clone() } else { self.base_dir.join(f) };
+                let p = if f.is_absolute() {
+                    f.clone()
+                } else {
+                    self.base_dir.join(f)
+                };
                 std::fs::read_to_string(&p)
                     .map_err(|e| tracing::warn!(target: "warren::plugin", plugin = %self.name, "secret {name}: reading {}: {e}", p.display()))
                     .ok()?
@@ -324,11 +400,21 @@ impl PluginEnv {
         if self.kv_file.is_none() {
             return vec![];
         }
-        self.kv_with(|m| m.keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+        self.kv_with(|m| {
+            m.keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect()
+        })
     }
 
-    pub(crate) fn kv_update(&self, f: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
-        let Some(path) = &self.kv_file else { return Err("kv capability not enabled".into()) };
+    pub(crate) fn kv_update(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> Result<(), String> {
+        let Some(path) = &self.kv_file else {
+            return Err("kv capability not enabled".into());
+        };
         self.kv_with(|_| ());
         let mut g = self.kv.lock().unwrap();
         let m = g.as_mut().expect("kv loaded");
@@ -390,10 +476,15 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
         // (compatibility hash in the name) inside our own state dir.
         match unsafe { Component::deserialize_file(e, &file) } {
             Ok(c) => return Ok(c),
-            Err(err) => tracing::warn!("plugin module cache {} unusable, recompiling: {err:#}", file.display()),
+            Err(err) => tracing::warn!(
+                "plugin module cache {} unusable, recompiling: {err:#}",
+                file.display()
+            ),
         }
     }
-    let c = Component::new(e, bytes).map_err(anyhow::Error::from).context("compiling plugin component")?;
+    let c = Component::new(e, bytes)
+        .map_err(anyhow::Error::from)
+        .context("compiling plugin component")?;
     let store = || -> Result<()> {
         std::fs::create_dir_all(cache_dir)?;
         let tmp = file.with_extension("tmp");
@@ -402,7 +493,10 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
         Ok(())
     };
     if let Err(err) = store() {
-        tracing::warn!("writing plugin module cache {} failed: {err:#}", file.display());
+        tracing::warn!(
+            "writing plugin module cache {} failed: {err:#}",
+            file.display()
+        );
     }
     Ok(c)
 }
@@ -419,7 +513,11 @@ pub struct Instance {
 }
 
 pub fn resolve_path(base_dir: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) }
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
 }
 
 /// A loaded plugin of either WIT version.
@@ -496,22 +594,34 @@ pub async fn load_any(
     if let (Some(src), Some(sha)) = (&cfg.source, &cfg.sha256)
         && !path.exists()
     {
-        super::oci::pull(src, Some(sha), state_dir).await.with_context(|| format!("pulling {src}"))?;
+        super::oci::pull(src, Some(sha), state_dir)
+            .await
+            .with_context(|| format!("pulling {src}"))?;
     }
-    let bytes = tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .with_context(|| format!("reading {}", path.display()))?;
     let sha = hex::encode(Sha256::digest(&bytes));
     if let Some(want) = &cfg.sha256
         && !want.eq_ignore_ascii_case(&sha)
     {
-        bail!("sha256 mismatch for {}: expected {want}, got {sha}", path.display());
+        bail!(
+            "sha256 mismatch for {}: expected {want}, got {sha}",
+            path.display()
+        );
     }
     let cache_dir = state_dir.join("plugins").join(".modules");
     let sha2 = sha.clone();
-    let component = tokio::task::spawn_blocking(move || load_component(&bytes, &sha2, &cache_dir)).await??;
+    let component =
+        tokio::task::spawn_blocking(move || load_component(&bytes, &sha2, &cache_dir)).await??;
     if super::hot::is_v2(&component) {
-        return Ok(Loaded::V2(Box::new(super::hot::load(cfg, &component, sha, base_dir, state_dir, services, caller).await?)));
+        return Ok(Loaded::V2(Box::new(
+            super::hot::load(cfg, &component, sha, base_dir, state_dir, services, caller).await?,
+        )));
     }
-    Ok(Loaded::V1(Box::new(load_v1(cfg, component, sha, path, base_dir, state_dir).await?)))
+    Ok(Loaded::V1(Box::new(
+        load_v1(cfg, component, sha, path, base_dir, state_dir).await?,
+    )))
 }
 
 /// What `POST /plugins/inspect` reports about a module (loaded offline, nothing granted).
@@ -540,14 +650,37 @@ pub async fn inspect(bytes: Vec<u8>, sandbox: &Path) -> Result<Inspection> {
     let sha = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
     // Not cached: unreviewed modules never write into the real state dir's compile cache.
-    let component = tokio::task::spawn_blocking(move || Component::new(engine(), &bytes).map_err(anyhow::Error::from).context("compiling plugin component")).await??;
-    let imports: Vec<String> = component.component_type().imports(engine()).map(|(n, _)| n.to_string()).collect();
+    let component = tokio::task::spawn_blocking(move || {
+        Component::new(engine(), &bytes)
+            .map_err(anyhow::Error::from)
+            .context("compiling plugin component")
+    })
+    .await??;
+    let imports: Vec<String> = component
+        .component_type()
+        .imports(engine())
+        .map(|(n, _)| n.to_string())
+        .collect();
     if super::hot::is_v2(&component) {
         let (ex, schema) = super::hot::inspect(&component, sandbox).await?;
-        return Ok(Inspection { sha256: sha, size, api: "0.2.0".into(), exports: ex.names().iter().map(|s| s.to_string()).collect(), hot: ex.hot(), imports, config_schema: schema });
+        return Ok(Inspection {
+            sha256: sha,
+            size,
+            api: "0.2.0".into(),
+            exports: ex.names().iter().map(|s| s.to_string()).collect(),
+            hot: ex.hot(),
+            imports,
+            config_schema: schema,
+        });
     }
-    let cfg: PluginConfig = serde_json::from_value(serde_json::json!({"name": "inspect", "path": "inspect.wasm", "hooks": {"rules": {}}}))?;
-    let pre = bindings::RuleProviderPre::new(linker()?.instantiate_pre(&component).map_err(|e| anyhow!("linking plugin: {e:#}"))?)?;
+    let cfg: PluginConfig = serde_json::from_value(
+        serde_json::json!({"name": "inspect", "path": "inspect.wasm", "hooks": {"rules": {}}}),
+    )?;
+    let pre = bindings::RuleProviderPre::new(
+        linker()?
+            .instantiate_pre(&component)
+            .map_err(|e| anyhow!("linking plugin: {e:#}"))?,
+    )?;
     let inst = Instance {
         cfg: cfg.clone(),
         sha256: sha.clone(),
@@ -557,12 +690,30 @@ pub async fn inspect(bytes: Vec<u8>, sandbox: &Path) -> Result<Inspection> {
         env: Arc::new(PluginEnv::new(&cfg, sandbox, sandbox)),
         allow: AllowList::from_caps(&cfg.capabilities),
     };
-    let text = inst.call(|p, s| Box::pin(async move { p.call_config_schema(s).await })).await.context("config-schema")?;
+    let text = inst
+        .call(|p, s| Box::pin(async move { p.call_config_schema(s).await }))
+        .await
+        .context("config-schema")?;
     let schema = serde_json::from_str(&text).context("plugin config-schema is not JSON")?;
-    Ok(Inspection { sha256: sha, size, api: "0.1.0".into(), exports: vec![super::hot::RULES.into()], hot: false, imports, config_schema: schema })
+    Ok(Inspection {
+        sha256: sha,
+        size,
+        api: "0.1.0".into(),
+        exports: vec![super::hot::RULES.into()],
+        hot: false,
+        imports,
+        config_schema: schema,
+    })
 }
 
-async fn load_v1(cfg: &PluginConfig, component: Component, sha: String, path: PathBuf, base_dir: &Path, state_dir: &Path) -> Result<Instance> {
+async fn load_v1(
+    cfg: &PluginConfig,
+    component: Component,
+    sha: String,
+    path: PathBuf,
+    base_dir: &Path,
+    state_dir: &Path,
+) -> Result<Instance> {
     if cfg.hooks.rules.is_none() {
         bail!("v0.1 rule-provider plugins need `hooks.rules`");
     }
@@ -577,8 +728,12 @@ async fn load_v1(cfg: &PluginConfig, component: Component, sha: String, path: Pa
         env,
         allow: AllowList::from_caps(&cfg.capabilities),
     };
-    let schema_text = inst.call(|p, s| Box::pin(async move { p.call_config_schema(s).await })).await.context("config-schema")?;
-    let schema: serde_json::Value = serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;
+    let schema_text = inst
+        .call(|p, s| Box::pin(async move { p.call_config_schema(s).await }))
+        .await
+        .context("config-schema")?;
+    let schema: serde_json::Value =
+        serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;
     validate_config(&schema, &cfg.config)?;
     inst.schema = schema;
     // Probe init once so bad config / bad-init fail the load (and keep the old instance).
@@ -591,7 +746,9 @@ type CallFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = wasmtime::Result<T>>
 impl Instance {
     fn new_store(&self) -> Result<Store<State>> {
         let mut wasi = wasmtime_wasi::WasiCtxBuilder::new();
-        wasi.allow_tcp(false).allow_udp(false).allow_ip_name_lookup(false);
+        wasi.allow_tcp(false)
+            .allow_udp(false)
+            .allow_ip_name_lookup(false);
         let state = State {
             wasi: wasi.build(),
             http: WasiHttpCtx::new(),
@@ -607,7 +764,12 @@ impl Instance {
         let mut store = Store::new(engine(), state);
         store.limiter(|s| &mut s.limits);
         store.set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX))?;
-        let ticks = self.cfg.limits.bg_timeout_ms.div_ceil(TICK.as_millis() as u64).max(1);
+        let ticks = self
+            .cfg
+            .limits
+            .bg_timeout_ms
+            .div_ceil(TICK.as_millis() as u64)
+            .max(1);
         store.set_epoch_deadline(ticks);
         store.epoch_deadline_trap();
         Ok(store)
@@ -616,7 +778,8 @@ impl Instance {
     /// Instantiate in a fresh store and run `f`, bounded by `bg_timeout_ms`.
     async fn call<T: Send + 'static>(
         &self,
-        f: impl for<'a> FnOnce(&'a bindings::RuleProvider, &'a mut Store<State>) -> CallFut<'a, T> + Send,
+        f: impl for<'a> FnOnce(&'a bindings::RuleProvider, &'a mut Store<State>) -> CallFut<'a, T>
+        + Send,
     ) -> Result<T> {
         let mut store = self.new_store()?;
         let denied = store.data().hooks.denied.clone();
@@ -627,27 +790,43 @@ impl Instance {
         };
         let r = match tokio::time::timeout(timeout, fut).await {
             Ok(r) => r.map_err(|e| self.explain_trap(e)),
-            Err(_) => Err(anyhow!("timed out after {} ms", self.cfg.limits.bg_timeout_ms)),
+            Err(_) => Err(anyhow!(
+                "timed out after {} ms",
+                self.cfg.limits.bg_timeout_ms
+            )),
         };
         let denied = std::mem::take(&mut *denied.lock().unwrap());
         match r {
-            Err(e) if !denied.is_empty() => Err(e.context(format!("http request denied (not in allow_http): {}", denied.join(", ")))),
+            Err(e) if !denied.is_empty() => Err(e.context(format!(
+                "http request denied (not in allow_http): {}",
+                denied.join(", ")
+            ))),
             r => r,
         }
     }
 
     fn explain_trap(&self, e: wasmtime::Error) -> anyhow::Error {
         match e.downcast_ref::<wasmtime::Trap>() {
-            Some(wasmtime::Trap::OutOfFuel) => anyhow!("out of fuel (limits.fuel = {:?})", self.cfg.limits.fuel),
-            Some(wasmtime::Trap::Interrupt) => anyhow!("timed out after {} ms (cpu)", self.cfg.limits.bg_timeout_ms),
+            Some(wasmtime::Trap::OutOfFuel) => {
+                anyhow!("out of fuel (limits.fuel = {:?})", self.cfg.limits.fuel)
+            }
+            Some(wasmtime::Trap::Interrupt) => {
+                anyhow!("timed out after {} ms (cpu)", self.cfg.limits.bg_timeout_ms)
+            }
             _ => anyhow!("{e:#}"),
         }
     }
 
     async fn init_store(&self) -> Result<()> {
         let cfg = serde_json::to_string(&self.cfg.config)?;
-        self.call(move |p, s| Box::pin(async move { p.call_init(s, &cfg).await?.map_err(|e| wasmtime::Error::msg(format!("init failed: {e}"))) }))
-            .await
+        self.call(move |p, s| {
+            Box::pin(async move {
+                p.call_init(s, &cfg)
+                    .await?
+                    .map_err(|e| wasmtime::Error::msg(format!("init failed: {e}")))
+            })
+        })
+        .await
     }
 
     /// `init` + `refresh` in a fresh instance; returns validated rules.
@@ -678,14 +857,25 @@ fn convert(raw: Vec<types::Rule>) -> Result<Vec<RewriteRule>> {
         let target = match r.target {
             types::Target::Upstream => RewriteTarget::Upstream,
             types::Target::Answer(a) => {
-                let ips = a.ips.iter().map(|s| s.parse::<IpAddr>().with_context(|| format!("rule {pattern}: bad ip {s:?}"))).collect::<Result<Vec<_>>>()?;
+                let ips = a
+                    .ips
+                    .iter()
+                    .map(|s| {
+                        s.parse::<IpAddr>()
+                            .with_context(|| format!("rule {pattern}: bad ip {s:?}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 if ips.is_empty() {
                     bail!("rule {pattern}: answer has no ips");
                 }
                 RewriteTarget::Answer { ips, ttl: a.ttl }
             }
         };
-        out.push(RewriteRule { pattern, target, view: Default::default() });
+        out.push(RewriteRule {
+            pattern,
+            target,
+            view: Default::default(),
+        });
     }
     Ok(out)
 }
@@ -696,9 +886,15 @@ mod tests {
 
     #[test]
     fn allowlist_matching() {
-        let a = AllowList::new(Arc::new(vec!["api.example.com".into(), "127.0.0.1:8080".into()]));
+        let a = AllowList::new(Arc::new(vec![
+            "api.example.com".into(),
+            "127.0.0.1:8080".into(),
+        ]));
         assert!(a.allows(&"https://api.example.com/v1".parse().unwrap()));
-        assert!(a.allows(&"http://API.example.com:9000/x".parse().unwrap()), "bare host allows any port");
+        assert!(
+            a.allows(&"http://API.example.com:9000/x".parse().unwrap()),
+            "bare host allows any port"
+        );
         assert!(a.allows(&"http://127.0.0.1:8080/".parse().unwrap()));
         assert!(!a.allows(&"http://127.0.0.1:8081/".parse().unwrap()));
         assert!(!a.allows(&"https://evil.example.com/".parse().unwrap()));

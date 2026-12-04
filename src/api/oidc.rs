@@ -20,13 +20,17 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use openidconnect::core::{
-    CoreAuthDisplay, CoreAuthPrompt, CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
-    CoreResponseType, CoreRevocableToken, CoreRevocationErrorResponse, CoreTokenIntrospectionResponse, CoreTokenType,
+    CoreAuthDisplay, CoreAuthPrompt, CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey,
+    CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
+    CoreResponseType, CoreRevocableToken, CoreRevocationErrorResponse,
+    CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
-    AdditionalClaims, AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest,
-    HttpResponse, IdTokenFields, OAuth2TokenResponse, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, StandardErrorResponse, StandardTokenResponse, TokenResponse,
-    UserInfoClaims,
+    AdditionalClaims, AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest,
+    HttpResponse, IdTokenFields, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, Scope, StandardErrorResponse, StandardTokenResponse,
+    TokenResponse, UserInfoClaims,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,7 +46,13 @@ pub struct Extra {
 }
 impl AdditionalClaims for Extra {}
 
-type Fields = IdTokenFields<Extra, EmptyExtraTokenFields, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
+type Fields = IdTokenFields<
+    Extra,
+    EmptyExtraTokenFields,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm,
+>;
 type Client = openidconnect::Client<
     Extra,
     CoreAuthDisplay,
@@ -95,7 +105,10 @@ pub struct OidcError {
 }
 
 fn err(code: &'static str, detail: impl Into<String>) -> OidcError {
-    OidcError { code, detail: detail.into() }
+    OidcError {
+        code,
+        detail: detail.into(),
+    }
 }
 
 /// Map groups to a role: admin group > read group > `default_role`. `None` = deny.
@@ -129,7 +142,11 @@ pub fn groups_of(v: Option<&Value>) -> Vec<String> {
                 _ => None,
             })
             .collect(),
-        Some(Value::String(s)) => s.split([',', ' ']).filter(|s| !s.is_empty()).map(String::from).collect(),
+        Some(Value::String(s)) => s
+            .split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
         _ => vec![],
     }
 }
@@ -153,7 +170,8 @@ impl std::error::Error for HttpErr {}
 /// `Send` future, so the API router future stays `Send`.
 struct Http(reqwest::Client);
 
-type HttpFut<'c> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<HttpResponse, HttpErr>> + Send + 'c>>;
+type HttpFut<'c> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<HttpResponse, HttpErr>> + Send + 'c>>;
 
 impl<'c> openidconnect::AsyncHttpClient<'c> for Http {
     type Error = HttpErr;
@@ -181,7 +199,11 @@ impl<'c> openidconnect::AsyncHttpClient<'c> for Http {
 impl Oidc {
     pub fn new(cfg: &OidcConfig, base_dir: &Path) -> Option<Self> {
         let secret = match &cfg.client_secret {
-            Some(s) => Some(super::auth::read_secret(s, base_dir, "api.oidc.client_secret")?),
+            Some(s) => Some(super::auth::read_secret(
+                s,
+                base_dir,
+                "api.oidc.client_secret",
+            )?),
             None => None,
         };
         let http = reqwest::Client::builder()
@@ -190,11 +212,19 @@ impl Oidc {
             .timeout(Duration::from_secs(10))
             .build()
             .ok()?;
-        Some(Self { cfg: cfg.clone(), secret, http, client: Mutex::new(None) })
+        Some(Self {
+            cfg: cfg.clone(),
+            secret,
+            http,
+            client: Mutex::new(None),
+        })
     }
 
     pub fn display_name(&self) -> String {
-        self.cfg.display_name.clone().unwrap_or_else(|| "Pocket ID".into())
+        self.cfg
+            .display_name
+            .clone()
+            .unwrap_or_else(|| "Pocket ID".into())
     }
 
     /// Origin the UI is served from (the redirect URL's origin).
@@ -210,14 +240,24 @@ impl Oidc {
     /// a signature failure from a rotated key).
     async fn client(&self, refresh: bool) -> Result<Client, OidcError> {
         let mut g = self.client.lock().await;
-        if !refresh && let Some((_, c)) = g.as_ref().filter(|(at, _)| at.elapsed() < DISCOVERY_TTL) {
+        if !refresh && let Some((_, c)) = g.as_ref().filter(|(at, _)| at.elapsed() < DISCOVERY_TTL)
+        {
             return Ok(c.clone());
         }
-        let issuer = IssuerUrl::new(self.cfg.issuer.trim_end_matches('/').to_string()).map_err(|e| err("config", format!("issuer: {e}")))?;
+        let issuer = IssuerUrl::new(self.cfg.issuer.trim_end_matches('/').to_string())
+            .map_err(|e| err("config", format!("issuer: {e}")))?;
         let call = Http(self.http.clone());
-        let meta = CoreProviderMetadata::discover_async(issuer, &call).await.map_err(|e| err("discovery", format!("{e}: {}", source_chain(&e))))?;
-        let redirect = RedirectUrl::new(self.cfg.redirect_url.clone()).map_err(|e| err("config", format!("redirect_url: {e}")))?;
-        let c = Client::from_provider_metadata(meta, ClientId::new(self.cfg.client_id.clone()), self.secret.clone().map(ClientSecret::new)).set_redirect_uri(redirect);
+        let meta = CoreProviderMetadata::discover_async(issuer, &call)
+            .await
+            .map_err(|e| err("discovery", format!("{e}: {}", source_chain(&e))))?;
+        let redirect = RedirectUrl::new(self.cfg.redirect_url.clone())
+            .map_err(|e| err("config", format!("redirect_url: {e}")))?;
+        let c = Client::from_provider_metadata(
+            meta,
+            ClientId::new(self.cfg.client_id.clone()),
+            self.secret.clone().map(ClientSecret::new),
+        )
+        .set_redirect_uri(redirect);
         *g = Some((Instant::now(), c.clone()));
         Ok(c)
     }
@@ -226,17 +266,33 @@ impl Oidc {
     pub async fn start(&self) -> Result<(String, Flow), OidcError> {
         let c = self.client(false).await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut req = c.authorize_url(AuthenticationFlow::<CoreResponseType>::AuthorizationCode, CsrfToken::new_random, Nonce::new_random).set_pkce_challenge(challenge);
+        let mut req = c
+            .authorize_url(
+                AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
+                CsrfToken::new_random,
+                Nonce::new_random,
+            )
+            .set_pkce_challenge(challenge);
         for s in &self.cfg.scopes {
             req = req.add_scope(Scope::new(s.clone()));
         }
         let (url, state, nonce) = req.url();
-        let flow = Flow { state: state.secret().clone(), nonce: nonce.secret().clone(), verifier: verifier.secret().clone(), exp: super::auth::now_unix() + FLOW_TTL };
+        let flow = Flow {
+            state: state.secret().clone(),
+            nonce: nonce.secret().clone(),
+            verifier: verifier.secret().clone(),
+            exp: super::auth::now_unix() + FLOW_TTL,
+        };
         Ok((url.to_string(), flow))
     }
 
     /// Exchange `code`, validate the ID token, map the role. Returns `(user, role)`.
-    pub async fn finish(&self, flow: Flow, code: &str, state: &str) -> Result<(String, ApiRole), OidcError> {
+    pub async fn finish(
+        &self,
+        flow: Flow,
+        code: &str,
+        state: &str,
+    ) -> Result<(String, ApiRole), OidcError> {
         if flow.exp <= super::auth::now_unix() {
             return Err(err("expired", "login took too long, try again"));
         }
@@ -252,28 +308,42 @@ impl Oidc {
             .request_async(&call)
             .await
             .map_err(|e| err("token_exchange", format!("{e}: {}", source_chain(&e))))?;
-        let id = tok.id_token().ok_or_else(|| err("no_id_token", "provider returned no ID token"))?;
+        let id = tok
+            .id_token()
+            .ok_or_else(|| err("no_id_token", "provider returned no ID token"))?;
         let nonce = Nonce::new(flow.nonce.clone());
         let claims = match id.claims(&c.id_token_verifier(), &nonce) {
             Ok(cl) => cl.clone(),
             Err(e) => {
                 // Signing key may have rotated: rediscover once and retry.
                 let c2 = self.client(true).await?;
-                id.claims(&c2.id_token_verifier(), &nonce).map_err(|e2| err("invalid_id_token", format!("{e}; after JWKS refresh: {e2}")))?.clone()
+                id.claims(&c2.id_token_verifier(), &nonce)
+                    .map_err(|e2| {
+                        err("invalid_id_token", format!("{e}; after JWKS refresh: {e2}"))
+                    })?
+                    .clone()
             }
         };
         let sub = claims.subject().to_string();
-        let mut extra: HashMap<String, Value> = claims.additional_claims().claims.clone().into_iter().collect();
+        let mut extra: HashMap<String, Value> = claims
+            .additional_claims()
+            .claims
+            .clone()
+            .into_iter()
+            .collect();
         let mut std_claims = serde_json::to_value(&claims).unwrap_or_default();
         // Groups not in the ID token: ask userinfo.
         if !extra.contains_key(&self.cfg.groups_claim)
             && let Ok(req) = c.user_info(tok.access_token().clone(), Some(claims.subject().clone()))
         {
-            let ui: Result<UserInfoClaims<Extra, CoreGenderClaim>, _> = req.request_async(&call).await;
+            let ui: Result<UserInfoClaims<Extra, CoreGenderClaim>, _> =
+                req.request_async(&call).await;
             match ui {
                 Ok(u) => {
                     extra.extend(u.additional_claims().claims.clone());
-                    if let (Value::Object(m), Ok(Value::Object(u))) = (&mut std_claims, serde_json::to_value(&u)) {
+                    if let (Value::Object(m), Ok(Value::Object(u))) =
+                        (&mut std_claims, serde_json::to_value(&u))
+                    {
                         for (k, v) in u {
                             m.entry(k).or_insert(v);
                         }
@@ -282,9 +352,23 @@ impl Oidc {
                 Err(e) => tracing::warn!("oidc userinfo: {e}"),
             }
         }
-        let pick = |k: &str| extra.get(k).or_else(|| std_claims.get(k)).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
-        let user = pick(&self.cfg.username_claim).or_else(|| pick("preferred_username")).or_else(|| pick("email")).unwrap_or_else(|| sub.clone());
-        let groups = groups_of(extra.get(&self.cfg.groups_claim).or_else(|| std_claims.get(&self.cfg.groups_claim)));
+        let pick = |k: &str| {
+            extra
+                .get(k)
+                .or_else(|| std_claims.get(k))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        let user = pick(&self.cfg.username_claim)
+            .or_else(|| pick("preferred_username"))
+            .or_else(|| pick("email"))
+            .unwrap_or_else(|| sub.clone());
+        let groups = groups_of(
+            extra
+                .get(&self.cfg.groups_claim)
+                .or_else(|| std_claims.get(&self.cfg.groups_claim)),
+        );
         match map_role(&self.cfg, &user, &sub, &groups) {
             Some(r) => {
                 tracing::info!("oidc login: {user} ({}) as {r:?}", self.cfg.issuer);
@@ -292,7 +376,10 @@ impl Oidc {
             }
             None => {
                 tracing::warn!("oidc login denied for {user} (groups {groups:?})");
-                Err(err("access_denied", format!("{user} is not allowed (groups: {})", groups.join(", "))))
+                Err(err(
+                    "access_denied",
+                    format!("{user} is not allowed (groups: {})", groups.join(", ")),
+                ))
             }
         }
     }
@@ -315,12 +402,19 @@ fn source_chain(e: &dyn std::error::Error) -> String {
 
 /// Value of cookie `name` in a `Cookie` header.
 pub fn cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
-    header?.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v)
+    header?
+        .split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
 }
 
 /// `Set-Cookie` value (HttpOnly, SameSite=Lax, path-scoped; `Secure` behind https).
 pub fn set_cookie(name: &str, value: &str, max_age: u64, secure: bool) -> String {
-    format!("{name}={value}; Path={COOKIE_PATH}; Max-Age={max_age}; HttpOnly; SameSite=Lax{}", if secure { "; Secure" } else { "" })
+    format!(
+        "{name}={value}; Path={COOKIE_PATH}; Max-Age={max_age}; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 #[cfg(test)]
@@ -339,15 +433,35 @@ mod tests {
     fn role_mapping() {
         let mut c = cfg();
         let g = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(map_role(&c, "a", "s1", &g(&["warren-admins", "x"])), Some(ApiRole::Admin));
-        assert_eq!(map_role(&c, "a", "s1", &g(&["warren-readers"])), Some(ApiRole::Read));
-        assert_eq!(map_role(&c, "a", "s1", &g(&["warren-readers", "warren-admins"])), Some(ApiRole::Admin));
-        assert_eq!(map_role(&c, "a", "s1", &g(&["other"])), None, "default deny");
+        assert_eq!(
+            map_role(&c, "a", "s1", &g(&["warren-admins", "x"])),
+            Some(ApiRole::Admin)
+        );
+        assert_eq!(
+            map_role(&c, "a", "s1", &g(&["warren-readers"])),
+            Some(ApiRole::Read)
+        );
+        assert_eq!(
+            map_role(&c, "a", "s1", &g(&["warren-readers", "warren-admins"])),
+            Some(ApiRole::Admin)
+        );
+        assert_eq!(
+            map_role(&c, "a", "s1", &g(&["other"])),
+            None,
+            "default deny"
+        );
         c.default_role = OidcDefaultRole::Read;
         assert_eq!(map_role(&c, "a", "s1", &[]), Some(ApiRole::Read));
         c.allowed_users = vec!["bob".into(), "sub-7".into()];
-        assert_eq!(map_role(&c, "a", "s1", &g(&["warren-admins"])), None, "not in allowed_users");
-        assert_eq!(map_role(&c, "bob", "s1", &g(&["warren-admins"])), Some(ApiRole::Admin));
+        assert_eq!(
+            map_role(&c, "a", "s1", &g(&["warren-admins"])),
+            None,
+            "not in allowed_users"
+        );
+        assert_eq!(
+            map_role(&c, "bob", "s1", &g(&["warren-admins"])),
+            Some(ApiRole::Admin)
+        );
         assert_eq!(map_role(&c, "x", "sub-7", &[]), Some(ApiRole::Read));
     }
 
@@ -358,10 +472,22 @@ mod tests {
         assert_eq!(groups_of(Some(&json!([{"name": "a"}, 3]))), ["a"]);
         assert_eq!(groups_of(Some(&json!("a b,c"))), ["a", "b", "c"]);
         assert!(groups_of(None).is_empty());
-        assert_eq!(cookie(Some("x=1; warren_oidc=abc.def; y=2"), FLOW_COOKIE), Some("abc.def"));
+        assert_eq!(
+            cookie(Some("x=1; warren_oidc=abc.def; y=2"), FLOW_COOKIE),
+            Some("abc.def")
+        );
         assert_eq!(cookie(Some("x=1"), FLOW_COOKIE), None);
         let c = set_cookie(FLOW_COOKIE, "v", 600, true);
-        assert!(c.contains("HttpOnly") && c.contains("SameSite=Lax") && c.ends_with("; Secure") && c.contains("Path=/api/v1/auth/oidc"), "{c}");
-        assert_eq!(origin_of("https://warren.asdf.cafe/api/v1/auth/oidc/callback").as_deref(), Some("https://warren.asdf.cafe"));
+        assert!(
+            c.contains("HttpOnly")
+                && c.contains("SameSite=Lax")
+                && c.ends_with("; Secure")
+                && c.contains("Path=/api/v1/auth/oidc"),
+            "{c}"
+        );
+        assert_eq!(
+            origin_of("https://warren.asdf.cafe/api/v1/auth/oidc/callback").as_deref(),
+            Some("https://warren.asdf.cafe")
+        );
     }
 }

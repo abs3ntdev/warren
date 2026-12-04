@@ -167,7 +167,11 @@ impl CompiledSet {
         self.masks.len().checked_div(self.words).unwrap_or(0)
     }
     pub fn bytes(&self) -> SetBytes {
-        SetBytes { table: self.slots.len() * 8, arena: self.arena.len(), masks: self.masks.len() * 8 }
+        SetBytes {
+            table: self.slots.len() * 8,
+            arena: self.arena.len(),
+            masks: self.masks.len() * 8,
+        }
     }
 
     #[inline(always)]
@@ -179,9 +183,15 @@ impl CompiledSet {
     fn record(&self, off: usize) -> (&[u8], usize) {
         let len = self.arena[off] as usize;
         let (id, hdr) = if self.wide {
-            (u32::from_le_bytes(self.arena[off + 1..off + 5].try_into().unwrap()) as usize, 5)
+            (
+                u32::from_le_bytes(self.arena[off + 1..off + 5].try_into().unwrap()) as usize,
+                5,
+            )
         } else {
-            (u16::from_le_bytes([self.arena[off + 1], self.arena[off + 2]]) as usize, 3)
+            (
+                u16::from_le_bytes([self.arena[off + 1], self.arena[off + 2]]) as usize,
+                3,
+            )
         };
         (&self.arena[off + hdr..off + hdr + len], id)
     }
@@ -255,7 +265,11 @@ pub struct BuildOut {
 impl SetBuilder {
     /// `bits` = number of mask bits needed.
     pub fn new(bits: usize) -> Self {
-        Self { words: bits.div_ceil(64).max(1), index: HashMap::new(), masks: Vec::new() }
+        Self {
+            words: bits.div_ceil(64).max(1),
+            index: HashMap::new(),
+            masks: Vec::new(),
+        }
     }
     pub fn words(&self) -> usize {
         self.words
@@ -313,7 +327,10 @@ impl SetBuilder {
     /// lookups still reach the same decision through the ancestor.
     pub fn finish(self, prune: bool) -> (CompiledSet, BuildOut) {
         let w = self.words;
-        let mut out = BuildOut { unique: self.index.len(), ..Default::default() };
+        let mut out = BuildOut {
+            unique: self.index.len(),
+            ..Default::default()
+        };
         let mut counts: HashMap<&[u64], usize> = HashMap::new();
         for r in self.masks.chunks_exact(w) {
             *counts.entry(r).or_default() += 1;
@@ -332,12 +349,20 @@ impl SetBuilder {
                     rest = r;
                     if let Some(&a) = self.index.get(rest) {
                         any = true;
-                        for (c, m) in covered.iter_mut().zip(&self.masks[a as usize * w..(a as usize + 1) * w]) {
+                        for (c, m) in covered
+                            .iter_mut()
+                            .zip(&self.masks[a as usize * w..(a as usize + 1) * w])
+                        {
                             *c |= ancestor_cover(*m);
                         }
                     }
                 }
-                if any && mask.iter().zip(&covered).all(|(m, c)| suffix_need(*m) & !c == 0) {
+                if any
+                    && mask
+                        .iter()
+                        .zip(&covered)
+                        .all(|(m, c)| suffix_need(*m) & !c == 0)
+                {
                     out.pruned += 1;
                     continue;
                 }
@@ -408,7 +433,12 @@ mod tests {
         for_each_suffix(name, |s, h| seen.push((s, h)));
         assert_eq!(seen.len(), 5);
         for (s, h) in seen {
-            assert_eq!(h, hash_domain(&name[s..]), "{}", std::str::from_utf8(&name[s..]).unwrap());
+            assert_eq!(
+                h,
+                hash_domain(&name[s..]),
+                "{}",
+                std::str::from_utf8(&name[s..]).unwrap()
+            );
         }
     }
 
@@ -424,7 +454,10 @@ mod tests {
         b.add("deep.thing.example.org", 69);
         let (s, o) = b.finish(true);
         assert_eq!(o.unique, 6);
-        assert_eq!(o.pruned, 2, "y.ads.com covered by ads.com, a.sub.com by *.sub.com");
+        assert_eq!(
+            o.pruned, 2,
+            "y.ads.com covered by ads.com, a.sub.com by *.sub.com"
+        );
         assert_eq!(s.get("x.ads.com").unwrap(), &[0x11, 0]);
         assert!(s.get("y.ads.com").is_none());
         assert_eq!(s.get("deep.thing.example.org").unwrap(), &[0, 1 << 5]);

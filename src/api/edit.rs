@@ -15,7 +15,11 @@ use serde_json::Value;
 use crate::config::{CONFIG_EXTENSIONS, Config, is_config_file};
 
 pub fn parse_options() -> jsonc_parser::ParseOptions {
-    jsonc_parser::ParseOptions { allow_comments: true, allow_trailing_commas: true, ..strict() }
+    jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        ..strict()
+    }
 }
 
 fn strict() -> jsonc_parser::ParseOptions {
@@ -40,7 +44,9 @@ pub fn to_input(v: &Value) -> CstInputValue {
         Value::Number(n) => CstInputValue::Number(n.to_string()),
         Value::String(s) => CstInputValue::String(s.clone()),
         Value::Array(a) => CstInputValue::Array(a.iter().map(to_input).collect()),
-        Value::Object(o) => CstInputValue::Object(o.iter().map(|(k, v)| (k.clone(), to_input(v))).collect()),
+        Value::Object(o) => {
+            CstInputValue::Object(o.iter().map(|(k, v)| (k.clone(), to_input(v))).collect())
+        }
     }
 }
 
@@ -51,13 +57,23 @@ pub fn read_sources(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
         for e in std::fs::read_dir(path)? {
             let p = e?.path();
             if is_config_file(&p) {
-                files.insert(p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p)?);
+                files.insert(
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(&p)?,
+                );
             }
         }
         Ok((true, files))
     } else {
-        let n = path.file_name().context("config path has no file name")?.to_string_lossy().into_owned();
-        files.insert(n, std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?);
+        let n = path
+            .file_name()
+            .context("config path has no file name")?
+            .to_string_lossy()
+            .into_owned();
+        files.insert(
+            n,
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+        );
         Ok((false, files))
     }
 }
@@ -69,7 +85,13 @@ pub fn validate(files: &BTreeMap<String, String>) -> Result<Config> {
 }
 
 pub fn check_name(n: &str) -> Result<()> {
-    if n.is_empty() || n.contains(['/', '\\']) || n.starts_with('.') || !CONFIG_EXTENSIONS.iter().any(|e| n.ends_with(&format!(".{e}"))) {
+    if n.is_empty()
+        || n.contains(['/', '\\'])
+        || n.starts_with('.')
+        || !CONFIG_EXTENSIONS
+            .iter()
+            .any(|e| n.ends_with(&format!(".{e}")))
+    {
         bail!("bad config file name {n:?}");
     }
     Ok(())
@@ -84,14 +106,16 @@ pub fn write_sources(path: &Path, dir: bool, files: &BTreeMap<String, String>) -
     let write = |p: &Path, s: &str| -> Result<()> {
         let mut tmp = p.as_os_str().to_owned();
         tmp.push(".warren-tmp");
-        std::fs::write(&tmp, s).with_context(|| format!("writing {}", Path::new(&tmp).display()))?;
+        std::fs::write(&tmp, s)
+            .with_context(|| format!("writing {}", Path::new(&tmp).display()))?;
         std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))
     };
     if dir {
         anyhow::ensure!(path.is_dir(), "{} is not a directory", path.display());
         for e in std::fs::read_dir(path)? {
             let p = e?.path();
-            if is_config_file(&p) && !files.contains_key(&*p.file_name().unwrap().to_string_lossy()) {
+            if is_config_file(&p) && !files.contains_key(&*p.file_name().unwrap().to_string_lossy())
+            {
                 std::fs::remove_file(&p)?;
             }
         }
@@ -99,7 +123,10 @@ pub fn write_sources(path: &Path, dir: bool, files: &BTreeMap<String, String>) -
             write(&path.join(n), s)?;
         }
     } else {
-        anyhow::ensure!(files.len() == 1, "single-file config takes exactly one file");
+        anyhow::ensure!(
+            files.len() == 1,
+            "single-file config takes exactly one file"
+        );
         write(path, files.values().next().unwrap())?;
     }
     Ok(())
@@ -107,38 +134,73 @@ pub fn write_sources(path: &Path, dir: bool, files: &BTreeMap<String, String>) -
 
 /// Navigate `path` (object keys) from the root object, optionally creating objects.
 fn object_at(root: &CstRootNode, path: &[&str], create: bool) -> Option<CstObject> {
-    let mut o = if create { root.object_value_or_set() } else { root.object_value()? };
+    let mut o = if create {
+        root.object_value_or_set()
+    } else {
+        root.object_value()?
+    };
     for k in path {
-        o = if create { o.object_value_or_set(k) } else { o.object_value(k)? };
+        o = if create {
+            o.object_value_or_set(k)
+        } else {
+            o.object_value(k)?
+        };
     }
     Some(o)
 }
 
 fn has_key(text: &str, parent: &[&str], key: &str) -> bool {
-    CstRootNode::parse(text, &parse_options()).ok().and_then(|r| object_at(&r, parent, false)).is_some_and(|o| o.get(key).is_some())
+    CstRootNode::parse(text, &parse_options())
+        .ok()
+        .and_then(|r| object_at(&r, parent, false))
+        .is_some_and(|o| o.get(key).is_some())
 }
 
 /// Set `parent.key = value` in the right source file and return the new file set.
 /// Fragment choice: the one file defining `parent.key`; else the first file (sorted) that
 /// defines `parent`; else the first file.
-pub fn set_section(files: &BTreeMap<String, String>, parent: &[&str], key: &str, value: &Value) -> Result<BTreeMap<String, String>> {
-    let defining: Vec<&String> = files.iter().filter(|(_, t)| has_key(t, parent, key)).map(|(n, _)| n).collect();
+pub fn set_section(
+    files: &BTreeMap<String, String>,
+    parent: &[&str],
+    key: &str,
+    value: &Value,
+) -> Result<BTreeMap<String, String>> {
+    let defining: Vec<&String> = files
+        .iter()
+        .filter(|(_, t)| has_key(t, parent, key))
+        .map(|(n, _)| n)
+        .collect();
     let target = match defining.as_slice() {
         [one] => (*one).clone(),
         [] => files
             .iter()
-            .find(|(_, t)| parent.is_empty() || CstRootNode::parse(t, &parse_options()).ok().and_then(|r| object_at(&r, parent, false)).is_some())
+            .find(|(_, t)| {
+                parent.is_empty()
+                    || CstRootNode::parse(t, &parse_options())
+                        .ok()
+                        .and_then(|r| object_at(&r, parent, false))
+                        .is_some()
+            })
             .or_else(|| files.iter().next())
             .map(|(n, _)| n.clone())
             .context("no config files")?,
         many => bail!(
             "`{}` is defined in several config files ({}); edit them by hand",
-            parent.iter().chain([&key]).copied().collect::<Vec<_>>().join("."),
-            many.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            parent
+                .iter()
+                .chain([&key])
+                .copied()
+                .collect::<Vec<_>>()
+                .join("."),
+            many.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     };
     let text = &files[&target];
-    let root = CstRootNode::parse(text, &parse_options()).map_err(|e| anyhow::anyhow!("{target}: {e}"))?;
+    let root =
+        CstRootNode::parse(text, &parse_options()).map_err(|e| anyhow::anyhow!("{target}: {e}"))?;
     let obj = object_at(&root, parent, true).context("config root is not an object")?;
     match obj.get(key) {
         Some(p) => p.set_value(to_input(value)),
@@ -180,8 +242,18 @@ fn element_at(root: &CstRootNode, path: &[Sel]) -> Option<jsonc_parser::cst::Cst
     for s in path {
         cur = match *s {
             Sel::Key(k) => cur.as_object()?.get(k)?.value()?,
-            Sel::Named(f, v) => cur.as_array()?.elements().into_iter().find(|e| e.as_object().and_then(|o| o.get(f)?.value()).and_then(|x| node_str(&x)).as_deref() == Some(v))?,
-            Sel::Str(v) => cur.as_array()?.elements().into_iter().find(|e| node_str(e).as_deref() == Some(v))?,
+            Sel::Named(f, v) => cur.as_array()?.elements().into_iter().find(|e| {
+                e.as_object()
+                    .and_then(|o| o.get(f)?.value())
+                    .and_then(|x| node_str(&x))
+                    .as_deref()
+                    == Some(v)
+            })?,
+            Sel::Str(v) => cur
+                .as_array()?
+                .elements()
+                .into_iter()
+                .find(|e| node_str(e).as_deref() == Some(v))?,
         };
     }
     Some(cur)
@@ -189,14 +261,25 @@ fn element_at(root: &CstRootNode, path: &[Sel]) -> Option<jsonc_parser::cst::Cst
 
 /// Name of the (first) source file defining the element at `path`.
 pub fn locate(files: &BTreeMap<String, String>, path: &[Sel]) -> Option<String> {
-    files.iter().find(|(_, t)| CstRootNode::parse(t, &parse_options()).ok().is_some_and(|r| element_at(&r, path).is_some())).map(|(n, _)| n.clone())
+    files
+        .iter()
+        .find(|(_, t)| {
+            CstRootNode::parse(t, &parse_options())
+                .ok()
+                .is_some_and(|r| element_at(&r, path).is_some())
+        })
+        .map(|(n, _)| n.clone())
 }
 
 /// Remove the array element at `path` in place (comments on the other elements and
 /// everywhere else survive). Returns the new file set and the edited file.
-pub fn remove_element(files: &BTreeMap<String, String>, path: &[Sel]) -> Result<(BTreeMap<String, String>, String)> {
+pub fn remove_element(
+    files: &BTreeMap<String, String>,
+    path: &[Sel],
+) -> Result<(BTreeMap<String, String>, String)> {
     for (name, text) in files {
-        let root = CstRootNode::parse(text, &parse_options()).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        let root = CstRootNode::parse(text, &parse_options())
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         if let Some(el) = element_at(&root, path) {
             el.remove();
             let mut out = files.clone();
@@ -209,16 +292,28 @@ pub fn remove_element(files: &BTreeMap<String, String>, path: &[Sel]) -> Result<
 
 /// Append `value` to the array `parent.key` (created if missing) in the fragment that already
 /// defines it (first one, sorted), else the one defining `parent`, else the first file.
-pub fn append_element(files: &BTreeMap<String, String>, parent: &[&str], key: &str, value: &Value) -> Result<BTreeMap<String, String>> {
+pub fn append_element(
+    files: &BTreeMap<String, String>,
+    parent: &[&str],
+    key: &str,
+    value: &Value,
+) -> Result<BTreeMap<String, String>> {
     let parsed = |t: &str| CstRootNode::parse(t, &parse_options()).ok();
     let target = files
         .iter()
         .find(|(_, t)| has_key(t, parent, key))
-        .or_else(|| files.iter().find(|(_, t)| parsed(t).and_then(|r| object_at(&r, parent, false)).is_some()))
+        .or_else(|| {
+            files.iter().find(|(_, t)| {
+                parsed(t)
+                    .and_then(|r| object_at(&r, parent, false))
+                    .is_some()
+            })
+        })
         .or_else(|| files.iter().next())
         .map(|(n, _)| n.clone())
         .context("no config files")?;
-    let root = CstRootNode::parse(&files[&target], &parse_options()).map_err(|e| anyhow::anyhow!("{target}: {e}"))?;
+    let root = CstRootNode::parse(&files[&target], &parse_options())
+        .map_err(|e| anyhow::anyhow!("{target}: {e}"))?;
     let obj = object_at(&root, parent, true).context("config root is not an object")?;
     obj.array_value_or_set(key).append(to_input(value));
     let mut out = files.clone();
@@ -227,9 +322,15 @@ pub fn append_element(files: &BTreeMap<String, String>, parent: &[&str], key: &s
 }
 
 /// Set `field` of the object element at `path` (last step `Named`), keeping comments.
-pub fn set_element_field(files: &BTreeMap<String, String>, path: &[Sel], field: &str, value: &Value) -> Result<(BTreeMap<String, String>, String)> {
+pub fn set_element_field(
+    files: &BTreeMap<String, String>,
+    path: &[Sel],
+    field: &str,
+    value: &Value,
+) -> Result<(BTreeMap<String, String>, String)> {
     for (name, text) in files {
-        let root = CstRootNode::parse(text, &parse_options()).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        let root = CstRootNode::parse(text, &parse_options())
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         if let Some(el) = element_at(&root, path) {
             let o = el.as_object().context("element is not an object")?;
             match o.get(field) {
@@ -250,15 +351,51 @@ pub fn set_element_field(files: &BTreeMap<String, String>, path: &[Sel], field: 
 mod tests {
     #[test]
     fn append_and_set_field_keep_comments() {
-        let f = BTreeMap::from([("w.jsonc".to_string(), "// top\n{\n  \"api\": { \"tokens\": [] } // api\n}\n".to_string())]);
-        let out = append_element(&f, &["api"], "users", &json!({"name": "a", "role": "admin", "password_hash": "$argon2id$x"})).unwrap();
-        let out = append_element(&out, &["api"], "users", &json!({"name": "b", "password_hash": "$argon2id$y"})).unwrap();
-        let (out, _) = set_element_field(&out, &[Sel::Key("api"), Sel::Key("users"), Sel::Named("name", "a")], "password_hash", &json!("$argon2id$z")).unwrap();
+        let f = BTreeMap::from([(
+            "w.jsonc".to_string(),
+            "// top\n{\n  \"api\": { \"tokens\": [] } // api\n}\n".to_string(),
+        )]);
+        let out = append_element(
+            &f,
+            &["api"],
+            "users",
+            &json!({"name": "a", "role": "admin", "password_hash": "$argon2id$x"}),
+        )
+        .unwrap();
+        let out = append_element(
+            &out,
+            &["api"],
+            "users",
+            &json!({"name": "b", "password_hash": "$argon2id$y"}),
+        )
+        .unwrap();
+        let (out, _) = set_element_field(
+            &out,
+            &[Sel::Key("api"), Sel::Key("users"), Sel::Named("name", "a")],
+            "password_hash",
+            &json!("$argon2id$z"),
+        )
+        .unwrap();
         let t = &out["w.jsonc"];
         assert!(t.starts_with("// top\n") && t.contains("// api"), "{t}");
         let c = validate(&out).unwrap();
-        assert_eq!(c.api.users.iter().map(|u| (u.name.as_str(), u.password_hash.as_str())).collect::<Vec<_>>(), [("a", "$argon2id$z"), ("b", "$argon2id$y")]);
-        assert!(set_element_field(&out, &[Sel::Key("api"), Sel::Key("users"), Sel::Named("name", "zz")], "role", &json!("read")).is_err());
+        assert_eq!(
+            c.api
+                .users
+                .iter()
+                .map(|u| (u.name.as_str(), u.password_hash.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "$argon2id$z"), ("b", "$argon2id$y")]
+        );
+        assert!(
+            set_element_field(
+                &out,
+                &[Sel::Key("api"), Sel::Key("users"), Sel::Named("name", "zz")],
+                "role",
+                &json!("read")
+            )
+            .is_err()
+        );
     }
 
     use super::*;
@@ -271,14 +408,37 @@ mod tests {
             "{\n  \"rewrites\": [\n    { \"name\": \"a.lan\", \"answer\": \"10.0.0.1\" }, // keep a\n    { \"name\": \"b.lan\", \"answer\": \"10.0.0.2\" } // drop b\n  ],\n  \"blocking\": { \"groups\": [ { \"name\": \"g\", \"clients\": [], \"allow\": [\"x.com\", /* why y */ \"y.com\"] } ] }\n}\n"
                 .to_string(),
         )]);
-        assert_eq!(locate(&f, &[Sel::Key("rewrites"), Sel::Named("name", "b.lan")]).as_deref(), Some("w.jsonc"));
-        let (out, file) = remove_element(&f, &[Sel::Key("rewrites"), Sel::Named("name", "b.lan")]).unwrap();
+        assert_eq!(
+            locate(&f, &[Sel::Key("rewrites"), Sel::Named("name", "b.lan")]).as_deref(),
+            Some("w.jsonc")
+        );
+        let (out, file) =
+            remove_element(&f, &[Sel::Key("rewrites"), Sel::Named("name", "b.lan")]).unwrap();
         assert_eq!(file, "w.jsonc");
-        let (out, _) = remove_element(&out, &[Sel::Key("blocking"), Sel::Key("groups"), Sel::Named("name", "g"), Sel::Key("allow"), Sel::Str("x.com")]).unwrap();
+        let (out, _) = remove_element(
+            &out,
+            &[
+                Sel::Key("blocking"),
+                Sel::Key("groups"),
+                Sel::Named("name", "g"),
+                Sel::Key("allow"),
+                Sel::Str("x.com"),
+            ],
+        )
+        .unwrap();
         let t = &out["w.jsonc"];
-        assert!(t.contains("// keep a") && t.contains("/* why y */") && !t.contains("b.lan") && !t.contains("x.com"), "{t}");
+        assert!(
+            t.contains("// keep a")
+                && t.contains("/* why y */")
+                && !t.contains("b.lan")
+                && !t.contains("x.com"),
+            "{t}"
+        );
         let c = validate(&out).unwrap();
-        assert_eq!((c.rewrites.len(), c.blocking.groups[0].allow.clone()), (1, vec!["y.com".to_string()]));
+        assert_eq!(
+            (c.rewrites.len(), c.blocking.groups[0].allow.clone()),
+            (1, vec!["y.com".to_string()])
+        );
         assert!(remove_element(&out, &[Sel::Key("rewrites"), Sel::Named("name", "nope")]).is_err());
     }
 
@@ -288,7 +448,13 @@ mod tests {
             "w.jsonc".to_string(),
             "// top comment\n{\n  \"rewrites\": [], // trailing\n  \"blocking\": { \"groups\": [ { \"name\": \"a\", \"clients\": [\"10.0.0.0/8\"] } ] },\n}\n".to_string(),
         )]);
-        let out = set_section(&f, &["blocking"], "groups", &json!([{"name": "b", "clients": ["10.1.0.0/16"]}])).unwrap();
+        let out = set_section(
+            &f,
+            &["blocking"],
+            "groups",
+            &json!([{"name": "b", "clients": ["10.1.0.0/16"]}]),
+        )
+        .unwrap();
         let t = &out["w.jsonc"];
         assert!(t.starts_with("// top comment\n"), "{t}");
         assert!(t.contains("// trailing"), "{t}");
@@ -296,7 +462,13 @@ mod tests {
         assert_eq!(c.blocking.groups[0].name, "b");
         // Creates a missing parent and key.
         let f = BTreeMap::from([("w.jsonc".to_string(), "{ /* x */ }".to_string())]);
-        let out = set_section(&f, &["blocking"], "lists", &json!({"l": {"url": "https://x/l.txt"}})).unwrap();
+        let out = set_section(
+            &f,
+            &["blocking"],
+            "lists",
+            &json!({"l": {"url": "https://x/l.txt"}}),
+        )
+        .unwrap();
         assert!(out["w.jsonc"].contains("/* x */"));
         assert!(validate(&out).unwrap().blocking.lists.contains_key("l"));
     }
@@ -304,14 +476,37 @@ mod tests {
     #[test]
     fn set_section_directory_rules() {
         let f = BTreeMap::from([
-            ("10-base.jsonc".to_string(), "{ \"rewrites\": [] }".to_string()),
-            ("20-blocking.jsonc".to_string(), "{ \"blocking\": { \"groups\": [] } }".to_string()),
+            (
+                "10-base.jsonc".to_string(),
+                "{ \"rewrites\": [] }".to_string(),
+            ),
+            (
+                "20-blocking.jsonc".to_string(),
+                "{ \"blocking\": { \"groups\": [] } }".to_string(),
+            ),
         ]);
-        let out = set_section(&f, &["blocking"], "groups", &json!([{"name": "g", "clients": []}])).unwrap();
-        assert_eq!(out["10-base.jsonc"], f["10-base.jsonc"], "other fragment untouched");
+        let out = set_section(
+            &f,
+            &["blocking"],
+            "groups",
+            &json!([{"name": "g", "clients": []}]),
+        )
+        .unwrap();
+        assert_eq!(
+            out["10-base.jsonc"], f["10-base.jsonc"],
+            "other fragment untouched"
+        );
         assert!(out["20-blocking.jsonc"].contains("\"g\""));
-        let split = BTreeMap::from([("a.jsonc".to_string(), "{ \"rewrites\": [] }".to_string()), ("b.jsonc".to_string(), "{ \"rewrites\": [] }".to_string())]);
-        assert!(set_section(&split, &[], "rewrites", &json!([])).unwrap_err().to_string().contains("several"));
+        let split = BTreeMap::from([
+            ("a.jsonc".to_string(), "{ \"rewrites\": [] }".to_string()),
+            ("b.jsonc".to_string(), "{ \"rewrites\": [] }".to_string()),
+        ]);
+        assert!(
+            set_section(&split, &[], "rewrites", &json!([]))
+                .unwrap_err()
+                .to_string()
+                .contains("several")
+        );
     }
 
     #[test]
@@ -324,8 +519,17 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("old.jsonc"), "{}").unwrap();
         std::fs::write(d.join("keep.txt"), "x").unwrap();
-        write_sources(&d, true, &BTreeMap::from([("new.jsonc".to_string(), "{}".to_string())])).unwrap();
-        assert!(!d.join("old.jsonc").exists() && d.join("new.jsonc").exists() && d.join("keep.txt").exists());
+        write_sources(
+            &d,
+            true,
+            &BTreeMap::from([("new.jsonc".to_string(), "{}".to_string())]),
+        )
+        .unwrap();
+        assert!(
+            !d.join("old.jsonc").exists()
+                && d.join("new.jsonc").exists()
+                && d.join("keep.txt").exists()
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 }

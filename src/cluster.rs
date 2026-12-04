@@ -42,7 +42,15 @@ pub struct ClusterConfig {
 
 impl Default for ClusterConfig {
     fn default() -> Self {
-        Self { peers: vec![], interval_secs: 60, drift_grace_checks: 3, drift_alert_minutes: 0, node_name: None, peer_token_file: None, sync: Default::default() }
+        Self {
+            peers: vec![],
+            interval_secs: 60,
+            drift_grace_checks: 3,
+            drift_alert_minutes: 0,
+            node_name: None,
+            peer_token_file: None,
+            sync: Default::default(),
+        }
     }
 }
 
@@ -53,7 +61,11 @@ pub fn config_hash(cfg: &Config) -> String {
     if let Some(o) = v.as_object_mut() {
         o.remove("server");
         o.remove("cluster");
-        if let Some(n) = o.get_mut("alerts").and_then(|a| a.get_mut("ntfy")).and_then(|n| n.as_object_mut()) {
+        if let Some(n) = o
+            .get_mut("alerts")
+            .and_then(|a| a.get_mut("ntfy"))
+            .and_then(|n| n.as_object_mut())
+        {
             n.remove("node");
         }
     }
@@ -95,13 +107,27 @@ pub enum Event {
 
 impl DriftTracker {
     /// Feed one observation; returns the alert-worthy transition (if any).
-    pub fn observe(&mut self, peer: &str, ours: &str, theirs: Result<&str, &str>, grace: u32) -> (PeerState, Event) {
+    pub fn observe(
+        &mut self,
+        peer: &str,
+        ours: &str,
+        theirs: Result<&str, &str>,
+        grace: u32,
+    ) -> (PeerState, Event) {
         self.observe_at(peer, ours, theirs, grace, Duration::ZERO, Instant::now())
     }
 
     /// Like [`observe`](Self::observe), but drift alerts only once the mismatch has
     /// lasted `grace` checks *and* `min_age` of wall time.
-    pub fn observe_at(&mut self, peer: &str, ours: &str, theirs: Result<&str, &str>, grace: u32, min_age: Duration, now: Instant) -> (PeerState, Event) {
+    pub fn observe_at(
+        &mut self,
+        peer: &str,
+        ours: &str,
+        theirs: Result<&str, &str>,
+        grace: u32,
+        min_age: Duration,
+        now: Instant,
+    ) -> (PeerState, Event) {
         let grace = grace.max(1);
         match theirs {
             Ok(h) => {
@@ -109,13 +135,20 @@ impl DriftTracker {
                 if h == ours {
                     self.drift.remove(peer);
                     let was_drift = self.since.remove(peer).is_some_and(|(_, alerted)| alerted);
-                    let ev = if was_drift { Event::DriftResolved } else if was_down { Event::PeerUp } else { Event::None };
+                    let ev = if was_drift {
+                        Event::DriftResolved
+                    } else if was_down {
+                        Event::PeerUp
+                    } else {
+                        Event::None
+                    };
                     (PeerState::InSync, ev)
                 } else {
                     let n = self.drift.entry(peer.to_string()).or_default();
                     *n += 1;
                     let n = *n;
-                    let (start, alerted) = self.since.entry(peer.to_string()).or_insert((now, false));
+                    let (start, alerted) =
+                        self.since.entry(peer.to_string()).or_insert((now, false));
                     let ev = if !*alerted && n >= grace && now.duration_since(*start) >= min_age {
                         *alerted = true;
                         Event::DriftDetected
@@ -124,14 +157,30 @@ impl DriftTracker {
                     } else {
                         Event::None
                     };
-                    (PeerState::Drift { theirs: h.to_string(), streak: n }, ev)
+                    (
+                        PeerState::Drift {
+                            theirs: h.to_string(),
+                            streak: n,
+                        },
+                        ev,
+                    )
                 }
             }
             Err(e) => {
                 let n = self.down.entry(peer.to_string()).or_default();
                 *n += 1;
-                let ev = if *n == grace { Event::PeerDown } else { Event::None };
-                (PeerState::Unreachable { error: e.to_string(), streak: *n }, ev)
+                let ev = if *n == grace {
+                    Event::PeerDown
+                } else {
+                    Event::None
+                };
+                (
+                    PeerState::Unreachable {
+                        error: e.to_string(),
+                        streak: *n,
+                    },
+                    ev,
+                )
             }
         }
     }
@@ -144,30 +193,66 @@ pub async fn fetch_peer_hash(client: &reqwest::Client, peer: &str) -> Result<Str
 
 /// `(config_hash, sync_hash)` from a peer's `/health`. `sync_hash` (hash of the shared files,
 /// without `local.jsonc`) is absent on older peers.
-pub async fn fetch_peer_hashes(client: &reqwest::Client, peer: &str) -> Result<(String, Option<String>)> {
+pub async fn fetch_peer_hashes(
+    client: &reqwest::Client,
+    peer: &str,
+) -> Result<(String, Option<String>)> {
     let url = format!("{}/health", peer.trim_end_matches('/'));
-    let v: serde_json::Value = serde_json::from_str(&client.get(&url).send().await?.error_for_status()?.text().await?)?;
-    let c = v.get("config_hash").and_then(|h| h.as_str()).map(String::from).context("peer /health has no config_hash")?;
+    let v: serde_json::Value = serde_json::from_str(
+        &client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?,
+    )?;
+    let c = v
+        .get("config_hash")
+        .and_then(|h| h.as_str())
+        .map(String::from)
+        .context("peer /health has no config_hash")?;
     // Build identity (newer peers): recorded for `/status` `build_drift`.
-    crate::build::set_peer(peer, v.get("build").and_then(|b| serde_json::from_value(b.clone()).ok()));
-    Ok((c, v.get("sync_hash").and_then(|h| h.as_str()).filter(|s| !s.is_empty()).map(String::from)))
+    crate::build::set_peer(
+        peer,
+        v.get("build")
+            .and_then(|b| serde_json::from_value(b.clone()).ok()),
+    );
+    Ok((
+        c,
+        v.get("sync_hash")
+            .and_then(|h| h.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+    ))
 }
 
 /// One round of checks against every peer. Records metrics and fires alerts.
-pub async fn check_once(client: &reqwest::Client, tracker: &mut DriftTracker, cfg: &Config) -> Vec<(String, PeerState)> {
+pub async fn check_once(
+    client: &reqwest::Client,
+    tracker: &mut DriftTracker,
+    cfg: &Config,
+) -> Vec<(String, PeerState)> {
     check_once_with(client, tracker, cfg, None).await
 }
 
 /// Like [`check_once`]. With `sync` (this node's [`ConfigSync`](crate::config_sync::ConfigSync)),
 /// peers that report a `sync_hash` are compared on the shared files only, so `local.jsonc`
 /// overrides (e.g. a plugin's `allow_net` host) do not count as drift.
-pub async fn check_once_with(client: &reqwest::Client, tracker: &mut DriftTracker, cfg: &Config, sync: Option<&crate::config_sync::ConfigSync>) -> Vec<(String, PeerState)> {
+pub async fn check_once_with(
+    client: &reqwest::Client,
+    tracker: &mut DriftTracker,
+    cfg: &Config,
+    sync: Option<&crate::config_sync::ConfigSync>,
+) -> Vec<(String, PeerState)> {
     use crate::alerts::{Priority, fire, resolved};
     let full = config_hash(cfg);
     let shared = sync.map(|s| s.hash()).filter(|h| !h.is_empty());
     let mut out = vec![];
     for peer in &cfg.cluster.peers {
-        let r = fetch_peer_hashes(client, peer).await.map_err(|e| format!("{e:#}"));
+        let r = fetch_peer_hashes(client, peer)
+            .await
+            .map_err(|e| format!("{e:#}"));
         if r.is_err() {
             crate::build::set_peer(peer, None);
         }
@@ -182,20 +267,48 @@ pub async fn check_once_with(client: &reqwest::Client, tracker: &mut DriftTracke
         };
         let theirs = r.as_deref().map_err(|e| e.as_str());
         let min_age = Duration::from_secs(cfg.cluster.drift_alert_minutes * 60);
-        let (state, ev) = tracker.observe_at(peer, &ours, theirs, cfg.cluster.drift_grace_checks, min_age, Instant::now());
-        crate::metrics::global().peer_status(peer, !matches!(state, PeerState::Unreachable { .. }), state == PeerState::InSync);
+        let (state, ev) = tracker.observe_at(
+            peer,
+            &ours,
+            theirs,
+            cfg.cluster.drift_grace_checks,
+            min_age,
+            Instant::now(),
+        );
+        crate::metrics::global().peer_status(
+            peer,
+            !matches!(state, PeerState::Unreachable { .. }),
+            state == PeerState::InSync,
+        );
         let dkey = format!("drift:{peer}");
         let pkey = format!("peer:{peer}");
         match (&ev, &state) {
             (Event::DriftDetected, PeerState::Drift { theirs, .. }) => {
                 tracing::warn!(peer, ours, theirs, "config drift");
-                fire(&dkey, "Config drift", format!("{peer} has config {theirs}, this node has {ours}. Compare `warren history` (config-history plugin) on both nodes."), Priority::High);
+                fire(
+                    &dkey,
+                    "Config drift",
+                    format!(
+                        "{peer} has config {theirs}, this node has {ours}. Compare `warren history` (config-history plugin) on both nodes."
+                    ),
+                    Priority::High,
+                );
             }
             (Event::DriftResolved, _) => {
                 resolved(&dkey);
-                fire(format!("{dkey}:ok"), "Config drift resolved", format!("{peer} back in sync ({ours})"), Priority::Low);
+                fire(
+                    format!("{dkey}:ok"),
+                    "Config drift resolved",
+                    format!("{peer} back in sync ({ours})"),
+                    Priority::Low,
+                );
             }
-            (Event::PeerDown, PeerState::Unreachable { error, .. }) => fire(&pkey, "Peer unreachable", format!("{peer}: {error}"), Priority::Default),
+            (Event::PeerDown, PeerState::Unreachable { error, .. }) => fire(
+                &pkey,
+                "Peer unreachable",
+                format!("{peer}: {error}"),
+                Priority::Default,
+            ),
             (Event::PeerUp, _) => resolved(&pkey),
             _ => {}
         }
@@ -205,8 +318,14 @@ pub async fn check_once_with(client: &reqwest::Client, tracker: &mut DriftTracke
 }
 
 /// Background loop; reads cluster settings from the live config each round.
-pub async fn run(server: std::sync::Arc<crate::server::Server>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap_or_default();
+pub async fn run(
+    server: std::sync::Arc<crate::server::Server>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_default();
     let mut tracker = DriftTracker::default();
     loop {
         let cfg = server.resolver.config();
@@ -226,10 +345,22 @@ mod tests {
 
     #[test]
     fn hash_ignores_node_local_sections() {
-        let a = Config::from_jsonc(r#"{"server": {"state_dir": "/a"}, "cluster": {"peers": ["http://b:1"]}}"#, "a").unwrap();
-        let b = Config::from_jsonc(r#"{"server": {"state_dir": "/b"}, "cluster": {"peers": ["http://a:1"]}}"#, "b").unwrap();
+        let a = Config::from_jsonc(
+            r#"{"server": {"state_dir": "/a"}, "cluster": {"peers": ["http://b:1"]}}"#,
+            "a",
+        )
+        .unwrap();
+        let b = Config::from_jsonc(
+            r#"{"server": {"state_dir": "/b"}, "cluster": {"peers": ["http://a:1"]}}"#,
+            "b",
+        )
+        .unwrap();
         assert_eq!(config_hash(&a), config_hash(&b));
-        let c = Config::from_jsonc(r#"{"rewrites": [{"name": "x.lan", "answer": "1.2.3.4"}]}"#, "c").unwrap();
+        let c = Config::from_jsonc(
+            r#"{"rewrites": [{"name": "x.lan", "answer": "1.2.3.4"}]}"#,
+            "c",
+        )
+        .unwrap();
         assert_ne!(config_hash(&a), config_hash(&c));
     }
 
@@ -239,7 +370,10 @@ mod tests {
         assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::None);
         assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::DriftDetected);
         assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::None, "no repeat");
-        assert_eq!(t.observe("p", "a", Ok("a"), 2), (PeerState::InSync, Event::DriftResolved));
+        assert_eq!(
+            t.observe("p", "a", Ok("a"), 2),
+            (PeerState::InSync, Event::DriftResolved)
+        );
         // A single blip mismatch never alerts.
         assert_eq!(t.observe("p", "a", Ok("b"), 2).1, Event::None);
         assert_eq!(t.observe("p", "a", Ok("a"), 2).1, Event::None);
@@ -254,14 +388,36 @@ mod tests {
         let m = Duration::from_secs(600);
         let at = |s| t0 + Duration::from_secs(s);
         assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(0)).1, Event::None);
-        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(300)).1, Event::None);
-        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(600)).1, Event::DriftDetected);
-        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(900)).1, Event::None, "no repeat");
-        assert_eq!(t.observe_at("p", "a", Ok("a"), 1, m, at(960)).1, Event::DriftResolved);
+        assert_eq!(
+            t.observe_at("p", "a", Ok("b"), 1, m, at(300)).1,
+            Event::None
+        );
+        assert_eq!(
+            t.observe_at("p", "a", Ok("b"), 1, m, at(600)).1,
+            Event::DriftDetected
+        );
+        assert_eq!(
+            t.observe_at("p", "a", Ok("b"), 1, m, at(900)).1,
+            Event::None,
+            "no repeat"
+        );
+        assert_eq!(
+            t.observe_at("p", "a", Ok("a"), 1, m, at(960)).1,
+            Event::DriftResolved
+        );
         // Short drift resets the clock and never alerts or resolves.
-        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(1000)).1, Event::None);
-        assert_eq!(t.observe_at("p", "a", Ok("a"), 1, m, at(1100)).1, Event::None);
-        assert_eq!(t.observe_at("p", "a", Ok("b"), 1, m, at(1200)).1, Event::None);
+        assert_eq!(
+            t.observe_at("p", "a", Ok("b"), 1, m, at(1000)).1,
+            Event::None
+        );
+        assert_eq!(
+            t.observe_at("p", "a", Ok("a"), 1, m, at(1100)).1,
+            Event::None
+        );
+        assert_eq!(
+            t.observe_at("p", "a", Ok("b"), 1, m, at(1200)).1,
+            Event::None
+        );
     }
 
     #[tokio::test]
@@ -278,12 +434,31 @@ mod tests {
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
-        let cfg = Config::from_jsonc(&format!(r#"{{"cluster": {{"peers": ["http://{addr}"], "drift_grace_checks": 1}}}}"#), "test").unwrap();
+        let cfg = Config::from_jsonc(
+            &format!(r#"{{"cluster": {{"peers": ["http://{addr}"], "drift_grace_checks": 1}}}}"#),
+            "test",
+        )
+        .unwrap();
         let client = reqwest::Client::new();
         let mut t = DriftTracker::default();
         let r = check_once(&client, &mut t, &cfg).await;
-        assert_eq!(r[0].1, PeerState::Drift { theirs: "deadbeef".into(), streak: 1 });
-        assert_eq!(crate::build::peer(&format!("http://{addr}")).unwrap().version, "9.9.9");
-        assert!(crate::build::drift(&cfg.cluster.peers).iter().any(|d| d.kind == "version" && d.theirs.as_deref() == Some("9.9.9")));
+        assert_eq!(
+            r[0].1,
+            PeerState::Drift {
+                theirs: "deadbeef".into(),
+                streak: 1
+            }
+        );
+        assert_eq!(
+            crate::build::peer(&format!("http://{addr}"))
+                .unwrap()
+                .version,
+            "9.9.9"
+        );
+        assert!(
+            crate::build::drift(&cfg.cluster.peers)
+                .iter()
+                .any(|d| d.kind == "version" && d.theirs.as_deref() == Some("9.9.9"))
+        );
     }
 }

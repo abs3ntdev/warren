@@ -37,12 +37,21 @@ pub struct ProviderStatus {
 pub struct ProviderStatuses(Arc<RwLock<BTreeMap<String, ProviderStatus>>>);
 
 pub(crate) fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl ProviderStatuses {
     pub fn register(&self, name: &str) {
-        self.0.write().unwrap().insert(name.into(), ProviderStatus { state: "starting".into(), ..Default::default() });
+        self.0.write().unwrap().insert(
+            name.into(),
+            ProviderStatus {
+                state: "starting".into(),
+                ..Default::default()
+            },
+        );
     }
     pub fn ok(&self, name: &str, rules: usize) {
         let t = now();
@@ -66,9 +75,18 @@ impl ProviderStatuses {
         let mut m = self.0.write().unwrap();
         let s = m.entry(name.into()).or_default();
         if s.state != "stale" && s.state != "error" {
-            crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ProviderFailed, name, format!("{err:#}"));
+            crate::plugins::bg::emit(
+                crate::plugins::hot::ex::events::EventKind::ProviderFailed,
+                name,
+                format!("{err:#}"),
+            );
         }
-        s.state = if s.last_success_unix.is_some() || s.cached_at_unix.is_some() { "stale" } else { "error" }.into();
+        s.state = if s.last_success_unix.is_some() || s.cached_at_unix.is_some() {
+            "stale"
+        } else {
+            "error"
+        }
+        .into();
         s.last_attempt_unix = Some(now());
         s.last_error = Some(format!("{err:#}"));
     }
@@ -84,13 +102,19 @@ impl ProviderStatuses {
 }
 
 /// Register enabled providers (in precedence order) and spawn them.
-pub fn start(cfg: &ProvidersConfig, state_dir: &Path, store: &RewriteStore, statuses: &ProviderStatuses) -> Vec<tokio::task::JoinHandle<()>> {
+pub fn start(
+    cfg: &ProvidersConfig,
+    state_dir: &Path,
+    store: &RewriteStore,
+    statuses: &ProviderStatuses,
+) -> Vec<tokio::task::JoinHandle<()>> {
     // Register sinks up front so ordering is deterministic even if docker publishes first.
     let mut handles = vec![];
     if let Some(p) = cfg.pangolin.as_ref().filter(|p| p.enabled) {
         let sink = store.sink(pangolin::NAME);
         statuses.register(pangolin::NAME);
-        let prov = pangolin::PangolinProvider::new(p.clone(), statuses.clone()).with_cache(state_dir);
+        let prov =
+            pangolin::PangolinProvider::new(p.clone(), statuses.clone()).with_cache(state_dir);
         // Synchronous: cached rules are live before the server starts answering.
         prov.load_cache(&sink);
         handles.push(store.spawn(Arc::new(prov)));

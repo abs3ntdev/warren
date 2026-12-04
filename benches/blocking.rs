@@ -86,8 +86,18 @@ mod old {
                 Some(second) if first.parse::<IpAddr>().is_ok() => second,
                 _ => first,
             };
-            let d = token.trim_start_matches("||").trim_end_matches('^').trim_start_matches("*.").trim_start_matches('.');
-            if d.is_empty() || d.contains(['/', '*', '$', '@']) || matches!(d, "localhost" | "localhost.localdomain" | "local" | "broadcasthost") {
+            let d = token
+                .trim_start_matches("||")
+                .trim_end_matches('^')
+                .trim_start_matches("*.")
+                .trim_start_matches('.');
+            if d.is_empty()
+                || d.contains(['/', '*', '$', '@'])
+                || matches!(
+                    d,
+                    "localhost" | "localhost.localdomain" | "local" | "broadcasthost"
+                )
+            {
                 continue;
             }
             out.insert(normalize(d));
@@ -98,9 +108,18 @@ mod old {
     #[derive(Debug, Clone, PartialEq)]
     pub enum BlockDecision {
         NotApplicable,
-        Allowed { group: String, rule: String },
-        Blocked { group: String, rule: String, source: String },
-        Pass { group: String },
+        Allowed {
+            group: String,
+            rule: String,
+        },
+        Blocked {
+            group: String,
+            rule: String,
+            source: String,
+        },
+        Pass {
+            group: String,
+        },
     }
 
     pub struct Group {
@@ -124,7 +143,11 @@ mod old {
 
     impl Blocker {
         pub fn set_list(&self, name: &str, entries: HashSet<String>) {
-            self.state.write().unwrap().lists.insert(name.to_string(), Arc::new(entries));
+            self.state
+                .write()
+                .unwrap()
+                .lists
+                .insert(name.to_string(), Arc::new(entries));
         }
 
         pub fn check(&self, group: Option<&str>, name: &str) -> BlockDecision {
@@ -137,20 +160,33 @@ mod old {
             }
             for suf in suffixes(name) {
                 if g.allow.contains(suf) {
-                    return BlockDecision::Allowed { group: g.name.clone(), rule: suf.into() };
+                    return BlockDecision::Allowed {
+                        group: g.name.clone(),
+                        rule: suf.into(),
+                    };
                 }
             }
             for suf in suffixes(name) {
                 if g.block.contains(suf) {
-                    return BlockDecision::Blocked { group: g.name.clone(), rule: suf.into(), source: "blocked".into() };
+                    return BlockDecision::Blocked {
+                        group: g.name.clone(),
+                        rule: suf.into(),
+                        source: "blocked".into(),
+                    };
                 }
                 for l in &g.lists {
                     if s.lists.get(l).is_some_and(|set| set.contains(suf)) {
-                        return BlockDecision::Blocked { group: g.name.clone(), rule: suf.into(), source: format!("list:{l}") };
+                        return BlockDecision::Blocked {
+                            group: g.name.clone(),
+                            rule: suf.into(),
+                            source: format!("list:{l}"),
+                        };
                     }
                 }
             }
-            BlockDecision::Pass { group: g.name.clone() }
+            BlockDecision::Pass {
+                group: g.name.clone(),
+            }
         }
     }
 }
@@ -182,7 +218,9 @@ impl Buckets {
     }
     fn contains(&self, d: &str) -> bool {
         let l = d.len();
-        let Some(b) = self.by_len.get(l) else { return false };
+        let Some(b) = self.by_len.get(l) else {
+            return false;
+        };
         if l == 0 || b.is_empty() {
             return false;
         }
@@ -228,7 +266,8 @@ struct DataSet {
 }
 
 fn real_lists() -> Option<DataSet> {
-    let dir = std::env::var("WARREN_BENCH_LISTS").unwrap_or_else(|_| format!("{}/target/bench-lists", env!("CARGO_MANIFEST_DIR")));
+    let dir = std::env::var("WARREN_BENCH_LISTS")
+        .unwrap_or_else(|_| format!("{}/target/bench-lists", env!("CARGO_MANIFEST_DIR")));
     let mut lists: Vec<_> = std::fs::read_dir(&dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -236,11 +275,18 @@ fn real_lists() -> Option<DataSet> {
         .map(|e| {
             let n = e.path().file_stem().unwrap().to_string_lossy().into_owned();
             // Plain-domain lists: suffix semantics in both engines.
-            (n, std::fs::read_to_string(e.path()).unwrap(), Format::Domains)
+            (
+                n,
+                std::fs::read_to_string(e.path()).unwrap(),
+                Format::Domains,
+            )
         })
         .collect();
     lists.sort_by(|a, b| a.0.cmp(&b.0));
-    (!lists.is_empty()).then_some(DataSet { name: "real", lists })
+    (!lists.is_empty()).then_some(DataSet {
+        name: "real",
+        lists,
+    })
 }
 
 fn synthetic() -> DataSet {
@@ -272,7 +318,14 @@ fn synthetic() -> DataSet {
         lists[i % 4].push_str(&d);
         lists[i % 4].push('\n');
     }
-    DataSet { name: "synthetic-1m", lists: lists.into_iter().enumerate().map(|(i, t)| (format!("syn{i}"), t, Format::Domains)).collect() }
+    DataSet {
+        name: "synthetic-1m",
+        lists: lists
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (format!("syn{i}"), t, Format::Domains))
+            .collect(),
+    }
 }
 
 struct Engines {
@@ -285,7 +338,10 @@ struct Engines {
 }
 
 fn group(lists: &[String]) -> GroupConfig {
-    serde_json::from_value(serde_json::json!({"name": "g", "clients": ["0.0.0.0/0"], "lists": lists})).unwrap()
+    serde_json::from_value(
+        serde_json::json!({"name": "g", "clients": ["0.0.0.0/0"], "lists": lists}),
+    )
+    .unwrap()
 }
 
 fn build(ds: &DataSet, report: &mut Vec<String>) -> Engines {
@@ -307,10 +363,19 @@ fn build(ds: &DataSet, report: &mut Vec<String>) -> Engines {
         b
     });
     let (new, new_bytes, new_ms) = measure(|| {
-        let parsed: Vec<_> = ds.lists.iter().map(|(n, t, f)| (n.clone(), parse(t, *f))).collect();
+        let parsed: Vec<_> = ds
+            .lists
+            .iter()
+            .map(|(n, t, f)| (n.clone(), parse(t, *f)))
+            .collect();
         let b = Blocker::default();
         b.set_groups(&[group(&names)]);
-        b.set_lists(parsed.into_iter().map(|(n, p)| warren::blocking::ListUpdate::from_parsed(&n, p)).collect());
+        b.set_lists(
+            parsed
+                .into_iter()
+                .map(|(n, p)| warren::blocking::ListUpdate::from_parsed(&n, p))
+                .collect(),
+        );
         b
     });
     let all: Vec<String> = {
@@ -348,8 +413,15 @@ fn build(ds: &DataSet, report: &mut Vec<String>) -> Engines {
         parent.push(format!("cdn7.img.{d}"));
     }
     let miss_shallow: Vec<String> = (0..64).map(|i| format!("nothere-{i}.example")).collect();
-    let miss_deep: Vec<String> = (0..64).map(|i| format!("a{i}.b.c.d.e.f.not-listed-{i}.example.com")).collect();
-    let cases = vec![("hit_exact", exact), ("hit_parent", parent), ("miss_shallow", miss_shallow), ("miss_deep", miss_deep)];
+    let miss_deep: Vec<String> = (0..64)
+        .map(|i| format!("a{i}.b.c.d.e.f.not-listed-{i}.example.com"))
+        .collect();
+    let cases = vec![
+        ("hit_exact", exact),
+        ("hit_parent", parent),
+        ("miss_shallow", miss_shallow),
+        ("miss_deep", miss_deep),
+    ];
     // Engines must agree on every bench name.
     for (case, ns) in &cases {
         for n in ns {
@@ -361,7 +433,13 @@ fn build(ds: &DataSet, report: &mut Vec<String>) -> Engines {
             assert_eq!(o, case.starts_with("hit"), "{case} {n}");
         }
     }
-    Engines { old, new, buckets, fst, cases }
+    Engines {
+        old,
+        new,
+        buckets,
+        fst,
+        cases,
+    }
 }
 
 fn bench(c: &mut Criterion) {
@@ -381,7 +459,13 @@ fn bench(c: &mut Criterion) {
         engines.push((ds.name, build(ds, &mut report)));
     }
     eprintln!("\n{}\n", report.join("\n"));
-    let _ = std::fs::write(format!("{}/target/blocking-bench-memory.md", env!("CARGO_MANIFEST_DIR")), report.join("\n") + "\n");
+    let _ = std::fs::write(
+        format!(
+            "{}/target/blocking-bench-memory.md",
+            env!("CARGO_MANIFEST_DIR")
+        ),
+        report.join("\n") + "\n",
+    );
 
     for (ds, e) in &engines {
         for (case, names) in &e.cases {
@@ -391,25 +475,33 @@ fn bench(c: &mut Criterion) {
                 i = (i + 1) & 63;
                 names[i].as_str()
             };
-            g.bench_function("old_hashset", |b| b.iter(|| black_box(e.old.check(Some("g"), black_box(next())))));
+            g.bench_function("old_hashset", |b| {
+                b.iter(|| black_box(e.old.check(Some("g"), black_box(next()))))
+            });
             let mut i = 0usize;
             let mut next = || {
                 i = (i + 1) & 63;
                 names[i].as_str()
             };
-            g.bench_function("new_compiled", |b| b.iter(|| black_box(e.new.check(Some("g"), black_box(next())))));
+            g.bench_function("new_compiled", |b| {
+                b.iter(|| black_box(e.new.check(Some("g"), black_box(next()))))
+            });
             let mut i = 0usize;
             let mut next = || {
                 i = (i + 1) & 63;
                 names[i].as_str()
             };
-            g.bench_function("blocky_buckets", |b| b.iter(|| black_box(e.buckets.blocked(black_box(next())))));
+            g.bench_function("blocky_buckets", |b| {
+                b.iter(|| black_box(e.buckets.blocked(black_box(next()))))
+            });
             let mut i = 0usize;
             let mut next = || {
                 i = (i + 1) & 63;
                 names[i].as_str()
             };
-            g.bench_function("fst", |b| b.iter(|| black_box(e.fst.blocked(black_box(next())))));
+            g.bench_function("fst", |b| {
+                b.iter(|| black_box(e.fst.blocked(black_box(next()))))
+            });
             g.finish();
         }
     }

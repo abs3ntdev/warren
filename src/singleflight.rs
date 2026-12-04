@@ -21,7 +21,9 @@ pub struct Group<K, V: Clone> {
 
 impl<K, V: Clone> Default for Group<K, V> {
     fn default() -> Self {
-        Self { map: Arc::default() }
+        Self {
+            map: Arc::default(),
+        }
     }
 }
 

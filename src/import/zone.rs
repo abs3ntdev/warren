@@ -19,12 +19,29 @@ const TYPE_FWD: u16 = 0xFF01;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ZoneRecord {
-    A { name: String, ip: Ipv4Addr, ttl: u32 },
-    Aaaa { name: String, ip: Ipv6Addr, ttl: u32 },
-    Cname { name: String, target: String },
-    Ptr { name: String, target: String },
+    A {
+        name: String,
+        ip: Ipv4Addr,
+        ttl: u32,
+    },
+    Aaaa {
+        name: String,
+        ip: Ipv6Addr,
+        ttl: u32,
+    },
+    Cname {
+        name: String,
+        target: String,
+    },
+    Ptr {
+        name: String,
+        target: String,
+    },
     /// Conditional forwarder on `name` (usually the zone apex).
-    Fwd { name: String, server: String },
+    Fwd {
+        name: String,
+        server: String,
+    },
 }
 
 /// Read a wire-format name starting at `i` (no compression). Returns (name, next offset).
@@ -40,7 +57,10 @@ fn read_name(b: &[u8], mut i: usize) -> Option<(String, usize)> {
             return None;
         }
         let l = b.get(i..i + len)?;
-        if !l.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'*')) {
+        if !l
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'*'))
+        {
             return None;
         }
         labels.push(String::from_utf8_lossy(l).to_ascii_lowercase());
@@ -77,17 +97,29 @@ fn try_record(b: &[u8], i: usize, zone: &str) -> Option<ZoneRecord> {
     let rdlen = u16_at(b, j + 8)? as usize;
     let rd = b.get(j + 10..j + 10 + rdlen)?;
     match rtype {
-        TYPE_A if rdlen == 4 => Some(ZoneRecord::A { name, ip: Ipv4Addr::new(rd[0], rd[1], rd[2], rd[3]), ttl }),
+        TYPE_A if rdlen == 4 => Some(ZoneRecord::A {
+            name,
+            ip: Ipv4Addr::new(rd[0], rd[1], rd[2], rd[3]),
+            ttl,
+        }),
         TYPE_AAAA if rdlen == 16 => {
             let a: [u8; 16] = rd.try_into().ok()?;
-            Some(ZoneRecord::Aaaa { name, ip: Ipv6Addr::from(a), ttl })
+            Some(ZoneRecord::Aaaa {
+                name,
+                ip: Ipv6Addr::from(a),
+                ttl,
+            })
         }
         TYPE_CNAME | TYPE_PTR => {
             let (target, end) = read_name(rd, 0)?;
             if end != rdlen {
                 return None;
             }
-            Some(if rtype == TYPE_CNAME { ZoneRecord::Cname { name, target } } else { ZoneRecord::Ptr { name, target } })
+            Some(if rtype == TYPE_CNAME {
+                ZoneRecord::Cname { name, target }
+            } else {
+                ZoneRecord::Ptr { name, target }
+            })
         }
         TYPE_FWD => {
             // rdata: protocol u8, then a length-prefixed forwarder string.
@@ -117,7 +149,8 @@ pub fn zone_name(bytes: &[u8], file_stem: &str) -> String {
         && let Some(n) = bytes.get(5..5 + len as usize)
         && let Ok(s) = std::str::from_utf8(n)
         && !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         return s.trim_end_matches('.').to_ascii_lowercase();
     }
@@ -143,9 +176,18 @@ mod tests {
     fn parses_a_and_fwd() {
         let mut b = b"junk".to_vec();
         b.extend_from_slice(b"\x03www\x07example\x03com\x00\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\xc0\xa8\x00\x01");
-        b.extend_from_slice(b"\x07example\x03com\x00\xff\x01\x00\x01\x00\x00\x00\x00\x00\x0b\x00\x09127.0.0.1");
+        b.extend_from_slice(
+            b"\x07example\x03com\x00\xff\x01\x00\x01\x00\x00\x00\x00\x00\x0b\x00\x09127.0.0.1",
+        );
         let r = extract(&b, "example.com");
-        assert!(r.contains(&ZoneRecord::A { name: "www.example.com".into(), ip: "192.168.0.1".parse().unwrap(), ttl: 3600 }));
-        assert!(r.contains(&ZoneRecord::Fwd { name: "example.com".into(), server: "127.0.0.1".into() }));
+        assert!(r.contains(&ZoneRecord::A {
+            name: "www.example.com".into(),
+            ip: "192.168.0.1".parse().unwrap(),
+            ttl: 3600
+        }));
+        assert!(r.contains(&ZoneRecord::Fwd {
+            name: "example.com".into(),
+            server: "127.0.0.1".into()
+        }));
     }
 }

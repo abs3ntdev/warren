@@ -7,14 +7,20 @@ use warren::blocking::fetch::decode;
 use warren::blocking::parse::{Entry, Format, Kind, Match, parse};
 
 fn fixture(name: &str) -> String {
-    std::fs::read_to_string(format!("{}/tests/fixtures/lists/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read_to_string(format!(
+        "{}/tests/fixtures/lists/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
 }
 
 /// Reference matcher: is `name` blocked by `entries` (allow wins)?
 fn blocked(entries: &[Entry], name: &str) -> bool {
     let hit = |e: &Entry| {
         let d = &*e.domain;
-        let sub = name.len() > d.len() && name.ends_with(d) && name.as_bytes()[name.len() - d.len() - 1] == b'.';
+        let sub = name.len() > d.len()
+            && name.ends_with(d)
+            && name.as_bytes()[name.len() - d.len() - 1] == b'.';
         match e.matching {
             Match::Exact => name == d,
             Match::SubdomainsOnly => sub,
@@ -45,8 +51,11 @@ fn hagezi_formats_agree() {
     let base = parse(&fixture("hagezi-wildcard-domains.txt"), Format::Domains);
     let domains: BTreeSet<String> = base.entries.iter().map(|e| e.domain.to_string()).collect();
     assert!(domains.len() >= 290, "{}", domains.len());
-    let has_listed_ancestor =
-        |d: &str| domains.iter().any(|o| d.len() > o.len() && d.ends_with(&format!(".{o}")));
+    let has_listed_ancestor = |d: &str| {
+        domains
+            .iter()
+            .any(|o| d.len() > o.len() && d.ends_with(&format!(".{o}")))
+    };
 
     for &(file, fmt) in HAGEZI {
         let p = parse(&fixture(file), fmt);
@@ -89,7 +98,10 @@ fn every_format_autodetected() {
 }
 
 fn tuples(p: &warren::blocking::parse::Parsed) -> Vec<(&str, Kind, Match)> {
-    p.entries.iter().map(|e| (&*e.domain, e.kind, e.matching)).collect()
+    p.entries
+        .iter()
+        .map(|e| (&*e.domain, e.kind, e.matching))
+        .collect()
 }
 
 #[test]
@@ -142,8 +154,17 @@ fn regex_fixture() {
 
 #[test]
 fn hosts_exact_and_local_skips() {
-    let p = parse("127.0.0.1 localhost\n::1 ip6-localhost\n0.0.0.0 a.com b.com # c\n", Format::HostsExact);
-    assert_eq!(tuples(&p), [("a.com", Kind::Block, Match::Exact), ("b.com", Kind::Block, Match::Exact)]);
+    let p = parse(
+        "127.0.0.1 localhost\n::1 ip6-localhost\n0.0.0.0 a.com b.com # c\n",
+        Format::HostsExact,
+    );
+    assert_eq!(
+        tuples(&p),
+        [
+            ("a.com", Kind::Block, Match::Exact),
+            ("b.com", Kind::Block, Match::Exact)
+        ]
+    );
     assert_eq!(p.stats.skipped.get("hosts_local"), Some(&2));
 }
 

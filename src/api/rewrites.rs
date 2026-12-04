@@ -78,7 +78,10 @@ pub async fn put(state: &AppState, document: RewritesDocument) -> ApiResult<ApiR
     for rule in &document.rewrites {
         if rule.action != Some(crate::config::RewriteAction::Upstream)
             && matches!(&rule.answer, Some(crate::config::OneOrMany::Many(ips)) if ips.is_empty())
-            && rule.answers.as_ref().is_none_or(|answers| answers.is_empty())
+            && rule
+                .answers
+                .as_ref()
+                .is_none_or(|answers| answers.is_empty())
         {
             return Err(ApiError::bad_request(format!(
                 "rewrite {}: answer must not be empty without per-view answers",

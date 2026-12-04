@@ -75,7 +75,10 @@ pub struct Config {
     pub stats: StatsConfig,
     /// Search-domain leaks (`www.google.com.lan`): detection (query-log tag bit 2, `/querylog/search-leaks`)
     /// and optional local NXDOMAIN answers.
-    #[serde(default, skip_serializing_if = "crate::search_leak::SearchLeaks::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::search_leak::SearchLeaks::is_empty"
+    )]
     pub search_leaks: crate::search_leak::SearchLeaks,
     /// Deprecated top-level `unifi` key (pre vendor-neutral bypass). Accepted with a warning:
     /// `exclude` / `traffic` map into `bypass` when `bypass` is absent, the rest is ignored.
@@ -387,7 +390,10 @@ pub struct HealthConfig {
 
 impl Default for HealthConfig {
     fn default() -> Self {
-        Self { upstream_failures: 3, upstream_down_secs: 30 }
+        Self {
+            upstream_failures: 3,
+            upstream_down_secs: 30,
+        }
     }
 }
 
@@ -461,7 +467,14 @@ pub struct PredictiveConfig {
 
 impl Default for PredictiveConfig {
     fn default() -> Self {
-        Self { enabled: false, max_names: 5000, max_qps: 20, interval_secs: 60, lead_secs: 300, min_count: 3 }
+        Self {
+            enabled: false,
+            max_names: 5000,
+            max_qps: 20,
+            interval_secs: 60,
+            lead_secs: 300,
+            min_count: 3,
+        }
     }
 }
 
@@ -635,16 +648,29 @@ pub struct ListConfig {
     #[serde(default, skip_serializing_if = "is_default")]
     pub format: ListFormat,
     /// Maximum (decompressed) list size in bytes; larger lists are rejected.
-    #[serde(default = "default_list_max_bytes", skip_serializing_if = "is_default_max_bytes")]
+    #[serde(
+        default = "default_list_max_bytes",
+        skip_serializing_if = "is_default_max_bytes"
+    )]
     pub max_bytes: u64,
 }
 
 impl ListConfig {
     pub fn url(url: impl Into<String>) -> Self {
-        Self { url: Some(url.into()), path: None, format: ListFormat::Auto, max_bytes: default_list_max_bytes() }
+        Self {
+            url: Some(url.into()),
+            path: None,
+            format: ListFormat::Auto,
+            max_bytes: default_list_max_bytes(),
+        }
     }
     pub fn path(path: impl Into<PathBuf>) -> Self {
-        Self { url: None, path: Some(path.into()), format: ListFormat::Auto, max_bytes: default_list_max_bytes() }
+        Self {
+            url: None,
+            path: Some(path.into()),
+            format: ListFormat::Auto,
+            max_bytes: default_list_max_bytes(),
+        }
     }
 }
 
@@ -776,7 +802,12 @@ pub struct AdaptiveTtl {
 
 impl Default for AdaptiveTtl {
     fn default() -> Self {
-        Self { enabled: true, threshold_per_hour: 60, ttl: 3600, max_entries: 65_536 }
+        Self {
+            enabled: true,
+            threshold_per_hour: 60,
+            ttl: 3600,
+            max_entries: 65_536,
+        }
     }
 }
 
@@ -825,7 +856,20 @@ pub enum Weekday {
 impl GroupConfig {
     /// Group with defaults (enabled, CNAME inspection on, no clients or rules).
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), clients: Vec::new(), enabled: true, lists: Vec::new(), allow: Vec::new(), block: Vec::new(), cname_inspection: true, block_ips: Vec::new(), services: Vec::new(), schedules: Vec::new(), block_encrypted_dns: false, blocked_ttl: None }
+        Self {
+            name: name.into(),
+            clients: Vec::new(),
+            enabled: true,
+            lists: Vec::new(),
+            allow: Vec::new(),
+            block: Vec::new(),
+            cname_inspection: true,
+            block_ips: Vec::new(),
+            services: Vec::new(),
+            schedules: Vec::new(),
+            block_encrypted_dns: false,
+            blocked_ttl: None,
+        }
     }
 }
 
@@ -965,8 +1009,15 @@ pub const CONFIG_EXTENSIONS: &[&str] = &["jsonc", "json"];
 
 pub fn is_config_file(p: &Path) -> bool {
     // Schema files (`*.schema.json`) live next to the config for editors but are not config.
-    let is_schema = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".schema.json"));
-    p.is_file() && !is_schema && p.extension().and_then(|e| e.to_str()).is_some_and(|e| CONFIG_EXTENSIONS.contains(&e))
+    let is_schema = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".schema.json"));
+    p.is_file()
+        && !is_schema
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| CONFIG_EXTENSIONS.contains(&e))
 }
 
 fn parse_options() -> jsonc_parser::ParseOptions {
@@ -987,8 +1038,14 @@ fn parse_options() -> jsonc_parser::ParseOptions {
 
 /// Parse JSONC text into `T`. Errors read `<origin>:<line>:<col>: <message>`.
 pub fn parse_jsonc<T: serde::de::DeserializeOwned>(text: &str, origin: &str) -> Result<T> {
-    jsonc_parser::parse_to_serde_value::<T>(text, &parse_options())
-        .map_err(|e| anyhow::anyhow!("{origin}:{}:{}: {}", e.line_display(), e.column_display(), e.kind()))
+    jsonc_parser::parse_to_serde_value::<T>(text, &parse_options()).map_err(|e| {
+        anyhow::anyhow!(
+            "{origin}:{}:{}: {}",
+            e.line_display(),
+            e.column_display(),
+            e.kind()
+        )
+    })
 }
 
 /// Recursively merge `b` into `a`: objects merge, arrays concatenate, scalars override.
@@ -1027,7 +1084,8 @@ pub fn is_local_origin(origin: &str) -> bool {
 pub fn overlay_values(a: &mut serde_json::Value, b: serde_json::Value) {
     use serde_json::Value;
     fn named(v: &[Value]) -> bool {
-        v.iter().all(|e| e.get("name").and_then(Value::as_str).is_some())
+        v.iter()
+            .all(|e| e.get("name").and_then(Value::as_str).is_some())
     }
     match (a, b) {
         (Value::Object(a), Value::Object(b)) => {
@@ -1042,8 +1100,15 @@ pub fn overlay_values(a: &mut serde_json::Value, b: serde_json::Value) {
         }
         (Value::Array(a), Value::Array(b)) if !b.is_empty() && named(a) && named(&b) => {
             for e in b {
-                let n = e.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-                match a.iter_mut().find(|x| x.get("name").and_then(Value::as_str) == Some(n.as_str())) {
+                let n = e
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                match a
+                    .iter_mut()
+                    .find(|x| x.get("name").and_then(Value::as_str) == Some(n.as_str()))
+                {
                     Some(x) => overlay_values(x, e),
                     None => a.push(e),
                 }
@@ -1095,7 +1160,8 @@ impl Config {
         }
         let mut sources = vec![];
         for f in files {
-            let s = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
+            let s =
+                std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
             sources.push((f.display().to_string(), s));
         }
         Self::from_sources(&sources)
@@ -1105,7 +1171,10 @@ impl Config {
     /// fragment ([`LOCAL_FILE`]) is applied last with [`overlay_values`].
     pub fn from_sources(sources: &[(String, String)]) -> Result<Self> {
         let mut merged = serde_json::Value::Object(Default::default());
-        let ordered = sources.iter().filter(|(o, _)| !is_local_origin(o)).chain(sources.iter().filter(|(o, _)| is_local_origin(o)));
+        let ordered = sources
+            .iter()
+            .filter(|(o, _)| !is_local_origin(o))
+            .chain(sources.iter().filter(|(o, _)| is_local_origin(o)));
         for (origin, text) in ordered {
             // Typed pass per file: unknown fields / wrong types are reported with line:column.
             let _: Config = parse_jsonc(text, origin)?;
@@ -1119,14 +1188,21 @@ impl Config {
         if let Some(o) = merged.as_object_mut() {
             o.remove("$schema");
         }
-        let origin = sources.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>().join(", ");
+        let origin = sources
+            .iter()
+            .map(|(o, _)| o.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         let has_bypass = merged.get("bypass").is_some();
-        let mut cfg: Config = serde_json::from_value(merged).with_context(|| format!("{origin}: invalid merged config"))?;
-        cfg.migrate_unifi(has_bypass).with_context(|| format!("{origin}: deprecated `unifi`"))?;
+        let mut cfg: Config = serde_json::from_value(merged)
+            .with_context(|| format!("{origin}: invalid merged config"))?;
+        cfg.migrate_unifi(has_bypass)
+            .with_context(|| format!("{origin}: deprecated `unifi`"))?;
         for w in &cfg.warnings {
             tracing::warn!("{origin}: {w}");
         }
-        cfg.validate().with_context(|| format!("{origin}: invalid config"))?;
+        cfg.validate()
+            .with_context(|| format!("{origin}: invalid config"))?;
         Ok(cfg)
     }
 
@@ -1138,7 +1214,9 @@ impl Config {
     /// Map the deprecated top-level `unifi` key: `exclude` / `traffic` into `bypass` unless the
     /// config already has `bypass`; `url`, `api_key`, `tls_pin`, ... are ignored. Adds a warning.
     fn migrate_unifi(&mut self, has_bypass: bool) -> Result<()> {
-        let Some(u) = self.unifi.take() else { return Ok(()) };
+        let Some(u) = self.unifi.take() else {
+            return Ok(());
+        };
         let mut msg = "deprecated top-level `unifi` key: move `unifi.exclude` / `unifi.traffic` to `bypass.exclude` / `bypass.traffic` and set `hooks.flows: true` on the plugin that provides traffic flows (the devices plugin with its `unifi` source; see PLUGINS.md \"Integrating your router/controller\"). `url`, `api_key`, `tls_pin` are ignored".to_string();
         if has_bypass {
             msg.push_str("; `bypass` is set, so `unifi.exclude` / `unifi.traffic` are ignored too");
@@ -1149,7 +1227,8 @@ impl Config {
                     b.insert(k.into(), v.clone());
                 }
             }
-            self.bypass = serde_json::from_value(serde_json::Value::Object(b)).context("unifi.exclude / unifi.traffic")?;
+            self.bypass = serde_json::from_value(serde_json::Value::Object(b))
+                .context("unifi.exclude / unifi.traffic")?;
             msg.push_str("; using its `exclude` / `traffic` as `bypass` for now");
         }
         self.warnings.push(msg);
@@ -1168,10 +1247,16 @@ impl Config {
         let mut names = std::collections::HashSet::new();
         for t in &self.api.tokens {
             if t.secret.file.is_some() == t.secret.env.is_some() {
-                bail!("api token {}: set exactly one of `secret.file` or `secret.env`", t.name);
+                bail!(
+                    "api token {}: set exactly one of `secret.file` or `secret.env`",
+                    t.name
+                );
             }
             if t.name.is_empty() || !names.insert(&t.name) {
-                bail!("api token names must be non-empty and unique ({:?})", t.name);
+                bail!(
+                    "api token names must be non-empty and unique ({:?})",
+                    t.name
+                );
             }
         }
         let mut user_names = std::collections::HashSet::new();
@@ -1180,7 +1265,10 @@ impl Config {
                 bail!("api user names must be non-empty and unique ({:?})", u.name);
             }
             if !u.password_hash.starts_with("$argon2id$") {
-                bail!("api user {}: `password_hash` must be an argon2id PHC string (use `warren user passwd`)", u.name);
+                bail!(
+                    "api user {}: `password_hash` must be an argon2id PHC string (use `warren user passwd`)",
+                    u.name
+                );
             }
         }
         if let Some(s) = &self.api.session_secret
@@ -1206,22 +1294,42 @@ impl Config {
         }
         for r in &self.rewrites {
             let action = r.action.unwrap_or(RewriteAction::Answer);
-            if action == RewriteAction::Answer && r.answer.is_none() && r.answers.as_ref().is_none_or(|a| a.is_empty()) {
-                bail!("rewrite {}: needs `answer`, `answers` or `\"action\": \"upstream\"`", r.name);
+            if action == RewriteAction::Answer
+                && r.answer.is_none()
+                && r.answers.as_ref().is_none_or(|a| a.is_empty())
+            {
+                bail!(
+                    "rewrite {}: needs `answer`, `answers` or `\"action\": \"upstream\"`",
+                    r.name
+                );
             }
             if r.answers.is_some() && action == RewriteAction::Upstream {
                 bail!("rewrite {}: `answers` needs an answer action", r.name);
             }
-            if r.answer.is_some() && r.answers.as_ref().is_some_and(|a| a.contains_key(DEFAULT_VIEW)) {
-                bail!("rewrite {}: set either `answer` or `answers.default`", r.name);
+            if r.answer.is_some()
+                && r.answers
+                    .as_ref()
+                    .is_some_and(|a| a.contains_key(DEFAULT_VIEW))
+            {
+                bail!(
+                    "rewrite {}: set either `answer` or `answers.default`",
+                    r.name
+                );
             }
-            for v in r.views.iter().chain(r.answers.iter().flat_map(|a| a.keys())) {
+            for v in r
+                .views
+                .iter()
+                .chain(r.answers.iter().flat_map(|a| a.keys()))
+            {
                 if v != DEFAULT_VIEW && !view_names.contains(v.as_str()) {
                     bail!("rewrite {}: unknown view {v}", r.name);
                 }
             }
             if r.name.trim_start_matches("*.").contains('*') {
-                bail!("rewrite {}: only a leading `*.` wildcard is supported", r.name);
+                bail!(
+                    "rewrite {}: only a leading `*.` wildcard is supported",
+                    r.name
+                );
             }
         }
         let u = &self.upstream;
@@ -1231,24 +1339,47 @@ impl Config {
         if u.fastest_n == 0 {
             bail!("upstream: `fastest_n` must be at least 1");
         }
-        for s in self.upstream.servers.iter().chain(self.forwarders.iter().flat_map(|f| f.servers.iter())) {
+        for s in self
+            .upstream
+            .servers
+            .iter()
+            .chain(self.forwarders.iter().flat_map(|f| f.servers.iter()))
+        {
             crate::upstream::Upstream::parse(s).with_context(|| format!("upstream {s}"))?;
         }
         // Lists may also come from `blocklist-source` plugins (`hooks.blocklist`).
-        let plugin_lists: Vec<String> = self.plugins.iter().filter(|p| p.enabled && p.hooks.blocklist.is_some()).map(|p| p.blocklist_name()).collect();
+        let plugin_lists: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|p| p.enabled && p.hooks.blocklist.is_some())
+            .map(|p| p.blocklist_name())
+            .collect();
         // Installed process-wide so validation and the blocker see the same bundles.
-        crate::blocking::services::set_override(self.blocking.services_file.as_deref()).context("blocking.services_file")?;
-        crate::blocking::catalog::set_override(self.blocking.catalog_file.as_deref()).context("blocking.catalog_file")?;
+        crate::blocking::services::set_override(self.blocking.services_file.as_deref())
+            .context("blocking.services_file")?;
+        crate::blocking::catalog::set_override(self.blocking.catalog_file.as_deref())
+            .context("blocking.catalog_file")?;
         for g in &self.blocking.groups {
             let sched_lists = g.schedules.iter().flat_map(|s| s.lists.iter());
             for l in g.lists.iter().chain(sched_lists) {
-                if !self.blocking.lists.contains_key(l) && !plugin_lists.contains(l) && l != crate::blocking::ENCRYPTED_DNS_LIST {
+                if !self.blocking.lists.contains_key(l)
+                    && !plugin_lists.contains(l)
+                    && l != crate::blocking::ENCRYPTED_DNS_LIST
+                {
                     bail!("group {}: unknown list {l}", g.name);
                 }
             }
-            for s in g.services.iter().chain(g.schedules.iter().flat_map(|s| s.services.iter())) {
+            for s in g
+                .services
+                .iter()
+                .chain(g.schedules.iter().flat_map(|s| s.services.iter()))
+            {
                 if crate::blocking::services::domains(s).is_none() {
-                    bail!("group {}: unknown service {s} (known: {})", g.name, crate::blocking::services::names().join(", "));
+                    bail!(
+                        "group {}: unknown service {s} (known: {})",
+                        g.name,
+                        crate::blocking::services::names().join(", ")
+                    );
                 }
             }
             let mut names = std::collections::HashSet::new();
@@ -1256,7 +1387,8 @@ impl Config {
                 if !names.insert(s.name.as_str()) {
                     bail!("group {}: duplicate schedule {}", g.name, s.name);
                 }
-                crate::blocking::schedule::Window::new(s).with_context(|| format!("group {} schedule {}", g.name, s.name))?;
+                crate::blocking::schedule::Window::new(s)
+                    .with_context(|| format!("group {} schedule {}", g.name, s.name))?;
             }
         }
         for (n, l) in &self.blocking.lists {
@@ -1287,11 +1419,20 @@ impl Config {
                 bail!("plugins: duplicate name {}", p.name);
             }
         }
-        let rule_plugins: Vec<&crate::plugins::PluginConfig> = self.plugins.iter().filter(|p| p.hooks.rules.is_some()).collect();
+        let rule_plugins: Vec<&crate::plugins::PluginConfig> = self
+            .plugins
+            .iter()
+            .filter(|p| p.hooks.rules.is_some())
+            .collect();
         for (i, p) in rule_plugins.iter().enumerate() {
             let name = p.provider();
-            if ["static", "pangolin", "docker"].contains(&name.as_str()) || rule_plugins[..i].iter().any(|q| q.provider() == name) {
-                bail!("plugin {}: rules provider name {name} is already used", p.name);
+            if ["static", "pangolin", "docker"].contains(&name.as_str())
+                || rule_plugins[..i].iter().any(|q| q.provider() == name)
+            {
+                bail!(
+                    "plugin {}: rules provider name {name} is already used",
+                    p.name
+                );
             }
         }
         Ok(())
@@ -1320,14 +1461,31 @@ mod overlay_tests {
             ],
             "rewrites": [{"name": "a.lan", "answer": "1.1.1.1"}]
         });
-        overlay_values(&mut a, json!({
-            "server": {"listen": ["192.168.0.2:53"]},
-            "plugins": [{"name": "pg-querylog", "capabilities": {"allow_net": ["192.168.0.10:5432"]}}],
-        }));
-        assert_eq!(a["server"]["listen"], json!(["192.168.0.2:53"]), "plain arrays replace");
-        assert_eq!(a["server"]["state_dir"], "/var/lib/warren", "untouched keys stay");
-        assert_eq!(a["plugins"].as_array().unwrap().len(), 2, "named arrays merge, no duplicate plugin");
-        assert_eq!(a["plugins"][0]["capabilities"]["allow_net"], json!(["192.168.0.10:5432"]));
+        overlay_values(
+            &mut a,
+            json!({
+                "server": {"listen": ["192.168.0.2:53"]},
+                "plugins": [{"name": "pg-querylog", "capabilities": {"allow_net": ["192.168.0.10:5432"]}}],
+            }),
+        );
+        assert_eq!(
+            a["server"]["listen"],
+            json!(["192.168.0.2:53"]),
+            "plain arrays replace"
+        );
+        assert_eq!(
+            a["server"]["state_dir"], "/var/lib/warren",
+            "untouched keys stay"
+        );
+        assert_eq!(
+            a["plugins"].as_array().unwrap().len(),
+            2,
+            "named arrays merge, no duplicate plugin"
+        );
+        assert_eq!(
+            a["plugins"][0]["capabilities"]["allow_net"],
+            json!(["192.168.0.10:5432"])
+        );
         assert_eq!(a["plugins"][0]["capabilities"]["kv"], true);
         assert_eq!(a["plugins"][0]["path"], "pg.wasm");
         assert_eq!(a["rewrites"].as_array().unwrap().len(), 1);
@@ -1339,17 +1497,43 @@ mod overlay_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("dir")).unwrap();
         // `local.jsonc` sorts before `zz.jsonc` but must still win.
-        std::fs::write(d.join("dir/10-base.jsonc"), r#"{"cluster": {"peers": ["http://shared:1"]}, "cache": {"max_entries": 10}}"#).unwrap();
-        std::fs::write(d.join("dir/local.jsonc"), r#"{"cluster": {"peers": ["http://other:1"]}}"#).unwrap();
-        std::fs::write(d.join("dir/zz.jsonc"), r#"{"cluster": {"interval_secs": 30}}"#).unwrap();
+        std::fs::write(
+            d.join("dir/10-base.jsonc"),
+            r#"{"cluster": {"peers": ["http://shared:1"]}, "cache": {"max_entries": 10}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("dir/local.jsonc"),
+            r#"{"cluster": {"peers": ["http://other:1"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("dir/zz.jsonc"),
+            r#"{"cluster": {"interval_secs": 30}}"#,
+        )
+        .unwrap();
         let c = Config::load(&d.join("dir")).unwrap();
         assert_eq!(c.cluster.peers, vec!["http://other:1".to_string()]);
         assert_eq!(c.cluster.interval_secs, 30);
         // Single-file mode picks up the sibling overlay.
-        std::fs::write(d.join("config.jsonc"), r#"{"cluster": {"peers": ["http://shared:1"]}}"#).unwrap();
-        assert_eq!(Config::load(&d.join("config.jsonc")).unwrap().cluster.peers, vec!["http://shared:1".to_string()]);
-        std::fs::write(d.join("local.jsonc"), r#"{"cluster": {"peers": ["http://mine:1"]}}"#).unwrap();
-        assert_eq!(Config::load(&d.join("config.jsonc")).unwrap().cluster.peers, vec!["http://mine:1".to_string()]);
+        std::fs::write(
+            d.join("config.jsonc"),
+            r#"{"cluster": {"peers": ["http://shared:1"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&d.join("config.jsonc")).unwrap().cluster.peers,
+            vec!["http://shared:1".to_string()]
+        );
+        std::fs::write(
+            d.join("local.jsonc"),
+            r#"{"cluster": {"peers": ["http://mine:1"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&d.join("config.jsonc")).unwrap().cluster.peers,
+            vec!["http://mine:1".to_string()]
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 }
@@ -1365,17 +1549,38 @@ mod bypass_migration_tests {
         let c = Config::from_jsonc(old, "t.jsonc").unwrap();
         c.validate().unwrap();
         assert_eq!(c.bypass.exclude, vec!["10.0.0.1".to_string()]);
-        assert_eq!((c.bypass.traffic.window_mins, c.bypass.traffic.min_score, c.bypass.traffic.cache_secs), (30, 40, 60));
+        assert_eq!(
+            (
+                c.bypass.traffic.window_mins,
+                c.bypass.traffic.min_score,
+                c.bypass.traffic.cache_secs
+            ),
+            (30, 40, 60)
+        );
         assert_eq!(c.warnings.len(), 1);
-        assert!(c.warnings[0].contains("deprecated") && c.warnings[0].contains("hooks.flows"), "{:?}", c.warnings);
+        assert!(
+            c.warnings[0].contains("deprecated") && c.warnings[0].contains("hooks.flows"),
+            "{:?}",
+            c.warnings
+        );
         assert!(c.unifi.is_none() && !super::to_jsonc(&c, &[]).unwrap().contains("unifi"));
         // An explicit `bypass` wins; the old values are ignored.
-        let both = Config::from_jsonc(r#"{ "unifi": { "exclude": ["10.0.0.1"] }, "bypass": { "exclude": ["10.0.0.2"] } }"#, "t.jsonc").unwrap();
+        let both = Config::from_jsonc(
+            r#"{ "unifi": { "exclude": ["10.0.0.1"] }, "bypass": { "exclude": ["10.0.0.2"] } }"#,
+            "t.jsonc",
+        )
+        .unwrap();
         assert_eq!(both.bypass.exclude, vec!["10.0.0.2".to_string()]);
         assert!(both.warnings[0].contains("ignored too"));
         // Bad old values are still a clear error.
-        assert!(Config::from_jsonc(r#"{ "unifi": { "traffic": { "bogus": 1 } } }"#, "t.jsonc").is_err());
-        let c = Config::from_jsonc(r#"{ "bypass": { "exclude": ["10.0.0.1"], "traffic": { "min_score": 30 } } }"#, "t.jsonc").unwrap();
+        assert!(
+            Config::from_jsonc(r#"{ "unifi": { "traffic": { "bogus": 1 } } }"#, "t.jsonc").is_err()
+        );
+        let c = Config::from_jsonc(
+            r#"{ "bypass": { "exclude": ["10.0.0.1"], "traffic": { "min_score": 30 } } }"#,
+            "t.jsonc",
+        )
+        .unwrap();
         c.validate().unwrap();
         assert_eq!(c.bypass.traffic.min_score, 30);
     }

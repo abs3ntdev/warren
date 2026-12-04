@@ -38,7 +38,11 @@ pub const FAIL_RETRY: Duration = Duration::from_secs(5);
 
 /// Lowercase, no brackets, no trailing dot.
 fn norm_host(h: &str) -> String {
-    h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase()
+    h.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 /// Parse an `allow_net` entry (`host:port`, `[v6]:port`).
@@ -81,13 +85,21 @@ impl NetAllow {
             .iter()
             .filter_map(|e| parse_entry(e))
             .map(|(host, port)| Entry {
-                literal: host.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, port)),
+                literal: host
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| SocketAddr::new(ip, port)),
                 host,
                 port,
                 state: Default::default(),
             })
             .collect();
-        let n = Self { plugin: plugin.to_string(), entries, current: ArcSwap::from_pointee(vec![]), rebuild: Mutex::new(()) };
+        let n = Self {
+            plugin: plugin.to_string(),
+            entries,
+            current: ArcSwap::from_pointee(vec![]),
+            rebuild: Mutex::new(()),
+        };
         n.publish_literals();
         n
     }
@@ -147,14 +159,29 @@ impl NetAllow {
             }
             // Negative cache: a failing name is retried at most every FAIL_RETRY.
             if st.failing && t.elapsed() < FAIL_RETRY {
-                return if st.addrs.is_empty() { Err(format!("resolving {}:{}: failing, retry in < {}s", e.host, e.port, FAIL_RETRY.as_secs())) } else { Ok(st.addrs.clone()) };
+                return if st.addrs.is_empty() {
+                    Err(format!(
+                        "resolving {}:{}: failing, retry in < {}s",
+                        e.host,
+                        e.port,
+                        FAIL_RETRY.as_secs()
+                    ))
+                } else {
+                    Ok(st.addrs.clone())
+                };
             }
         }
         let target = format!("{}:{}", e.host, e.port);
-        let r = match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(target.as_str())).await {
+        let r = match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(target.as_str()))
+            .await
+        {
             Ok(Ok(it)) => {
                 let set: BTreeSet<SocketAddr> = it.collect();
-                if set.is_empty() { Err("no addresses".to_string()) } else { Ok(set.into_iter().collect::<Vec<_>>()) }
+                if set.is_empty() {
+                    Err("no addresses".to_string())
+                } else {
+                    Ok(set.into_iter().collect::<Vec<_>>())
+                }
             }
             Ok(Err(err)) => Err(err.to_string()),
             Err(_) => Err(format!("timed out after {} ms", LOOKUP_TIMEOUT.as_millis())),
@@ -181,7 +208,11 @@ impl NetAllow {
                     tracing::warn!(target: "warren::plugin", plugin = %self.plugin, entry = %target, last_good = ?st.addrs, "allow_net resolution failed: {err} (keeping last good addresses, retry after {}s)", TTL.as_secs());
                 }
                 st.failing = true;
-                if st.addrs.is_empty() { Err(format!("resolving {target}: {err}")) } else { Ok(st.addrs.clone()) }
+                if st.addrs.is_empty() {
+                    Err(format!("resolving {target}: {err}"))
+                } else {
+                    Ok(st.addrs.clone())
+                }
             }
         }
     }
@@ -207,7 +238,10 @@ mod tests {
     #[test]
     fn parses_entries() {
         assert_eq!(parse_entry("db:5432"), Some(("db".into(), 5432)));
-        assert_eq!(parse_entry("PostgreSQL18.:5432"), Some(("postgresql18".into(), 5432)));
+        assert_eq!(
+            parse_entry("PostgreSQL18.:5432"),
+            Some(("postgresql18".into(), 5432))
+        );
         assert_eq!(parse_entry("[::1]:5432"), Some(("::1".into(), 5432)));
         assert_eq!(parse_entry("db"), None);
         assert_eq!(parse_entry("db:0"), None);
@@ -221,7 +255,10 @@ mod tests {
         assert!(n.allows(&sa("[::1]:53")));
         assert!(!n.allows(&sa("127.0.0.1:5433")));
         assert!(!n.allows(&sa("127.0.0.2:5432")));
-        assert_eq!(n.resolve("127.0.0.1", 5432).await.unwrap(), vec![sa("127.0.0.1:5432")]);
+        assert_eq!(
+            n.resolve("127.0.0.1", 5432).await.unwrap(),
+            vec![sa("127.0.0.1:5432")]
+        );
     }
 
     #[tokio::test]
@@ -230,10 +267,20 @@ mod tests {
         // Not resolved yet: nothing reachable.
         assert!(!n.allows(&sa("127.0.0.1:5432")));
         let addrs = n.resolve("LOCALHOST.", 5432).await.unwrap();
-        assert!(addrs.iter().all(|a| a.port() == 5432 && a.ip().is_loopback()), "{addrs:?}");
+        assert!(
+            addrs
+                .iter()
+                .all(|a| a.port() == 5432 && a.ip().is_loopback()),
+            "{addrs:?}"
+        );
         assert!(addrs.iter().all(|a| n.allows(a)));
         // Port must match, and other names are denied without a lookup.
-        assert!(n.resolve("localhost", 5433).await.unwrap_err().contains("not in capabilities.allow_net"));
+        assert!(
+            n.resolve("localhost", 5433)
+                .await
+                .unwrap_err()
+                .contains("not in capabilities.allow_net")
+        );
         assert!(n.resolve("example.com", 5432).await.is_err());
         assert!(!n.allows(&sa("127.0.0.1:5433")));
     }
@@ -246,7 +293,12 @@ mod tests {
         assert!(n.current().is_empty());
         // Negative cache: no new lookup inside FAIL_RETRY.
         let t = n.entries[0].state.lock().await.fetched;
-        assert!(n.resolve("no-such-host.invalid", 5432).await.unwrap_err().contains("failing"));
+        assert!(
+            n.resolve("no-such-host.invalid", 5432)
+                .await
+                .unwrap_err()
+                .contains("failing")
+        );
         assert_eq!(n.entries[0].state.lock().await.fetched, t);
     }
 
@@ -256,6 +308,10 @@ mod tests {
         let a = n.resolve("localhost", 1).await.unwrap();
         let t = n.entries[0].state.lock().await.fetched;
         assert_eq!(n.resolve("localhost", 1).await.unwrap(), a);
-        assert_eq!(n.entries[0].state.lock().await.fetched, t, "second call must hit the cache");
+        assert_eq!(
+            n.entries[0].state.lock().await.fetched,
+            t,
+            "second call must hit the cache"
+        );
     }
 }

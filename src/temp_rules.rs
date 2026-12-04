@@ -184,7 +184,12 @@ impl TempRules {
     /// Most specific live rule for `name` / `group` / `client`: client-scoped beats unscoped,
     /// then the longest domain ([`ANY`] is the least specific). Costs one atomic load when the store is empty.
     #[inline]
-    pub fn lookup_client(&self, name: &str, group: Option<&str>, client: Option<IpAddr>) -> Option<TempRule> {
+    pub fn lookup_client(
+        &self,
+        name: &str,
+        group: Option<&str>,
+        client: Option<IpAddr>,
+    ) -> Option<TempRule> {
         if self.len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -197,20 +202,42 @@ impl TempRules {
             .filter(|r| r.expires_at > t && (r.domain == ANY || in_zone(name, &r.domain)))
             .filter(|r| r.group.is_none() || r.group.as_deref() == group)
             .filter(|r| r.client.is_none() || r.client == client)
-            .max_by_key(|r| (r.client.is_some(), if r.domain == ANY { 0 } else { r.domain.len() + 1 }))
+            .max_by_key(|r| {
+                (
+                    r.client.is_some(),
+                    if r.domain == ANY {
+                        0
+                    } else {
+                        r.domain.len() + 1
+                    },
+                )
+            })
             .cloned()
     }
 
     /// Live blocking pause: `allow` on [`ANY`] for exactly this scope.
     pub fn pause_for(&self, group: Option<&str>, client: Option<IpAddr>) -> Option<TempRule> {
-        self.list().into_iter().filter(|r| r.domain == ANY && r.action == TempAction::Allow && r.group.as_deref() == group && r.client == client).max_by_key(|r| r.expires_at)
+        self.list()
+            .into_iter()
+            .filter(|r| {
+                r.domain == ANY
+                    && r.action == TempAction::Allow
+                    && r.group.as_deref() == group
+                    && r.client == client
+            })
+            .max_by_key(|r| r.expires_at)
     }
 
     /// Remove every pause for exactly this scope. Returns how many were removed.
     pub fn resume(&self, group: Option<&str>, client: Option<IpAddr>) -> usize {
         let mut g = self.inner.write().unwrap();
         let before = g.rules.len();
-        g.rules.retain(|r| !(r.domain == ANY && r.action == TempAction::Allow && r.group.as_deref() == group && r.client == client));
+        g.rules.retain(|r| {
+            !(r.domain == ANY
+                && r.action == TempAction::Allow
+                && r.group.as_deref() == group
+                && r.client == client)
+        });
         let n = before - g.rules.len();
         Self::save(&mut g, &self.len);
         n
@@ -300,17 +327,47 @@ mod tests {
         let c: IpAddr = "10.0.0.7".parse().unwrap();
         let other: IpAddr = "10.0.0.8".parse().unwrap();
         t.add_for_client(ANY, TempAction::Allow, None, Some(c), FOREVER, None);
-        t.add_for_client("ads.com", TempAction::Block, None, None, Duration::from_secs(60), None);
+        t.add_for_client(
+            "ads.com",
+            TempAction::Block,
+            None,
+            None,
+            Duration::from_secs(60),
+            None,
+        );
         // Client-scoped pause beats an unscoped specific block.
-        assert_eq!(t.lookup_client("x.ads.com", None, Some(c)).unwrap().action, TempAction::Allow);
-        assert_eq!(t.lookup_client("x.ads.com", None, Some(other)).unwrap().action, TempAction::Block);
+        assert_eq!(
+            t.lookup_client("x.ads.com", None, Some(c)).unwrap().action,
+            TempAction::Allow
+        );
+        assert_eq!(
+            t.lookup_client("x.ads.com", None, Some(other))
+                .unwrap()
+                .action,
+            TempAction::Block
+        );
         assert!(t.lookup_client("b.com", None, Some(other)).is_none());
         assert!(t.pause_for(None, Some(c)).is_some());
         assert!(t.pause_for(None, None).is_none());
         // Global pause is less specific than a domain block.
-        t.add_for_client(ANY, TempAction::Allow, None, None, Duration::from_secs(60), None);
-        assert_eq!(t.lookup_client("ads.com", None, Some(other)).unwrap().action, TempAction::Block);
-        assert_eq!(t.lookup_client("b.com", None, Some(other)).unwrap().domain, ANY);
+        t.add_for_client(
+            ANY,
+            TempAction::Allow,
+            None,
+            None,
+            Duration::from_secs(60),
+            None,
+        );
+        assert_eq!(
+            t.lookup_client("ads.com", None, Some(other))
+                .unwrap()
+                .action,
+            TempAction::Block
+        );
+        assert_eq!(
+            t.lookup_client("b.com", None, Some(other)).unwrap().domain,
+            ANY
+        );
         assert_eq!(t.resume(None, Some(c)), 1);
         assert_eq!(t.resume(None, None), 1);
         assert!(t.pause_for(None, Some(c)).is_none());

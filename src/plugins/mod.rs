@@ -127,13 +127,22 @@ pub struct PluginManager {
 pub fn base_dir(config_path: Option<&Path>) -> PathBuf {
     match config_path {
         Some(p) if p.is_dir() => p.to_path_buf(),
-        Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| ".".into()),
+        Some(p) => p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ".".into()),
         None => ".".into(),
     }
 }
 
 impl PluginManager {
-    pub fn new(store: RewriteStore, statuses: ProviderStatuses, state_dir: PathBuf, base_dir: PathBuf, hot: HotSet) -> Self {
+    pub fn new(
+        store: RewriteStore,
+        statuses: ProviderStatuses,
+        state_dir: PathBuf,
+        base_dir: PathBuf,
+        hot: HotSet,
+    ) -> Self {
         Self {
             callable: Default::default(),
             hot,
@@ -167,24 +176,46 @@ impl PluginManager {
 
     fn list_cache_for(&self, cfg: &PluginConfig) -> blocklist::ListCache {
         let cfg_json = serde_json::to_string(&cfg.config).unwrap_or_default();
-        let max_age = cfg.hooks.blocklist.as_ref().and_then(|b| b.cache_max_age_secs);
-        blocklist::ListCache::new(&self.state_dir, &cfg.name, key_hash(&[&cfg.name, &cfg.blocklist_name(), &cfg_json]), max_age)
+        let max_age = cfg
+            .hooks
+            .blocklist
+            .as_ref()
+            .and_then(|b| b.cache_max_age_secs);
+        blocklist::ListCache::new(
+            &self.state_dir,
+            &cfg.name,
+            key_hash(&[&cfg.name, &cfg.blocklist_name(), &cfg_json]),
+            max_age,
+        )
     }
 
     fn cache_for(&self, cfg: &PluginConfig) -> SnapshotCache {
         let cfg_json = serde_json::to_string(&cfg.config).unwrap_or_default();
         let max_age = cfg.hooks.rules.as_ref().and_then(|r| r.cache_max_age_secs);
-        SnapshotCache::new(&self.state_dir, &format!("plugin-{}", cfg.name), key_hash(&[&cfg.name, &cfg_json]), max_age)
+        SnapshotCache::new(
+            &self.state_dir,
+            &format!("plugin-{}", cfg.name),
+            key_hash(&[&cfg.name, &cfg_json]),
+            max_age,
+        )
     }
 
     /// Apply a (new) plugin list. Never fails: per-plugin errors are logged and recorded.
     pub async fn apply(&self, plugins: &[PluginConfig]) {
         *self.configs.lock().unwrap() = plugins.to_vec();
         let mut running = self.running.lock().await;
-        let wanted: BTreeMap<&str, &PluginConfig> = plugins.iter().filter(|p| p.enabled).map(|p| (p.name.as_str(), p)).collect();
+        let wanted: BTreeMap<&str, &PluginConfig> = plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (p.name.as_str(), p))
+            .collect();
 
         // Stop removed / disabled plugins and withdraw their rules.
-        let gone: Vec<String> = running.keys().filter(|n| !wanted.contains_key(n.as_str())).cloned().collect();
+        let gone: Vec<String> = running
+            .keys()
+            .filter(|n| !wanted.contains_key(n.as_str()))
+            .cloned()
+            .collect();
         for n in gone {
             if let Some(mut r) = running.remove(&n) {
                 let pname = r.instance.cfg().provider();
@@ -192,7 +223,12 @@ impl PluginManager {
                 self.statuses.remove(&pname);
                 // Abort and wait: a task mid-poll on another worker could otherwise write its
                 // status (e.g. blocklist `failed`) after we remove it below, leaving a stale entry.
-                let tasks: Vec<_> = r.task.take().into_iter().chain(std::mem::take(&mut r.bg)).collect();
+                let tasks: Vec<_> = r
+                    .task
+                    .take()
+                    .into_iter()
+                    .chain(std::mem::take(&mut r.bg))
+                    .collect();
                 for t in &tasks {
                     t.abort();
                 }
@@ -217,7 +253,10 @@ impl PluginManager {
             let pname = cfg.provider();
             if let Some(r) = running.get(name)
                 && r.instance.cfg() == cfg
-                && file_sha(&cfg.module_path(&self.base_dir, &self.state_dir)).await.as_deref() == Some(r.instance.sha256())
+                && file_sha(&cfg.module_path(&self.base_dir, &self.state_dir))
+                    .await
+                    .as_deref()
+                    == Some(r.instance.sha256())
             {
                 continue;
             }
@@ -255,7 +294,11 @@ impl PluginManager {
                 self.statuses.register(&pname);
                 // Cached rules go live before the (possibly slow or failing) first load.
                 if let Some((rules, fetched_at)) = cache.load() {
-                    let ptrs = if cfg.hooks.rules.as_ref().is_some_and(|r| r.ptr) { ptr_rules(&rules, &self.store) } else { vec![] };
+                    let ptrs = if cfg.hooks.rules.as_ref().is_some_and(|r| r.ptr) {
+                        ptr_rules(&rules, &self.store)
+                    } else {
+                        vec![]
+                    };
                     let n = rules.len() + ptrs.len();
                     sink.publish_with_ptr(rules, ptrs);
                     self.statuses.cached(&pname, n, fetched_at);
@@ -263,8 +306,11 @@ impl PluginManager {
                 }
             }
             let services = self.services.lock().unwrap().clone();
-            let caller: Arc<dyn hot::PluginCaller> = Arc::new(Caller(Arc::downgrade(&self.callable)));
-            match runtime::load_any(cfg, &self.base_dir, &self.state_dir, services, Some(caller)).await {
+            let caller: Arc<dyn hot::PluginCaller> =
+                Arc::new(Caller(Arc::downgrade(&self.callable)));
+            match runtime::load_any(cfg, &self.base_dir, &self.state_dir, services, Some(caller))
+                .await
+            {
                 Ok(inst) => {
                     let inst = Arc::new(inst);
                     tracing::info!(plugin = %name, sha256 = %inst.sha256(), api = inst.api(), "plugin loaded");
@@ -273,8 +319,20 @@ impl PluginManager {
                         if !first || cfg.hooks.rules.is_none() {
                             self.statuses.register(&pname);
                         }
-                        let groups = self.group_sink.lock().unwrap().clone().filter(|_| cfg.hooks.rules.as_ref().is_some_and(|r| r.groups));
-                        Some(tokio::spawn(run_rules(inst.clone(), sink, cache, self.statuses.clone(), self.store.clone(), groups)))
+                        let groups = self
+                            .group_sink
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .filter(|_| cfg.hooks.rules.as_ref().is_some_and(|r| r.groups));
+                        Some(tokio::spawn(run_rules(
+                            inst.clone(),
+                            sink,
+                            cache,
+                            self.statuses.clone(),
+                            self.store.clone(),
+                            groups,
+                        )))
                     } else {
                         // Hot-only plugin: no rule provider status, withdraw stale rules.
                         sink.publish(vec![]);
@@ -296,16 +354,33 @@ impl PluginManager {
                             match &list_sink {
                                 Some(ls) => {
                                     if !first {
-                                        self.statuses.register(&blocklist::status_name(&cfg.blocklist_name()));
+                                        self.statuses.register(&blocklist::status_name(
+                                            &cfg.blocklist_name(),
+                                        ));
                                     }
-                                    bgt.push(tokio::spawn(blocklist::run(inst.clone(), ls.clone(), self.list_cache_for(cfg), self.statuses.clone())));
+                                    bgt.push(tokio::spawn(blocklist::run(
+                                        inst.clone(),
+                                        ls.clone(),
+                                        self.list_cache_for(cfg),
+                                        self.statuses.clone(),
+                                    )));
                                 }
-                                None => tracing::warn!(plugin = %name, "blocklist-source export ignored: no blocking engine attached"),
+                                None => {
+                                    tracing::warn!(plugin = %name, "blocklist-source export ignored: no blocking engine attached")
+                                }
                             }
                         }
                     }
                     // Replacing drops (aborts) the previous instance's tasks.
-                    running.insert(name.to_string(), Running { instance: inst, task, bg: bgt, log });
+                    running.insert(
+                        name.to_string(),
+                        Running {
+                            instance: inst,
+                            task,
+                            bg: bgt,
+                            log,
+                        },
+                    );
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -313,24 +388,57 @@ impl PluginManager {
                     if cfg.hooks.rules.is_some() {
                         self.statuses.failed(&pname, &e);
                     }
-                    self.load_errors.lock().unwrap().insert(name.to_string(), msg);
+                    self.load_errors
+                        .lock()
+                        .unwrap()
+                        .insert(name.to_string(), msg);
                 }
             }
         }
         // Hot set in config order.
-        let order: Vec<&str> = plugins.iter().filter(|p| p.enabled).map(|p| p.name.as_str()).collect();
-        let hot: Vec<_> = order.iter().filter_map(|n| running.get(*n)).filter(|r| r.instance.hot().is_some()).map(|r| r.instance.clone()).collect();
+        let order: Vec<&str> = plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name.as_str())
+            .collect();
+        let hot: Vec<_> = order
+            .iter()
+            .filter_map(|n| running.get(*n))
+            .filter(|r| r.instance.hot().is_some())
+            .map(|r| r.instance.clone())
+            .collect();
         self.hot.set(hot);
-        self.hot.logs.set(order.iter().filter_map(|n| running.get(*n)?.log.clone()).collect());
-        *self.callable.write().unwrap() = running.iter().filter(|(_, r)| r.instance.v2().is_some()).map(|(n, r)| (n.clone(), r.instance.clone())).collect();
-        crate::build::set_plugins(running.iter().map(|(n, r)| (n.clone(), r.instance.sha256().to_string())).collect());
+        self.hot.logs.set(
+            order
+                .iter()
+                .filter_map(|n| running.get(*n)?.log.clone())
+                .collect(),
+        );
+        *self.callable.write().unwrap() = running
+            .iter()
+            .filter(|(_, r)| r.instance.v2().is_some())
+            .map(|(n, r)| (n.clone(), r.instance.clone()))
+            .collect();
+        crate::build::set_plugins(
+            running
+                .iter()
+                .map(|(n, r)| (n.clone(), r.instance.sha256().to_string()))
+                .collect(),
+        );
     }
 
     /// `control.call` on a running plugin.
     pub async fn call(&self, name: &str, method: &str, params: &str) -> anyhow::Result<String> {
-        let inst = self.running.lock().await.get(name).map(|r| r.instance.clone());
+        let inst = self
+            .running
+            .lock()
+            .await
+            .get(name)
+            .map(|r| r.instance.clone());
         let inst = inst.ok_or_else(|| anyhow::anyhow!("plugin {name} is not running"))?;
-        let h = inst.v2().ok_or_else(|| anyhow::anyhow!("plugin {name} uses API 0.1 (no control hook)"))?;
+        let h = inst
+            .v2()
+            .ok_or_else(|| anyhow::anyhow!("plugin {name} uses API 0.1 (no control hook)"))?;
         h.control(method, params).await
     }
 
@@ -381,7 +489,11 @@ impl PluginManager {
 }
 
 /// `warren plugin verify`: load a component standalone (no network, temp state dir).
-pub async fn verify(path: &Path, plugin_config: Option<&str>, sha256: Option<&str>) -> anyhow::Result<serde_json::Value> {
+pub async fn verify(
+    path: &Path,
+    plugin_config: Option<&str>,
+    sha256: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
     use anyhow::Context;
     let config: serde_json::Value = match plugin_config {
         Some(s) => serde_json::from_str(s).context("--plugin-config must be JSON")?,
@@ -427,7 +539,10 @@ struct GroupMember {
     source: Option<String>,
 }
 
-fn parse_groups(plugin: &str, text: &str) -> anyhow::Result<BTreeMap<std::net::IpAddr, crate::blocking::DynamicMember>> {
+fn parse_groups(
+    plugin: &str,
+    text: &str,
+) -> anyhow::Result<BTreeMap<std::net::IpAddr, crate::blocking::DynamicMember>> {
     let r: GroupsReply = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("groups: {e}"))?;
     let mut out = BTreeMap::new();
     for m in r.members {
@@ -439,15 +554,26 @@ fn parse_groups(plugin: &str, text: &str) -> anyhow::Result<BTreeMap<std::net::I
             std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
             v => v,
         };
-        out.entry(ip).or_insert(crate::blocking::DynamicMember { group: m.group, source: m.source.unwrap_or_else(|| format!("plugin:{plugin}")) });
+        out.entry(ip).or_insert(crate::blocking::DynamicMember {
+            group: m.group,
+            source: m.source.unwrap_or_else(|| format!("plugin:{plugin}")),
+        });
     }
     Ok(out)
 }
 
 /// Add PTR rules (`hooks.rules.ptr`) for the plugin's A/AAAA answers, skipping addresses that
 /// config `rewrites` answer (explicit config wins).
-fn ptr_rules(rules: &[crate::rewrite::RewriteRule], store: &RewriteStore) -> Vec<crate::rewrite::PtrRule> {
-    let statics: Vec<crate::rewrite::RewriteRule> = store.all().into_iter().filter(|(p, _)| p == crate::rewrite::STATIC_PROVIDER).map(|(_, r)| r).collect();
+fn ptr_rules(
+    rules: &[crate::rewrite::RewriteRule],
+    store: &RewriteStore,
+) -> Vec<crate::rewrite::PtrRule> {
+    let statics: Vec<crate::rewrite::RewriteRule> = store
+        .all()
+        .into_iter()
+        .filter(|(p, _)| p == crate::rewrite::STATIC_PROVIDER)
+        .map(|(_, r)| r)
+        .collect();
     let skip: std::collections::HashSet<std::net::IpAddr> = statics
         .iter()
         .flat_map(|r| match &r.target {
@@ -457,31 +583,64 @@ fn ptr_rules(rules: &[crate::rewrite::RewriteRule], store: &RewriteStore) -> Vec
         .collect();
     // Names a config rewrite claims never get a PTR from the plugin (it would point at a name
     // that answers something else).
-    let claimed: std::collections::HashSet<&str> = statics.iter().map(|r| r.pattern.as_str()).collect();
-    let owners: Vec<crate::rewrite::RewriteRule> = rules.iter().filter(|r| !claimed.contains(r.pattern.as_str())).cloned().collect();
+    let claimed: std::collections::HashSet<&str> =
+        statics.iter().map(|r| r.pattern.as_str()).collect();
+    let owners: Vec<crate::rewrite::RewriteRule> = rules
+        .iter()
+        .filter(|r| !claimed.contains(r.pattern.as_str()))
+        .cloned()
+        .collect();
     crate::rewrite::reverse_rules(&owners, &skip)
 }
 
-async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: SnapshotCache, statuses: ProviderStatuses, store: RewriteStore, groups: Option<crate::blocking::Blocker>) {
+async fn run_rules(
+    inst: Arc<runtime::Loaded>,
+    sink: RewriteSink,
+    cache: SnapshotCache,
+    statuses: ProviderStatuses,
+    store: RewriteStore,
+    groups: Option<crate::blocking::Blocker>,
+) {
     let name = inst.cfg().name.clone();
     let pname = inst.cfg().provider();
     let ptr = inst.cfg().hooks.rules.as_ref().is_some_and(|r| r.ptr);
-    let interval = Duration::from_secs(inst.cfg().hooks.rules.as_ref().map(|r| r.interval_secs).unwrap_or(60).max(1));
+    let interval = Duration::from_secs(
+        inst.cfg()
+            .hooks
+            .rules
+            .as_ref()
+            .map(|r| r.interval_secs)
+            .unwrap_or(60)
+            .max(1),
+    );
     loop {
         let started = std::time::Instant::now();
         match inst.refresh().await {
             Ok(rules) => {
-                let ptrs = if ptr { ptr_rules(&rules, &store) } else { vec![] };
+                let ptrs = if ptr {
+                    ptr_rules(&rules, &store)
+                } else {
+                    vec![]
+                };
                 let n = rules.len() + ptrs.len();
                 if let Err(e) = cache.store(&rules) {
                     tracing::warn!(plugin = %name, "writing rule cache {} failed: {e:#}", cache.path().display());
                 }
                 sink.publish_with_ptr(rules, ptrs);
                 statuses.ok(&pname, n);
-                crate::metrics::global().plugin_call(&name, "rules.refresh", "ok", started.elapsed());
+                crate::metrics::global().plugin_call(
+                    &name,
+                    "rules.refresh",
+                    "ok",
+                    started.elapsed(),
+                );
                 tracing::debug!(plugin = %name, rules = n, "plugin refresh ok");
                 if let (Some(b), Some(h)) = (&groups, inst.v2()) {
-                    match h.control("groups", "{}").await.and_then(|t| parse_groups(&name, &t)) {
+                    match h
+                        .control("groups", "{}")
+                        .await
+                        .and_then(|t| parse_groups(&name, &t))
+                    {
                         Ok(m) => b.set_dynamic(&name, m),
                         Err(e) => tracing::warn!(plugin = %name, "dynamic groups: {e:#}"),
                     }
@@ -496,7 +655,12 @@ async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: Snapsho
                 } else {
                     "error"
                 };
-                crate::metrics::global().plugin_call(&name, "rules.refresh", result, started.elapsed());
+                crate::metrics::global().plugin_call(
+                    &name,
+                    "rules.refresh",
+                    result,
+                    started.elapsed(),
+                );
                 tracing::warn!(plugin = %name, "plugin refresh failed, keeping last snapshot: {msg}");
                 statuses.failed(&pname, &e);
             }
@@ -509,15 +673,30 @@ async fn run_rules(inst: Arc<runtime::Loaded>, sink: RewriteSink, cache: Snapsho
 struct Caller(std::sync::Weak<std::sync::RwLock<BTreeMap<String, Arc<runtime::Loaded>>>>);
 
 impl hot::PluginCaller for Caller {
-    fn call(&self, target: String, method: String, params: String) -> futures::future::BoxFuture<'static, Result<String, hot::XCallError>> {
+    fn call(
+        &self,
+        target: String,
+        method: String,
+        params: String,
+    ) -> futures::future::BoxFuture<'static, Result<String, hot::XCallError>> {
         use hot::XCallError as E;
-        let inst = self.0.upgrade().and_then(|m| m.read().unwrap().get(&target).cloned());
+        let inst = self
+            .0
+            .upgrade()
+            .and_then(|m| m.read().unwrap().get(&target).cloned());
         Box::pin(async move {
-            let inst = inst.ok_or_else(|| E::NotRunning(format!("plugin {target} is not running")))?;
-            let h = inst.v2().ok_or_else(|| E::NotRunning(format!("plugin {target} uses API 0.1 (no control hook)")))?;
+            let inst =
+                inst.ok_or_else(|| E::NotRunning(format!("plugin {target} is not running")))?;
+            let h = inst.v2().ok_or_else(|| {
+                E::NotRunning(format!("plugin {target} uses API 0.1 (no control hook)"))
+            })?;
             h.control_as(&method, &params, true).await.map_err(|e| {
                 let msg = format!("{target}: {e:#}");
-                if msg.starts_with(&format!("{target}: {}", hot::BUSY)) { E::Busy(msg) } else { E::Failed(msg) }
+                if msg.starts_with(&format!("{target}: {}", hot::BUSY)) {
+                    E::Busy(msg)
+                } else {
+                    E::Failed(msg)
+                }
             })
         })
     }

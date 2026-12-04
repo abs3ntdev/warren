@@ -15,6 +15,15 @@ env:
   WARREN_GIT_SHA: ${{ github.sha }}
 
 jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
   build-maintenance:
     runs-on: ubuntu-latest
     steps:
@@ -182,7 +191,7 @@ jobs:
   # Each plugin as an OCI artifact: ghcr.io/<owner>/warren-plugin-<name>:<crate version>
   # (+ :latest on main). Pull with `warren plugin pull <ref> --sha256 <layer digest>`.
   plugins-oci:
-    needs: [test, clippy, plugins, build-maintenance, real-browser]
+    needs: [test, clippy, plugins, build-maintenance, real-browser, format]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -252,7 +261,7 @@ jobs:
           path: target/${{ matrix.target }}/release/warren
 
   image:
-    needs: [test, clippy, build, plugins, build-maintenance, real-browser]
+    needs: [test, clippy, build, plugins, build-maintenance, real-browser, format]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

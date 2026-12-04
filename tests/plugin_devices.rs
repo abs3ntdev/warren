@@ -28,18 +28,32 @@ async fn upstream() -> SocketAddr {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                return;
+            };
             let req = Message::from_vec(&buf[..n]).unwrap();
             let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
             let q = req.queries[0].clone();
             resp.add_query(q.clone());
             match q.query_type {
                 RecordType::PTR if q.name.to_ascii() == "2.0.0.127.in-addr.arpa." => {
-                    resp.add_answer(Record::from_rdata(q.name.clone(), 60, RData::PTR(hickory_proto::rr::rdata::PTR(Name::from_ascii("printer.lan.").unwrap()))));
+                    resp.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::PTR(hickory_proto::rr::rdata::PTR(
+                            Name::from_ascii("printer.lan.").unwrap(),
+                        )),
+                    ));
                 }
-                RecordType::PTR => resp.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain,
+                RecordType::PTR => {
+                    resp.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain
+                }
                 RecordType::A => {
-                    resp.add_answer(Record::from_rdata(q.name.clone(), 60, RData::A(hickory_proto::rr::rdata::A("192.0.2.1".parse().unwrap()))));
+                    resp.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::A(hickory_proto::rr::rdata::A("192.0.2.1".parse().unwrap())),
+                    ));
                 }
                 _ => {}
             }
@@ -61,7 +75,14 @@ async fn read_full(s: &mut tokio::net::TcpStream) -> String {
         req.extend_from_slice(&buf[..n]);
         let t = String::from_utf8_lossy(&req).to_string();
         if let Some(i) = t.find("\r\n\r\n") {
-            let cl = t[..i].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+            let cl = t[..i]
+                .lines()
+                .find_map(|l| {
+                    l.to_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
             if req.len() >= i + 4 + cl {
                 break;
             }
@@ -76,7 +97,9 @@ async fn mock_http(reqs: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             let reqs = reqs.clone();
             tokio::spawn(async move {
                 let t = read_full(&mut s).await;
@@ -85,20 +108,29 @@ async fn mock_http(reqs: Arc<Mutex<Vec<String>>>) -> SocketAddr {
                 let resp = if line.starts_with("GET /dnsmasq ") {
                     // admin:pw
                     if lower.contains("authorization: basic ywrtaw46chc=") {
-                        http_resp("200 OK", "1700000000 AA-BB-CC-00-00-03 127.0.0.3 nas *\n1700000000 aa:bb:cc:00:00:09 192.168.9.9 * *\n")
+                        http_resp(
+                            "200 OK",
+                            "1700000000 AA-BB-CC-00-00-03 127.0.0.3 nas *\n1700000000 aa:bb:cc:00:00:09 192.168.9.9 * *\n",
+                        )
                     } else {
                         http_resp("401 Unauthorized", "no")
                     }
                 } else if line.starts_with("GET /json ") {
                     if lower.contains("authorization: bearer jtok") {
-                        http_resp("200 OK", r#"{"data":{"leases":[{"addr":"127.0.0.4","hw":"aa:bb:cc:00:00:04","meta":{"host":"tv"}}]}}"#)
+                        http_resp(
+                            "200 OK",
+                            r#"{"data":{"leases":[{"addr":"127.0.0.4","hw":"aa:bb:cc:00:00:04","meta":{"host":"tv"}}]}}"#,
+                        )
                     } else {
                         http_resp("401 Unauthorized", "no")
                     }
                 } else if line.starts_with("POST /ubus ") {
                     if t.contains("\"session\",\"login\"") {
                         if t.contains(r#""username":"root""#) && t.contains(r#""password":"pw""#) {
-                            http_resp("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":[0,{"ubus_rpc_session":"sid123"}]}"#)
+                            http_resp(
+                                "200 OK",
+                                r#"{"jsonrpc":"2.0","id":1,"result":[0,{"ubus_rpc_session":"sid123"}]}"#,
+                            )
                         } else {
                             http_resp("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":[6]}"#)
                         }
@@ -123,7 +155,13 @@ async fn mock_http(reqs: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     addr
 }
 
-fn write_cfg(d: &Path, wasm: &Path, up: SocketAddr, http: SocketAddr, config: &str) -> std::path::PathBuf {
+fn write_cfg(
+    d: &Path,
+    wasm: &Path,
+    up: SocketAddr,
+    http: SocketAddr,
+    config: &str,
+) -> std::path::PathBuf {
     let body = format!(
         r#"{{
   "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
@@ -167,14 +205,26 @@ async fn query_from(src: &str, dns: SocketAddr, name: &str) {
     let sock = UdpSocket::bind(format!("{src}:0")).await.unwrap();
     let mut req = Message::query();
     req.metadata.recursion_desired = true;
-    req.add_query(hickory_proto::op::Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    req.add_query(hickory_proto::op::Query::query(
+        Name::from_ascii(name).unwrap(),
+        RecordType::A,
+    ));
     sock.send_to(&req.to_vec().unwrap(), dns).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 async fn call(d: &Path, method: &str, params: Value) -> Value {
-    let v = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "devices", "method": method, "params": params})).await.unwrap();
+    let v = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.call",
+        json!({"name": "devices", "method": method, "params": params}),
+    )
+    .await
+    .unwrap();
     // plugins.call returns the plugin's JSON text, possibly wrapped.
     match v {
         Value::String(s) => serde_json::from_str(&s).unwrap(),
@@ -183,7 +233,9 @@ async fn call(d: &Path, method: &str, params: Value) -> Value {
 }
 
 async fn start(path: &Path) -> Arc<Server> {
-    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf())).await.unwrap()
+    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
+        .await
+        .unwrap()
 }
 
 fn find<'a>(list: &'a Value, ip: &str) -> Option<&'a Value> {
@@ -191,21 +243,35 @@ fn find<'a>(list: &'a Value, ip: &str) -> Option<&'a Value> {
 }
 
 fn alerts(reqs: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
-    reqs.lock().unwrap().iter().filter(|r| r.starts_with("POST /alerts ")).cloned().collect()
+    reqs.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with("POST /alerts "))
+        .cloned()
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn devices_plugin_discovery_names_leases_control_and_persistence() {
     let wasm = build_plugin("devices");
     let d = tmpdir("plugin-devices");
-    for (f, v) in [("dm_user", "admin"), ("dm_pass", "pw"), ("jtok", "jtok"), ("ow_user", "root"), ("ow_pass", "pw")] {
+    for (f, v) in [
+        ("dm_user", "admin"),
+        ("dm_pass", "pw"),
+        ("jtok", "jtok"),
+        ("ow_user", "root"),
+        ("ow_pass", "pw"),
+    ] {
         std::fs::write(d.join(f), v).unwrap();
     }
     let reqs = Arc::new(Mutex::new(vec![]));
     let http = mock_http(reqs.clone()).await;
     let up = upstream().await;
     // Learning period: nothing alerts.
-    let cfg = format!(r#"{{ "learning_secs": 3600, "persist_secs": 0, "leases": {} }}"#, leases_cfg(http));
+    let cfg = format!(
+        r#"{{ "learning_secs": 3600, "persist_secs": 0, "leases": {} }}"#,
+        leases_cfg(http)
+    );
     let path = write_cfg(&d, &wasm, up, http, &cfg);
     let server = start(&path).await;
     let dns = server.dns_addrs[0];
@@ -220,7 +286,8 @@ async fn devices_plugin_discovery_names_leases_control_and_persistence() {
     let mut list = Value::Null;
     for _ in 0..200 {
         list = call(&d, "list", Value::Null).await;
-        let ok = find(&list, "127.0.0.2").is_some_and(|x| x["name"] == "printer.lan" && x["queries"] == 3)
+        let ok = find(&list, "127.0.0.2")
+            .is_some_and(|x| x["name"] == "printer.lan" && x["queries"] == 3)
             && find(&list, "127.0.0.3").is_some_and(|x| x["name"] == "nas")
             && find(&list, "127.0.0.5").is_some_and(|x| x["name"] == "phone");
         if ok {
@@ -229,29 +296,83 @@ async fn devices_plugin_discovery_names_leases_control_and_persistence() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let p = find(&list, "127.0.0.2").unwrap_or_else(|| panic!("{list}"));
-    assert_eq!((p["name"].as_str(), p["source"].as_str(), p["queries"].as_u64()), (Some("printer.lan"), Some("ptr"), Some(3)), "{list}");
+    assert_eq!(
+        (
+            p["name"].as_str(),
+            p["source"].as_str(),
+            p["queries"].as_u64()
+        ),
+        (Some("printer.lan"), Some("ptr"), Some(3)),
+        "{list}"
+    );
     assert!(p["first_seen"].as_u64().unwrap() <= p["last_seen"].as_u64().unwrap());
     let n = find(&list, "127.0.0.3").unwrap();
-    assert_eq!((n["name"].as_str(), n["mac"].as_str(), n["source"].as_str()), (Some("nas"), Some("aa:bb:cc:00:00:03"), Some("lease:dnsmasq")), "{list}");
+    assert_eq!(
+        (n["name"].as_str(), n["mac"].as_str(), n["source"].as_str()),
+        (
+            Some("nas"),
+            Some("aa:bb:cc:00:00:03"),
+            Some("lease:dnsmasq")
+        ),
+        "{list}"
+    );
     let tv = find(&list, "127.0.0.4").unwrap_or_else(|| panic!("{list}"));
-    assert_eq!((tv["name"].as_str(), tv["mac"].as_str(), tv["queries"].as_u64()), (Some("tv"), Some("aa:bb:cc:00:00:04"), Some(0)), "lease-only device: {list}");
+    assert_eq!(
+        (
+            tv["name"].as_str(),
+            tv["mac"].as_str(),
+            tv["queries"].as_u64()
+        ),
+        (Some("tv"), Some("aa:bb:cc:00:00:04"), Some(0)),
+        "lease-only device: {list}"
+    );
     assert!(tv["first_seen"].is_null());
     let ph = find(&list, "127.0.0.5").unwrap();
-    assert_eq!((ph["source"].as_str(), ph["mac"].as_str()), (Some("lease:router"), Some("aa:bb:cc:00:00:05")));
+    assert_eq!(
+        (ph["source"].as_str(), ph["mac"].as_str()),
+        (Some("lease:router"), Some("aa:bb:cc:00:00:05"))
+    );
     let anon = find(&list, "127.0.0.6").unwrap();
     assert!(anon["name"].is_null() && anon["queries"] == 1, "{list}");
     // dnsmasq `*` hostname -> no name but still listed with mac.
-    assert_eq!(find(&list, "192.168.9.9").unwrap()["mac"], "aa:bb:cc:00:00:09");
+    assert_eq!(
+        find(&list, "192.168.9.9").unwrap()["mac"],
+        "aa:bb:cc:00:00:09"
+    );
 
     // name / label / forget.
-    assert_eq!(call(&d, "name", json!({"ip": "127.0.0.2"})).await["name"], "printer.lan");
+    assert_eq!(
+        call(&d, "name", json!({"ip": "127.0.0.2"})).await["name"],
+        "printer.lan"
+    );
     assert!(call(&d, "name", json!({"ip": "10.9.9.9"})).await["name"].is_null());
-    let l = call(&d, "label", json!({"ip": "127.0.0.2", "name": "Office Printer"})).await;
-    assert_eq!((l["name"].as_str(), l["source"].as_str()), (Some("Office Printer"), Some("label")));
-    assert_eq!(call(&d, "name", json!({"ip": "::ffff:127.0.0.2"})).await["name"], "Office Printer", "v4-mapped normalizes");
-    assert_eq!(call(&d, "forget", json!({"ip": "127.0.0.6"})).await["forgotten"], true);
+    let l = call(
+        &d,
+        "label",
+        json!({"ip": "127.0.0.2", "name": "Office Printer"}),
+    )
+    .await;
+    assert_eq!(
+        (l["name"].as_str(), l["source"].as_str()),
+        (Some("Office Printer"), Some("label"))
+    );
+    assert_eq!(
+        call(&d, "name", json!({"ip": "::ffff:127.0.0.2"})).await["name"],
+        "Office Printer",
+        "v4-mapped normalizes"
+    );
+    assert_eq!(
+        call(&d, "forget", json!({"ip": "127.0.0.6"})).await["forgotten"],
+        true
+    );
     assert!(find(&call(&d, "list", Value::Null).await, "127.0.0.6").is_none());
-    let e = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "devices", "method": "name", "params": {}})).await.unwrap_err();
+    let e = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.call",
+        json!({"name": "devices", "method": "name", "params": {}}),
+    )
+    .await
+    .unwrap_err();
     assert!(format!("{e:#}").contains("ip"), "{e:#}");
 
     // Lease secrets never appear in requests' logs/errors; auth was actually used.
@@ -268,8 +389,16 @@ async fn devices_plugin_discovery_names_leases_control_and_persistence() {
     let server = start(&path).await;
     let dns = server.dns_addrs[0];
     let list = call(&d, "list", Value::Null).await;
-    assert_eq!(find(&list, "127.0.0.2").unwrap()["name"], "Office Printer", "label persisted: {list}");
-    assert_eq!(find(&list, "127.0.0.2").unwrap()["queries"], 3, "activity persisted: {list}");
+    assert_eq!(
+        find(&list, "127.0.0.2").unwrap()["name"],
+        "Office Printer",
+        "label persisted: {list}"
+    );
+    assert_eq!(
+        find(&list, "127.0.0.2").unwrap()["queries"],
+        3,
+        "activity persisted: {list}"
+    );
     query_from("127.0.0.2", dns, "a.example.com").await;
     query_from("127.0.0.7", dns, "x.example.com").await;
     query_from("127.0.0.7", dns, "y.example.com").await;
@@ -279,17 +408,26 @@ async fn devices_plugin_discovery_names_leases_control_and_persistence() {
     let mut list = Value::Null;
     for _ in 0..100 {
         list = call(&d, "list", Value::Null).await;
-        if find(&list, "127.0.0.8").is_some() && find(&list, "127.0.0.7").is_some_and(|x| x["queries"] == 2) {
+        if find(&list, "127.0.0.8").is_some()
+            && find(&list, "127.0.0.7").is_some_and(|x| x["queries"] == 2)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(find(&list, "127.0.0.9").is_none(), "ignored CIDR not tracked: {list}");
+    assert!(
+        find(&list, "127.0.0.9").is_none(),
+        "ignored CIDR not tracked: {list}"
+    );
     assert_eq!(find(&list, "127.0.0.2").unwrap()["queries"], 4);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let a = alerts(&reqs);
     assert_eq!(a.len(), 1, "{a:?}");
-    assert!(a[0].contains("new device 127.0.0.7") && a[0].contains("[devices]"), "{}", a[0]);
+    assert!(
+        a[0].contains("new device 127.0.0.7") && a[0].contains("[devices]"),
+        "{}",
+        a[0]
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -298,7 +436,13 @@ async fn devices_plugin_discovery_names_leases_control_and_persistence() {
 async fn devices_plugin_bad_lease_credentials_report_error_without_secrets() {
     let wasm = build_plugin("devices");
     let d = tmpdir("plugin-devices-err");
-    for (f, v) in [("dm_user", "admin"), ("dm_pass", "wrong-pass-xyz"), ("jtok", "j"), ("ow_user", "root"), ("ow_pass", "bad-ow-pass")] {
+    for (f, v) in [
+        ("dm_user", "admin"),
+        ("dm_pass", "wrong-pass-xyz"),
+        ("jtok", "j"),
+        ("ow_user", "root"),
+        ("ow_pass", "bad-ow-pass"),
+    ] {
         std::fs::write(d.join(f), v).unwrap();
     }
     let reqs = Arc::new(Mutex::new(vec![]));
@@ -310,8 +454,14 @@ async fn devices_plugin_bad_lease_credentials_report_error_without_secrets() {
     let st = server.providers.clone();
     wait_for(|| st.get("plugin:devices").is_some_and(|s| s.state == "error")).await;
     let err = st.get("plugin:devices").unwrap().last_error.unwrap();
-    assert!(err.contains("lease:dnsmasq") && err.contains("401") && err.contains("lease:router"), "{err}");
-    assert!(!err.contains("wrong-pass-xyz") && !err.contains("bad-ow-pass"), "{err}");
+    assert!(
+        err.contains("lease:dnsmasq") && err.contains("401") && err.contains("lease:router"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("wrong-pass-xyz") && !err.contains("bad-ow-pass"),
+        "{err}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -324,7 +474,9 @@ async fn devices_plugin_requires_kv() {
     let http = mock_http(reqs).await;
     let up = upstream().await;
     let path = write_cfg(&d, &wasm, up, http, "{}");
-    let body = std::fs::read_to_string(&path).unwrap().replace(r#""kv": true"#, r#""kv": false"#);
+    let body = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#""kv": true"#, r#""kv": false"#);
     std::fs::write(&path, body).unwrap();
     let server = start(&path).await;
     let st = server.providers.clone();

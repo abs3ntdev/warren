@@ -20,7 +20,12 @@ fn traces() -> Vec<Trace> {
         qtype: qtype.into(),
         client: IpAddr::V4(Ipv4Addr::LOCALHOST),
         group: group.map(String::from),
-        steps: vec![TraceStep { stage, decision: decision.into(), rule: None, detail: None }],
+        steps: vec![TraceStep {
+            stage,
+            decision: decision.into(),
+            rule: None,
+            detail: None,
+        }],
         decided_by: Some(stage),
     };
     vec![

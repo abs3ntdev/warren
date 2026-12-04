@@ -29,7 +29,10 @@ struct Ctl {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 fn flow(src: &str, mac: &str, name: &str, dst: &str, port: u16, bytes: u64) -> Value {
@@ -74,7 +77,14 @@ async fn read_http<S: AsyncReadExt + Unpin>(s: &mut S) -> (String, String) {
         buf.extend_from_slice(&tmp[..n]);
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..i]).to_string();
-            let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
             while buf.len() < i + 4 + len {
                 let n = s.read(&mut tmp).await.unwrap_or(0);
                 if n == 0 {
@@ -94,7 +104,10 @@ async fn mock_controller(ctl: Arc<Mutex<Ctl>>) -> (SocketAddr, String) {
     let der = ck.cert.der().clone();
     let pin = hex::encode(Sha256::digest(der.as_ref()));
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
-    let cfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![der], key).unwrap();
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -103,23 +116,39 @@ async fn mock_controller(ctl: Arc<Mutex<Ctl>>) -> (SocketAddr, String) {
             let Ok((s, _)) = l.accept().await else { return };
             let (acceptor, ctl) = (acceptor.clone(), ctl.clone());
             tokio::spawn(async move {
-                let Ok(mut s) = acceptor.accept(s).await else { return };
+                let Ok(mut s) = acceptor.accept(s).await else {
+                    return;
+                };
                 let (head, _body) = read_http(&mut s).await;
                 let line = head.lines().next().unwrap_or_default().to_string();
                 let mut it = line.split(' ');
-                let (m, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
-                let authed = head.to_lowercase().contains(&format!("x-api-key: {}", KEY.to_lowercase()));
-                let p = path.strip_prefix("/proxy/network").unwrap_or(&path).to_string();
+                let (m, path) = (
+                    it.next().unwrap_or("").to_string(),
+                    it.next().unwrap_or("").to_string(),
+                );
+                let authed = head
+                    .to_lowercase()
+                    .contains(&format!("x-api-key: {}", KEY.to_lowercase()));
+                let p = path
+                    .strip_prefix("/proxy/network")
+                    .unwrap_or(&path)
+                    .to_string();
                 let (code, out) = {
                     let mut c = ctl.lock().unwrap();
                     c.log.push(format!("{m} {p}"));
                     if !authed {
                         ("401 Unauthorized", json!({"error": "unauthorized"}))
                     } else {
-                        if c.fail_flows && p.contains("traffic-flows") { ("500 Internal Server Error", json!({"error": "boom"})) } else { route(&m, &p) }
+                        if c.fail_flows && p.contains("traffic-flows") {
+                            ("500 Internal Server Error", json!({"error": "boom"}))
+                        } else {
+                            route(&m, &p)
+                        }
                     }
                 };
-                let _ = s.write_all(http_resp(code, &out.to_string()).as_bytes()).await;
+                let _ = s
+                    .write_all(http_resp(code, &out.to_string()).as_bytes())
+                    .await;
                 let _ = s.shutdown().await;
             });
         }
@@ -131,12 +160,19 @@ fn route(m: &str, p: &str) -> (&'static str, Value) {
     match (m, p) {
         ("POST", "/v2/api/site/default/traffic-flows") => ("200 OK", flows()),
         ("GET", "/api/s/default/rest/networkconf") => ("200 OK", networks()),
-        ("GET", "/api/s/default/stat/sta" | "/api/s/default/rest/user") => ("200 OK", json!({"meta": {"rc": "ok"}, "data": []})),
+        ("GET", "/api/s/default/stat/sta" | "/api/s/default/rest/user") => {
+            ("200 OK", json!({"meta": {"rc": "ok"}, "data": []}))
+        }
         _ => ("404 Not Found", json!({})),
     }
 }
 
-async fn start(unifi: SocketAddr, pin: &str, up: SocketAddr, wasm: &std::path::Path) -> (std::path::PathBuf, Arc<Server>, String) {
+async fn start(
+    unifi: SocketAddr,
+    pin: &str,
+    up: SocketAddr,
+    wasm: &std::path::Path,
+) -> (std::path::PathBuf, Arc<Server>, String) {
     // SAFETY: test-only env var, set before the server starts.
     unsafe { std::env::set_var("WARREN_UNIFI_E2E_ADMIN", "unifi-e2e-admin") };
     let d = tmpdir("unifi-enforce");
@@ -175,15 +211,25 @@ async fn start(unifi: SocketAddr, pin: &str, up: SocketAddr, wasm: &std::path::P
         ),
     )
     .unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap();
+    let server = Server::start(Config::load(&path).unwrap(), Some(path))
+        .await
+        .unwrap();
     let base = format!("http://{}/api/v1", server.http_addr.unwrap());
     (d, server, base)
 }
 
-async fn req(c: &reqwest::Client, m: reqwest::Method, url: &str, tok: &str, body: Option<Value>) -> (u16, Value) {
+async fn req(
+    c: &reqwest::Client,
+    m: reqwest::Method,
+    url: &str,
+    tok: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
     let mut r = c.request(m, url).bearer_auth(tok);
     if let Some(b) = body {
-        r = r.header("content-type", "application/json").body(b.to_string());
+        r = r
+            .header("content-type", "application/json")
+            .body(b.to_string());
     }
     let r = r.send().await.unwrap();
     let st = r.status().as_u16();
@@ -200,7 +246,10 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
     let (d, server, base) = start(addr, &pin, up, &wasm).await;
     let dns = server.dns_addrs[0];
     // Seed warren's answer cache: hue's destination 192.0.2.10 is "resolved".
-    assert_eq!(query_a(dns, "hue.example").await, vec!["192.0.2.10".to_string()]);
+    assert_eq!(
+        query_a(dns, "hue.example").await,
+        vec!["192.0.2.10".to_string()]
+    );
 
     let c = reqwest::Client::new();
     let reader = "unifi-e2e-reader";
@@ -218,30 +267,82 @@ async fn bypass_traffic_cross_check_against_mock_unifi() {
     let s = &sus[0];
     assert_eq!(s["mac"], "b4:23:a2:00:00:07");
     assert!(s["score"].as_u64().unwrap() >= 80, "{s:#}");
-    let kinds: Vec<&str> = s["reasons"].as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect();
-    assert!(kinds.contains(&"dot") && kinds.contains(&"unresolved"), "{kinds:?}");
-    assert!(s["evidence"][0].as_str().unwrap().contains("1.1.1.1:853"), "{s:#}");
+    let kinds: Vec<&str> = s["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"dot") && kinds.contains(&"unresolved"),
+        "{kinds:?}"
+    );
+    assert!(
+        s["evidence"][0].as_str().unwrap().contains("1.1.1.1:853"),
+        "{s:#}"
+    );
     let dismissed = v["dismissed"].as_array().unwrap();
-    let node = dismissed.iter().find(|x| x["ip"] == "10.0.0.100").expect("warren node dismissed");
+    let node = dismissed
+        .iter()
+        .find(|x| x["ip"] == "10.0.0.100")
+        .expect("warren node dismissed");
     assert_eq!(node["excluded"], "bypass.exclude");
-    assert!(!dismissed.iter().chain(sus).any(|x| x["ip"] == "10.40.0.8" && x["score"].as_u64().unwrap() > 0), "hue resolved via warren");
+    assert!(
+        !dismissed
+            .iter()
+            .chain(sus)
+            .any(|x| x["ip"] == "10.40.0.8" && x["score"].as_u64().unwrap() > 0),
+        "hue resolved via warren"
+    );
 
     let flows = |c: &Ctl| c.log.iter().filter(|l| l.contains("traffic-flows")).count();
     let n = flows(&ctl.lock().unwrap());
-    assert_eq!(req(&c, M::GET, &format!("{base}/bypass?refresh=1"), reader, None).await.0, 200);
+    assert_eq!(
+        req(
+            &c,
+            M::GET,
+            &format!("{base}/bypass?refresh=1"),
+            reader,
+            None
+        )
+        .await
+        .0,
+        200
+    );
     assert_eq!(flows(&ctl.lock().unwrap()), n + 1, "refresh re-reads flows");
     // Controller trouble: the last good flows stay (scores unchanged) and the page says so.
     ctl.lock().unwrap().fail_flows = true;
-    let (st, v) = req(&c, M::GET, &format!("{base}/bypass?refresh=1"), reader, None).await;
+    let (st, v) = req(
+        &c,
+        M::GET,
+        &format!("{base}/bypass?refresh=1"),
+        reader,
+        None,
+    )
+    .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["traffic"]["available"], true, "{v}");
-    assert!(v["traffic"]["error"].as_str().unwrap().contains("refresh failed"), "{v}");
+    assert!(
+        v["traffic"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("refresh failed"),
+        "{v}"
+    );
     assert!(v["traffic"]["flows_cached_at"].as_u64().is_some(), "{v}");
-    assert_eq!(v["suspects"].as_array().unwrap().len(), 1, "no score inflation: {v:#}");
+    assert_eq!(
+        v["suspects"].as_array().unwrap().len(),
+        1,
+        "no score inflation: {v:#}"
+    );
     ctl.lock().unwrap().fail_flows = false;
     let log = ctl.lock().unwrap().log.clone();
     // Read-only: only GETs and the traffic-flows query.
-    assert!(log.iter().all(|l| l.starts_with("GET ") || l == "POST /v2/api/site/default/traffic-flows"), "{log:?}");
+    assert!(
+        log.iter()
+            .all(|l| l.starts_with("GET ") || l == "POST /v2/api/site/default/traffic-flows"),
+        "{log:?}"
+    );
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -256,22 +357,48 @@ fn replay_bypass_snapshot() {
     use std::net::IpAddr;
     use warren::api::bypass::{Suspect, TrafficMode, merge, score};
     use warren::bypass::{DohSet, Excluded, Flow, FlowRow, analyze};
-    let Ok(dir) = std::env::var("WARREN_BYPASS_REPLAY") else { return };
+    let Ok(dir) = std::env::var("WARREN_BYPASS_REPLAY") else {
+        return;
+    };
     let dir = std::path::PathBuf::from(dir);
     // `flows.jsonl`: generic flow rows (devices plugin `flows` reply `.flows[]`, one per line).
-    let flows: Vec<Flow> = std::fs::read_to_string(dir.join("flows.jsonl")).unwrap().lines().filter_map(|l| Flow::from_row(&serde_json::from_str::<FlowRow>(l).ok()?)).collect();
-    let sus: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("suspects.json")).unwrap()).unwrap();
+    let flows: Vec<Flow> = std::fs::read_to_string(dir.join("flows.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| Flow::from_row(&serde_json::from_str::<FlowRow>(l).ok()?))
+        .collect();
+    let sus: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("suspects.json")).unwrap()).unwrap();
     let suspects: Vec<Suspect> = serde_json::from_value(sus["suspects"].clone()).unwrap();
-    let ans: HashMap<String, Vec<String>> = serde_json::from_str(&std::fs::read_to_string(dir.join("answers.json")).unwrap()).unwrap();
-    let per: HashMap<IpAddr, HashSet<IpAddr>> = ans.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.iter().filter_map(|x| x.parse().ok()).collect()))).collect();
+    let ans: HashMap<String, Vec<String>> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("answers.json")).unwrap()).unwrap();
+    let per: HashMap<IpAddr, HashSet<IpAddr>> = ans
+        .iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.parse().ok()?,
+                v.iter().filter_map(|x| x.parse().ok()).collect(),
+            ))
+        })
+        .collect();
     let global: HashSet<IpAddr> = per.values().flatten().copied().collect();
     let mut ex = Excluded::default();
-    for l in std::fs::read_to_string(dir.join("exclude.txt")).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()) {
+    for l in std::fs::read_to_string(dir.join("exclude.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
         let (x, why) = l.split_once(' ').unwrap_or((l, "excluded"));
         ex.add(x.trim(), why.trim());
     }
     let warren: HashSet<IpAddr> = ex.host_ips().into_iter().collect();
-    let answers = |ips: &[IpAddr]| -> HashSet<IpAddr> { ips.iter().filter_map(|i| per.get(i)).flatten().copied().collect() };
+    let answers = |ips: &[IpAddr]| -> HashSet<IpAddr> {
+        ips.iter()
+            .filter_map(|i| per.get(i))
+            .flatten()
+            .copied()
+            .collect()
+    };
     let devices = analyze(&flows, &answers, &global, &warren, &DohSet::new(&[]));
     let mut all = merge(suspects, devices);
     for s in &mut all {
@@ -280,10 +407,16 @@ fn replay_bypass_snapshot() {
     all.sort_by(|a, b| b.score.cmp(&a.score).then(a.ip.cmp(&b.ip)));
     println!("flows={} devices={}", flows.len(), all.len());
     for s in &all {
-        println!("{:>3} {:<40} {:<16} {:<8} excluded={:?}", s.score, s.ip, s.name.clone().unwrap_or_default(), s.network.clone().unwrap_or_default(), s.excluded);
+        println!(
+            "{:>3} {:<40} {:<16} {:<8} excluded={:?}",
+            s.score,
+            s.ip,
+            s.name.clone().unwrap_or_default(),
+            s.network.clone().unwrap_or_default(),
+            s.excluded
+        );
         for e in &s.evidence {
             println!("      {e}");
         }
     }
 }
-

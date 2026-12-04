@@ -18,7 +18,10 @@ use common::wasm::build_plugin;
 use common::*;
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 async fn mock_router() -> SocketAddr {
@@ -26,7 +29,9 @@ async fn mock_router() -> SocketAddr {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             tokio::spawn(async move {
                 let head = read_request(&mut s).await;
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
@@ -48,8 +53,14 @@ async fn mock_router() -> SocketAddr {
                     }),
                     _ => Value::Null,
                 };
-                let code = if body.is_null() { "404 Not Found" } else { "200 OK" };
-                let _ = s.write_all(http_resp(code, &body.to_string()).as_bytes()).await;
+                let code = if body.is_null() {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let _ = s
+                    .write_all(http_resp(code, &body.to_string()).as_bytes())
+                    .await;
                 let _ = s.shutdown().await;
             });
         }
@@ -93,7 +104,9 @@ async fn example_leases_names_groups_and_flows() {
         ),
     )
     .unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone())).await.unwrap();
+    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+        .await
+        .unwrap();
     let dns = server.dns_addrs[0];
     let st = AppState::new(server.clone());
     let api = |path: &str| {
@@ -106,16 +119,29 @@ async fn example_leases_names_groups_and_flows() {
     let mut ok = false;
     for _ in 0..100 {
         let m = query(dns, "7.0.0.127.in-addr.arpa", RecordType::PTR).await;
-        if m.is_some_and(|m| m.answers.iter().any(|r| r.data.to_string() == "smart-tv.home.")) {
+        if m.is_some_and(|m| {
+            m.answers
+                .iter()
+                .any(|r| r.data.to_string() == "smart-tv.home.")
+        }) {
             ok = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(ok, "PTR 127.0.0.7 -> smart-tv.home");
-    assert_eq!(query_a(dns, "nas.home").await, vec!["127.0.0.8".to_string()]);
+    assert_eq!(
+        query_a(dns, "nas.home").await,
+        vec!["127.0.0.8".to_string()]
+    );
     let rw = api("/rewrites").await;
-    assert!(rw.as_array().unwrap().iter().any(|r| r["name"] == "smart-tv.home" && r["source"] == "dhcp"), "{rw}");
+    assert!(
+        rw.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "smart-tv.home" && r["source"] == "dhcp"),
+        "{rw}"
+    );
 
     // 2. Groups: the plugin-defined source string is passed through untouched.
     let mut info = Value::Null;
@@ -126,25 +152,55 @@ async fn example_leases_names_groups_and_flows() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!((info["group"].as_str(), info["group_source"].as_str()), (Some("iot"), Some("leases:iot")), "{info}");
+    assert_eq!(
+        (info["group"].as_str(), info["group_source"].as_str()),
+        (Some("iot"), Some("leases:iot")),
+        "{info}"
+    );
 
     // 3. Flows: generic rows drive the bypass cross-check.
-    assert_eq!(query_a(dns, "nas-dest.example").await, vec!["192.0.2.10".to_string()]);
+    assert_eq!(
+        query_a(dns, "nas-dest.example").await,
+        vec!["192.0.2.10".to_string()]
+    );
     let v = api("/bypass?refresh=1").await;
     assert_eq!(v["traffic"]["error"], Value::Null, "{v:#}");
     assert_eq!(v["traffic"]["sources"], json!(["router"]));
-    assert_eq!(v["traffic"]["flows"], 4, "out-of-window flow dropped by the plugin: {v:#}");
+    assert_eq!(
+        v["traffic"]["flows"], 4,
+        "out-of-window flow dropped by the plugin: {v:#}"
+    );
     let sus = v["suspects"].as_array().unwrap();
     assert_eq!(sus.len(), 1, "{v:#}");
     assert_eq!(sus[0]["mac"], "aa:bb:cc:00:00:07");
     let ev = sus[0]["evidence"].as_array().unwrap();
-    assert!(ev.iter().any(|e| e.as_str().unwrap().contains("1.1.1.1:853")), "{ev:?}");
-    assert!(ev.iter().any(|e| e.as_str().unwrap().contains("hardcoded.example")), "sni surfaces as a domain: {ev:?}");
-    let router_row = v["dismissed"].as_array().unwrap().iter().find(|x| x["ip"] == "10.0.0.9").cloned().expect("plugin exclude applied");
+    assert!(
+        ev.iter()
+            .any(|e| e.as_str().unwrap().contains("1.1.1.1:853")),
+        "{ev:?}"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| e.as_str().unwrap().contains("hardcoded.example")),
+        "sni surfaces as a domain: {ev:?}"
+    );
+    let router_row = v["dismissed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["ip"] == "10.0.0.9")
+        .cloned()
+        .expect("plugin exclude applied");
     assert_eq!(router_row["excluded"], "router itself");
 
     // 4. Inventory.
-    let list = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "router", "method": "list", "params": {}})).await.unwrap();
+    let list = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.call",
+        json!({"name": "router", "method": "list", "params": {}}),
+    )
+    .await
+    .unwrap();
     assert!(list.to_string().contains("Smart TV"), "{list}");
     let _ = std::fs::remove_dir_all(d);
 }

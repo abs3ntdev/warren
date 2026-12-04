@@ -54,7 +54,11 @@ pub fn set_override(path: Option<&Path>) -> Result<()> {
     let mut m = builtin();
     for (k, v) in user {
         for d in &v {
-            anyhow::ensure!(crate::blocking::parse::normalize_name(d).is_some(), "{}: service {k}: invalid domain {d:?}", p.display());
+            anyhow::ensure!(
+                crate::blocking::parse::normalize_name(d).is_some(),
+                "{}: service {k}: invalid domain {d:?}",
+                p.display()
+            );
         }
         m.insert(k.to_ascii_lowercase(), v);
     }
@@ -75,20 +79,41 @@ pub fn names() -> Vec<String> {
 /// Domains of every listed service (unknown names skipped; config validation rejects them).
 pub fn expand(names: &[String]) -> Vec<String> {
     let m = all();
-    names.iter().filter_map(|n| m.get(&n.to_ascii_lowercase())).flatten().cloned().collect()
+    names
+        .iter()
+        .filter_map(|n| m.get(&n.to_ascii_lowercase()))
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn bundles_load_and_are_valid() {
-        let want = ["youtube", "tiktok", "instagram", "facebook", "reddit", "twitch", "discord", "roblox", "fortnite", "netflix", "snapchat", "x"];
+        let want = [
+            "youtube",
+            "tiktok",
+            "instagram",
+            "facebook",
+            "reddit",
+            "twitch",
+            "discord",
+            "roblox",
+            "fortnite",
+            "netflix",
+            "snapchat",
+            "x",
+        ];
         let m = super::builtin();
         for s in want {
             let d = m.get(s).unwrap_or_else(|| panic!("missing {s}"));
             assert!(!d.is_empty());
             for x in d {
-                assert!(crate::blocking::parse::normalize_name(x).is_some_and(|n| *n == **x), "{s}: {x}");
+                assert!(
+                    crate::blocking::parse::normalize_name(x).is_some_and(|n| *n == **x),
+                    "{s}: {x}"
+                );
             }
         }
         assert_eq!(m.len(), want.len());
@@ -97,7 +122,11 @@ mod tests {
     #[test]
     fn override_file() {
         let p = std::env::temp_dir().join(format!("warren-svc-{}.jsonc", std::process::id()));
-        std::fs::write(&p, "// mine\n{ \"X\": [\"x.example\"], \"myspace\": [\"myspace.com\"], }").unwrap();
+        std::fs::write(
+            &p,
+            "// mine\n{ \"X\": [\"x.example\"], \"myspace\": [\"myspace.com\"], }",
+        )
+        .unwrap();
         super::set_override(Some(&p)).unwrap();
         assert_eq!(super::domains("x").unwrap(), vec!["x.example"]);
         assert!(super::domains("myspace").is_some() && super::domains("tiktok").is_some());
@@ -105,7 +134,11 @@ mod tests {
         assert!(super::set_override(Some(&p)).is_err());
         super::set_override(None).unwrap();
         assert!(super::domains("myspace").is_none());
-        assert!(super::domains("x").unwrap().contains(&"twitter.com".to_string()));
+        assert!(
+            super::domains("x")
+                .unwrap()
+                .contains(&"twitter.com".to_string())
+        );
         std::fs::remove_file(p).ok();
     }
 }

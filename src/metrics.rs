@@ -5,10 +5,10 @@
 //! Gauges derived from live state (cache, lists) are computed at scrape time
 //! from the [`Resolver`].
 
-use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::pipeline::{Resolver, Trace};
 
 /// Latency buckets in seconds.
-const BUCKETS: [f64; 13] = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+const BUCKETS: [f64; 13] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+];
 
 #[derive(Default, Clone)]
 struct SpoolMetric {
@@ -47,10 +49,22 @@ impl Histogram {
     fn render(&self, out: &mut String, name: &str, labels: &str) {
         let sep = if labels.is_empty() { "" } else { "," };
         for (i, b) in BUCKETS.iter().enumerate() {
-            let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"{b}\"}} {}", self.counts[i]);
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{{labels}{sep}le=\"{b}\"}} {}",
+                self.counts[i]
+            );
         }
-        let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {}", self.count);
-        let braces = if labels.is_empty() { String::new() } else { format!("{{{labels}}}") };
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {}",
+            self.count
+        );
+        let braces = if labels.is_empty() {
+            String::new()
+        } else {
+            format!("{{{labels}}}")
+        };
         let _ = writeln!(out, "{name}_sum{braces} {}", self.sum);
         let _ = writeln!(out, "{name}_count{braces} {}", self.count);
     }
@@ -114,7 +128,13 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 5] = [Self::Cache, Self::Local, Self::Blocked, Self::Upstream, Self::Other];
+    pub const ALL: [Source; 5] = [
+        Self::Cache,
+        Self::Local,
+        Self::Blocked,
+        Self::Upstream,
+        Self::Other,
+    ];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cache => "cache",
@@ -155,7 +175,10 @@ impl RawHist {
     }
     /// `self - o` (saturating), for deltas between two cumulative snapshots.
     pub fn delta(&self, o: &RawHist) -> RawHist {
-        let mut d = RawHist { sum: (self.sum - o.sum).max(0.0), ..Default::default() };
+        let mut d = RawHist {
+            sum: (self.sum - o.sum).max(0.0),
+            ..Default::default()
+        };
         for i in 0..d.buckets.len() {
             d.buckets[i] = self.buckets[i].saturating_sub(o.buckets[i]);
         }
@@ -338,12 +361,17 @@ pub fn global() -> &'static Metrics {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Escape a Prometheus label value.
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 impl Metrics {
@@ -357,7 +385,11 @@ impl Metrics {
             .map(|s| s.decision.as_str())
             .unwrap_or("none");
         let group = trace.group.as_deref().unwrap_or("none");
-        let qtype = if trace.qtype.is_empty() { "none" } else { trace.qtype.as_str() };
+        let qtype = if trace.qtype.is_empty() {
+            "none"
+        } else {
+            trace.qtype.as_str()
+        };
         let secs = elapsed.as_secs_f64();
         let bucket = BUCKETS.partition_point(|b| *b < secs);
         let src = Source::of(trace.decided_by) as usize;
@@ -390,7 +422,12 @@ impl Metrics {
             let sh = sh.0.lock().unwrap();
             for (k, n) in &sh.queries {
                 let mut it = k.split('\0').map(String::from);
-                let key = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
+                let key = (
+                    it.next().unwrap_or_default(),
+                    it.next().unwrap_or_default(),
+                    it.next().unwrap_or_default(),
+                    it.next().unwrap_or_default(),
+                );
                 *queries.entry(key).or_default() += n;
             }
             for per in sh.buckets.iter() {
@@ -400,7 +437,10 @@ impl Metrics {
             }
             sum += sh.sum.iter().sum::<f64>();
         }
-        let mut h = Histogram { sum, ..Default::default() };
+        let mut h = Histogram {
+            sum,
+            ..Default::default()
+        };
         let mut acc = 0;
         for (i, n) in raw.iter().enumerate() {
             acc += n;
@@ -418,7 +458,10 @@ impl Metrics {
         for sh in self.query_shards.iter() {
             let sh = sh.0.lock().unwrap();
             for (i, o) in out.iter_mut().enumerate() {
-                o.add(&RawHist { buckets: sh.buckets[i], sum: sh.sum[i] });
+                o.add(&RawHist {
+                    buckets: sh.buckets[i],
+                    sum: sh.sum[i],
+                });
             }
         }
         out
@@ -434,7 +477,10 @@ impl Metrics {
         let mut l = self.latency_series.lock().unwrap();
         let d = total.delta(&l.0);
         l.0 = total;
-        l.1.push_back(LatencyPoint { ts, latency: d.summary() });
+        l.1.push_back(LatencyPoint {
+            ts,
+            latency: d.summary(),
+        });
         while l.1.len() > LATENCY_POINTS {
             l.1.pop_front();
         }
@@ -449,20 +495,39 @@ impl Metrics {
             total.add(h);
             by_source.insert(s.as_str().to_string(), h.summary());
         }
-        QueryLatency { total: total.summary(), by_source, series: self.latency_series.lock().unwrap().1.iter().cloned().collect() }
+        QueryLatency {
+            total: total.summary(),
+            by_source,
+            series: self
+                .latency_series
+                .lock()
+                .unwrap()
+                .1
+                .iter()
+                .cloned()
+                .collect(),
+        }
     }
 
     pub fn upstream_ok(&self, upstream: &str, elapsed: Duration) {
-        self.state.lock().unwrap().upstream_latency.entry(upstream.to_string()).or_default().observe(elapsed.as_secs_f64());
+        self.state
+            .lock()
+            .unwrap()
+            .upstream_latency
+            .entry(upstream.to_string())
+            .or_default()
+            .observe(elapsed.as_secs_f64());
     }
 
     /// A cache miss or refresh joined an in-flight upstream fetch instead of sending its own.
     pub fn upstream_coalesced(&self) {
-        self.upstream_coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.upstream_coalesced
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn upstream_coalesced_total(&self) -> u64 {
-        self.upstream_coalesced.load(std::sync::atomic::Ordering::Relaxed)
+        self.upstream_coalesced
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// One client request received over `p` (lock-free).
@@ -476,16 +541,34 @@ impl Metrics {
 
     /// A new TCP/TLS connection to an upstream was established.
     pub fn upstream_conn_opened(&self, upstream: &str) {
-        *self.state.lock().unwrap().upstream_conns_opened.entry(upstream.to_string()).or_default() += 1;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .upstream_conns_opened
+            .entry(upstream.to_string())
+            .or_default() += 1;
     }
 
     /// A query was sent over a pooled (already open) upstream connection.
     pub fn upstream_conn_reused(&self, upstream: &str) {
-        *self.state.lock().unwrap().upstream_conns_reused.entry(upstream.to_string()).or_default() += 1;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .upstream_conns_reused
+            .entry(upstream.to_string())
+            .or_default() += 1;
     }
 
     pub fn upstream_err(&self, upstream: &str) {
-        *self.state.lock().unwrap().upstream_errors.entry(upstream.to_string()).or_default() += 1;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .upstream_errors
+            .entry(upstream.to_string())
+            .or_default() += 1;
     }
 
     pub fn list_updated(&self, list: &str) {
@@ -503,11 +586,21 @@ impl Metrics {
     }
 
     pub fn list_meta(&self, list: &str) -> ListMeta {
-        self.state.lock().unwrap().lists.get(list).cloned().unwrap_or_default()
+        self.state
+            .lock()
+            .unwrap()
+            .lists
+            .get(list)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn peer_status(&self, peer: &str, reachable: bool, in_sync: bool) {
-        self.state.lock().unwrap().peers.insert(peer.to_string(), (reachable, in_sync));
+        self.state
+            .lock()
+            .unwrap()
+            .peers
+            .insert(peer.to_string(), (reachable, in_sync));
     }
 
     /// Last drift-check result per peer: `(reachable, in_sync)`.
@@ -545,7 +638,8 @@ impl Metrics {
 
     /// Restore the last persisted VRRP state (startup). Returns the restored state.
     pub fn vrrp_state_restore(&self, file: &std::path::Path) -> Option<String> {
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
         let st = v.get("state")?.as_str()?.to_uppercase();
         if !matches!(st.as_str(), "MASTER" | "BACKUP" | "FAULT" | "STOP") {
             return None;
@@ -560,7 +654,10 @@ impl Metrics {
         let mut out: BTreeMap<String, PluginCallStats> = BTreeMap::new();
         for ((p, h, r), n) in &s.plugin_calls {
             if p == plugin {
-                let e = out.entry(h.clone()).or_insert_with(|| PluginCallStats { hook: h.clone(), ..Default::default() });
+                let e = out.entry(h.clone()).or_insert_with(|| PluginCallStats {
+                    hook: h.clone(),
+                    ..Default::default()
+                });
                 e.calls += n;
                 if r != "ok" {
                     e.errors += n;
@@ -577,7 +674,12 @@ impl Metrics {
         }
         for ((p, h), n) in &s.plugin_skips {
             if p == plugin {
-                out.entry(h.clone()).or_insert_with(|| PluginCallStats { hook: h.clone(), ..Default::default() }).filtered += n;
+                out.entry(h.clone())
+                    .or_insert_with(|| PluginCallStats {
+                        hook: h.clone(),
+                        ..Default::default()
+                    })
+                    .filtered += n;
             }
         }
         out.into_values().collect()
@@ -586,25 +688,60 @@ impl Metrics {
     /// One plugin hook call. `result`: ok, error, timeout, fuel.
     pub fn plugin_call(&self, plugin: &str, hook: &str, result: &str, elapsed: Duration) {
         let mut s = self.state.lock().unwrap();
-        *s.plugin_calls.entry((plugin.into(), hook.into(), result.into())).or_default() += 1;
-        s.plugin_latency.entry((plugin.into(), hook.into())).or_default().observe(elapsed.as_secs_f64());
+        *s.plugin_calls
+            .entry((plugin.into(), hook.into(), result.into()))
+            .or_default() += 1;
+        s.plugin_latency
+            .entry((plugin.into(), hook.into()))
+            .or_default()
+            .observe(elapsed.as_secs_f64());
     }
 
     pub fn plugin_log_dropped(&self, plugin: &str) {
-        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "queue_full")).or_default() += 1;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .plugin_dropped
+            .entry((plugin.into(), "queue_full"))
+            .or_default() += 1;
     }
     pub fn plugin_log_failed(&self, plugin: &str, n: u64) {
-        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "batch_failed")).or_default() += n;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .plugin_dropped
+            .entry((plugin.into(), "batch_failed"))
+            .or_default() += n;
     }
     /// Oldest spooled query-log events dropped because the spool hit its size cap.
     pub fn plugin_log_spool_dropped(&self, plugin: &str, n: u64) {
-        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "spool_full")).or_default() += n;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .plugin_dropped
+            .entry((plugin.into(), "spool_full"))
+            .or_default() += n;
     }
     pub fn plugin_log_spooled(&self, plugin: &str, n: u64) {
-        self.state.lock().unwrap().plugin_spool.entry(plugin.into()).or_default().spooled += n;
+        self.state
+            .lock()
+            .unwrap()
+            .plugin_spool
+            .entry(plugin.into())
+            .or_default()
+            .spooled += n;
     }
     pub fn plugin_log_replayed(&self, plugin: &str, n: u64) {
-        self.state.lock().unwrap().plugin_spool.entry(plugin.into()).or_default().replayed += n;
+        self.state
+            .lock()
+            .unwrap()
+            .plugin_spool
+            .entry(plugin.into())
+            .or_default()
+            .replayed += n;
     }
     /// Current spool depth (events, bytes).
     pub fn plugin_spool(&self, plugin: &str, events: u64, bytes: u64) {
@@ -614,7 +751,13 @@ impl Metrics {
         e.bytes = bytes;
     }
     pub fn plugin_events_dropped(&self, plugin: &str, n: u64) {
-        *self.state.lock().unwrap().plugin_dropped.entry((plugin.into(), "events_lagged")).or_default() += n;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .plugin_dropped
+            .entry((plugin.into(), "events_lagged"))
+            .or_default() += n;
     }
 
     /// Hot hook call (`result`: ok, error, timeout, fuel, breaker_open).
@@ -626,12 +769,21 @@ impl Metrics {
     /// `host.call-plugin` from `from` to `to` (`result`: ok, error, busy, not_running,
     /// denied, hot, nested, too_large).
     pub fn plugin_xcall(&self, from: &str, to: &str, result: &str) {
-        *self.state.lock().unwrap().plugin_xcalls.entry((from.into(), to.into(), result.into())).or_default() += 1;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .plugin_xcalls
+            .entry((from.into(), to.into(), result.into()))
+            .or_default() += 1;
     }
 
     pub fn plugin_skip(&self, plugin: &str, hook: &str) {
         let mut s = self.state.lock().unwrap();
-        match s.plugin_skips.get_mut(&(plugin.to_string(), hook.to_string())) {
+        match s
+            .plugin_skips
+            .get_mut(&(plugin.to_string(), hook.to_string()))
+        {
             Some(n) => *n += 1,
             None => {
                 s.plugin_skips.insert((plugin.into(), hook.into()), 1);
@@ -640,17 +792,33 @@ impl Metrics {
     }
 
     pub fn plugin_breaker_trip(&self, plugin: &str) {
-        *self.state.lock().unwrap().plugin_breaker_trips.entry(plugin.into()).or_default() += 1;
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .plugin_breaker_trips
+            .entry(plugin.into())
+            .or_default() += 1;
     }
 
     pub fn alert(&self, sent: bool) {
         let mut s = self.state.lock().unwrap();
-        if sent { s.alerts_sent += 1 } else { s.alerts_suppressed += 1 }
+        if sent {
+            s.alerts_sent += 1
+        } else {
+            s.alerts_suppressed += 1
+        }
     }
 
     /// Render all metrics. `resolver` supplies live cache/list gauges,
     /// `providers` is one entry per rewrite provider.
-    pub fn render(&self, resolver: Option<&Resolver>, providers: &[ProviderMetric], config_hash: &str, uptime_secs: u64) -> String {
+    pub fn render(
+        &self,
+        resolver: Option<&Resolver>,
+        providers: &[ProviderMetric],
+        config_hash: &str,
+        uptime_secs: u64,
+    ) -> String {
         let mut o = String::with_capacity(8192);
         let (queries, query_latency) = self.query_snapshot();
         let s = self.state.lock().unwrap();
@@ -658,20 +826,61 @@ impl Metrics {
             let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
         };
 
-        head(&mut o, "warren_build_info", "gauge", "Build and config identity.");
-        let _ = writeln!(o, "warren_build_info{{version=\"{}\",commit=\"{}\",config_hash=\"{}\"}} 1", env!("CARGO_PKG_VERSION"), crate::build::COMMIT, esc(config_hash));
-        head(&mut o, "warren_uptime_seconds", "gauge", "Seconds since server start.");
+        head(
+            &mut o,
+            "warren_build_info",
+            "gauge",
+            "Build and config identity.",
+        );
+        let _ = writeln!(
+            o,
+            "warren_build_info{{version=\"{}\",commit=\"{}\",config_hash=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION"),
+            crate::build::COMMIT,
+            esc(config_hash)
+        );
+        head(
+            &mut o,
+            "warren_uptime_seconds",
+            "gauge",
+            "Seconds since server start.",
+        );
         let _ = writeln!(o, "warren_uptime_seconds {uptime_secs}");
 
-        head(&mut o, "warren_queries_total", "counter", "Queries by deciding stage, action, client group and qtype.");
+        head(
+            &mut o,
+            "warren_queries_total",
+            "counter",
+            "Queries by deciding stage, action, client group and qtype.",
+        );
         for ((stage, action, group, qtype), n) in &queries {
-            let _ = writeln!(o, "warren_queries_total{{stage=\"{}\",action=\"{}\",group=\"{}\",qtype=\"{}\"}} {n}", esc(stage), esc(action), esc(group), esc(qtype));
+            let _ = writeln!(
+                o,
+                "warren_queries_total{{stage=\"{}\",action=\"{}\",group=\"{}\",qtype=\"{}\"}} {n}",
+                esc(stage),
+                esc(action),
+                esc(group),
+                esc(qtype)
+            );
         }
-        head(&mut o, "warren_query_duration_seconds", "histogram", "End-to-end query latency.");
+        head(
+            &mut o,
+            "warren_query_duration_seconds",
+            "histogram",
+            "End-to-end query latency.",
+        );
         query_latency.render(&mut o, "warren_query_duration_seconds", "");
-        head(&mut o, "warren_query_source_duration_seconds", "histogram", "End-to-end query latency by answer source (cache, local, blocked, upstream, other).");
+        head(
+            &mut o,
+            "warren_query_source_duration_seconds",
+            "histogram",
+            "End-to-end query latency by answer source (cache, local, blocked, upstream, other).",
+        );
         for (src, raw) in Source::ALL.iter().zip(self.latency_by_source().iter()) {
-            let mut h = Histogram { sum: raw.sum, ..Default::default() };
+            let mut h = Histogram {
+                sum: raw.sum,
+                ..Default::default()
+            };
             let mut acc = 0;
             for (i, n) in raw.buckets.iter().enumerate() {
                 acc += n;
@@ -680,64 +889,201 @@ impl Metrics {
                 }
             }
             h.count = acc;
-            h.render(&mut o, "warren_query_source_duration_seconds", &format!("source=\"{}\"", src.as_str()));
+            h.render(
+                &mut o,
+                "warren_query_source_duration_seconds",
+                &format!("source=\"{}\"", src.as_str()),
+            );
         }
 
         if let Some(r) = resolver {
             let c = r.cache().stats();
-            head(&mut o, "warren_cache_entries", "gauge", "Entries in the answer cache.");
+            head(
+                &mut o,
+                "warren_cache_entries",
+                "gauge",
+                "Entries in the answer cache.",
+            );
             let _ = writeln!(o, "warren_cache_entries {}", c.entries);
-            head(&mut o, "warren_cache_requests_total", "counter", "Cache lookups by result.");
-            let _ = writeln!(o, "warren_cache_requests_total{{result=\"hit\"}} {}", c.hits);
-            let _ = writeln!(o, "warren_cache_requests_total{{result=\"stale\"}} {}", c.stale_hits);
-            let _ = writeln!(o, "warren_cache_requests_total{{result=\"miss\"}} {}", c.misses);
+            head(
+                &mut o,
+                "warren_cache_requests_total",
+                "counter",
+                "Cache lookups by result.",
+            );
+            let _ = writeln!(
+                o,
+                "warren_cache_requests_total{{result=\"hit\"}} {}",
+                c.hits
+            );
+            let _ = writeln!(
+                o,
+                "warren_cache_requests_total{{result=\"stale\"}} {}",
+                c.stale_hits
+            );
+            let _ = writeln!(
+                o,
+                "warren_cache_requests_total{{result=\"miss\"}} {}",
+                c.misses
+            );
             head(&mut o, "warren_rewrites", "gauge", "Active rewrite rules.");
             let _ = writeln!(o, "warren_rewrites {}", r.rewrites().len());
-            head(&mut o, "warren_rewrites_suppressed_redundant", "gauge", "Exact rewrite rules suppressed as redundant, by provider.");
+            head(
+                &mut o,
+                "warren_rewrites_suppressed_redundant",
+                "gauge",
+                "Exact rewrite rules suppressed as redundant, by provider.",
+            );
             for (p, n) in r.rewrites().suppressed_by_provider() {
-                let _ = writeln!(o, "warren_rewrites_suppressed_redundant{{provider=\"{}\"}} {n}", esc(&p));
+                let _ = writeln!(
+                    o,
+                    "warren_rewrites_suppressed_redundant{{provider=\"{}\"}} {n}",
+                    esc(&p)
+                );
             }
-            head(&mut o, "warren_blocklist_entries", "gauge", "Domains loaded per blocklist.");
+            head(
+                &mut o,
+                "warren_blocklist_entries",
+                "gauge",
+                "Domains loaded per blocklist.",
+            );
             let bs = r.blocker().stats();
             for l in &bs.lists {
-                let _ = writeln!(o, "warren_blocklist_entries{{list=\"{}\"}} {}", esc(&l.name), l.entries);
+                let _ = writeln!(
+                    o,
+                    "warren_blocklist_entries{{list=\"{}\"}} {}",
+                    esc(&l.name),
+                    l.entries
+                );
             }
-            head(&mut o, "warren_blocklist_raw_entries", "gauge", "Entries + regexes parsed per list before dedup.");
+            head(
+                &mut o,
+                "warren_blocklist_raw_entries",
+                "gauge",
+                "Entries + regexes parsed per list before dedup.",
+            );
             for l in &bs.lists {
-                let _ = writeln!(o, "warren_blocklist_raw_entries{{list=\"{}\"}} {}", esc(&l.name), l.raw);
+                let _ = writeln!(
+                    o,
+                    "warren_blocklist_raw_entries{{list=\"{}\"}} {}",
+                    esc(&l.name),
+                    l.raw
+                );
             }
-            head(&mut o, "warren_blocklist_unique_entries", "gauge", "Domains only this list provides.");
+            head(
+                &mut o,
+                "warren_blocklist_unique_entries",
+                "gauge",
+                "Domains only this list provides.",
+            );
             for l in &bs.lists {
-                let _ = writeln!(o, "warren_blocklist_unique_entries{{list=\"{}\"}} {}", esc(&l.name), l.unique);
+                let _ = writeln!(
+                    o,
+                    "warren_blocklist_unique_entries{{list=\"{}\"}} {}",
+                    esc(&l.name),
+                    l.unique
+                );
             }
-            head(&mut o, "warren_blocklist_skipped_lines", "gauge", "List lines skipped by the parser, by reason.");
+            head(
+                &mut o,
+                "warren_blocklist_skipped_lines",
+                "gauge",
+                "List lines skipped by the parser, by reason.",
+            );
             for l in &bs.lists {
                 for (k, n) in &l.skipped {
-                    let _ = writeln!(o, "warren_blocklist_skipped_lines{{list=\"{}\",reason=\"{}\"}} {n}", esc(&l.name), esc(k));
+                    let _ = writeln!(
+                        o,
+                        "warren_blocklist_skipped_lines{{list=\"{}\",reason=\"{}\"}} {n}",
+                        esc(&l.name),
+                        esc(k)
+                    );
                 }
             }
-            head(&mut o, "warren_blocklist_table_domains", "gauge", "Compiled blocklist table: domains by stage.");
-            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"raw\"}} {}", bs.raw_total);
-            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"unique\"}} {}", bs.unique);
-            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"pruned\"}} {}", bs.pruned);
-            let _ = writeln!(o, "warren_blocklist_table_domains{{stage=\"stored\"}} {}", bs.stored);
-            head(&mut o, "warren_blocklist_table_bytes", "gauge", "Compiled blocklist table memory by part.");
-            let _ = writeln!(o, "warren_blocklist_table_bytes{{part=\"table\"}} {}", bs.table_bytes);
-            let _ = writeln!(o, "warren_blocklist_table_bytes{{part=\"arena\"}} {}", bs.arena_bytes);
-            let _ = writeln!(o, "warren_blocklist_table_bytes{{part=\"masks\"}} {}", bs.mask_bytes);
-            head(&mut o, "warren_blocklist_build_seconds", "gauge", "Duration of the last blocklist table build.");
+            head(
+                &mut o,
+                "warren_blocklist_table_domains",
+                "gauge",
+                "Compiled blocklist table: domains by stage.",
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_domains{{stage=\"raw\"}} {}",
+                bs.raw_total
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_domains{{stage=\"unique\"}} {}",
+                bs.unique
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_domains{{stage=\"pruned\"}} {}",
+                bs.pruned
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_domains{{stage=\"stored\"}} {}",
+                bs.stored
+            );
+            head(
+                &mut o,
+                "warren_blocklist_table_bytes",
+                "gauge",
+                "Compiled blocklist table memory by part.",
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_bytes{{part=\"table\"}} {}",
+                bs.table_bytes
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_bytes{{part=\"arena\"}} {}",
+                bs.arena_bytes
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocklist_table_bytes{{part=\"masks\"}} {}",
+                bs.mask_bytes
+            );
+            head(
+                &mut o,
+                "warren_blocklist_build_seconds",
+                "gauge",
+                "Duration of the last blocklist table build.",
+            );
             let _ = writeln!(o, "warren_blocklist_build_seconds {}", bs.build_ms / 1e3);
         }
 
-        head(&mut o, "warren_blocklist_last_success_timestamp_seconds", "gauge", "Unix time of the last successful list download.");
+        head(
+            &mut o,
+            "warren_blocklist_last_success_timestamp_seconds",
+            "gauge",
+            "Unix time of the last successful list download.",
+        );
         for (n, m) in &s.lists {
             if let Some(t) = m.last_success {
-                let _ = writeln!(o, "warren_blocklist_last_success_timestamp_seconds{{list=\"{}\"}} {t}", esc(n));
+                let _ = writeln!(
+                    o,
+                    "warren_blocklist_last_success_timestamp_seconds{{list=\"{}\"}} {t}",
+                    esc(n)
+                );
             }
         }
-        head(&mut o, "warren_blocklist_update_failures_total", "counter", "Failed list downloads.");
+        head(
+            &mut o,
+            "warren_blocklist_update_failures_total",
+            "counter",
+            "Failed list downloads.",
+        );
         for (n, m) in &s.lists {
-            let _ = writeln!(o, "warren_blocklist_update_failures_total{{list=\"{}\"}} {}", esc(n), m.failures);
+            let _ = writeln!(
+                o,
+                "warren_blocklist_update_failures_total{{list=\"{}\"}} {}",
+                esc(n),
+                m.failures
+            );
         }
 
         crate::upstream::score::board().render(&mut o);
@@ -745,119 +1091,381 @@ impl Metrics {
         if let Some(r) = resolver {
             r.ratelimit().render(&mut o);
             let a = r.adaptive_ttl();
-            head(&mut o, "warren_blocked_ttl_extended_total", "counter", "Blocked answers sent with the longer blocking.adaptive_ttl TTL.");
-            let _ = writeln!(o, "warren_blocked_ttl_extended_total {}", a.extended_total.load(std::sync::atomic::Ordering::Relaxed));
+            head(
+                &mut o,
+                "warren_blocked_ttl_extended_total",
+                "counter",
+                "Blocked answers sent with the longer blocking.adaptive_ttl TTL.",
+            );
+            let _ = writeln!(
+                o,
+                "warren_blocked_ttl_extended_total {}",
+                a.extended_total.load(std::sync::atomic::Ordering::Relaxed)
+            );
             if a.enabled() {
-                head(&mut o, "warren_blocked_ttl_hot_pairs", "gauge", "Client/name pairs over blocking.adaptive_ttl.threshold_per_hour in the current hour.");
+                head(
+                    &mut o,
+                    "warren_blocked_ttl_hot_pairs",
+                    "gauge",
+                    "Client/name pairs over blocking.adaptive_ttl.threshold_per_hour in the current hour.",
+                );
                 let _ = writeln!(o, "warren_blocked_ttl_hot_pairs {}", a.hot_pairs());
             }
         }
-        head(&mut o, "warren_cache_predictive_prefetch_total", "counter", "Upstream refreshes issued by predictive prefetch.");
-        let _ = writeln!(o, "warren_cache_predictive_prefetch_total {}", crate::cache::predict::prefetched_total());
-        head(&mut o, "warren_cache_predictive_hits_total", "counter", "Cache hits served from entries inserted by predictive prefetch.");
-        let _ = writeln!(o, "warren_cache_predictive_hits_total {}", crate::cache::predict::hits_total());
-        head(&mut o, "warren_upstream_errors_total", "counter", "Upstream query failures (error or timeout).");
+        head(
+            &mut o,
+            "warren_cache_predictive_prefetch_total",
+            "counter",
+            "Upstream refreshes issued by predictive prefetch.",
+        );
+        let _ = writeln!(
+            o,
+            "warren_cache_predictive_prefetch_total {}",
+            crate::cache::predict::prefetched_total()
+        );
+        head(
+            &mut o,
+            "warren_cache_predictive_hits_total",
+            "counter",
+            "Cache hits served from entries inserted by predictive prefetch.",
+        );
+        let _ = writeln!(
+            o,
+            "warren_cache_predictive_hits_total {}",
+            crate::cache::predict::hits_total()
+        );
+        head(
+            &mut o,
+            "warren_upstream_errors_total",
+            "counter",
+            "Upstream query failures (error or timeout).",
+        );
         for (u, n) in &s.upstream_errors {
-            let _ = writeln!(o, "warren_upstream_errors_total{{upstream=\"{}\"}} {n}", esc(u));
+            let _ = writeln!(
+                o,
+                "warren_upstream_errors_total{{upstream=\"{}\"}} {n}",
+                esc(u)
+            );
         }
-        head(&mut o, "warren_upstream_connections_opened_total", "counter", "New TCP/TLS connections opened to upstreams.");
+        head(
+            &mut o,
+            "warren_upstream_connections_opened_total",
+            "counter",
+            "New TCP/TLS connections opened to upstreams.",
+        );
         for (u, n) in &s.upstream_conns_opened {
-            let _ = writeln!(o, "warren_upstream_connections_opened_total{{upstream=\"{}\"}} {n}", esc(u));
+            let _ = writeln!(
+                o,
+                "warren_upstream_connections_opened_total{{upstream=\"{}\"}} {n}",
+                esc(u)
+            );
         }
-        head(&mut o, "warren_upstream_connections_reused_total", "counter", "Upstream queries answered over a pooled, already-open TCP/TLS connection.");
+        head(
+            &mut o,
+            "warren_upstream_connections_reused_total",
+            "counter",
+            "Upstream queries answered over a pooled, already-open TCP/TLS connection.",
+        );
         for (u, n) in &s.upstream_conns_reused {
-            let _ = writeln!(o, "warren_upstream_connections_reused_total{{upstream=\"{}\"}} {n}", esc(u));
+            let _ = writeln!(
+                o,
+                "warren_upstream_connections_reused_total{{upstream=\"{}\"}} {n}",
+                esc(u)
+            );
         }
-        head(&mut o, "warren_client_requests_total", "counter", "Client DNS requests by transport protocol (udp, tcp, dot, doh, doq).");
+        head(
+            &mut o,
+            "warren_client_requests_total",
+            "counter",
+            "Client DNS requests by transport protocol (udp, tcp, dot, doh, doq).",
+        );
         for p in Transport::ALL {
-            let _ = writeln!(o, "warren_client_requests_total{{protocol=\"{}\"}} {}", p.as_str(), self.transport_total(p));
+            let _ = writeln!(
+                o,
+                "warren_client_requests_total{{protocol=\"{}\"}} {}",
+                p.as_str(),
+                self.transport_total(p)
+            );
         }
-        head(&mut o, "warren_upstream_coalesced_total", "counter", "Cache misses/refreshes that joined an in-flight upstream query instead of sending a new one.");
-        let _ = writeln!(o, "warren_upstream_coalesced_total {}", self.upstream_coalesced_total());
-        head(&mut o, "warren_upstream_duration_seconds", "histogram", "Successful upstream query latency.");
+        head(
+            &mut o,
+            "warren_upstream_coalesced_total",
+            "counter",
+            "Cache misses/refreshes that joined an in-flight upstream query instead of sending a new one.",
+        );
+        let _ = writeln!(
+            o,
+            "warren_upstream_coalesced_total {}",
+            self.upstream_coalesced_total()
+        );
+        head(
+            &mut o,
+            "warren_upstream_duration_seconds",
+            "histogram",
+            "Successful upstream query latency.",
+        );
         for (u, h) in &s.upstream_latency {
-            h.render(&mut o, "warren_upstream_duration_seconds", &format!("upstream=\"{}\"", esc(u)));
+            h.render(
+                &mut o,
+                "warren_upstream_duration_seconds",
+                &format!("upstream=\"{}\"", esc(u)),
+            );
         }
 
-        head(&mut o, "warren_provider_up", "gauge", "Rewrite provider health (1 = last run/publish ok).");
+        head(
+            &mut o,
+            "warren_provider_up",
+            "gauge",
+            "Rewrite provider health (1 = last run/publish ok).",
+        );
         for p in providers {
-            let _ = writeln!(o, "warren_provider_up{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.up));
+            let _ = writeln!(
+                o,
+                "warren_provider_up{{provider=\"{}\"}} {}",
+                esc(&p.name),
+                u8::from(p.up)
+            );
         }
-        head(&mut o, "warren_provider_last_publish_timestamp_seconds", "gauge", "Unix time of the provider's last successful publish.");
+        head(
+            &mut o,
+            "warren_provider_last_publish_timestamp_seconds",
+            "gauge",
+            "Unix time of the provider's last successful publish.",
+        );
         for p in providers {
-            let Some(t) = p.last_success_unix else { continue };
-            let _ = writeln!(o, "warren_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}", esc(&p.name));
+            let Some(t) = p.last_success_unix else {
+                continue;
+            };
+            let _ = writeln!(
+                o,
+                "warren_provider_last_publish_timestamp_seconds{{provider=\"{}\"}} {t}",
+                esc(&p.name)
+            );
         }
-        head(&mut o, "warren_provider_cache_loaded", "gauge", "1 if the provider's on-disk snapshot was loaded at startup.");
+        head(
+            &mut o,
+            "warren_provider_cache_loaded",
+            "gauge",
+            "1 if the provider's on-disk snapshot was loaded at startup.",
+        );
         for p in providers {
-            let _ = writeln!(o, "warren_provider_cache_loaded{{provider=\"{}\"}} {}", esc(&p.name), u8::from(p.cached_at_unix.is_some()));
+            let _ = writeln!(
+                o,
+                "warren_provider_cache_loaded{{provider=\"{}\"}} {}",
+                esc(&p.name),
+                u8::from(p.cached_at_unix.is_some())
+            );
         }
-        head(&mut o, "warren_provider_cache_age_seconds", "gauge", "Age of the loaded on-disk provider snapshot (fetched_at to now).");
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        head(
+            &mut o,
+            "warren_provider_cache_age_seconds",
+            "gauge",
+            "Age of the loaded on-disk provider snapshot (fetched_at to now).",
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         for p in providers {
             let Some(t) = p.cached_at_unix else { continue };
-            let _ = writeln!(o, "warren_provider_cache_age_seconds{{provider=\"{}\"}} {}", esc(&p.name), now.saturating_sub(t));
+            let _ = writeln!(
+                o,
+                "warren_provider_cache_age_seconds{{provider=\"{}\"}} {}",
+                esc(&p.name),
+                now.saturating_sub(t)
+            );
         }
 
         head(&mut o, "warren_peer_up", "gauge", "Peer /health reachable.");
         for (p, (up, _)) in &s.peers {
             let _ = writeln!(o, "warren_peer_up{{peer=\"{}\"}} {}", esc(p), u8::from(*up));
         }
-        head(&mut o, "warren_peer_config_in_sync", "gauge", "Peer config hash equals ours.");
+        head(
+            &mut o,
+            "warren_peer_config_in_sync",
+            "gauge",
+            "Peer config hash equals ours.",
+        );
         for (p, (_, ok)) in &s.peers {
-            let _ = writeln!(o, "warren_peer_config_in_sync{{peer=\"{}\"}} {}", esc(p), u8::from(*ok));
+            let _ = writeln!(
+                o,
+                "warren_peer_config_in_sync{{peer=\"{}\"}} {}",
+                esc(p),
+                u8::from(*ok)
+            );
         }
 
-        head(&mut o, "warren_vrrp_state", "gauge", "Last keepalived state reported via notify-state (1 = current).");
+        head(
+            &mut o,
+            "warren_vrrp_state",
+            "gauge",
+            "Last keepalived state reported via notify-state (1 = current).",
+        );
         if let Some(st) = &s.vrrp_state {
             for k in ["MASTER", "BACKUP", "FAULT"] {
-                let _ = writeln!(o, "warren_vrrp_state{{state=\"{k}\"}} {}", u8::from(st == k));
+                let _ = writeln!(
+                    o,
+                    "warren_vrrp_state{{state=\"{k}\"}} {}",
+                    u8::from(st == k)
+                );
             }
         }
 
-        head(&mut o, "warren_alerts_total", "counter", "ntfy alerts by outcome.");
-        let _ = writeln!(o, "warren_alerts_total{{result=\"sent\"}} {}", s.alerts_sent);
-        let _ = writeln!(o, "warren_alerts_total{{result=\"suppressed\"}} {}", s.alerts_suppressed);
+        head(
+            &mut o,
+            "warren_alerts_total",
+            "counter",
+            "ntfy alerts by outcome.",
+        );
+        let _ = writeln!(
+            o,
+            "warren_alerts_total{{result=\"sent\"}} {}",
+            s.alerts_sent
+        );
+        let _ = writeln!(
+            o,
+            "warren_alerts_total{{result=\"suppressed\"}} {}",
+            s.alerts_suppressed
+        );
 
-        head(&mut o, "warren_plugin_calls_total", "counter", "Plugin hook calls by result (ok, error, timeout, fuel).");
+        head(
+            &mut o,
+            "warren_plugin_calls_total",
+            "counter",
+            "Plugin hook calls by result (ok, error, timeout, fuel).",
+        );
         for ((p, h, r), n) in &s.plugin_calls {
-            let _ = writeln!(o, "warren_plugin_calls_total{{plugin=\"{}\",hook=\"{}\",result=\"{}\"}} {n}", esc(p), esc(h), esc(r));
+            let _ = writeln!(
+                o,
+                "warren_plugin_calls_total{{plugin=\"{}\",hook=\"{}\",result=\"{}\"}} {n}",
+                esc(p),
+                esc(h),
+                esc(r)
+            );
         }
-        head(&mut o, "warren_plugin_xcalls_total", "counter", "host.call-plugin calls between plugins by result.");
+        head(
+            &mut o,
+            "warren_plugin_xcalls_total",
+            "counter",
+            "host.call-plugin calls between plugins by result.",
+        );
         for ((f, t, r), n) in &s.plugin_xcalls {
-            let _ = writeln!(o, "warren_plugin_xcalls_total{{from=\"{}\",to=\"{}\",result=\"{}\"}} {n}", esc(f), esc(t), esc(r));
+            let _ = writeln!(
+                o,
+                "warren_plugin_xcalls_total{{from=\"{}\",to=\"{}\",result=\"{}\"}} {n}",
+                esc(f),
+                esc(t),
+                esc(r)
+            );
         }
-        head(&mut o, "warren_plugin_log_dropped_total", "counter", "Query-log / event deliveries dropped (queue_full, batch_failed, events_lagged).");
+        head(
+            &mut o,
+            "warren_plugin_log_dropped_total",
+            "counter",
+            "Query-log / event deliveries dropped (queue_full, batch_failed, events_lagged).",
+        );
         for ((p, r), n) in &s.plugin_dropped {
-            let _ = writeln!(o, "warren_plugin_log_dropped_total{{plugin=\"{}\",reason=\"{r}\"}} {n}", esc(p));
+            let _ = writeln!(
+                o,
+                "warren_plugin_log_dropped_total{{plugin=\"{}\",reason=\"{r}\"}} {n}",
+                esc(p)
+            );
         }
-        head(&mut o, "warren_plugin_log_spool_events", "gauge", "Query-log events spooled on disk waiting for replay (hooks.log.spool_max_mb).");
+        head(
+            &mut o,
+            "warren_plugin_log_spool_events",
+            "gauge",
+            "Query-log events spooled on disk waiting for replay (hooks.log.spool_max_mb).",
+        );
         for (p, m) in &s.plugin_spool {
-            let _ = writeln!(o, "warren_plugin_log_spool_events{{plugin=\"{}\"}} {}", esc(p), m.events);
+            let _ = writeln!(
+                o,
+                "warren_plugin_log_spool_events{{plugin=\"{}\"}} {}",
+                esc(p),
+                m.events
+            );
         }
-        head(&mut o, "warren_plugin_log_spool_bytes", "gauge", "Size of the on-disk query-log spool.");
+        head(
+            &mut o,
+            "warren_plugin_log_spool_bytes",
+            "gauge",
+            "Size of the on-disk query-log spool.",
+        );
         for (p, m) in &s.plugin_spool {
-            let _ = writeln!(o, "warren_plugin_log_spool_bytes{{plugin=\"{}\"}} {}", esc(p), m.bytes);
+            let _ = writeln!(
+                o,
+                "warren_plugin_log_spool_bytes{{plugin=\"{}\"}} {}",
+                esc(p),
+                m.bytes
+            );
         }
-        head(&mut o, "warren_plugin_log_spooled_total", "counter", "Query-log events written to the spool after a failed batch.");
+        head(
+            &mut o,
+            "warren_plugin_log_spooled_total",
+            "counter",
+            "Query-log events written to the spool after a failed batch.",
+        );
         for (p, m) in &s.plugin_spool {
-            let _ = writeln!(o, "warren_plugin_log_spooled_total{{plugin=\"{}\"}} {}", esc(p), m.spooled);
+            let _ = writeln!(
+                o,
+                "warren_plugin_log_spooled_total{{plugin=\"{}\"}} {}",
+                esc(p),
+                m.spooled
+            );
         }
-        head(&mut o, "warren_plugin_log_replayed_total", "counter", "Spooled query-log events delivered after the plugin recovered.");
+        head(
+            &mut o,
+            "warren_plugin_log_replayed_total",
+            "counter",
+            "Spooled query-log events delivered after the plugin recovered.",
+        );
         for (p, m) in &s.plugin_spool {
-            let _ = writeln!(o, "warren_plugin_log_replayed_total{{plugin=\"{}\"}} {}", esc(p), m.replayed);
+            let _ = writeln!(
+                o,
+                "warren_plugin_log_replayed_total{{plugin=\"{}\"}} {}",
+                esc(p),
+                m.replayed
+            );
         }
-        head(&mut o, "warren_plugin_call_duration_seconds", "histogram", "Plugin hook call latency.");
+        head(
+            &mut o,
+            "warren_plugin_call_duration_seconds",
+            "histogram",
+            "Plugin hook call latency.",
+        );
         for ((p, h), hist) in &s.plugin_latency {
-            hist.render(&mut o, "warren_plugin_call_duration_seconds", &format!("plugin=\"{}\",hook=\"{}\"", esc(p), esc(h)));
+            hist.render(
+                &mut o,
+                "warren_plugin_call_duration_seconds",
+                &format!("plugin=\"{}\",hook=\"{}\"", esc(p), esc(h)),
+            );
         }
-        head(&mut o, "warren_plugin_filtered_total", "counter", "Hot hook calls skipped because the plugin's filters did not match.");
+        head(
+            &mut o,
+            "warren_plugin_filtered_total",
+            "counter",
+            "Hot hook calls skipped because the plugin's filters did not match.",
+        );
         for ((p, h), n) in &s.plugin_skips {
-            let _ = writeln!(o, "warren_plugin_filtered_total{{plugin=\"{}\",hook=\"{}\"}} {n}", esc(p), esc(h));
+            let _ = writeln!(
+                o,
+                "warren_plugin_filtered_total{{plugin=\"{}\",hook=\"{}\"}} {n}",
+                esc(p),
+                esc(h)
+            );
         }
-        head(&mut o, "warren_plugin_breaker_trips_total", "counter", "Circuit breaker openings per plugin.");
+        head(
+            &mut o,
+            "warren_plugin_breaker_trips_total",
+            "counter",
+            "Circuit breaker openings per plugin.",
+        );
         for (p, n) in &s.plugin_breaker_trips {
-            let _ = writeln!(o, "warren_plugin_breaker_trips_total{{plugin=\"{}\"}} {n}", esc(p));
+            let _ = writeln!(
+                o,
+                "warren_plugin_breaker_trips_total{{plugin=\"{}\"}} {n}",
+                esc(p)
+            );
         }
         crate::plugins::runtime::render_metrics(&mut o);
         o
@@ -892,7 +1500,14 @@ mod tests {
         h.buckets[BUCKETS.len()] = 1;
         assert_eq!(h.quantile_ms(1.0), Some(5000.0));
         assert!(h.quantile_ms(0.99).unwrap() <= 2.5);
-        let d = h.delta(&RawHist { buckets: { let mut b = [0; BUCKETS.len() + 1]; b[2] = 40; b }, sum: 0.0 });
+        let d = h.delta(&RawHist {
+            buckets: {
+                let mut b = [0; BUCKETS.len() + 1];
+                b[2] = 40;
+                b
+            },
+            sum: 0.0,
+        });
         assert_eq!(d.count(), 61);
     }
 
@@ -900,12 +1515,27 @@ mod tests {
     fn latency_split_by_source_and_sampled() {
         use crate::pipeline::Stage;
         let m = Metrics::default();
-        m.query(&trace(Stage::Cache, "hit", None, "A"), Duration::from_micros(200));
-        m.query(&trace(Stage::Blocking, "block", None, "A"), Duration::from_micros(300));
-        m.query(&trace(Stage::Rewrite, "answer", None, "A"), Duration::from_micros(300));
-        m.query(&trace(Stage::Upstream, "answer", None, "A"), Duration::from_millis(20));
+        m.query(
+            &trace(Stage::Cache, "hit", None, "A"),
+            Duration::from_micros(200),
+        );
+        m.query(
+            &trace(Stage::Blocking, "block", None, "A"),
+            Duration::from_micros(300),
+        );
+        m.query(
+            &trace(Stage::Rewrite, "answer", None, "A"),
+            Duration::from_micros(300),
+        );
+        m.query(
+            &trace(Stage::Upstream, "answer", None, "A"),
+            Duration::from_millis(20),
+        );
         m.sample_latency(100);
-        m.query(&trace(Stage::Upstream, "answer", None, "A"), Duration::from_millis(20));
+        m.query(
+            &trace(Stage::Upstream, "answer", None, "A"),
+            Duration::from_millis(20),
+        );
         m.sample_latency(160);
         let q = m.query_latency();
         assert_eq!(q.total.count, 5);
@@ -915,10 +1545,20 @@ mod tests {
         }
         assert_eq!(q.by_source["upstream"].count, 2);
         assert!(q.by_source["upstream"].p50_ms.unwrap() > 10.0);
-        assert_eq!(q.series.iter().map(|p| (p.ts, p.latency.count)).collect::<Vec<_>>(), vec![(100, 4), (160, 1)]);
+        assert_eq!(
+            q.series
+                .iter()
+                .map(|p| (p.ts, p.latency.count))
+                .collect::<Vec<_>>(),
+            vec![(100, 4), (160, 1)]
+        );
         let out = m.render(None, &[], "h", 0);
-        assert!(out.contains("warren_query_source_duration_seconds_count{source=\"upstream\"} 2\n"));
-        assert!(out.contains("warren_query_source_duration_seconds_bucket{source=\"cache\",le=\"0.0005\"} 1\n"));
+        assert!(
+            out.contains("warren_query_source_duration_seconds_count{source=\"upstream\"} 2\n")
+        );
+        assert!(out.contains(
+            "warren_query_source_duration_seconds_bucket{source=\"cache\",le=\"0.0005\"} 1\n"
+        ));
         assert!(out.contains("warren_query_duration_seconds_count 5\n"));
     }
 
@@ -938,13 +1578,23 @@ mod tests {
         assert_eq!(esc("a\"b\\"), "a\\\"b\\\\");
     }
 
-    fn trace(stage: crate::pipeline::Stage, decision: &str, group: Option<&str>, qtype: &str) -> Trace {
+    fn trace(
+        stage: crate::pipeline::Stage,
+        decision: &str,
+        group: Option<&str>,
+        qtype: &str,
+    ) -> Trace {
         Trace {
             name: "x.test".into(),
             qtype: qtype.into(),
             client: std::net::IpAddr::from([127, 0, 0, 1]),
             group: group.map(String::from),
-            steps: vec![crate::pipeline::TraceStep { stage, decision: decision.into(), rule: None, detail: None }],
+            steps: vec![crate::pipeline::TraceStep {
+                stage,
+                decision: decision.into(),
+                rule: None,
+                detail: None,
+            }],
             decided_by: Some(stage),
         }
     }
@@ -952,8 +1602,13 @@ mod tests {
     #[test]
     fn stage_names_match_serde() {
         use crate::pipeline::Stage::*;
-        for s in [Acl, TempRules, Rewrite, Forwarder, Blocking, Cache, Upstream, Rebinding, Plugin] {
-            assert_eq!(serde_json::to_value(s).unwrap().as_str().unwrap(), stage_name(s));
+        for s in [
+            Acl, TempRules, Rewrite, Forwarder, Blocking, Cache, Upstream, Rebinding, Plugin,
+        ] {
+            assert_eq!(
+                serde_json::to_value(s).unwrap().as_str().unwrap(),
+                stage_name(s)
+            );
         }
     }
 
@@ -964,13 +1619,18 @@ mod tests {
             for _ in 0..8 {
                 sc.spawn(|| {
                     for _ in 0..100 {
-                        m.query(&trace(crate::pipeline::Stage::Cache, "hit", Some("lan"), "A"), Duration::from_millis(3));
+                        m.query(
+                            &trace(crate::pipeline::Stage::Cache, "hit", Some("lan"), "A"),
+                            Duration::from_millis(3),
+                        );
                     }
                 });
             }
         });
         let out = m.render(None, &[], "h", 0);
-        assert!(out.contains("warren_queries_total{stage=\"cache\",action=\"hit\",group=\"lan\",qtype=\"A\"} 800\n"));
+        assert!(out.contains(
+            "warren_queries_total{stage=\"cache\",action=\"hit\",group=\"lan\",qtype=\"A\"} 800\n"
+        ));
         assert!(out.contains("warren_query_duration_seconds_bucket{le=\"0.0025\"} 0\n"));
         assert!(out.contains("warren_query_duration_seconds_bucket{le=\"0.005\"} 800\n"));
         assert!(out.contains("warren_query_duration_seconds_bucket{le=\"+Inf\"} 800\n"));
@@ -982,7 +1642,10 @@ mod tests {
     #[test]
     fn rendered_metric_names_snapshot() {
         let m = Metrics::default();
-        m.query(&trace(crate::pipeline::Stage::Blocking, "block", None, ""), Duration::from_millis(1));
+        m.query(
+            &trace(crate::pipeline::Stage::Blocking, "block", None, ""),
+            Duration::from_millis(1),
+        );
         m.upstream_ok("u", Duration::from_millis(1));
         m.upstream_err("u");
         m.upstream_conn_opened("u");
@@ -1010,7 +1673,12 @@ mod tests {
         m.plugin_breaker_trip("pl");
         crate::upstream::score::board().record_ok("u", Duration::from_millis(1));
         crate::upstream::dnssec::record("u", Some(true), String::new(), &Default::default());
-        let prov = [ProviderMetric { name: "d".into(), up: true, last_success_unix: Some(1), cached_at_unix: Some(1) }];
+        let prov = [ProviderMetric {
+            name: "d".into(),
+            up: true,
+            last_success_unix: Some(1),
+            cached_at_unix: Some(1),
+        }];
         let out = m.render(None, &prov, "h", 0);
         let mut lines: Vec<String> = Vec::new();
         for l in out.lines() {
@@ -1022,10 +1690,26 @@ mod tests {
                 // series name + label keys (values dropped, le kept since buckets are fixed)
                 let (series, _) = l.rsplit_once(' ').unwrap();
                 let (name, labels) = series.split_once('{').unwrap_or((series, ""));
-                if name.starts_with("warren_plugin_") && !name.starts_with("warren_plugin_c") && !name.starts_with("warren_plugin_log") && !name.starts_with("warren_plugin_f") && !name.starts_with("warren_plugin_b") {
+                if name.starts_with("warren_plugin_")
+                    && !name.starts_with("warren_plugin_c")
+                    && !name.starts_with("warren_plugin_log")
+                    && !name.starts_with("warren_plugin_f")
+                    && !name.starts_with("warren_plugin_b")
+                {
                     continue;
                 }
-                let keys: Vec<&str> = labels.trim_end_matches('}').split(',').filter(|kv| !kv.is_empty()).map(|kv| if kv.starts_with("le=") { kv } else { kv.split('=').next().unwrap() }).collect();
+                let keys: Vec<&str> = labels
+                    .trim_end_matches('}')
+                    .split(',')
+                    .filter(|kv| !kv.is_empty())
+                    .map(|kv| {
+                        if kv.starts_with("le=") {
+                            kv
+                        } else {
+                            kv.split('=').next().unwrap()
+                        }
+                    })
+                    .collect();
                 format!("{name}{{{}}}", keys.join(","))
             };
             if !lines.contains(&line) {

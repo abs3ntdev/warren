@@ -85,7 +85,17 @@ impl Server {
         }
 
         let tls_addrs = match &cfg.server.tls {
-            Some(t) => crate::tls_listen::start(t, resolver.clone(), &cfg.server.state_dir, &mut tasks, rx.clone()).await?.0,
+            Some(t) => {
+                crate::tls_listen::start(
+                    t,
+                    resolver.clone(),
+                    &cfg.server.state_dir,
+                    &mut tasks,
+                    rx.clone(),
+                )
+                .await?
+                .0
+            }
             None => Default::default(),
         };
 
@@ -133,7 +143,10 @@ impl Server {
         tasks.spawn(crate::config_sync::run(server.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
         tasks.spawn(latency_sampler(rx.clone()));
-        tasks.spawn(crate::upstream::dnssec::run(server.resolver.clone(), rx.clone()));
+        tasks.spawn(crate::upstream::dnssec::run(
+            server.resolver.clone(),
+            rx.clone(),
+        ));
         // Always present: enabled/persist can be turned on by a later reload.
         tasks.spawn(cache_persister(server.clone(), rx.clone()));
         // Providers register after `static` (done in Resolver::new), giving static > pangolin > docker.
@@ -168,7 +181,9 @@ impl Server {
             .set_list_sink(Arc::new(crate::plugins::blocklist::BlockerSink(
                 server.resolver.blocker().clone(),
             )));
-        server.plugins.set_group_sink(server.resolver.blocker().clone());
+        server
+            .plugins
+            .set_group_sink(server.resolver.blocker().clone());
         // Plugins register after the built-in providers: static > pangolin > docker > plugins.
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;
@@ -192,8 +207,15 @@ impl Server {
             .context("server started without a config path")?;
         let cfg = Config::load(path)?;
         let old = self.resolver.config();
-        let cache_schedule_changed = (old.cache.enabled, old.cache.persist, old.cache.persist_interval_secs)
-            != (cfg.cache.enabled, cfg.cache.persist, cfg.cache.persist_interval_secs);
+        let cache_schedule_changed = (
+            old.cache.enabled,
+            old.cache.persist,
+            old.cache.persist_interval_secs,
+        ) != (
+            cfg.cache.enabled,
+            cfg.cache.persist,
+            cfg.cache.persist_interval_secs,
+        );
         self.resolver.reload(&cfg)?;
         if cache_schedule_changed {
             self.cache_reconfigured.notify_one();
@@ -228,15 +250,32 @@ impl Server {
             "hash": hash, "dir": dir, "files": files,
             "config": serde_json::to_value(cfg).unwrap_or_default(),
         });
-        crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::ConfigReloaded, hash, detail.to_string());
+        crate::plugins::bg::emit(
+            crate::plugins::hot::ex::events::EventKind::ConfigReloaded,
+            hash,
+            detail.to_string(),
+        );
     }
 
     /// Validate `files` as a config, write them to the config path (directory mode removes
     /// config files not in `files`), reload, and tag the change with `source`.
-    pub async fn apply_config(&self, dir: bool, files: std::collections::BTreeMap<String, String>, source: &str) -> Result<String> {
-        let path = self.config_path.as_ref().context("server started without a config path")?;
+    pub async fn apply_config(
+        &self,
+        dir: bool,
+        files: std::collections::BTreeMap<String, String>,
+        source: &str,
+    ) -> Result<String> {
+        let path = self
+            .config_path
+            .as_ref()
+            .context("server started without a config path")?;
         let snap = crate::snapshot::Snapshot {
-            meta: crate::snapshot::SnapshotMeta { id: "apply".into(), created_at: 0, hash: String::new(), reason: source.into() },
+            meta: crate::snapshot::SnapshotMeta {
+                id: "apply".into(),
+                created_at: 0,
+                hash: String::new(),
+                reason: source.into(),
+            },
             dir,
             files,
         };
@@ -412,37 +451,37 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
             return Box::pin(async move { plugin_route(&server, &rest, query.as_deref()).await });
         }
         let r = match path {
-        "/health" => {
-            let cfg = server.resolver.config();
-            let degraded = upstreams_down(&cfg);
-            let mut v = serde_json::json!({
-                "status": if degraded.is_some() { "degraded" } else { "ok" },
-                "uptime_secs": server.started.elapsed().as_secs(),
-                "providers": server.providers.snapshot(),
-                "config_hash": crate::cluster::config_hash(&cfg),
-                "sync_hash": server.sync.hash(),
-                "version": env!("CARGO_PKG_VERSION"),
-                "build": crate::build::local(),
-            });
-            let code = match degraded {
-                Some(reason) => {
-                    v["reason"] = reason.into();
-                    http::StatusCode::SERVICE_UNAVAILABLE
-                }
-                None => http::StatusCode::OK,
-            };
-            (code, "application/json", v.to_string())
-        }
-        "/metrics" => (
-            http::StatusCode::OK,
-            "text/plain; version=0.0.4",
-            server.render_metrics(),
-        ),
-        _ => (
-            http::StatusCode::NOT_FOUND,
-            "application/json",
-            "{\"error\":\"not found\"}".to_string(),
-        ),
+            "/health" => {
+                let cfg = server.resolver.config();
+                let degraded = upstreams_down(&cfg);
+                let mut v = serde_json::json!({
+                    "status": if degraded.is_some() { "degraded" } else { "ok" },
+                    "uptime_secs": server.started.elapsed().as_secs(),
+                    "providers": server.providers.snapshot(),
+                    "config_hash": crate::cluster::config_hash(&cfg),
+                    "sync_hash": server.sync.hash(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "build": crate::build::local(),
+                });
+                let code = match degraded {
+                    Some(reason) => {
+                        v["reason"] = reason.into();
+                        http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                    None => http::StatusCode::OK,
+                };
+                (code, "application/json", v.to_string())
+            }
+            "/metrics" => (
+                http::StatusCode::OK,
+                "text/plain; version=0.0.4",
+                server.render_metrics(),
+            ),
+            _ => (
+                http::StatusCode::NOT_FOUND,
+                "application/json",
+                "{\"error\":\"not found\"}".to_string(),
+            ),
         };
         Box::pin(std::future::ready(r))
     });
@@ -451,8 +490,19 @@ async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<b
 
 /// `/health` degraded reason: every configured upstream is down per `[health]`.
 fn upstreams_down(cfg: &crate::config::Config) -> Option<String> {
-    let labels: Vec<String> = cfg.upstream.servers.iter().filter_map(|s| crate::upstream::Upstream::parse(s).ok()).map(|u| u.label()).collect();
-    crate::upstream::score::board().all_down(&labels, cfg.health.upstream_failures, cfg.health.upstream_down_secs, std::time::Instant::now())
+    let labels: Vec<String> = cfg
+        .upstream
+        .servers
+        .iter()
+        .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
+        .map(|u| u.label())
+        .collect();
+    crate::upstream::score::board().all_down(
+        &labels,
+        cfg.health.upstream_failures,
+        cfg.health.upstream_down_secs,
+        std::time::Instant::now(),
+    )
 }
 
 /// `GET /plugins/<name>/<method>?k=v&...` -> plugin `control.call(method, {"k": "v", ...})`.
@@ -460,18 +510,30 @@ fn upstreams_down(cfg: &crate::config::Config) -> Option<String> {
 async fn plugin_route(server: &Server, rest: &str, query: Option<&str>) -> HttpResponse {
     let json = "application/json";
     let err = |status, m: String| (status, json, serde_json::json!({ "error": m }).to_string());
-    let Some((name, method)) = rest.split_once('/').filter(|(n, m)| !n.is_empty() && !m.is_empty() && !m.contains('/')) else {
-        return err(http::StatusCode::NOT_FOUND, "use /plugins/<name>/<method>".into());
+    let Some((name, method)) = rest
+        .split_once('/')
+        .filter(|(n, m)| !n.is_empty() && !m.is_empty() && !m.contains('/'))
+    else {
+        return err(
+            http::StatusCode::NOT_FOUND,
+            "use /plugins/<name>/<method>".into(),
+        );
     };
     let mut params = serde_json::Map::new();
     for kv in query.unwrap_or("").split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         params.insert(pct_decode(k), serde_json::Value::String(pct_decode(v)));
     }
-    let params = if params.is_empty() { "null".to_string() } else { serde_json::Value::Object(params).to_string() };
+    let params = if params.is_empty() {
+        "null".to_string()
+    } else {
+        serde_json::Value::Object(params).to_string()
+    };
     match server.plugins.call(name, method, &params).await {
         Ok(body) => (http::StatusCode::OK, json, body),
-        Err(e) if e.to_string().contains("not running") => err(http::StatusCode::NOT_FOUND, format!("{e:#}")),
+        Err(e) if e.to_string().contains("not running") => {
+            err(http::StatusCode::NOT_FOUND, format!("{e:#}"))
+        }
         Err(e) => err(http::StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
 }
@@ -483,7 +545,10 @@ fn pct_decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 Some(v) => {
                     out.push(v);
                     i += 2;
@@ -501,10 +566,22 @@ fn pct_decode(s: &str) -> String {
 type HttpResponse = (http::StatusCode, &'static str, String);
 
 /// Maps a request path and query to a response.
-type HttpHandler = Arc<dyn Fn(&str, Option<&str>) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + Send>> + Send + Sync>;
+type HttpHandler = Arc<
+    dyn Fn(
+            &str,
+            Option<&str>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// HTTP/1.1 server (hyper) for the health/metrics endpoints.
-async fn serve_http_with(l: TcpListener, handler: HttpHandler, api: Option<Arc<crate::api::AppState>>, mut stop: watch::Receiver<bool>) {
+async fn serve_http_with(
+    l: TcpListener,
+    handler: HttpHandler,
+    api: Option<Arc<crate::api::AppState>>,
+    mut stop: watch::Receiver<bool>,
+) {
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper_util::rt::{TokioIo, TokioTimer};
@@ -580,7 +657,10 @@ async fn latency_sampler(mut stop: watch::Receiver<bool>) {
 }
 
 fn now_unix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
@@ -676,18 +756,20 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        let handler: HttpHandler = Arc::new(|p: &str, _q: Option<&str>| Box::pin(std::future::ready(match p {
-            "/health" => (
-                http::StatusCode::OK,
-                "application/json",
-                "{\"status\":\"ok\"}".into(),
-            ),
-            _ => (
-                http::StatusCode::NOT_FOUND,
-                "application/json",
-                "{\"error\":\"not found\"}".into(),
-            ),
-        })));
+        let handler: HttpHandler = Arc::new(|p: &str, _q: Option<&str>| {
+            Box::pin(std::future::ready(match p {
+                "/health" => (
+                    http::StatusCode::OK,
+                    "application/json",
+                    "{\"status\":\"ok\"}".into(),
+                ),
+                _ => (
+                    http::StatusCode::NOT_FOUND,
+                    "application/json",
+                    "{\"error\":\"not found\"}".into(),
+                ),
+            }))
+        });
         tokio::spawn(serve_http_with(l, handler, None, rx));
         (addr, tx)
     }
@@ -731,9 +813,20 @@ mod tests {
     fn health_degraded_when_all_upstreams_down() {
         let mut cfg = crate::config::Config::default();
         cfg.upstream.servers = vec!["udp://192.0.2.71:53".into(), "udp://192.0.2.72:53".into()];
-        cfg.health = crate::config::HealthConfig { upstream_failures: 2, upstream_down_secs: 0 };
-        let ucfg = crate::config::UpstreamConfig { eject_after: 0, ..Default::default() };
-        let labels: Vec<String> = cfg.upstream.servers.iter().map(|s| crate::upstream::Upstream::parse(s).unwrap().label()).collect();
+        cfg.health = crate::config::HealthConfig {
+            upstream_failures: 2,
+            upstream_down_secs: 0,
+        };
+        let ucfg = crate::config::UpstreamConfig {
+            eject_after: 0,
+            ..Default::default()
+        };
+        let labels: Vec<String> = cfg
+            .upstream
+            .servers
+            .iter()
+            .map(|s| crate::upstream::Upstream::parse(s).unwrap().label())
+            .collect();
         let b = crate::upstream::score::board();
         assert_eq!(upstreams_down(&cfg), None);
         for l in &labels {

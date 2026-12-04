@@ -1,7 +1,7 @@
 //! Upstream DNS transports (UDP, TCP, DoT) and parallel racing.
 
-pub mod failures;
 pub mod dnssec;
+pub mod failures;
 pub mod score;
 
 use std::collections::HashMap;
@@ -26,7 +26,10 @@ fn parse_addr(s: &str, default_port: u16) -> Result<SocketAddr> {
     if let Ok(a) = s.parse::<SocketAddr>() {
         return Ok(a);
     }
-    let ip: std::net::IpAddr = s.trim_matches(['[', ']']).parse().with_context(|| format!("bad address {s}"))?;
+    let ip: std::net::IpAddr = s
+        .trim_matches(['[', ']'])
+        .parse()
+        .with_context(|| format!("bad address {s}"))?;
     Ok(SocketAddr::new(ip, default_port))
 }
 
@@ -38,8 +41,13 @@ impl Upstream {
         } else if let Some(rest) = s.strip_prefix("tcp://") {
             Ok(Self::Tcp(parse_addr(rest, 53)?))
         } else if let Some(rest) = s.strip_prefix("tls://") {
-            let (addr, sni) = rest.split_once('#').ok_or_else(|| anyhow!("tls upstream needs `#sni`"))?;
-            Ok(Self::Tls { addr: parse_addr(addr, 853)?, sni: sni.to_string() })
+            let (addr, sni) = rest
+                .split_once('#')
+                .ok_or_else(|| anyhow!("tls upstream needs `#sni`"))?;
+            Ok(Self::Tls {
+                addr: parse_addr(addr, 853)?,
+                sni: sni.to_string(),
+            })
         } else if s.contains("://") {
             bail!("unsupported upstream scheme in {s}")
         } else {
@@ -99,7 +107,9 @@ impl Upstream {
                     pool_put(&label, conn);
                     return Ok(resp);
                 }
-                Err(e) => tracing::debug!(upstream = %label, "pooled connection dead, reconnecting: {e:#}"),
+                Err(e) => {
+                    tracing::debug!(upstream = %label, "pooled connection dead, reconnecting: {e:#}")
+                }
             }
         }
         let mut conn = self.connect().await?;
@@ -171,19 +181,28 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
     }
     static C: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     C.get_or_init(|| {
-        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("tls versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tokio_rustls::TlsConnector::from(Arc::new(cfg))
     })
     .clone()
 }
 
 async fn udp_exchange(addr: SocketAddr, bytes: &[u8]) -> Result<Vec<u8>> {
-    let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse()?;
+    let bind: SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    }
+    .parse()?;
     let sock = UdpSocket::bind(bind).await?;
     sock.connect(addr).await?;
     sock.send(bytes).await?;
@@ -193,7 +212,10 @@ async fn udp_exchange(addr: SocketAddr, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn stream_exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(s: &mut S, bytes: &[u8]) -> Result<Vec<u8>> {
+async fn stream_exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+    s: &mut S,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len() + 2);
     out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     out.extend_from_slice(bytes);
@@ -210,18 +232,32 @@ async fn stream_exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(s: &mut S, 
 /// their own tasks so their latency/errors still feed the scoreboard. A sampled fraction of
 /// queries (`consistency_sample`) races every admitted upstream and compares answers.
 /// Returns (response, upstream label).
-pub async fn race(upstreams: &[Upstream], req: &Message, timeout: Duration) -> Result<(Message, String)> {
+pub async fn race(
+    upstreams: &[Upstream],
+    req: &Message,
+    timeout: Duration,
+) -> Result<(Message, String)> {
     race_with(upstreams, req, timeout, score::config()).await
 }
 
-async fn race_with(upstreams: &[Upstream], req: &Message, timeout: Duration, cfg: crate::config::UpstreamConfig) -> Result<(Message, String)> {
+async fn race_with(
+    upstreams: &[Upstream],
+    req: &Message,
+    timeout: Duration,
+    cfg: crate::config::UpstreamConfig,
+) -> Result<(Message, String)> {
     if upstreams.is_empty() {
         bail!("no upstreams configured");
     }
     let labels: Vec<String> = upstreams.iter().map(|u| u.label()).collect();
-    let sample = upstreams.len() > 1 && cfg.consistency_sample > 0.0 && score::rand_f64() < cfg.consistency_sample;
+    let sample = upstreams.len() > 1
+        && cfg.consistency_sample > 0.0
+        && score::rand_f64() < cfg.consistency_sample;
     let chosen = if sample {
-        let race_all = crate::config::UpstreamConfig { strategy: crate::config::UpstreamStrategy::RaceAll, ..cfg.clone() };
+        let race_all = crate::config::UpstreamConfig {
+            strategy: crate::config::UpstreamStrategy::RaceAll,
+            ..cfg.clone()
+        };
         score::select(&labels, &race_all)
     } else {
         score::select(&labels, &cfg)
@@ -240,22 +276,51 @@ async fn race_with(upstreams: &[Upstream], req: &Message, timeout: Duration, cfg
                     score::board().record_ok(&label, t0.elapsed());
                     if let Some(kind) = failures::answer_failure(&resp) {
                         let rc = u16::from(resp.metadata.response_code);
-                        failures::log().record(&label, &req, kind, format!("upstream answered {}", resp.metadata.response_code), Some(rc), t0.elapsed());
+                        failures::log().record(
+                            &label,
+                            &req,
+                            kind,
+                            format!("upstream answered {}", resp.metadata.response_code),
+                            Some(rc),
+                            t0.elapsed(),
+                        );
                     }
                     Ok(resp)
                 }
                 Ok(Err(e)) => {
-                    failures::log().record(&label, &req, failures::FailureKind::Error, format!("{e:#}"), None, t0.elapsed());
+                    failures::log().record(
+                        &label,
+                        &req,
+                        failures::FailureKind::Error,
+                        format!("{e:#}"),
+                        None,
+                        t0.elapsed(),
+                    );
                     m.upstream_err(&label);
                     score::board().record_err(&label, false, &cfg);
-                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, label.clone(), e.to_string());
+                    crate::plugins::bg::emit(
+                        crate::plugins::hot::ex::events::EventKind::UpstreamFailed,
+                        label.clone(),
+                        e.to_string(),
+                    );
                     Err(anyhow!("{label}: {e}"))
                 }
                 Err(_) => {
-                    failures::log().record(&label, &req, failures::FailureKind::Timeout, format!("no answer within {} ms", timeout.as_millis()), None, t0.elapsed());
+                    failures::log().record(
+                        &label,
+                        &req,
+                        failures::FailureKind::Timeout,
+                        format!("no answer within {} ms", timeout.as_millis()),
+                        None,
+                        t0.elapsed(),
+                    );
                     m.upstream_err(&label);
                     score::board().record_err(&label, true, &cfg);
-                    crate::plugins::bg::emit(crate::plugins::hot::ex::events::EventKind::UpstreamFailed, label.clone(), "timeout");
+                    crate::plugins::bg::emit(
+                        crate::plugins::hot::ex::events::EventKind::UpstreamFailed,
+                        label.clone(),
+                        "timeout",
+                    );
                     Err(anyhow!("{label}: timeout"))
                 }
             };
@@ -272,7 +337,11 @@ async fn race_with(upstreams: &[Upstream], req: &Message, timeout: Duration, cfg
                 crate::alerts::resolved(&format!("upstreams:{set}"));
                 if sample {
                     sigs.push((label.clone(), score::Signature::of(&msg)));
-                    let qname = req.queries.first().map(|q| q.name.to_ascii()).unwrap_or_default();
+                    let qname = req
+                        .queries
+                        .first()
+                        .map(|q| q.name.to_ascii())
+                        .unwrap_or_default();
                     tokio::spawn(async move {
                         while let Some((l, r)) = rx.recv().await {
                             if let Ok(m) = r {
@@ -303,11 +372,20 @@ mod tests {
 
     #[test]
     fn parses_upstreams() {
-        assert_eq!(Upstream::parse("192.168.0.1").unwrap(), Upstream::Udp("192.168.0.1:53".parse().unwrap()));
-        assert_eq!(Upstream::parse("tcp://1.1.1.1").unwrap(), Upstream::Tcp("1.1.1.1:53".parse().unwrap()));
+        assert_eq!(
+            Upstream::parse("192.168.0.1").unwrap(),
+            Upstream::Udp("192.168.0.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            Upstream::parse("tcp://1.1.1.1").unwrap(),
+            Upstream::Tcp("1.1.1.1:53".parse().unwrap())
+        );
         assert_eq!(
             Upstream::parse("tls://1.1.1.1#one.one.one.one").unwrap(),
-            Upstream::Tls { addr: "1.1.1.1:853".parse().unwrap(), sni: "one.one.one.one".into() }
+            Upstream::Tls {
+                addr: "1.1.1.1:853".parse().unwrap(),
+                sni: "one.one.one.one".into()
+            }
         );
         assert!(Upstream::parse("tls://1.1.1.1").is_err());
         assert!(Upstream::parse("https://x").is_err());
@@ -318,7 +396,8 @@ mod tests {
     async fn tls_server(max_per_conn: usize) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         let ck = rcgen::generate_simple_self_signed(vec!["dot.test".into()]).unwrap();
         let cert = ck.cert.der().clone();
-        let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let srv = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -352,7 +431,10 @@ mod tests {
                         let mut buf = vec![0u8; len as usize];
                         s.read_exact(&mut buf).await.unwrap();
                         let req = Message::from_vec(&buf).unwrap();
-                        let resp = Message::response(req.metadata.id, hickory_proto::op::OpCode::Query).to_vec().unwrap();
+                        let resp =
+                            Message::response(req.metadata.id, hickory_proto::op::OpCode::Query)
+                                .to_vec()
+                                .unwrap();
                         s.write_u16(resp.len() as u16).await.unwrap();
                         s.write_all(&resp).await.unwrap();
                         s.flush().await.unwrap();
@@ -371,7 +453,9 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
-                let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
                 let req = Message::from_vec(&buf[..n]).unwrap();
                 if mode == 2 {
                     continue;
@@ -386,7 +470,9 @@ mod tests {
                     resp.answers.push(hickory_proto::rr::Record::from_rdata(
                         hickory_proto::rr::Name::from_ascii("x.test.").unwrap(),
                         60,
-                        hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A([1, 2, 3, 4].into())),
+                        hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(
+                            [1, 2, 3, 4].into(),
+                        )),
                     ));
                 }
                 let (sock, bytes) = (sock.clone(), resp.to_vec().unwrap());
@@ -401,7 +487,10 @@ mod tests {
 
     fn qreq(id: u16) -> Message {
         let mut m = req(id);
-        m.add_query(hickory_proto::op::Query::query(hickory_proto::rr::Name::from_ascii("x.test.").unwrap(), hickory_proto::rr::RecordType::A));
+        m.add_query(hickory_proto::op::Query::query(
+            hickory_proto::rr::Name::from_ascii("x.test.").unwrap(),
+            hickory_proto::rr::RecordType::A,
+        ));
         m
     }
 
@@ -411,9 +500,14 @@ mod tests {
         let good2 = udp_upstream(0, 5).await;
         let bad = udp_upstream(1, 20).await;
         let ups = vec![good1, good2, bad.clone()];
-        let cfg = crate::config::UpstreamConfig { consistency_sample: 1.0, ..Default::default() };
+        let cfg = crate::config::UpstreamConfig {
+            consistency_sample: 1.0,
+            ..Default::default()
+        };
         let before = score::board().rows(&[bad.label()])[0].divergences;
-        let (m, _) = race_with(&ups, &qreq(7), Duration::from_secs(2), cfg).await.unwrap();
+        let (m, _) = race_with(&ups, &qreq(7), Duration::from_secs(2), cfg)
+            .await
+            .unwrap();
         assert_eq!(m.answers.len(), 1);
         for _ in 0..100 {
             if score::board().rows(&[bad.label()])[0].divergences > before {
@@ -429,17 +523,33 @@ mod tests {
         let good = udp_upstream(0, 0).await;
         let dead = udp_upstream(2, 0).await;
         let ups = vec![dead.clone(), good.clone()];
-        let cfg = crate::config::UpstreamConfig { eject_after: 2, eject_secs: 60, ..Default::default() };
+        let cfg = crate::config::UpstreamConfig {
+            eject_after: 2,
+            eject_secs: 60,
+            ..Default::default()
+        };
         for id in 0..2 {
-            race_with(&ups, &qreq(id), Duration::from_millis(100), cfg.clone()).await.unwrap();
+            race_with(&ups, &qreq(id), Duration::from_millis(100), cfg.clone())
+                .await
+                .unwrap();
             // Wait for the losing (timed out) task to record its failure.
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        assert_eq!(score::board().state(&dead.label()), score::BreakerState::Open);
+        assert_eq!(
+            score::board().state(&dead.label()),
+            score::BreakerState::Open
+        );
         // Ejected: only the good upstream is queried now (no new failures on dead).
         let failures = score::board().rows(&[dead.label()])[0].failures;
-        let fast = crate::config::UpstreamConfig { strategy: crate::config::UpstreamStrategy::FastestN, fastest_n: 1, explore: 0.0, ..cfg };
-        let (_, label) = race_with(&ups, &qreq(9), Duration::from_millis(100), fast).await.unwrap();
+        let fast = crate::config::UpstreamConfig {
+            strategy: crate::config::UpstreamStrategy::FastestN,
+            fastest_n: 1,
+            explore: 0.0,
+            ..cfg
+        };
+        let (_, label) = race_with(&ups, &qreq(9), Duration::from_millis(100), fast)
+            .await
+            .unwrap();
         assert_eq!(label, good.label());
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(score::board().rows(&[dead.label()])[0].failures, failures);
@@ -455,11 +565,18 @@ mod tests {
     async fn dot_reuses_connection_and_reconnects_after_close() {
         // One test so the shared TEST_CONNECTOR trusts exactly this server's cert.
         let (addr, accepted) = tls_server(3).await;
-        let up = Upstream::Tls { addr, sni: "dot.test".into() };
+        let up = Upstream::Tls {
+            addr,
+            sni: "dot.test".into(),
+        };
         for id in 1..=3 {
             assert_eq!(up.query(&req(id)).await.unwrap().metadata.id, id);
         }
-        assert_eq!(accepted.load(Ordering::SeqCst), 1, "three queries should share one connection");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "three queries should share one connection"
+        );
         // Server closed the connection after 3 answers: pooled conn is dead, must retry fresh.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(up.query(&req(4)).await.unwrap().metadata.id, 4);
@@ -468,7 +585,17 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         let text = crate::metrics::global().render(None, &[], "", 0);
         let label = up.label();
-        assert!(text.contains(&format!("warren_upstream_connections_opened_total{{upstream=\"{label}\"}} 2")), "{text}");
-        assert!(text.contains(&format!("warren_upstream_connections_reused_total{{upstream=\"{label}\"}} 3")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "warren_upstream_connections_opened_total{{upstream=\"{label}\"}} 2"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "warren_upstream_connections_reused_total{{upstream=\"{label}\"}} 3"
+            )),
+            "{text}"
+        );
     }
 }

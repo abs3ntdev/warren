@@ -39,7 +39,9 @@ async fn mock_tailscale() -> Mock {
     let (f, r) = (fail.clone(), reqs.clone());
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             let (fail, reqs) = (f.clone(), r.clone());
             tokio::spawn(async move {
                 let mut req = Vec::new();
@@ -54,7 +56,11 @@ async fn mock_tailscale() -> Mock {
                     if let Some(i) = t.find("\r\n\r\n") {
                         let cl = t[..i]
                             .lines()
-                            .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
                             .unwrap_or(0);
                         if req.len() >= i + 4 + cl {
                             break;
@@ -64,12 +70,16 @@ async fn mock_tailscale() -> Mock {
                 let t = String::from_utf8_lossy(&req).to_string();
                 let lower = t.to_lowercase();
                 let resp = if t.starts_with("POST /api/v2/oauth/token ") {
-                    if t.contains("grant_type=client_credentials&client_id=cid&client_secret=s%26cret") {
+                    if t.contains(
+                        "grant_type=client_credentials&client_id=cid&client_secret=s%26cret",
+                    ) {
                         http_resp("200 OK", r#"{"access_token":"tok","token_type":"Bearer"}"#)
                     } else {
                         http_resp("401 Unauthorized", r#"{"message":"bad client"}"#)
                     }
-                } else if !(lower.contains("authorization: bearer good") || lower.contains("authorization: bearer tok")) {
+                } else if !(lower.contains("authorization: bearer good")
+                    || lower.contains("authorization: bearer tok"))
+                {
                     http_resp("401 Unauthorized", r#"{"message":"bad key"}"#)
                 } else if fail.load(Ordering::SeqCst) {
                     http_resp("503 Service Unavailable", r#"{"message":"boom"}"#)
@@ -112,7 +122,9 @@ fn cfg(d: &Path, wasm: &Path, api: SocketAddr, secrets: &str, config: &str) -> s
 }
 
 async fn start(path: &Path) -> Arc<Server> {
-    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf())).await.unwrap()
+    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
+        .await
+        .unwrap()
 }
 
 async fn query_aaaa(dns: SocketAddr, name: &str) -> Vec<String> {
@@ -141,16 +153,43 @@ async fn tailscale_plugin_api_key_rules_and_stale_on_failure() {
     assert_eq!(st.get("plugin:tailscale").unwrap().rules, 3);
 
     assert_eq!(query_a(dns, "nas.ts.asdf.cafe").await, ["100.64.0.1"]);
-    assert_eq!(query_aaaa(dns, "nas.ts.asdf.cafe").await, ["fd7a:115c:a1e0::1"]);
-    assert_eq!(query_a(dns, "bob-s-phone.ts.asdf.cafe").await, ["100.64.0.2"]);
+    assert_eq!(
+        query_aaaa(dns, "nas.ts.asdf.cafe").await,
+        ["fd7a:115c:a1e0::1"]
+    );
+    assert_eq!(
+        query_a(dns, "bob-s-phone.ts.asdf.cafe").await,
+        ["100.64.0.2"]
+    );
     assert_eq!(query_a(dns, "ci.ts.asdf.cafe").await, ["100.64.0.3"]);
-    assert!(m.reqs.lock().unwrap().iter().all(|r| !r.starts_with("POST")), "API key must skip OAuth");
-    let v = warren::control::call(&d.join("control.sock"), "plugins.info", serde_json::json!({"name": "tailscale"})).await.unwrap();
+    assert!(
+        m.reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.starts_with("POST")),
+        "API key must skip OAuth"
+    );
+    let v = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.info",
+        serde_json::json!({"name": "tailscale"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(v["config_schema"]["required"][0], "suffix");
-    assert!(server.render_metrics().contains(r#"warren_plugin_devices{plugin="tailscale"} 3"#));
+    assert!(
+        server
+            .render_metrics()
+            .contains(r#"warren_plugin_devices{plugin="tailscale"} 3"#)
+    );
 
     m.fail.store(true, Ordering::SeqCst);
-    wait_for(|| st.get("plugin:tailscale").is_some_and(|s| s.state == "stale")).await;
+    wait_for(|| {
+        st.get("plugin:tailscale")
+            .is_some_and(|s| s.state == "stale")
+    })
+    .await;
     let err = st.get("plugin:tailscale").unwrap().last_error.unwrap();
     assert!(err.contains("503") && !err.contains("good"), "{err}");
     assert_eq!(query_a(dns, "nas.ts.asdf.cafe").await, ["100.64.0.1"]);
@@ -177,12 +216,24 @@ async fn tailscale_plugin_oauth_and_tag_filters() {
     wait_for(|| st.get("plugin:tailscale").is_some_and(|s| s.state == "ok")).await;
     assert_eq!(st.get("plugin:tailscale").unwrap().rules, 1);
     let (rcode, ans) = query_rcode(dns, "nas.ts.asdf.cafe").await.unwrap();
-    assert_eq!((rcode.as_str(), ans), ("No Error", vec![("100.64.0.1".to_string(), 42)]));
+    assert_eq!(
+        (rcode.as_str(), ans),
+        ("No Error", vec![("100.64.0.1".to_string(), 42)])
+    );
     assert!(query_aaaa(dns, "nas.ts.asdf.cafe").await.is_empty());
-    assert!(server.resolver.rewrites().lookup("ci.ts.asdf.cafe").is_none());
+    assert!(
+        server
+            .resolver
+            .rewrites()
+            .lookup("ci.ts.asdf.cafe")
+            .is_none()
+    );
     let reqs = m.reqs.lock().unwrap().clone();
     assert!(reqs[0].starts_with("POST /api/v2/oauth/token"), "{reqs:?}");
-    assert!(reqs[1].to_lowercase().contains("authorization: bearer tok"), "{reqs:?}");
+    assert!(
+        reqs[1].to_lowercase().contains("authorization: bearer tok"),
+        "{reqs:?}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -195,8 +246,18 @@ async fn tailscale_plugin_without_credentials_reports_error() {
     let path = cfg(&d, &wasm, m.addr, "", "");
     let server = start(&path).await;
     let st = server.providers.clone();
-    wait_for(|| st.get("plugin:tailscale").is_some_and(|s| s.state == "error")).await;
-    assert!(st.get("plugin:tailscale").unwrap().last_error.unwrap().contains("no credentials"));
+    wait_for(|| {
+        st.get("plugin:tailscale")
+            .is_some_and(|s| s.state == "error")
+    })
+    .await;
+    assert!(
+        st.get("plugin:tailscale")
+            .unwrap()
+            .last_error
+            .unwrap()
+            .contains("no credentials")
+    );
     assert!(m.reqs.lock().unwrap().is_empty());
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();

@@ -39,8 +39,13 @@ fn jday_bit(d: JWeekday) -> u8 {
 }
 
 fn hhmm(s: &str) -> Result<u16> {
-    let (h, m) = s.split_once(':').with_context(|| format!("time {s:?}: expected HH:MM"))?;
-    let (h, m): (u16, u16) = (h.parse().with_context(|| format!("time {s:?}"))?, m.parse().with_context(|| format!("time {s:?}"))?);
+    let (h, m) = s
+        .split_once(':')
+        .with_context(|| format!("time {s:?}: expected HH:MM"))?;
+    let (h, m): (u16, u16) = (
+        h.parse().with_context(|| format!("time {s:?}"))?,
+        m.parse().with_context(|| format!("time {s:?}"))?,
+    );
     if h > 24 || m > 59 || (h == 24 && m != 0) || s.len() != 5 {
         bail!("time {s:?}: expected HH:MM (00:00-24:00)");
     }
@@ -53,8 +58,17 @@ impl Window {
             Some(z) => TimeZone::get(z).with_context(|| format!("unknown time zone {z:?}"))?,
             None => TimeZone::system(),
         };
-        let days = if c.days.is_empty() { 0x7F } else { c.days.iter().fold(0, |a, &d| a | day_bit(d)) };
-        Ok(Self { days, start: hhmm(&c.start)?, end: hhmm(&c.end)?, tz })
+        let days = if c.days.is_empty() {
+            0x7F
+        } else {
+            c.days.iter().fold(0, |a, &d| a | day_bit(d))
+        };
+        Ok(Self {
+            days,
+            start: hhmm(&c.start)?,
+            end: hhmm(&c.end)?,
+            tz,
+        })
     }
 
     /// Whether the window is active at `t`.
@@ -97,7 +111,10 @@ mod tests {
 
     /// `2026-03-06T23:30` local in `tz` as a timestamp (earlier offset on ambiguity).
     fn at(s: &str, tz: &str) -> Timestamp {
-        TimeZone::get(tz).unwrap().to_timestamp(s.parse::<jiff::civil::DateTime>().unwrap()).unwrap()
+        TimeZone::get(tz)
+            .unwrap()
+            .to_timestamp(s.parse::<jiff::civil::DateTime>().unwrap())
+            .unwrap()
     }
 
     const LA: &str = "America/Los_Angeles";
@@ -111,14 +128,29 @@ mod tests {
         assert!(!x.active_at(at("2026-12-02T17:00", "UTC")));
         // 24:00 end and full-day windows.
         assert!(w(&[], "18:00", "24:00", "UTC").active_at(at("2026-12-02T23:59", "UTC")));
-        assert!(w(&[Weekday::Wed], "00:00", "00:00", "UTC").active_at(at("2026-12-02T12:00", "UTC")));
-        assert!(!w(&[Weekday::Wed], "00:00", "00:00", "UTC").active_at(at("2026-12-03T12:00", "UTC")));
+        assert!(
+            w(&[Weekday::Wed], "00:00", "00:00", "UTC").active_at(at("2026-12-02T12:00", "UTC"))
+        );
+        assert!(
+            !w(&[Weekday::Wed], "00:00", "00:00", "UTC").active_at(at("2026-12-03T12:00", "UTC"))
+        );
     }
 
     #[test]
     fn overnight_and_days() {
         // School nights: Sun-Thu 22:00 -> 07:00 next morning. 2026-12-04 is a Friday.
-        let x = w(&[Weekday::Sun, Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu], "22:00", "07:00", LA);
+        let x = w(
+            &[
+                Weekday::Sun,
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+            ],
+            "22:00",
+            "07:00",
+            LA,
+        );
         assert!(x.active_at(at("2026-12-03T22:00", LA))); // Thu night
         assert!(x.active_at(at("2026-12-04T06:59", LA))); // Fri morning, from Thu
         assert!(!x.active_at(at("2026-12-04T07:00", LA)));
@@ -145,10 +177,18 @@ mod tests {
         // Fall back 2026-11-01: 01:30 happens twice and is inside a 01:00-02:00 window both times.
         let f = w(&[], "01:00", "02:00", LA);
         let first = at("2026-11-01T01:30", LA);
-        let second = first.checked_add(jiff::SignedDuration::from_hours(1)).unwrap();
+        let second = first
+            .checked_add(jiff::SignedDuration::from_hours(1))
+            .unwrap();
         assert!(f.active_at(first));
         assert!(f.active_at(second));
-        assert!(!f.active_at(second.checked_add(jiff::SignedDuration::from_mins(30)).unwrap()));
+        assert!(
+            !f.active_at(
+                second
+                    .checked_add(jiff::SignedDuration::from_mins(30))
+                    .unwrap()
+            )
+        );
         // End is 07:00 local on both sides of the change (UTC offset differs by an hour).
         assert!(!x.active_at(at("2026-11-01T07:00", LA)));
         assert!(x.active_at(at("2026-11-01T06:59", LA)));
@@ -156,7 +196,17 @@ mod tests {
 
     #[test]
     fn bad_input() {
-        let mut c = ScheduleConfig { name: "t".into(), days: vec![], start: "25:00".into(), end: "07:00".into(), tz: None, block: vec![], services: vec![], lists: vec![], block_all: false };
+        let mut c = ScheduleConfig {
+            name: "t".into(),
+            days: vec![],
+            start: "25:00".into(),
+            end: "07:00".into(),
+            tz: None,
+            block: vec![],
+            services: vec![],
+            lists: vec![],
+            block_all: false,
+        };
         assert!(Window::new(&c).is_err());
         c.start = "7:00".into();
         assert!(Window::new(&c).is_err());

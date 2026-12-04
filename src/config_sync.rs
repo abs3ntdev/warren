@@ -61,7 +61,11 @@ pub struct SyncConfig {
 
 impl Default for SyncConfig {
     fn default() -> Self {
-        Self { mode: SyncMode::Auto, debounce_ms: 2000, watch_files: true }
+        Self {
+            mode: SyncMode::Auto,
+            debounce_ms: 2000,
+            watch_files: true,
+        }
     }
 }
 
@@ -75,7 +79,10 @@ pub fn shared_hash(files: &BTreeMap<String, String>) -> String {
         h.update(t.as_bytes());
         h.update([0]);
     }
-    h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The synced part of the config at `path`: `(dir, files)` without `local.jsonc`. A single
@@ -91,7 +98,11 @@ pub fn shared_files(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
 }
 
 fn local_path(path: &Path) -> PathBuf {
-    if path.is_dir() { path.join(LOCAL_FILE) } else { path.with_file_name(LOCAL_FILE) }
+    if path.is_dir() {
+        path.join(LOCAL_FILE)
+    } else {
+        path.with_file_name(LOCAL_FILE)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,19 +209,33 @@ pub struct ConfigSync {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Node name: `cluster.node_name`, else the hostname.
 pub fn node_name(cfg: &Config) -> String {
-    cfg.cluster.node_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(crate::alerts::hostname)
+    cfg.cluster
+        .node_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(crate::alerts::hostname)
 }
 
 /// Peer token from `cluster.peer_token_file` (relative to the config dir). Never logged.
 pub fn peer_token(cfg: &Config, config_path: Option<&Path>) -> Option<String> {
     let f = cfg.cluster.peer_token_file.as_ref()?;
-    let p = if f.is_absolute() { f.clone() } else { crate::plugins::base_dir(config_path).join(f) };
-    std::fs::read_to_string(&p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    let p = if f.is_absolute() {
+        f.clone()
+    } else {
+        crate::plugins::base_dir(config_path).join(f)
+    };
+    std::fs::read_to_string(&p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Error from a sync operation, mapped to an API error by the handlers.
@@ -239,8 +264,16 @@ pub struct PushResult {
 
 impl ConfigSync {
     pub fn new(path: Option<PathBuf>) -> Self {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default();
-        Self { path, state: Mutex::default(), write_lock: Default::default(), client }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        Self {
+            path,
+            state: Mutex::default(),
+            write_lock: Default::default(),
+            client,
+        }
     }
 
     fn state_file(cfg: &Config) -> PathBuf {
@@ -253,7 +286,9 @@ impl ConfigSync {
             return;
         }
         st.loaded_from = Some(f.clone());
-        if let Ok(p) = std::fs::read_to_string(&f).and_then(|s| serde_json::from_str::<Persisted>(&s).map_err(std::io::Error::other)) {
+        if let Ok(p) = std::fs::read_to_string(&f)
+            .and_then(|s| serde_json::from_str::<Persisted>(&s).map_err(std::io::Error::other))
+        {
             st.history = p.history;
         }
     }
@@ -271,7 +306,10 @@ impl ConfigSync {
             st.history.pop_front();
         }
         if changed {
-            let body = serde_json::to_string(&Persisted { history: st.history.clone() }).unwrap_or_default();
+            let body = serde_json::to_string(&Persisted {
+                history: st.history.clone(),
+            })
+            .unwrap_or_default();
             let f = Self::state_file(cfg);
             let tmp = f.with_extension("json.tmp");
             if let Err(e) = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &f)) {
@@ -281,7 +319,10 @@ impl ConfigSync {
     }
 
     fn current(&self) -> Result<(bool, BTreeMap<String, String>, String)> {
-        let path = self.path.as_ref().context("server started without a config path")?;
+        let path = self
+            .path
+            .as_ref()
+            .context("server started without a config path")?;
         let (dir, files) = shared_files(path)?;
         let h = shared_hash(&files);
         Ok((dir, files, h))
@@ -295,7 +336,9 @@ impl ConfigSync {
     /// Called after every successful (re)load. Records the hash and, in auto mode, schedules a
     /// push unless the change came from a peer.
     pub fn note_reload(&self, cfg: &Config, source: &str) {
-        let Ok((_, _, h)) = self.current() else { return };
+        let Ok((_, _, h)) = self.current() else {
+            return;
+        };
         let mut st = self.state.lock().unwrap();
         // Only a change of the shared files triggers a push (a local.jsonc edit or a plain
         // reload does not).
@@ -303,7 +346,12 @@ impl ConfigSync {
         self.remember(&mut st, cfg, std::slice::from_ref(&h));
         st.disk_hash = Some(h);
         let from_peer = source.starts_with("peer");
-        if cfg.cluster.sync.mode == SyncMode::Auto && !from_peer && source != "start" && !known && !cfg.cluster.peers.is_empty() {
+        if cfg.cluster.sync.mode == SyncMode::Auto
+            && !from_peer
+            && source != "start"
+            && !known
+            && !cfg.cluster.peers.is_empty()
+        {
             st.dirty_since = Some(Instant::now());
         }
     }
@@ -312,7 +360,14 @@ impl ConfigSync {
         let (dir, files, hash) = self.current()?;
         let mut st = self.state.lock().unwrap();
         self.remember(&mut st, cfg, std::slice::from_ref(&hash));
-        Ok(Payload { node: node_name(cfg), dir, files, hash, history: st.history.iter().cloned().collect(), force })
+        Ok(Payload {
+            node: node_name(cfg),
+            dir,
+            files,
+            hash,
+            history: st.history.iter().cloned().collect(),
+            force,
+        })
     }
 
     pub fn status(&self, cfg: &Config) -> SyncStatus {
@@ -323,7 +378,13 @@ impl ConfigSync {
             .cluster
             .peers
             .iter()
-            .map(|u| st.peers.get(u).cloned().unwrap_or_else(|| PeerSync { url: u.clone(), status: "unknown".into(), ..Default::default() }))
+            .map(|u| {
+                st.peers.get(u).cloned().unwrap_or_else(|| PeerSync {
+                    url: u.clone(),
+                    status: "unknown".into(),
+                    ..Default::default()
+                })
+            })
             .collect();
         SyncStatus {
             mode: cfg.cluster.sync.mode,
@@ -342,7 +403,11 @@ impl ConfigSync {
     pub fn observe_peer(&self, url: &str, hash: &str) {
         let ours = self.hash();
         let mut st = self.state.lock().unwrap();
-        let p = st.peers.entry(url.to_string()).or_insert_with(|| PeerSync { url: url.into(), status: "unknown".into(), ..Default::default() });
+        let p = st.peers.entry(url.to_string()).or_insert_with(|| PeerSync {
+            url: url.into(),
+            status: "unknown".into(),
+            ..Default::default()
+        });
         p.hash = Some(hash.to_string());
         if hash == ours {
             p.status = "in_sync".into();
@@ -353,12 +418,18 @@ impl ConfigSync {
     }
 
     /// Push the shared config to every peer now.
-    pub async fn push_all(&self, server: &crate::server::Server, force: bool) -> Result<Vec<PushResult>, SyncError> {
+    pub async fn push_all(
+        &self,
+        server: &crate::server::Server,
+        force: bool,
+    ) -> Result<Vec<PushResult>, SyncError> {
         let cfg = server.resolver.config();
         if cfg.cluster.sync.mode == SyncMode::Off {
             return Err(SyncError::Disabled("cluster.sync.mode is off".into()));
         }
-        let token = peer_token(&cfg, self.path.as_deref()).ok_or_else(|| SyncError::Disabled("cluster.peer_token_file is not set or empty".into()))?;
+        let token = peer_token(&cfg, self.path.as_deref()).ok_or_else(|| {
+            SyncError::Disabled("cluster.peer_token_file is not set or empty".into())
+        })?;
         let payload = self.payload(&cfg, force)?;
         self.state.lock().unwrap().dirty_since = None;
         let mut out = vec![];
@@ -366,22 +437,61 @@ impl ConfigSync {
             let r = self.push_one(peer, &token, &payload).await;
             let mut st = self.state.lock().unwrap();
             st.last_push = Some(now());
-            let p = st.peers.entry(peer.clone()).or_insert_with(|| PeerSync { url: peer.clone(), status: "unknown".into(), ..Default::default() });
+            let p = st.peers.entry(peer.clone()).or_insert_with(|| PeerSync {
+                url: peer.clone(),
+                status: "unknown".into(),
+                ..Default::default()
+            });
             let res = match r {
                 Ok((node, hash, applied)) => {
-                    *p = PeerSync { url: peer.clone(), node: Some(node), hash: Some(hash.clone()), status: "in_sync".into(), error: None, last_ok: Some(now()) };
+                    *p = PeerSync {
+                        url: peer.clone(),
+                        node: Some(node),
+                        hash: Some(hash.clone()),
+                        status: "in_sync".into(),
+                        error: None,
+                        last_ok: Some(now()),
+                    };
                     st.conflicts.retain(|c| &c.peer != peer);
-                    PushResult { peer: peer.clone(), result: if applied { "applied" } else { "in_sync" }.into(), hash: Some(hash), error: None }
+                    PushResult {
+                        peer: peer.clone(),
+                        result: if applied { "applied" } else { "in_sync" }.into(),
+                        hash: Some(hash),
+                        error: None,
+                    }
                 }
                 Err(SyncError::Conflict { theirs, .. }) => {
                     p.status = "conflict".into();
                     p.hash = Some(theirs.clone());
                     p.error = None;
-                    tracing::warn!(peer, ours = payload.hash, theirs, "config sync conflict: peer changed since the last common version, not overwritten");
+                    tracing::warn!(
+                        peer,
+                        ours = payload.hash,
+                        theirs,
+                        "config sync conflict: peer changed since the last common version, not overwritten"
+                    );
                     st.conflicts.retain(|c| &c.peer != peer);
-                    st.conflicts.push(Conflict { peer: peer.clone(), ours: payload.hash.clone(), theirs: theirs.clone(), direction: "push".into(), at: now() });
-                    crate::alerts::fire(format!("sync:{peer}"), "Config sync conflict", format!("{peer} has config {theirs} that this node never had. Resolve with push (force) or pull."), crate::alerts::Priority::High);
-                    PushResult { peer: peer.clone(), result: "conflict".into(), hash: Some(theirs), error: None }
+                    st.conflicts.push(Conflict {
+                        peer: peer.clone(),
+                        ours: payload.hash.clone(),
+                        theirs: theirs.clone(),
+                        direction: "push".into(),
+                        at: now(),
+                    });
+                    crate::alerts::fire(
+                        format!("sync:{peer}"),
+                        "Config sync conflict",
+                        format!(
+                            "{peer} has config {theirs} that this node never had. Resolve with push (force) or pull."
+                        ),
+                        crate::alerts::Priority::High,
+                    );
+                    PushResult {
+                        peer: peer.clone(),
+                        result: "conflict".into(),
+                        hash: Some(theirs),
+                        error: None,
+                    }
                 }
                 Err(e) => {
                     let msg = match e {
@@ -392,7 +502,12 @@ impl ConfigSync {
                     p.status = "error".into();
                     p.error = Some(msg.clone());
                     tracing::warn!(peer, "config sync push failed: {msg}");
-                    PushResult { peer: peer.clone(), result: "error".into(), hash: None, error: Some(msg) }
+                    PushResult {
+                        peer: peer.clone(),
+                        result: "error".into(),
+                        hash: None,
+                        error: Some(msg),
+                    }
                 }
             };
             out.push(res);
@@ -400,33 +515,68 @@ impl ConfigSync {
         Ok(out)
     }
 
-    async fn push_one(&self, peer: &str, token: &str, payload: &Payload) -> Result<(String, String, bool), SyncError> {
+    async fn push_one(
+        &self,
+        peer: &str,
+        token: &str,
+        payload: &Payload,
+    ) -> Result<(String, String, bool), SyncError> {
         let url = format!("{}/api/v1/cluster/sync/receive", peer.trim_end_matches('/'));
-        let resp = self.client.post(&url).bearer_auth(token).header("content-type", "application/json").body(serde_json::to_vec(payload).map_err(|e| SyncError::Other(e.into()))?).send().await.map_err(|e| SyncError::Other(e.into()))?;
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(payload).map_err(|e| SyncError::Other(e.into()))?)
+            .send()
+            .await
+            .map_err(|e| SyncError::Other(e.into()))?;
         let status = resp.status().as_u16();
-        let v: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or_default();
+        let v: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or_default();
         match status {
             200 => Ok((
                 v["node"].as_str().unwrap_or_default().to_string(),
                 v["hash"].as_str().unwrap_or_default().to_string(),
                 v["applied"].as_bool().unwrap_or(false),
             )),
-            409 if v["error"]["code"] == "sync_conflict" => Err(SyncError::Conflict { ours: payload.hash.clone(), theirs: v["error"]["theirs"].as_str().unwrap_or_default().to_string() }),
-            _ => Err(SyncError::Other(anyhow::anyhow!("{url}: HTTP {status}: {}", v["error"]["message"].as_str().unwrap_or("")))),
+            409 if v["error"]["code"] == "sync_conflict" => Err(SyncError::Conflict {
+                ours: payload.hash.clone(),
+                theirs: v["error"]["theirs"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            }),
+            _ => Err(SyncError::Other(anyhow::anyhow!(
+                "{url}: HTTP {status}: {}",
+                v["error"]["message"].as_str().unwrap_or("")
+            ))),
         }
     }
 
     /// Apply a peer's push (or a pulled payload). Returns `(applied, hash)`.
-    pub async fn receive(&self, server: &crate::server::Server, p: Payload, source: &str) -> Result<(bool, String), SyncError> {
+    pub async fn receive(
+        &self,
+        server: &crate::server::Server,
+        p: Payload,
+        source: &str,
+    ) -> Result<(bool, String), SyncError> {
         let cfg = server.resolver.config();
         if cfg.cluster.sync.mode == SyncMode::Off {
-            return Err(SyncError::Disabled("cluster.sync.mode is off on this node".into()));
+            return Err(SyncError::Disabled(
+                "cluster.sync.mode is off on this node".into(),
+            ));
         }
-        let path = self.path.clone().context("server started without a config path")?;
+        let path = self
+            .path
+            .clone()
+            .context("server started without a config path")?;
         let _g = self.write_lock.lock().await;
         let (dir, files, cur) = self.current()?;
         if shared_hash(&p.files) != p.hash {
-            return Err(SyncError::Invalid("payload hash does not match its files".into()));
+            return Err(SyncError::Invalid(
+                "payload hash does not match its files".into(),
+            ));
         }
         match decide(&cur, &p.hash, &p.history, p.force) {
             Decision::Noop => {
@@ -438,9 +588,23 @@ impl ConfigSync {
             Decision::Conflict => {
                 let mut st = self.state.lock().unwrap();
                 st.conflicts.retain(|c| c.peer != p.node);
-                st.conflicts.push(Conflict { peer: p.node.clone(), ours: cur.clone(), theirs: p.hash.clone(), direction: "receive".into(), at: now() });
-                tracing::warn!(peer = p.node, ours = cur, theirs = p.hash, "config sync conflict: refusing peer push");
-                return Err(SyncError::Conflict { ours: cur, theirs: p.hash });
+                st.conflicts.push(Conflict {
+                    peer: p.node.clone(),
+                    ours: cur.clone(),
+                    theirs: p.hash.clone(),
+                    direction: "receive".into(),
+                    at: now(),
+                });
+                tracing::warn!(
+                    peer = p.node,
+                    ours = cur,
+                    theirs = p.hash,
+                    "config sync conflict: refusing peer push"
+                );
+                return Err(SyncError::Conflict {
+                    ours: cur,
+                    theirs: p.hash,
+                });
             }
             Decision::Apply => {}
         }
@@ -453,13 +617,17 @@ impl ConfigSync {
             for n in p.files.keys() {
                 crate::api::edit::check_name(n).map_err(|e| SyncError::Invalid(e.to_string()))?;
                 if n == LOCAL_FILE {
-                    return Err(SyncError::Invalid("payload must not contain local.jsonc".into()));
+                    return Err(SyncError::Invalid(
+                        "payload must not contain local.jsonc".into(),
+                    ));
                 }
             }
             p.files.clone()
         } else {
             if p.files.len() != 1 {
-                return Err(SyncError::Invalid("this node has a single-file config; the peer sent several files".into()));
+                return Err(SyncError::Invalid(
+                    "this node has a single-file config; the peer sent several files".into(),
+                ));
             }
             let name = all.keys().next().cloned().context("no config file")?;
             BTreeMap::from([(name, p.files.values().next().cloned().unwrap_or_default())])
@@ -468,14 +636,18 @@ impl ConfigSync {
         if let Some(l) = &local {
             check.insert(LOCAL_FILE.into(), l.clone());
         }
-        crate::api::edit::validate(&check).map_err(|e| SyncError::Invalid(format!("peer config does not validate here: {e:#}")))?;
+        crate::api::edit::validate(&check).map_err(|e| {
+            SyncError::Invalid(format!("peer config does not validate here: {e:#}"))
+        })?;
         let (_, old) = crate::snapshot::read_sources(&path)?;
         let write_set = if dir { check.clone() } else { new.clone() };
         crate::api::edit::write_sources(&path, dir, &write_set)?;
         if let Err(e) = server.reload_with_reason(source).await {
             let _ = crate::api::edit::write_sources(&path, dir, &old);
             let _ = server.reload_with_reason("peer: revert failed sync").await;
-            return Err(SyncError::Invalid(format!("reload failed, change reverted: {e:#}")));
+            return Err(SyncError::Invalid(format!(
+                "reload failed, change reverted: {e:#}"
+            )));
         }
         let mut st = self.state.lock().unwrap();
         let cfg = server.resolver.config();
@@ -488,27 +660,66 @@ impl ConfigSync {
     }
 
     /// Fetch `peer`'s shared config and apply it here (forced).
-    pub async fn pull(&self, server: &crate::server::Server, peer: Option<&str>) -> Result<(bool, String, String), SyncError> {
+    pub async fn pull(
+        &self,
+        server: &crate::server::Server,
+        peer: Option<&str>,
+    ) -> Result<(bool, String, String), SyncError> {
         let cfg = server.resolver.config();
         let peer = match peer {
-            Some(p) => cfg.cluster.peers.iter().find(|u| u.as_str() == p).cloned().ok_or_else(|| SyncError::Invalid(format!("{p} is not in cluster.peers")))?,
-            None => cfg.cluster.peers.first().cloned().ok_or_else(|| SyncError::Invalid("cluster.peers is empty".into()))?,
+            Some(p) => cfg
+                .cluster
+                .peers
+                .iter()
+                .find(|u| u.as_str() == p)
+                .cloned()
+                .ok_or_else(|| SyncError::Invalid(format!("{p} is not in cluster.peers")))?,
+            None => cfg
+                .cluster
+                .peers
+                .first()
+                .cloned()
+                .ok_or_else(|| SyncError::Invalid("cluster.peers is empty".into()))?,
         };
-        let token = peer_token(&cfg, self.path.as_deref()).ok_or_else(|| SyncError::Disabled("cluster.peer_token_file is not set or empty".into()))?;
+        let token = peer_token(&cfg, self.path.as_deref()).ok_or_else(|| {
+            SyncError::Disabled("cluster.peer_token_file is not set or empty".into())
+        })?;
         let url = format!("{}/api/v1/cluster/sync/export", peer.trim_end_matches('/'));
-        let resp = self.client.get(&url).bearer_auth(&token).send().await.map_err(|e| SyncError::Other(e.into()))?;
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| SyncError::Other(e.into()))?;
         if !resp.status().is_success() {
-            return Err(SyncError::Other(anyhow::anyhow!("{url}: HTTP {}", resp.status())));
+            return Err(SyncError::Other(anyhow::anyhow!(
+                "{url}: HTTP {}",
+                resp.status()
+            )));
         }
         let body = resp.bytes().await.map_err(|e| SyncError::Other(e.into()))?;
-        let mut p: Payload = serde_json::from_slice(&body).map_err(|e| SyncError::Other(e.into()))?;
+        let mut p: Payload =
+            serde_json::from_slice(&body).map_err(|e| SyncError::Other(e.into()))?;
         p.force = true;
         let node = p.node.clone();
-        let (applied, hash) = self.receive(server, p, &format!("peer-pull:{node}")).await?;
+        let (applied, hash) = self
+            .receive(server, p, &format!("peer-pull:{node}"))
+            .await?;
         {
             let mut st = self.state.lock().unwrap();
             st.conflicts.retain(|c| c.peer != peer);
-            st.peers.insert(peer.clone(), PeerSync { url: peer.clone(), node: Some(node), hash: Some(hash.clone()), status: "in_sync".into(), error: None, last_ok: Some(now()) });
+            st.peers.insert(
+                peer.clone(),
+                PeerSync {
+                    url: peer.clone(),
+                    node: Some(node),
+                    hash: Some(hash.clone()),
+                    status: "in_sync".into(),
+                    error: None,
+                    last_ok: Some(now()),
+                },
+            );
         }
         Ok((applied, hash, peer))
     }
@@ -516,18 +727,31 @@ impl ConfigSync {
     /// Payload for `GET /cluster/sync/export`.
     pub fn export(&self, cfg: &Config) -> Result<Payload, SyncError> {
         if cfg.cluster.sync.mode == SyncMode::Off {
-            return Err(SyncError::Disabled("cluster.sync.mode is off on this node".into()));
+            return Err(SyncError::Disabled(
+                "cluster.sync.mode is off on this node".into(),
+            ));
         }
         Ok(self.payload(cfg, false)?)
     }
 
     /// Set `cluster.sync.mode` in this node's `local.jsonc` (created if missing) and reload.
-    pub async fn set_mode(&self, server: &crate::server::Server, mode: SyncMode) -> Result<(), SyncError> {
-        let path = self.path.clone().context("server started without a config path")?;
+    pub async fn set_mode(
+        &self,
+        server: &crate::server::Server,
+        mode: SyncMode,
+    ) -> Result<(), SyncError> {
+        let path = self
+            .path
+            .clone()
+            .context("server started without a config path")?;
         let _g = self.write_lock.lock().await;
         let lp = local_path(&path);
         let old = std::fs::read_to_string(&lp).ok();
-        let files = BTreeMap::from([(LOCAL_FILE.to_string(), old.clone().unwrap_or_else(|| "// Node-local settings (never synced to peers).\n{}\n".into()))]);
+        let files = BTreeMap::from([(
+            LOCAL_FILE.to_string(),
+            old.clone()
+                .unwrap_or_else(|| "// Node-local settings (never synced to peers).\n{}\n".into()),
+        )]);
         let v = serde_json::to_value(mode).unwrap_or_default();
         let new = crate::api::edit::set_section(&files, &["cluster", "sync"], "mode", &v)?;
         let text = new[LOCAL_FILE].clone();
@@ -536,7 +760,9 @@ impl ConfigSync {
         all.insert(LOCAL_FILE.into(), text.clone());
         crate::api::edit::validate(&all).map_err(|e| SyncError::Invalid(format!("{e:#}")))?;
         let tmp = lp.with_extension("jsonc.warren-tmp");
-        std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &lp)).with_context(|| format!("writing {}", lp.display()))?;
+        std::fs::write(&tmp, &text)
+            .and_then(|_| std::fs::rename(&tmp, &lp))
+            .with_context(|| format!("writing {}", lp.display()))?;
         if let Err(e) = server.reload_with_reason("api: sync mode").await {
             match old {
                 Some(o) => {
@@ -560,7 +786,9 @@ impl ConfigSync {
             return;
         }
         let debounce = Duration::from_millis(cfg.cluster.sync.debounce_ms);
-        if cfg.cluster.sync.watch_files && let Ok((_, _, h)) = self.current() {
+        if cfg.cluster.sync.watch_files
+            && let Ok((_, _, h)) = self.current()
+        {
             let seen = self.state.lock().unwrap().disk_hash.clone();
             if seen.as_deref() != Some(h.as_str()) {
                 // Let editors finish writing, then reload (which schedules the push).
@@ -574,7 +802,9 @@ impl ConfigSync {
                     match server.reload_with_reason("file change").await {
                         Ok(()) => tracing::info!("config files changed on disk, reloaded"),
                         Err(e) => {
-                            tracing::warn!("config files changed on disk but do not load, not syncing: {e:#}");
+                            tracing::warn!(
+                                "config files changed on disk but do not load, not syncing: {e:#}"
+                            );
                             self.state.lock().unwrap().disk_hash = Some(h);
                         }
                     }
@@ -582,7 +812,12 @@ impl ConfigSync {
                 return;
             }
         }
-        let due = self.state.lock().unwrap().dirty_since.is_some_and(|t| t.elapsed() >= debounce);
+        let due = self
+            .state
+            .lock()
+            .unwrap()
+            .dirty_since
+            .is_some_and(|t| t.elapsed() >= debounce);
         if due {
             match self.push_all(server, false).await {
                 Ok(r) => tracing::info!(peers = r.len(), "config pushed to peers"),
@@ -594,7 +829,10 @@ impl ConfigSync {
 }
 
 /// Background loop: debounced push + file polling.
-pub async fn run(server: std::sync::Arc<crate::server::Server>, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn run(
+    server: std::sync::Arc<crate::server::Server>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
     loop {
         tokio::select! {
             _ = stop.changed() => return,
@@ -629,7 +867,10 @@ mod tests {
         // Identical: nothing to do.
         assert_eq!(decide("n", "n", &h(&["n"]), false), Decision::Noop);
         // Receiver changed since the last common version: refuse.
-        assert_eq!(decide("b1", "a1", &h(&["o", "a1"]), false), Decision::Conflict);
+        assert_eq!(
+            decide("b1", "a1", &h(&["o", "a1"]), false),
+            Decision::Conflict
+        );
         // Never synced and different: conflict, unless forced.
         assert_eq!(decide("x", "y", &[], false), Decision::Conflict);
         assert_eq!(decide("x", "y", &[], true), Decision::Apply);
@@ -643,16 +884,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("dir")).unwrap();
         std::fs::write(d.join("dir/10-base.jsonc"), "{}").unwrap();
-        std::fs::write(d.join("dir/local.jsonc"), r#"{"cluster": {"peers": ["http://x:1"]}}"#).unwrap();
+        std::fs::write(
+            d.join("dir/local.jsonc"),
+            r#"{"cluster": {"peers": ["http://x:1"]}}"#,
+        )
+        .unwrap();
         let (dir, f) = shared_files(&d.join("dir")).unwrap();
         assert!(dir);
         assert_eq!(f.keys().collect::<Vec<_>>(), vec!["10-base.jsonc"]);
         let before = shared_hash(&f);
-        std::fs::write(d.join("dir/local.jsonc"), r#"{"cluster": {"peers": ["http://y:1"]}}"#).unwrap();
-        assert_eq!(shared_hash(&shared_files(&d.join("dir")).unwrap().1), before, "local edits do not change the shared hash");
+        std::fs::write(
+            d.join("dir/local.jsonc"),
+            r#"{"cluster": {"peers": ["http://y:1"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shared_hash(&shared_files(&d.join("dir")).unwrap().1),
+            before,
+            "local edits do not change the shared hash"
+        );
         std::fs::write(d.join("tower.jsonc"), "{}").unwrap();
         std::fs::write(d.join("dietpi.jsonc"), "{}").unwrap();
-        assert_eq!(shared_hash(&shared_files(&d.join("tower.jsonc")).unwrap().1), shared_hash(&shared_files(&d.join("dietpi.jsonc")).unwrap().1));
+        assert_eq!(
+            shared_hash(&shared_files(&d.join("tower.jsonc")).unwrap().1),
+            shared_hash(&shared_files(&d.join("dietpi.jsonc")).unwrap().1)
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 }

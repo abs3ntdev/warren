@@ -7,6 +7,7 @@ default: check
 
 check:
     just check-build
+    cargo fmt --all -- --check
     cargo build
     cargo clippy --all-targets -- -D warnings
     cargo test

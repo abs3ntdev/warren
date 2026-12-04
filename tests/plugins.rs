@@ -7,8 +7,8 @@
 //! `misbehave.wasm` to skip the nested cargo builds.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use warren::config::Config;
@@ -19,7 +19,9 @@ use common::wasm::build_plugin;
 use common::*;
 
 fn base(d: &Path, up: Option<std::net::SocketAddr>) -> String {
-    let up = up.map(|u| format!("udp://{u}")).unwrap_or_else(|| "udp://127.0.0.1:9".into());
+    let up = up
+        .map(|u| format!("udp://{u}"))
+        .unwrap_or_else(|| "udp://127.0.0.1:9".into());
     format!(
         r#""server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/control.sock", "state_dir": "{d}" }},
   "upstream": {{ "servers": ["{up}"], "timeout_ms": 500 }},
@@ -29,7 +31,12 @@ fn base(d: &Path, up: Option<std::net::SocketAddr>) -> String {
     )
 }
 
-fn pangolin_plugin(wasm: &Path, pangolin: std::net::SocketAddr, allow: &str, extra: &str) -> String {
+fn pangolin_plugin(
+    wasm: &Path,
+    pangolin: std::net::SocketAddr,
+    allow: &str,
+    extra: &str,
+) -> String {
     format!(
         r#"{{
       "name": "pangolin",
@@ -79,37 +86,88 @@ async fn pangolin_plugin_end_to_end_and_cache_survives_restart() {
     let dns = server.dns_addrs[0];
     let st = server.providers.clone();
     wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "ok")).await;
-    assert_eq!(st.get("plugin:pangolin").unwrap().rules, 101, "plugin paginated through both pages over wasi:http");
+    assert_eq!(
+        st.get("plugin:pangolin").unwrap().rules,
+        101,
+        "plugin paginated through both pages over wasi:http"
+    );
 
     // Local site -> local_answer; remote -> upstream (beats the static wildcard: exact > wildcard).
     assert_eq!(query_a(dns, "app.asdf.cafe").await, ["192.168.0.229"]);
     assert_eq!(query_a(dns, "remote.asdf.cafe").await, ["203.0.113.7"]);
     assert_eq!(query_a(dns, "nothing.asdf.cafe").await, ["192.168.0.1"]);
-    let trace = server.resolver.explain("app.asdf.cafe", hickory_proto::rr::RecordType::A, "127.0.0.1".parse().unwrap()).await.unwrap();
-    assert!(serde_json::to_string(&trace).unwrap().contains("plugin:pangolin:app.asdf.cafe"));
+    let trace = server
+        .resolver
+        .explain(
+            "app.asdf.cafe",
+            hickory_proto::rr::RecordType::A,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(&trace)
+            .unwrap()
+            .contains("plugin:pangolin:app.asdf.cafe")
+    );
 
     // Metrics: plugin call counter + plugin-emitted gauge + provider metrics.
     let m = server.render_metrics();
-    assert!(m.contains(r#"warren_plugin_calls_total{plugin="pangolin",hook="rules.refresh",result="ok"}"#), "{m}");
-    assert!(m.contains(r#"warren_plugin_resources{plugin="pangolin"} 101"#), "{m}");
-    assert!(m.contains(r#"warren_provider_up{provider="plugin:pangolin"} 1"#), "{m}");
+    assert!(
+        m.contains(
+            r#"warren_plugin_calls_total{plugin="pangolin",hook="rules.refresh",result="ok"}"#
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains(r#"warren_plugin_resources{plugin="pangolin"} 101"#),
+        "{m}"
+    );
+    assert!(
+        m.contains(r#"warren_provider_up{provider="plugin:pangolin"} 1"#),
+        "{m}"
+    );
 
     // plugin list via control socket.
-    let v = warren::control::call(&d.join("control.sock"), "plugins.list", serde_json::Value::Null).await.unwrap();
+    let v = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.list",
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
     assert_eq!(v[0]["name"], "pangolin");
     assert_eq!(v[0]["status"]["state"], "ok");
     assert_eq!(v[0]["sha256"].as_str().unwrap().len(), 64);
-    let v = warren::control::call(&d.join("control.sock"), "plugins.info", serde_json::json!({"name": "pangolin"})).await.unwrap();
+    let v = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.info",
+        serde_json::json!({"name": "pangolin"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(v["config_schema"]["required"][0], "endpoint");
 
     // Compiled module cached on disk.
-    let modules: Vec<_> = std::fs::read_dir(d.join("plugins/.modules")).unwrap().collect();
+    let modules: Vec<_> = std::fs::read_dir(d.join("plugins/.modules"))
+        .unwrap()
+        .collect();
     assert_eq!(modules.len(), 1);
 
     // Outage: last-good stays, state stale.
     fail.store(true, Ordering::SeqCst);
-    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "stale")).await;
-    assert!(st.get("plugin:pangolin").unwrap().last_error.unwrap().contains("503"));
+    wait_for(|| {
+        st.get("plugin:pangolin")
+            .is_some_and(|s| s.state == "stale")
+    })
+    .await;
+    assert!(
+        st.get("plugin:pangolin")
+            .unwrap()
+            .last_error
+            .unwrap()
+            .contains("503")
+    );
     assert_eq!(query_a(dns, "app.asdf.cafe").await, ["192.168.0.229"]);
     server.shutdown().await;
     drop(server);
@@ -117,17 +175,36 @@ async fn pangolin_plugin_end_to_end_and_cache_survives_restart() {
     // Restart during the outage: rules come from state_dir/providers/plugin-pangolin.json
     // and are live as soon as start() returns. Module load uses the on-disk cache (fast).
     assert!(d.join("providers/plugin-pangolin.json").exists());
-    let module_mtime = |d: &Path| std::fs::read_dir(d.join("plugins/.modules")).unwrap().map(|e| e.unwrap().metadata().unwrap().modified().unwrap()).collect::<Vec<_>>();
+    let module_mtime = |d: &Path| {
+        std::fs::read_dir(d.join("plugins/.modules"))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().modified().unwrap())
+            .collect::<Vec<_>>()
+    };
     let before = module_mtime(&d);
     let server = start(&path).await;
     let st = server.providers.clone();
-    assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
+    assert_eq!(
+        query_a(server.dns_addrs[0], "app.asdf.cafe").await,
+        ["192.168.0.229"]
+    );
     let s0 = st.get("plugin:pangolin").unwrap();
     assert!(s0.cached_at_unix.is_some(), "{s0:?}");
-    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "stale")).await;
-    assert_eq!(query_a(server.dns_addrs[0], "app.asdf.cafe").await, ["192.168.0.229"]);
+    wait_for(|| {
+        st.get("plugin:pangolin")
+            .is_some_and(|s| s.state == "stale")
+    })
+    .await;
+    assert_eq!(
+        query_a(server.dns_addrs[0], "app.asdf.cafe").await,
+        ["192.168.0.229"]
+    );
     // Fast restart = the precompiled module was reused, not rewritten (timing-independent).
-    assert_eq!(module_mtime(&d), before, "compiled module cache must be reused on restart");
+    assert_eq!(
+        module_mtime(&d),
+        before,
+        "compiled module cache must be reused on restart"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -141,11 +218,19 @@ async fn http_outside_allowlist_is_denied() {
     // Allow only a different host: the request to 127.0.0.1 must never leave the sandbox.
     let path = write_cfg(
         &d,
-        &format!(r#"{{ {base} "plugins": [ {p} ] }}"#, base = base(&d, None), p = pangolin_plugin(&wasm, pangolin, "pangolin-api.example.com", "")),
+        &format!(
+            r#"{{ {base} "plugins": [ {p} ] }}"#,
+            base = base(&d, None),
+            p = pangolin_plugin(&wasm, pangolin, "pangolin-api.example.com", "")
+        ),
     );
     let server = start(&path).await;
     let st = server.providers.clone();
-    wait_for(|| st.get("plugin:pangolin").is_some_and(|s| s.state == "error")).await;
+    wait_for(|| {
+        st.get("plugin:pangolin")
+            .is_some_and(|s| s.state == "error")
+    })
+    .await;
     let err = st.get("plugin:pangolin").unwrap().last_error.unwrap();
     assert!(err.to_lowercase().contains("denied"), "{err}");
     assert!(server.resolver.rewrites().lookup("app.asdf.cafe").is_none());
@@ -166,30 +251,87 @@ async fn runaway_plugins_are_stopped_by_fuel_timeout_and_memory_limits() {
     let wasm = build_plugin("misbehave");
     let d = tmpdir("plugin-limits");
     let plugins = [
-        misbehave(&wasm, "fuel", "spin", r#"{ "memory_mb": 16, "bg_timeout_ms": 30000, "fuel": 50000000 }"#, ""),
-        misbehave(&wasm, "slow", "spin", r#"{ "memory_mb": 16, "bg_timeout_ms": 300 }"#, ""),
-        misbehave(&wasm, "hog", "alloc", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, ""),
-        misbehave(&wasm, "good", "ok", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, r#", "capabilities": { "kv": true }"#),
+        misbehave(
+            &wasm,
+            "fuel",
+            "spin",
+            r#"{ "memory_mb": 16, "bg_timeout_ms": 30000, "fuel": 50000000 }"#,
+            "",
+        ),
+        misbehave(
+            &wasm,
+            "slow",
+            "spin",
+            r#"{ "memory_mb": 16, "bg_timeout_ms": 300 }"#,
+            "",
+        ),
+        misbehave(
+            &wasm,
+            "hog",
+            "alloc",
+            r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#,
+            "",
+        ),
+        misbehave(
+            &wasm,
+            "good",
+            "ok",
+            r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#,
+            r#", "capabilities": { "kv": true }"#,
+        ),
     ];
-    let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, plugins.join(","), base = base(&d, None)));
+    let path = write_cfg(
+        &d,
+        &format!(
+            r#"{{ {base} "plugins": [ {} ] }}"#,
+            plugins.join(","),
+            base = base(&d, None)
+        ),
+    );
     let server = start(&path).await;
     let st = server.providers.clone();
-    wait_for(|| ["fuel", "slow", "hog", "good"].iter().all(|n| st.get(&format!("plugin:{n}")).is_some_and(|s| s.last_attempt_unix.is_some()))).await;
+    wait_for(|| {
+        ["fuel", "slow", "hog", "good"].iter().all(|n| {
+            st.get(&format!("plugin:{n}"))
+                .is_some_and(|s| s.last_attempt_unix.is_some())
+        })
+    })
+    .await;
     // Bounded per call: measured by the host around each refresh (excludes compilation and
     // scheduling before the call). `slow` must stop near its 300 ms limit; generous slack for slow CI.
     let m = server.render_metrics();
     let per_call = |plugin: &str| -> f64 {
         let get = |suffix: &str| {
-            let key = format!("warren_plugin_call_duration_seconds_{suffix}{{plugin=\"{plugin}\",hook=\"rules.refresh\"}} ");
-            m.lines().find_map(|l| l.strip_prefix(&key)).unwrap_or_else(|| panic!("{key} missing")).trim().parse::<f64>().unwrap()
+            let key = format!(
+                "warren_plugin_call_duration_seconds_{suffix}{{plugin=\"{plugin}\",hook=\"rules.refresh\"}} "
+            );
+            m.lines()
+                .find_map(|l| l.strip_prefix(&key))
+                .unwrap_or_else(|| panic!("{key} missing"))
+                .trim()
+                .parse::<f64>()
+                .unwrap()
         };
         get("sum") / get("count")
     };
-    assert!(per_call("slow") < 0.3 + 3.0, "timeout plugin ran {}s per call", per_call("slow"));
-    assert!(per_call("fuel") < 30.0, "fuel must stop before the 30 s timeout: {}s", per_call("fuel"));
+    assert!(
+        per_call("slow") < 0.3 + 3.0,
+        "timeout plugin ran {}s per call",
+        per_call("slow")
+    );
+    assert!(
+        per_call("fuel") < 30.0,
+        "fuel must stop before the 30 s timeout: {}s",
+        per_call("fuel")
+    );
     assert!(per_call("hog") < 5.0, "memory hog ran {}s", per_call("hog"));
 
-    let err = |n: &str| st.get(&format!("plugin:{n}")).unwrap().last_error.unwrap_or_default();
+    let err = |n: &str| {
+        st.get(&format!("plugin:{n}"))
+            .unwrap()
+            .last_error
+            .unwrap_or_default()
+    };
     assert!(err("fuel").contains("out of fuel"), "{}", err("fuel"));
     assert!(err("slow").contains("timed out"), "{}", err("slow"));
     assert!(!err("hog").is_empty(), "memory hog must fail");
@@ -200,9 +342,22 @@ async fn runaway_plugins_are_stopped_by_fuel_timeout_and_memory_limits() {
     let kv = std::fs::read_to_string(d.join("plugins/good/kv.json")).unwrap();
     assert!(kv.contains("refreshes"), "{kv}");
     let m = server.render_metrics();
-    assert!(m.contains(r#"warren_plugin_calls_total{plugin="fuel",hook="rules.refresh",result="fuel"}"#), "{m}");
-    assert!(m.contains(r#"warren_plugin_calls_total{plugin="slow",hook="rules.refresh",result="timeout"}"#), "{m}");
-    assert!(m.contains(r#"warren_plugin_refreshes_total{plugin="good",kind="ok"}"#), "{m}");
+    assert!(
+        m.contains(
+            r#"warren_plugin_calls_total{plugin="fuel",hook="rules.refresh",result="fuel"}"#
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains(
+            r#"warren_plugin_calls_total{plugin="slow",hook="rules.refresh",result="timeout"}"#
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains(r#"warren_plugin_refreshes_total{plugin="good",kind="ok"}"#),
+        "{m}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -212,32 +367,75 @@ async fn hot_reload_swaps_plugins_and_failed_init_keeps_previous() {
     let wasm = build_plugin("misbehave");
     let d = tmpdir("plugin-reload");
     let lim = r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#;
-    let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, misbehave(&wasm, "p", "ok", lim, ""), base = base(&d, None)));
+    let path = write_cfg(
+        &d,
+        &format!(
+            r#"{{ {base} "plugins": [ {} ] }}"#,
+            misbehave(&wasm, "p", "ok", lim, ""),
+            base = base(&d, None)
+        ),
+    );
     let server = start(&path).await;
     let st = server.providers.clone();
     wait_for(|| st.get("plugin:p").is_some_and(|s| s.state == "ok")).await;
     let sha = |v: &serde_json::Value| v[0]["sha256"].as_str().unwrap().to_string();
     let sock = d.join("control.sock");
-    let before = warren::control::call(&sock, "plugins.list", serde_json::Value::Null).await.unwrap();
+    let before = warren::control::call(&sock, "plugins.list", serde_json::Value::Null)
+        .await
+        .unwrap();
 
     // Bad new version (init fails): reload succeeds, previous instance keeps serving.
-    write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, misbehave(&wasm, "p", "bad-init", lim, ""), base = base(&d, None)));
+    write_cfg(
+        &d,
+        &format!(
+            r#"{{ {base} "plugins": [ {} ] }}"#,
+            misbehave(&wasm, "p", "bad-init", lim, ""),
+            base = base(&d, None)
+        ),
+    );
     server.reload().await.unwrap();
-    let v = warren::control::call(&sock, "plugins.list", serde_json::Value::Null).await.unwrap();
-    assert!(v[0]["load_error"].as_str().unwrap().contains("bad-init requested"), "{v}");
+    let v = warren::control::call(&sock, "plugins.list", serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(
+        v[0]["load_error"]
+            .as_str()
+            .unwrap()
+            .contains("bad-init requested"),
+        "{v}"
+    );
     assert_eq!(sha(&v), sha(&before));
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(query_a(server.dns_addrs[0], "ok.test").await, ["10.9.9.9"]);
-    assert_eq!(st.get("plugin:p").unwrap().state, "ok", "old instance keeps refreshing");
+    assert_eq!(
+        st.get("plugin:p").unwrap().state,
+        "ok",
+        "old instance keeps refreshing"
+    );
 
     // Schema-invalid config is rejected at load too.
-    write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {} ] }}"#, misbehave(&wasm, "p", "nope", lim, ""), base = base(&d, None)));
+    write_cfg(
+        &d,
+        &format!(
+            r#"{{ {base} "plugins": [ {} ] }}"#,
+            misbehave(&wasm, "p", "nope", lim, ""),
+            base = base(&d, None)
+        ),
+    );
     server.reload().await.unwrap();
-    let v = warren::control::call(&sock, "plugins.list", serde_json::Value::Null).await.unwrap();
-    assert!(v[0]["load_error"].as_str().unwrap().contains("schema"), "{v}");
+    let v = warren::control::call(&sock, "plugins.list", serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(
+        v[0]["load_error"].as_str().unwrap().contains("schema"),
+        "{v}"
+    );
 
     // Removing the plugin withdraws its rules.
-    write_cfg(&d, &format!(r#"{{ {base} "plugins": [] }}"#, base = base(&d, None)));
+    write_cfg(
+        &d,
+        &format!(r#"{{ {base} "plugins": [] }}"#, base = base(&d, None)),
+    );
     server.reload().await.unwrap();
     assert!(server.resolver.rewrites().lookup("ok.test").is_none());
     assert!(st.get("plugin:p").is_none());
@@ -249,11 +447,32 @@ async fn hot_reload_swaps_plugins_and_failed_init_keeps_previous() {
 async fn sha256_mismatch_refuses_to_load() {
     let wasm = build_plugin("misbehave");
     let d = tmpdir("plugin-sha");
-    let p = misbehave(&wasm, "p", "ok", r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#, &format!(r#", "sha256": "{}""#, "0".repeat(64)));
-    let path = write_cfg(&d, &format!(r#"{{ {base} "plugins": [ {p} ] }}"#, base = base(&d, None)));
+    let p = misbehave(
+        &wasm,
+        "p",
+        "ok",
+        r#"{ "memory_mb": 16, "bg_timeout_ms": 5000 }"#,
+        &format!(r#", "sha256": "{}""#, "0".repeat(64)),
+    );
+    let path = write_cfg(
+        &d,
+        &format!(r#"{{ {base} "plugins": [ {p} ] }}"#, base = base(&d, None)),
+    );
     let server = start(&path).await;
-    let v = warren::control::call(&d.join("control.sock"), "plugins.list", serde_json::Value::Null).await.unwrap();
-    assert!(v[0]["load_error"].as_str().unwrap().contains("sha256 mismatch"), "{v}");
+    let v = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.list",
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
+    assert!(
+        v[0]["load_error"]
+            .as_str()
+            .unwrap()
+            .contains("sha256 mismatch"),
+        "{v}"
+    );
     assert_eq!(server.providers.get("plugin:p").unwrap().state, "error");
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
@@ -261,7 +480,11 @@ async fn sha256_mismatch_refuses_to_load() {
 
 #[test]
 fn plugin_config_rejects_unknown_fields_and_bad_values() {
-    let bad = |p: &str| Config::from_jsonc(&format!(r#"{{ "plugins": [ {p} ] }}"#), "t").unwrap_err().to_string();
+    let bad = |p: &str| {
+        Config::from_jsonc(&format!(r#"{{ "plugins": [ {p} ] }}"#), "t")
+            .unwrap_err()
+            .to_string()
+    };
     let e = bad(r#"{ "name": "x", "path": "x.wasm", "hooks": { "rules": {} }, "bogus": 1 }"#);
     assert!(e.contains("bogus"), "{e}");
     let e = bad(r#"{ "name": "X Y", "path": "x.wasm", "hooks": { "rules": {} } }"#);
@@ -269,12 +492,22 @@ fn plugin_config_rejects_unknown_fields_and_bad_values() {
     // Hooks are optional (v0.2 hot-only plugins); bad limits / allow_net / failure are rejected.
     let e = bad(r#"{ "name": "x", "path": "x.wasm", "limits": { "hot_timeout_us": 0 } }"#);
     assert!(e.contains("invalid config"), "{e}");
-    let e = bad(r#"{ "name": "x", "path": "x.wasm", "capabilities": { "allow_net": ["10.0.0.1"] } }"#);
+    let e =
+        bad(r#"{ "name": "x", "path": "x.wasm", "capabilities": { "allow_net": ["10.0.0.1"] } }"#);
     assert!(e.contains("invalid config"), "{e}");
     let e = bad(r#"{ "name": "x", "path": "x.wasm", "failure": "explode" }"#);
-    assert!(e.contains("explode") || e.contains("unknown variant"), "{e}");
+    assert!(
+        e.contains("explode") || e.contains("unknown variant"),
+        "{e}"
+    );
     Config::from_jsonc(r#"{ "plugins": [ { "name": "x", "path": "x.wasm", "failure": "fail_closed", "capabilities": { "allow_net": ["db:5432"] } } ] }"#, "t").unwrap();
-    let e = bad(r#"{ "name": "x", "path": "x.wasm", "hooks": { "rules": {} }, "secrets": { "k": { "file": "a", "env": "B" } } }"#);
+    let e = bad(
+        r#"{ "name": "x", "path": "x.wasm", "hooks": { "rules": {} }, "secrets": { "k": { "file": "a", "env": "B" } } }"#,
+    );
     assert!(e.contains("invalid config"), "{e}");
-    Config::from_jsonc(r#"{ "plugins": [ { "name": "x", "path": "x.wasm", "hooks": { "rules": {} } } ] }"#, "t").unwrap();
+    Config::from_jsonc(
+        r#"{ "plugins": [ { "name": "x", "path": "x.wasm", "hooks": { "rules": {} } } ] }"#,
+        "t",
+    )
+    .unwrap();
 }

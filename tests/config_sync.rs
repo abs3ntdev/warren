@@ -20,7 +20,11 @@ fn tmpdir(tag: &str) -> PathBuf {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 const SHARED: &str = r#"// shared config (comment must survive sync)
@@ -54,7 +58,9 @@ fn write_node(d: &Path, name: &str, port: u16, peer_port: u16, mode: &str) {
 
 async fn start(d: &Path) -> Arc<Server> {
     let p = d.join("cfg");
-    Server::start(Config::load(&p).unwrap(), Some(p)).await.unwrap()
+    Server::start(Config::load(&p).unwrap(), Some(p))
+        .await
+        .unwrap()
 }
 
 struct Pair {
@@ -79,7 +85,9 @@ async fn api(s: &Server, method: &str, path: &str, body: Option<Value>) -> (u16,
     let c = reqwest::Client::new();
     let mut r = c.request(method.parse().unwrap(), &url).bearer_auth(PEER);
     if let Some(b) = body {
-        r = r.header("content-type", "application/json").body(b.to_string());
+        r = r
+            .header("content-type", "application/json")
+            .body(b.to_string());
     }
     let resp = r.send().await.unwrap();
     let st = resp.status().as_u16();
@@ -90,7 +98,10 @@ async fn api(s: &Server, method: &str, path: &str, body: Option<Value>) -> (u16,
 async fn add_rewrite(s: &Server, name: &str, ip: &str) -> u16 {
     let (status, mut document) = api(s, "GET", "/rewrites/config", None).await;
     assert_eq!(status, 200, "{document}");
-    document["rewrites"].as_array_mut().unwrap().push(json!({"name": name, "answer": [ip]}));
+    document["rewrites"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": name, "answer": [ip]}));
     api(s, "PUT", "/rewrites", Some(document)).await.0
 }
 
@@ -122,12 +133,22 @@ async fn auto_push_converges_and_keeps_local_files() {
     // B kept its own node-local settings and file; comments made it across.
     assert_eq!(local(&p.db), lb);
     assert_eq!(local(&p.da), la);
-    assert_eq!(p.b.resolver.config().cluster.node_name.as_deref(), Some("beta"));
-    assert!(std::fs::read_to_string(p.db.join("cfg/10-shared.jsonc")).unwrap().contains("// shared config"));
+    assert_eq!(
+        p.b.resolver.config().cluster.node_name.as_deref(),
+        Some("beta")
+    );
+    assert!(
+        std::fs::read_to_string(p.db.join("cfg/10-shared.jsonc"))
+            .unwrap()
+            .contains("// shared config")
+    );
     // No ping-pong: B received from A and did not push back.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_, sb) = api(&p.b, "GET", "/cluster/sync", None).await;
-    assert!(sb["last_push"].is_null(), "peer-originated change is not re-pushed: {sb}");
+    assert!(
+        sb["last_push"].is_null(),
+        "peer-originated change is not re-pushed: {sb}"
+    );
     assert!(sb["last_receive"].as_u64().is_some());
     let (_, sa) = api(&p.a, "GET", "/cluster/sync", None).await;
     assert_eq!(sa["peers"][0]["status"], "in_sync", "{sa}");
@@ -135,8 +156,15 @@ async fn auto_push_converges_and_keeps_local_files() {
 
     // A file edit outside warren on B (watcher) is pushed back to A.
     let t = std::fs::read_to_string(p.db.join("cfg/10-shared.jsonc")).unwrap();
-    std::fs::write(p.db.join("cfg/10-shared.jsonc"), t.replace("\"nas.lan\"", "\"nas2.lan\"")).unwrap();
-    assert!(eventually(|| has(&p.a, "nas2.lan")).await, "file change on B reaches A");
+    std::fs::write(
+        p.db.join("cfg/10-shared.jsonc"),
+        t.replace("\"nas.lan\"", "\"nas2.lan\""),
+    )
+    .unwrap();
+    assert!(
+        eventually(|| has(&p.a, "nas2.lan")).await,
+        "file change on B reaches A"
+    );
     assert_eq!(local(&p.da), la);
     p.a.shutdown().await;
     p.b.shutdown().await;
@@ -186,14 +214,23 @@ async fn manual_mode_and_mode_toggle() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(!has(&p.b, "m.lan"), "manual: no push");
     let (_, s) = api(&p.a, "GET", "/cluster/sync", None).await;
-    assert_eq!((s["mode"].as_str(), s["pending"].as_bool()), (Some("manual"), Some(false)));
+    assert_eq!(
+        (s["mode"].as_str(), s["pending"].as_bool()),
+        (Some("manual"), Some(false))
+    );
     // Explicit push works. B never diverged, but it is at a hash A also had (start).
     let (_, v) = api(&p.a, "POST", "/cluster/sync", None).await;
     assert_eq!(v["results"][0]["result"], "applied", "{v}");
     assert!(has(&p.b, "m.lan"));
     // Mode toggle writes local.jsonc only (shared hash unchanged) and does not push.
     let h = p.b.sync.hash();
-    let (st, v) = api(&p.b, "PUT", "/cluster/sync/mode", Some(json!({"mode": "off"}))).await;
+    let (st, v) = api(
+        &p.b,
+        "PUT",
+        "/cluster/sync/mode",
+        Some(json!({"mode": "off"})),
+    )
+    .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["mode"], "off");
     assert!(local(&p.db).contains("\"off\"") && local(&p.db).contains("// beta only"));

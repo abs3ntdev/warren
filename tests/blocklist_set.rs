@@ -53,7 +53,20 @@ mod old {
     }
 }
 
-const LABELS: &[&str] = &["a", "b", "ads", "x", "tracker", "cdn", "com", "net", "io", "xn--bcher-kva", "bücher", "_dmarc"];
+const LABELS: &[&str] = &[
+    "a",
+    "b",
+    "ads",
+    "x",
+    "tracker",
+    "cdn",
+    "com",
+    "net",
+    "io",
+    "xn--bcher-kva",
+    "bücher",
+    "_dmarc",
+];
 
 fn label() -> impl Strategy<Value = String> {
     prop::sample::select(LABELS).prop_map(String::from)
@@ -66,13 +79,29 @@ fn domain() -> impl Strategy<Value = String> {
 
 /// Query name: up to 20 labels (crosses the 16-label inline path), random case, optional trailing dot.
 fn qname() -> impl Strategy<Value = String> {
-    (prop::collection::vec(label(), 1..=20), any::<u64>(), any::<bool>()).prop_map(|(v, caps, dot)| {
-        let mut s: String = v.join(".").chars().enumerate().map(|(i, c)| if caps >> (i % 64) & 1 == 1 { c.to_uppercase().next().unwrap() } else { c }).collect();
-        if dot {
-            s.push('.');
-        }
-        s
-    })
+    (
+        prop::collection::vec(label(), 1..=20),
+        any::<u64>(),
+        any::<bool>(),
+    )
+        .prop_map(|(v, caps, dot)| {
+            let mut s: String = v
+                .join(".")
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if caps >> (i % 64) & 1 == 1 {
+                        c.to_uppercase().next().unwrap()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            if dot {
+                s.push('.');
+            }
+            s
+        })
 }
 
 fn group_cfg(name: &str, lists: &[String], allow: &[String], block: &[String]) -> GroupConfig {
@@ -85,7 +114,11 @@ fn suffix_list(domains: &[String]) -> Parsed {
         // Same normalization the parser applies (IDN -> punycode); entries the old parser kept as
         // UTF-8 are compared on their punycode form.
         if let Some(domain) = warren::blocking::parse::normalize_name(d) {
-            p.entries.push(Entry { domain, kind: Kind::Block, matching: Match::Suffix });
+            p.entries.push(Entry {
+                domain,
+                kind: Kind::Block,
+                matching: Match::Suffix,
+            });
         }
     }
     p
@@ -94,7 +127,9 @@ fn suffix_list(domains: &[String]) -> Parsed {
 /// Old engine sees the same normalized (punycode) names as the new one; queries are normalized
 /// the same way the old engine did (ASCII lowercase, trailing dot) after IDN conversion.
 fn ascii(d: &str) -> String {
-    warren::blocking::parse::normalize_name(d).map(String::from).unwrap_or_else(|| old::normalize(d))
+    warren::blocking::parse::normalize_name(d)
+        .map(String::from)
+        .unwrap_or_else(|| old::normalize(d))
 }
 
 proptest! {
@@ -179,10 +214,19 @@ fn pruning_drops_covered_children_and_names_every_list() {
     let p = |ds: &[&str]| suffix_list(&ds.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let b = Blocker::default();
     b.set_groups(&[group_cfg("g", &["a".into(), "b".into()], &[], &[])]);
-    b.set_lists(vec![ListUpdate::from_parsed("a", p(&["ads.com", "x.ads.com", "y.z.ads.com"])), ListUpdate::from_parsed("b", p(&["ads.com", "only-b.net"]))]);
+    b.set_lists(vec![
+        ListUpdate::from_parsed("a", p(&["ads.com", "x.ads.com", "y.z.ads.com"])),
+        ListUpdate::from_parsed("b", p(&["ads.com", "only-b.net"])),
+    ]);
     let s = b.stats();
     assert_eq!((s.unique, s.pruned, s.stored), (4, 2, 2));
-    assert_eq!(s.lists.iter().map(|l| (l.name.as_str(), l.entries, l.unique)).collect::<Vec<_>>(), [("a", 3, 2), ("b", 2, 1)]);
+    assert_eq!(
+        s.lists
+            .iter()
+            .map(|l| (l.name.as_str(), l.entries, l.unique))
+            .collect::<Vec<_>>(),
+        [("a", 3, 2), ("b", 2, 1)]
+    );
     match b.check(Some("g"), "q.y.z.ads.com") {
         BlockDecision::Blocked { rule, source, .. } => {
             assert_eq!(rule, "ads.com", "explain names the covering ancestor");

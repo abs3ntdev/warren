@@ -35,7 +35,11 @@ pub fn set_plugins(m: BTreeMap<String, String>) {
 
 /// This node's build identity.
 pub fn local() -> BuildInfo {
-    BuildInfo { version: VERSION.into(), commit: COMMIT.into(), plugins: PLUGINS.read().unwrap().clone() }
+    BuildInfo {
+        version: VERSION.into(),
+        commit: COMMIT.into(),
+        plugins: PLUGINS.read().unwrap().clone(),
+    }
 }
 
 /// Record a peer's build identity (from its `/health`); `None` forgets it (unreachable).
@@ -69,16 +73,28 @@ pub struct Drift {
 /// git) are not compared; plugins are compared only when both sides run them or one side
 /// lacks one the other runs.
 pub fn diff(peer: &str, ours: &BuildInfo, theirs: &BuildInfo) -> Vec<Drift> {
-    let d = |kind: &str, plugin: Option<&str>, a: Option<&String>, b: Option<&String>| Drift { peer: peer.into(), kind: kind.into(), plugin: plugin.map(String::from), ours: a.cloned(), theirs: b.cloned() };
+    let d = |kind: &str, plugin: Option<&str>, a: Option<&String>, b: Option<&String>| Drift {
+        peer: peer.into(),
+        kind: kind.into(),
+        plugin: plugin.map(String::from),
+        ours: a.cloned(),
+        theirs: b.cloned(),
+    };
     let mut out = vec![];
     if ours.version != theirs.version {
-        out.push(d("version", None, Some(&ours.version), Some(&theirs.version)));
+        out.push(d(
+            "version",
+            None,
+            Some(&ours.version),
+            Some(&theirs.version),
+        ));
     }
     let known = |c: &str| !c.is_empty() && c != "unknown";
     if known(&ours.commit) && known(&theirs.commit) && ours.commit != theirs.commit {
         out.push(d("commit", None, Some(&ours.commit), Some(&theirs.commit)));
     }
-    let names: std::collections::BTreeSet<&String> = ours.plugins.keys().chain(theirs.plugins.keys()).collect();
+    let names: std::collections::BTreeSet<&String> =
+        ours.plugins.keys().chain(theirs.plugins.keys()).collect();
     for n in names {
         let (a, b) = (ours.plugins.get(n), theirs.plugins.get(n));
         if a != b {
@@ -91,7 +107,11 @@ pub fn diff(peer: &str, ours: &BuildInfo, theirs: &BuildInfo) -> Vec<Drift> {
 /// Drift against every peer with a known build identity.
 pub fn drift(peers: &[String]) -> Vec<Drift> {
     let ours = local();
-    peers.iter().filter_map(|p| Some(diff(p, &ours, &peer(p)?))).flatten().collect()
+    peers
+        .iter()
+        .filter_map(|p| Some(diff(p, &ours, &peer(p)?)))
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]
@@ -99,17 +119,39 @@ mod tests {
     use super::*;
 
     fn b(v: &str, c: &str, p: &[(&str, &str)]) -> BuildInfo {
-        BuildInfo { version: v.into(), commit: c.into(), plugins: p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() }
+        BuildInfo {
+            version: v.into(),
+            commit: c.into(),
+            plugins: p
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        }
     }
 
     #[test]
     fn diff_reports_version_commit_and_plugins() {
         let a = b("0.1.0", "abc", &[("pg", "11"), ("devices", "22")]);
         assert!(diff("p", &a, &a).is_empty());
-        let t = b("0.1.1", "def", &[("pg", "11"), ("devices", "33"), ("insights", "44")]);
+        let t = b(
+            "0.1.1",
+            "def",
+            &[("pg", "11"), ("devices", "33"), ("insights", "44")],
+        );
         let d = diff("p", &a, &t);
-        let kinds: Vec<_> = d.iter().map(|x| (x.kind.as_str(), x.plugin.as_deref())).collect();
-        assert_eq!(kinds, [("version", None), ("commit", None), ("plugin", Some("devices")), ("plugin", Some("insights"))]);
+        let kinds: Vec<_> = d
+            .iter()
+            .map(|x| (x.kind.as_str(), x.plugin.as_deref()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("version", None),
+                ("commit", None),
+                ("plugin", Some("devices")),
+                ("plugin", Some("insights"))
+            ]
+        );
         assert_eq!(d[3].ours, None);
         // Unknown commit is not drift.
         assert!(diff("p", &b("1", "unknown", &[]), &b("1", "abc", &[])).is_empty());
@@ -118,7 +160,14 @@ mod tests {
     #[test]
     fn peers_and_plugins_feed_drift() {
         set_plugins([("pg".to_string(), "11".to_string())].into());
-        set_peer("http://x:1", Some(BuildInfo { version: VERSION.into(), commit: COMMIT.into(), plugins: [("pg".to_string(), "99".to_string())].into() }));
+        set_peer(
+            "http://x:1",
+            Some(BuildInfo {
+                version: VERSION.into(),
+                commit: COMMIT.into(),
+                plugins: [("pg".to_string(), "99".to_string())].into(),
+            }),
+        );
         let d = drift(&["http://x:1".into(), "http://unseen:1".into()]);
         assert_eq!(d.len(), 1, "{d:?}");
         assert_eq!(d[0].kind, "plugin");

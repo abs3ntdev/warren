@@ -48,11 +48,19 @@ fn probe(name: &str, calls: Value, config: Value, extra: Value) -> Value {
 
 async fn start(d: &Path, cfg: &Value) -> Arc<Server> {
     let path = write_cfg(d, cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap()
+    Server::start(Config::load(&path).unwrap(), Some(path))
+        .await
+        .unwrap()
 }
 
 async fn ctl(d: &Path, name: &str, method: &str, params: Value) -> Value {
-    let v = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": name, "method": method, "params": params})).await.unwrap();
+    let v = warren::control::call(
+        &d.join("control.sock"),
+        "plugins.call",
+        json!({"name": name, "method": method, "params": params}),
+    )
+    .await
+    .unwrap();
     match v {
         Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
         v => v,
@@ -61,15 +69,29 @@ async fn ctl(d: &Path, name: &str, method: &str, params: Value) -> Value {
 
 /// `a.call {target, method, params}` -> `{ok}` / `{err}`.
 async fn xcall(d: &Path, target: &str, method: &str, params: Value) -> Value {
-    ctl(d, "a", "call", json!({ "target": target, "method": method, "params": params })).await
+    ctl(
+        d,
+        "a",
+        "call",
+        json!({ "target": target, "method": method, "params": params }),
+    )
+    .await
 }
 
 fn err(v: &Value) -> String {
-    v["err"].as_str().unwrap_or_else(|| panic!("expected err, got {v}")).to_string()
+    v["err"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected err, got {v}"))
+        .to_string()
 }
 
 fn metric(m: &str, needle: &str) -> f64 {
-    m.lines().find_map(|l| l.strip_prefix(needle).map(|v| v.trim().parse::<f64>().unwrap())).unwrap_or(0.0)
+    m.lines()
+        .find_map(|l| {
+            l.strip_prefix(needle)
+                .map(|v| v.trim().parse::<f64>().unwrap())
+        })
+        .unwrap_or(0.0)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -77,37 +99,79 @@ async fn call_plugin_allowlist_depth_size_and_metrics() {
     let d = tmpdir("xcall");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
     let plugins = json!([
-        probe("a", json!({ "b": ["echo", "call", "big", "spin_ms"], "ghost": ["*"] }), json!({}), json!({})),
+        probe(
+            "a",
+            json!({ "b": ["echo", "call", "big", "spin_ms"], "ghost": ["*"] }),
+            json!({}),
+            json!({})
+        ),
         // b may call a back, so a nested refusal is the depth rule, not the allowlist.
-        probe("b", json!({ "a": ["*"] }), json!({}), json!({ "limits": { "memory_mb": 64, "instances": 1, "bg_timeout_ms": 400 } })),
+        probe(
+            "b",
+            json!({ "a": ["*"] }),
+            json!({}),
+            json!({ "limits": { "memory_mb": 64, "instances": 1, "bg_timeout_ms": 400 } })
+        ),
         probe("c", json!({}), json!({}), json!({})),
     ]);
     let server = start(&d, &base(&d, up, plugins)).await;
 
     // Allowed: control (bg hook) -> b.echo.
     let v = xcall(&d, "b", "echo", json!({"hello": 1})).await;
-    assert_eq!(serde_json::from_str::<Value>(v["ok"].as_str().unwrap()).unwrap(), json!({"hello": 1}), "{v}");
+    assert_eq!(
+        serde_json::from_str::<Value>(v["ok"].as_str().unwrap()).unwrap(),
+        json!({"hello": 1}),
+        "{v}"
+    );
 
     // Method not in the list / target not in the list.
     assert!(err(&xcall(&d, "b", "log", json!({})).await).contains("not allowed"));
-    assert!(err(&xcall(&d, "c", "echo", json!({})).await).contains("not allowed (capabilities.call_plugins)"));
+    assert!(
+        err(&xcall(&d, "c", "echo", json!({})).await)
+            .contains("not allowed (capabilities.call_plugins)")
+    );
     // Allowed but not running.
     assert!(err(&xcall(&d, "ghost", "echo", json!({})).await).contains("ghost is not running"));
 
     // Depth 1: a -> b.call -> (b tries a.echo) is refused inside b; the outer call succeeds.
-    let v = xcall(&d, "b", "call", json!({"target": "a", "method": "echo", "params": {}})).await;
-    let inner: Value = serde_json::from_str(v["ok"].as_str().unwrap_or_else(|| panic!("{v}"))).unwrap();
+    let v = xcall(
+        &d,
+        "b",
+        "call",
+        json!({"target": "a", "method": "echo", "params": {}}),
+    )
+    .await;
+    let inner: Value =
+        serde_json::from_str(v["ok"].as_str().unwrap_or_else(|| panic!("{v}"))).unwrap();
     assert!(err(&inner).contains("depth 1"), "{inner}");
     // The control socket (not a plugin) can still use b's call normally: not nested.
-    let v = ctl(&d, "b", "call", json!({"target": "a", "method": "echo", "params": {"x": 2}})).await;
-    assert_eq!(serde_json::from_str::<Value>(v["ok"].as_str().unwrap()).unwrap(), json!({"x": 2}), "{v}");
+    let v = ctl(
+        &d,
+        "b",
+        "call",
+        json!({"target": "a", "method": "echo", "params": {"x": 2}}),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(v["ok"].as_str().unwrap()).unwrap(),
+        json!({"x": 2}),
+        "{v}"
+    );
 
     // 1 MiB caps: params and result.
     let big = "y".repeat((1 << 20) + 1);
-    assert!(err(&xcall(&d, "b", "echo", Value::String(big)).await).contains("params exceed 1048576"));
-    assert!(err(&xcall(&d, "b", "big", json!({"bytes": 1 << 20})).await).contains("exceeds 1048576"));
+    assert!(
+        err(&xcall(&d, "b", "echo", Value::String(big)).await).contains("params exceed 1048576")
+    );
+    assert!(
+        err(&xcall(&d, "b", "big", json!({"bytes": 1 << 20})).await).contains("exceeds 1048576")
+    );
     let ok = xcall(&d, "b", "big", json!({"bytes": 1000})).await;
-    assert_eq!(ok["ok"].as_str().unwrap().len(), 1002, "JSON string of 1000 x");
+    assert_eq!(
+        ok["ok"].as_str().unwrap().len(),
+        1002,
+        "JSON string of 1000 x"
+    );
 
     // Timeout in the target is the target's (b: bg_timeout_ms 400), attributed to b.
     let e = err(&xcall(&d, "b", "spin_ms", json!({"ms": 3000})).await);
@@ -126,9 +190,19 @@ async fn call_plugin_allowlist_depth_size_and_metrics() {
         (r#"from="a",to="b",result="error""#, 2.0),
     ] {
         let n = metric(&m, &format!("warren_plugin_xcalls_total{{{labels}}}"));
-        assert!(n >= at_least, "{labels}: {n}\n{}", m.lines().filter(|l| l.contains("xcalls")).collect::<Vec<_>>().join("\n"));
+        assert!(
+            n >= at_least,
+            "{labels}: {n}\n{}",
+            m.lines()
+                .filter(|l| l.contains("xcalls"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
-    assert!(m.contains(r#"warren_plugin_calls_total{plugin="b",hook="control.call",result="timeout"}"#), "{m}");
+    assert!(
+        m.contains(r#"warren_plugin_calls_total{plugin="b",hook="control.call",result="timeout"}"#),
+        "{m}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -149,8 +223,19 @@ async fn call_plugin_from_rules_ok_and_from_hot_hook_rejected() {
     let server = start(&d, &base(&d, up, plugins)).await;
 
     // Hot hook (request.resolve): refused, the query still gets an answer.
-    let m = query(server.dns_addrs[0], "hot.test", hickory_proto::rr::RecordType::A).await.unwrap();
-    let txt = m.answers.iter().map(|r| r.data.to_string()).collect::<Vec<_>>().join(" ");
+    let m = query(
+        server.dns_addrs[0],
+        "hot.test",
+        hickory_proto::rr::RecordType::A,
+    )
+    .await
+    .unwrap();
+    let txt = m
+        .answers
+        .iter()
+        .map(|r| r.data.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(txt.contains("only available in background hooks"), "{txt}");
 
     // rules.refresh: allowed.
@@ -164,7 +249,13 @@ async fn call_plugin_from_rules_ok_and_from_hot_hook_rejected() {
     }
     assert_eq!(v["ok"], "\"from-rules\"", "{v}");
     let m = server.render_metrics();
-    assert!(metric(&m, r#"warren_plugin_xcalls_total{from="a",to="b",result="hot"}"#) >= 1.0, "{m}");
+    assert!(
+        metric(
+            &m,
+            r#"warren_plugin_xcalls_total{from="a",to="b",result="hot"}"#
+        ) >= 1.0,
+        "{m}"
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -180,11 +271,24 @@ async fn call_plugin_devices_name_for_insights() {
         probe("a", json!({ "devices": ["name", "list"] }), json!({}), json!({})),
     ]);
     let server = start(&d, &base(&d, up, plugins)).await;
-    ctl(&d, "devices", "label", json!({"ip": "192.168.0.50", "name": "nas"})).await;
+    ctl(
+        &d,
+        "devices",
+        "label",
+        json!({"ip": "192.168.0.50", "name": "nas"}),
+    )
+    .await;
     let v = xcall(&d, "devices", "name", json!({"ip": "192.168.0.50"})).await;
     let n: Value = serde_json::from_str(v["ok"].as_str().unwrap_or_else(|| panic!("{v}"))).unwrap();
-    assert_eq!((n["name"].as_str(), n["source"].as_str()), (Some("nas"), Some("label")), "{n}");
-    assert!(err(&xcall(&d, "devices", "forget", json!({"ip": "192.168.0.50"})).await).contains("not allowed"));
+    assert_eq!(
+        (n["name"].as_str(), n["source"].as_str()),
+        (Some("nas"), Some("label")),
+        "{n}"
+    );
+    assert!(
+        err(&xcall(&d, "devices", "forget", json!({"ip": "192.168.0.50"})).await)
+            .contains("not allowed")
+    );
     server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
@@ -192,13 +296,22 @@ async fn call_plugin_devices_name_for_insights() {
 #[test]
 fn call_plugins_config_validation() {
     let bad = |caps: Value| {
-        let cfg: warren::plugins::config::PluginConfig = serde_json::from_value(json!({ "name": "a", "path": "/x.wasm", "capabilities": caps })).unwrap();
+        let cfg: warren::plugins::config::PluginConfig =
+            serde_json::from_value(json!({ "name": "a", "path": "/x.wasm", "capabilities": caps }))
+                .unwrap();
         format!("{:#}", cfg.validate().unwrap_err())
     };
-    assert!(bad(json!({ "call_plugins": { "a": ["*"] } })).contains("must not name the plugin itself"));
+    assert!(
+        bad(json!({ "call_plugins": { "a": ["*"] } })).contains("must not name the plugin itself")
+    );
     assert!(bad(json!({ "call_plugins": { "b": [] } })).contains("must list methods"));
     let ok: warren::plugins::config::PluginConfig =
         serde_json::from_value(json!({ "name": "a", "path": "/x.wasm", "capabilities": { "call_plugins": { "b": ["name"], "c": ["*"] } } })).unwrap();
     ok.validate().unwrap();
-    assert!(ok.capabilities.may_call("b", "name") && !ok.capabilities.may_call("b", "list") && ok.capabilities.may_call("c", "x") && !ok.capabilities.may_call("d", "x"));
+    assert!(
+        ok.capabilities.may_call("b", "name")
+            && !ok.capabilities.may_call("b", "list")
+            && ok.capabilities.may_call("c", "x")
+            && !ok.capabilities.may_call("d", "x")
+    );
 }

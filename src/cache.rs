@@ -1,7 +1,7 @@
 //! Response cache with serve-stale (RFC 8767), prefetch signalling and disk persistence.
 
-pub mod predict;
 pub mod management;
+pub mod predict;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,11 +37,16 @@ impl AnswerInfo {
         let mut ips = Vec::new();
         for r in &m.answers {
             match &r.data {
-                hickory_proto::rr::RData::CNAME(n) => targets.push(crate::rewrite::normalize(&n.0.to_ascii()).into_boxed_str()),
+                hickory_proto::rr::RData::CNAME(n) => {
+                    targets.push(crate::rewrite::normalize(&n.0.to_ascii()).into_boxed_str())
+                }
                 d => ips.extend(d.ip_addr()),
             }
         }
-        Self { targets: targets.into(), ips: ips.into() }
+        Self {
+            targets: targets.into(),
+            ips: ips.into(),
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty() && self.ips.is_empty()
@@ -204,10 +209,25 @@ impl Cache {
     /// Persistence scheduling and predictive prefetch do not change cached entries.
     pub(crate) fn matches_policy(&self, cfg: &CacheConfig) -> bool {
         let old = &self.cfg;
-        (old.enabled, old.max_entries, old.min_ttl, old.max_ttl, old.negative_ttl,
-            old.serve_stale_secs, old.stale_answer_ttl, old.prefetch_secs)
-            == (cfg.enabled, cfg.max_entries, cfg.min_ttl, cfg.max_ttl, cfg.negative_ttl,
-                cfg.serve_stale_secs, cfg.stale_answer_ttl, cfg.prefetch_secs)
+        (
+            old.enabled,
+            old.max_entries,
+            old.min_ttl,
+            old.max_ttl,
+            old.negative_ttl,
+            old.serve_stale_secs,
+            old.stale_answer_ttl,
+            old.prefetch_secs,
+        ) == (
+            cfg.enabled,
+            cfg.max_entries,
+            cfg.min_ttl,
+            cfg.max_ttl,
+            cfg.negative_ttl,
+            cfg.serve_stale_secs,
+            cfg.stale_answer_ttl,
+            cfg.prefetch_secs,
+        )
     }
 
     fn ttl_of(&self, m: &Message) -> u32 {
@@ -231,12 +251,25 @@ impl Cache {
     }
 
     /// Insert with a precomputed [`AnswerInfo`] and blocking verdict.
-    pub fn insert_with(&self, key: String, m: &Message, info: Arc<AnswerInfo>, verdict: Option<(u64, u64)>) {
+    pub fn insert_with(
+        &self,
+        key: String,
+        m: &Message,
+        info: Arc<AnswerInfo>,
+        verdict: Option<(u64, u64)>,
+    ) {
         self.insert_origin(key, m, info, verdict, false);
     }
 
     /// [`Self::insert_with`], tagging whether a predictive prefetch produced the entry.
-    pub fn insert_origin(&self, key: String, m: &Message, info: Arc<AnswerInfo>, verdict: Option<(u64, u64)>, predicted: bool) {
+    pub fn insert_origin(
+        &self,
+        key: String,
+        m: &Message,
+        info: Arc<AnswerInfo>,
+        verdict: Option<(u64, u64)>,
+        predicted: bool,
+    ) {
         if !self.cfg.enabled
             || !matches!(
                 m.metadata.response_code,
@@ -319,7 +352,10 @@ impl Cache {
 
     /// A/AAAA addresses of every cached answer (bypass cross-check; walks the whole cache, API only).
     pub fn answer_ips(&self) -> std::collections::HashSet<std::net::IpAddr> {
-        self.inner.iter().flat_map(|(_, e)| e.info.ips.to_vec()).collect()
+        self.inner
+            .iter()
+            .flat_map(|(_, e)| e.info.ips.to_vec())
+            .collect()
     }
 
     pub fn clear(&self) {

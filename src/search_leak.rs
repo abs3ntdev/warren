@@ -27,7 +27,11 @@ pub struct SearchLeaks {
 
 impl Default for SearchLeaks {
     fn default() -> Self {
-        Self { suffixes: vec![], answer: false, negative_ttl: 3600 }
+        Self {
+            suffixes: vec![],
+            answer: false,
+            negative_ttl: 3600,
+        }
     }
 }
 
@@ -39,7 +43,10 @@ impl SearchLeaks {
 
 /// Normalized suffixes (lowercase, no dots at the ends, non-empty).
 pub fn normalize_suffixes(v: &[String]) -> Vec<String> {
-    v.iter().map(|s| s.trim().trim_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+    v.iter()
+        .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// If `name` (lowercase, no trailing dot) is `<fqdn>.<suffix>` for one of `suffixes` and `<fqdn>`
@@ -47,11 +54,18 @@ pub fn normalize_suffixes(v: &[String]) -> Vec<String> {
 /// `nas.home.lan` are not leaks, `www.google.com.lan` is), returns `(fqdn, suffix)`.
 pub fn leaked<'a>(name: &'a str, suffixes: &'a [String]) -> Option<(&'a str, &'a str)> {
     for s in suffixes {
-        let Some(head) = name.strip_suffix(s.as_str()).and_then(|h| h.strip_suffix('.')) else { continue };
+        let Some(head) = name
+            .strip_suffix(s.as_str())
+            .and_then(|h| h.strip_suffix('.'))
+        else {
+            continue;
+        };
         if head.is_empty() || !head.contains('.') {
             continue;
         }
-        let Some(ps) = psl::suffix(head.as_bytes()) else { continue };
+        let Some(ps) = psl::suffix(head.as_bytes()) else {
+            continue;
+        };
         if ps.typ() != Some(psl::Type::Icann) || !ps.is_known() {
             continue;
         }
@@ -71,11 +85,32 @@ mod tests {
     #[test]
     fn detects_public_fqdn_with_local_suffix() {
         let s = normalize_suffixes(&["lan".into(), ".Home.Arpa.".into()]);
-        assert_eq!(leaked("o4507249693229056.ingest.us.sentry.io.lan", &s), Some(("o4507249693229056.ingest.us.sentry.io", "lan")));
-        assert_eq!(leaked("www.google.com.lan", &s), Some(("www.google.com", "lan")));
-        assert_eq!(leaked("example.co.uk.home.arpa", &s), Some(("example.co.uk", "home.arpa")));
+        assert_eq!(
+            leaked("o4507249693229056.ingest.us.sentry.io.lan", &s),
+            Some(("o4507249693229056.ingest.us.sentry.io", "lan"))
+        );
+        assert_eq!(
+            leaked("www.google.com.lan", &s),
+            Some(("www.google.com", "lan"))
+        );
+        assert_eq!(
+            leaked("example.co.uk.home.arpa", &s),
+            Some(("example.co.uk", "home.arpa"))
+        );
         // Real local names are not leaks.
-        for n in ["printer.lan", "nas.home.lan", "lan", "x.lan", "com.lan", "co.uk.lan", "foo.notatld.lan", "router.home.arpa", "google.com", "google.com.lanx", "google.comlan"] {
+        for n in [
+            "printer.lan",
+            "nas.home.lan",
+            "lan",
+            "x.lan",
+            "com.lan",
+            "co.uk.lan",
+            "foo.notatld.lan",
+            "router.home.arpa",
+            "google.com",
+            "google.com.lanx",
+            "google.comlan",
+        ] {
             assert_eq!(leaked(n, &s), None, "{n}");
         }
     }

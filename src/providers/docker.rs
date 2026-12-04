@@ -108,11 +108,30 @@ pub fn attribution(containers: &[Container]) -> BTreeMap<std::net::IpAddr, Attri
     for c in containers {
         let Some(name) = c.name() else { continue };
         for (net, ep) in &c.network_settings.networks {
-            for ip in [&ep.ip_address, &ep.global_ipv6_address].into_iter().filter_map(|s| s.parse().ok()) {
-                m.insert(ip, Attribution { name: name.to_string(), kind: "container".into(), network: net.clone(), containers: vec![] });
+            for ip in [&ep.ip_address, &ep.global_ipv6_address]
+                .into_iter()
+                .filter_map(|s| s.parse().ok())
+            {
+                m.insert(
+                    ip,
+                    Attribution {
+                        name: name.to_string(),
+                        kind: "container".into(),
+                        network: net.clone(),
+                        containers: vec![],
+                    },
+                );
             }
-            for gw in [&ep.gateway, &ep.ipv6_gateway].into_iter().filter_map(|s| s.parse::<std::net::IpAddr>().ok()) {
-                let e = m.entry(gw).or_insert_with(|| Attribution { name: format!("docker (bridge {net})"), kind: "gateway".into(), network: net.clone(), containers: vec![] });
+            for gw in [&ep.gateway, &ep.ipv6_gateway]
+                .into_iter()
+                .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+            {
+                let e = m.entry(gw).or_insert_with(|| Attribution {
+                    name: format!("docker (bridge {net})"),
+                    kind: "gateway".into(),
+                    network: net.clone(),
+                    containers: vec![],
+                });
                 if e.kind == "gateway" {
                     e.containers.push(name.to_string());
                 }
@@ -131,7 +150,9 @@ pub fn attributions() -> Arc<BTreeMap<std::net::IpAddr, Attribution>> {
     ATTRIBUTION.load_full()
 }
 
-static ATTRIBUTION: std::sync::LazyLock<arc_swap::ArcSwap<BTreeMap<std::net::IpAddr, Attribution>>> = std::sync::LazyLock::new(Default::default);
+static ATTRIBUTION: std::sync::LazyLock<
+    arc_swap::ArcSwap<BTreeMap<std::net::IpAddr, Attribution>>,
+> = std::sync::LazyLock::new(Default::default);
 
 impl Container {
     /// DNS label for this container, if valid.
@@ -227,14 +248,19 @@ pub async fn unix_stream_lines(socket: &Path, path: &str, mut f: impl FnMut(&str
     let req = hyper::Request::get(path)
         .header(http::header::HOST, "docker")
         .body(Empty::<Bytes>::new())?;
-    let resp = sender.send_request(req).await.with_context(|| format!("unix API {path}"))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .with_context(|| format!("unix API {path}"))?;
     if resp.status() != http::StatusCode::OK {
         bail!("unix API {path}: {}", resp.status());
     }
     let mut body = resp.into_body();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(frame) = body.frame().await {
-        let Ok(data) = frame?.into_data() else { continue };
+        let Ok(data) = frame?.into_data() else {
+            continue;
+        };
         buf.extend_from_slice(&data);
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=i).collect();
@@ -288,16 +314,28 @@ impl DockerProvider {
         let mut m = self.missing.lock().unwrap();
         if sock.exists() {
             if m.present() {
-                tracing::info!("docker socket {} appeared, provider resuming", sock.display());
+                tracing::info!(
+                    "docker socket {} appeared, provider resuming",
+                    sock.display()
+                );
             }
             return None;
         }
         let (first, d) = m.missing();
         if first {
-            tracing::warn!("docker socket not found, provider idle; will retry ({})", sock.display());
-            self.statuses.failed(NAME, &anyhow::anyhow!("docker socket {} not found", sock.display()));
+            tracing::warn!(
+                "docker socket not found, provider idle; will retry ({})",
+                sock.display()
+            );
+            self.statuses.failed(
+                NAME,
+                &anyhow::anyhow!("docker socket {} not found", sock.display()),
+            );
         } else {
-            tracing::debug!("docker socket {} still missing, retrying in {d:?}", sock.display());
+            tracing::debug!(
+                "docker socket {} still missing, retrying in {d:?}",
+                sock.display()
+            );
         }
         Some(d)
     }
@@ -323,9 +361,18 @@ impl DockerProvider {
             sent.insert(key.clone(), Instant::now());
         }
         let (title, msg) = match kind {
-            DockerAlert::Die => (format!("container {container} died"), format!("{fqdn} points at a container that died")),
-            DockerAlert::Unhealthy => (format!("container {container} unhealthy"), format!("{fqdn} is served by an unhealthy container")),
-            DockerAlert::Gone => (format!("{fqdn} stopped resolving"), format!("container {container} no longer on network; rule removed")),
+            DockerAlert::Die => (
+                format!("container {container} died"),
+                format!("{fqdn} points at a container that died"),
+            ),
+            DockerAlert::Unhealthy => (
+                format!("container {container} unhealthy"),
+                format!("{fqdn} is served by an unhealthy container"),
+            ),
+            DockerAlert::Gone => (
+                format!("{fqdn} stopped resolving"),
+                format!("container {container} no longer on network; rule removed"),
+            ),
         };
         tracing::warn!(container, fqdn, "docker alert: {title}");
         (self.alert)(&key, &title, &msg);
@@ -333,12 +380,24 @@ impl DockerProvider {
 
     /// Handle one `/events` line. Returns whether a refresh should be triggered.
     pub fn on_event(&self, line: &str) -> bool {
-        let Ok(ev) = serde_json::from_str::<Event>(line) else { return false };
+        let Ok(ev) = serde_json::from_str::<Event>(line) else {
+            return false;
+        };
         if ev.typ != "container" {
             return false;
         }
-        let name = ev.actor.attributes.get("name").map(String::as_str).unwrap_or("");
-        let fqdn = self.known.lock().unwrap().as_ref().and_then(|k| k.get(name).cloned());
+        let name = ev
+            .actor
+            .attributes
+            .get("name")
+            .map(String::as_str)
+            .unwrap_or("");
+        let fqdn = self
+            .known
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|k| k.get(name).cloned());
         match ev.action.as_str() {
             "die" => {
                 if let Some(f) = &fqdn {
@@ -389,8 +448,12 @@ impl DockerProvider {
                 backoff = Duration::from_secs(1);
             }
             match res {
-                Ok(()) => tracing::info!("docker events stream closed, reconnecting in {backoff:?}"),
-                Err(e) => tracing::warn!("docker events stream failed, reconnecting in {backoff:?}: {e:#}"),
+                Ok(()) => {
+                    tracing::info!("docker events stream closed, reconnecting in {backoff:?}")
+                }
+                Err(e) => tracing::warn!(
+                    "docker events stream failed, reconnecting in {backoff:?}: {e:#}"
+                ),
             }
             // Catch up on anything missed while disconnected.
             self.wake.notify_one();
@@ -423,9 +486,12 @@ impl DockerProvider {
 
     /// All running containers (any network), for client attribution.
     pub async fn fetch_all(&self) -> Result<Vec<Container>> {
-        let body = tokio::time::timeout(Duration::from_secs(10), unix_get(&self.cfg.socket, "/containers/json"))
-            .await
-            .context("docker API timeout")??;
+        let body = tokio::time::timeout(
+            Duration::from_secs(10),
+            unix_get(&self.cfg.socket, "/containers/json"),
+        )
+        .await
+        .context("docker API timeout")??;
         serde_json::from_str(&body).context("decoding container list")
     }
 
@@ -470,7 +536,8 @@ impl DockerProvider {
         match res {
             Ok(cs) => {
                 let hosts = self.hosts(&cs);
-                let by_name: BTreeMap<String, String> = hosts.iter().map(|(h, c)| (c.clone(), h.clone())).collect();
+                let by_name: BTreeMap<String, String> =
+                    hosts.iter().map(|(h, c)| (c.clone(), h.clone())).collect();
                 let prev = self.known.lock().unwrap().replace(by_name.clone());
                 for (c, h) in prev.iter().flatten() {
                     if by_name.get(c) != Some(h) && !hosts.contains_key(h) {
@@ -561,7 +628,11 @@ impl RewriteProvider for DockerProvider {
                     }
                 }
             }
-            let _watcher = Abort(self.cfg.events.then(|| tokio::spawn(self.clone().watch_events())));
+            let _watcher = Abort(
+                self.cfg
+                    .events
+                    .then(|| tokio::spawn(self.clone().watch_events())),
+            );
             loop {
                 if let Some(d) = self.check_socket() {
                     tokio::select! {
@@ -646,7 +717,11 @@ mod tests {
     }
 
     async fn fake_daemon() -> FakeDaemon {
-        let path = std::env::temp_dir().join(format!("warren-dev-{}-{}.sock", std::process::id(), rand_suffix()));
+        let path = std::env::temp_dir().join(format!(
+            "warren-dev-{}-{}.sock",
+            std::process::id(),
+            rand_suffix()
+        ));
         fake_daemon_at(path).await
     }
 
@@ -662,7 +737,9 @@ mod tests {
         let (c2, e2) = (containers.clone(), events_conns.clone());
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { return };
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
                 let (c2, e2, rx) = (c2.clone(), e2.clone(), rx.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
@@ -677,26 +754,38 @@ mod tests {
                     if req.starts_with(b"GET /events?") {
                         e2.fetch_add(1, Ordering::SeqCst);
                         let lines = rx.lock().await.recv().await.unwrap_or_default();
-                        s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                        s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                            .await
+                            .unwrap();
                         for l in lines {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             let l = format!("{l}\n");
                             // Split each event across two chunks to exercise line buffering.
                             let (a, b) = l.split_at(l.len() / 2);
                             for part in [a, b] {
-                                s.write_all(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes()).await.unwrap();
+                                s.write_all(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes())
+                                    .await
+                                    .unwrap();
                             }
                         }
                         let _ = s.write_all(b"0\r\n\r\n").await;
                     } else {
                         let body = c2.lock().unwrap().clone();
-                        let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                        let r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
                         s.write_all(r.as_bytes()).await.unwrap();
                     }
                 });
             }
         });
-        FakeDaemon { path, containers, events_conns, streams: tx }
+        FakeDaemon {
+            path,
+            containers,
+            events_conns,
+            streams: tx,
+        }
     }
 
     fn ev(action: &str, name: &str) -> String {
@@ -727,8 +816,9 @@ mod tests {
             alert_cooldown_secs: 3600,
             ..Default::default()
         };
-        let prov = DockerProvider::new(cfg, ProviderStatuses::default())
-            .with_alert(Arc::new(move |k, _t, _m| a2.lock().unwrap().push(k.to_string())));
+        let prov = DockerProvider::new(cfg, ProviderStatuses::default()).with_alert(Arc::new(
+            move |k, _t, _m| a2.lock().unwrap().push(k.to_string()),
+        ));
         let store = crate::rewrite::RewriteStore::default();
         let h = store.spawn(Arc::new(prov));
         until(|| store.lookup("sonarr.asdf.cafe").is_some()).await;
@@ -751,7 +841,14 @@ mod tests {
         until(|| alerts.lock().unwrap().len() >= 3).await;
         let mut got = alerts.lock().unwrap().clone();
         got.sort();
-        assert_eq!(got, vec!["docker:die:sonarr", "docker:gone:sonarr", "docker:unhealthy:jellyfin"]);
+        assert_eq!(
+            got,
+            vec![
+                "docker:die:sonarr",
+                "docker:gone:sonarr",
+                "docker:unhealthy:jellyfin"
+            ]
+        );
 
         // Stream closed -> reconnect with backoff; new stream still drives refreshes.
         until(|| d.events_conns.load(Ordering::SeqCst) >= 2).await;
@@ -760,7 +857,12 @@ mod tests {
         d.streams.send(vec![ev("start", "radarr")]).unwrap();
         until(|| store.lookup("radarr.asdf.cafe").is_some()).await;
         // Refresh also publishes client attribution (from the unfiltered container list).
-        until(|| attributions().get(&"172.29.0.1".parse().unwrap()).is_some_and(|a| a.containers == ["radarr"])).await;
+        until(|| {
+            attributions()
+                .get(&"172.29.0.1".parse().unwrap())
+                .is_some_and(|a| a.containers == ["radarr"])
+        })
+        .await;
         // Unknown container (no DNS rule) dying does not alert.
         assert!(!alerts.lock().unwrap().iter().any(|k| k.contains("radarr")));
         h.abort();
@@ -788,9 +890,13 @@ mod tests {
     fn alert_filter_respects_alert_on() {
         let alerts: Arc<Mutex<Vec<String>>> = Default::default();
         let a2 = alerts.clone();
-        let cfg = DockerConfig { alert_on: vec![DockerAlert::Unhealthy], ..Default::default() };
-        let p = DockerProvider::new(cfg, ProviderStatuses::default())
-            .with_alert(Arc::new(move |k, _t, _m| a2.lock().unwrap().push(k.to_string())));
+        let cfg = DockerConfig {
+            alert_on: vec![DockerAlert::Unhealthy],
+            ..Default::default()
+        };
+        let p = DockerProvider::new(cfg, ProviderStatuses::default()).with_alert(Arc::new(
+            move |k, _t, _m| a2.lock().unwrap().push(k.to_string()),
+        ));
         *p.known.lock().unwrap() = Some([("web".to_string(), "web.asdf.cafe".to_string())].into());
         assert!(p.on_event(&ev("die", "web")));
         assert!(p.on_event(&ev("health_status: healthy", "web")));
@@ -827,22 +933,37 @@ mod tests {
     /// then picks containers up once a daemon appears at the path.
     #[tokio::test]
     async fn missing_socket_idles_then_resumes() {
-        let path = std::env::temp_dir().join(format!("warren-missing-{}-{}.sock", std::process::id(), rand_suffix()));
+        let path = std::env::temp_dir().join(format!(
+            "warren-missing-{}-{}.sock",
+            std::process::id(),
+            rand_suffix()
+        ));
         let _ = std::fs::remove_file(&path);
         let statuses = ProviderStatuses::default();
-        let cfg = DockerConfig { socket: path.clone(), refresh_secs: 3600, events: false, ..Default::default() };
+        let cfg = DockerConfig {
+            socket: path.clone(),
+            refresh_secs: 3600,
+            events: false,
+            ..Default::default()
+        };
         let prov = Arc::new(DockerProvider::new(cfg, statuses.clone()));
         let store = crate::rewrite::RewriteStore::default();
         let h = store.spawn(prov.clone());
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(prov.missing.lock().unwrap().next.is_some(), "outage recorded");
+        assert!(
+            prov.missing.lock().unwrap().next.is_some(),
+            "outage recorded"
+        );
         assert!(store.lookup("web.asdf.cafe").is_none());
 
         // Daemon appears at the configured path; the next retry (1s) resumes normal refresh.
         let d = fake_daemon_at(path.clone()).await;
         *d.containers.lock().unwrap() = r#"[{"Names":["/web"]}]"#.into();
         until(|| store.lookup("web.asdf.cafe").is_some()).await;
-        assert!(prov.missing.lock().unwrap().next.is_none(), "recovery clears outage");
+        assert!(
+            prov.missing.lock().unwrap().next.is_none(),
+            "recovery clears outage"
+        );
         h.abort();
         let _ = std::fs::remove_file(&path);
     }

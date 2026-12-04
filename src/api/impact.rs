@@ -156,7 +156,9 @@ fn key_of(r: &ImpactReq, generation: u64, cfg_hash: &str) -> u64 {
 
 fn norm(d: &str) -> ApiResult<String> {
     let d = crate::rewrite::normalize(d.trim().trim_start_matches("*."));
-    crate::blocking::parse::normalize_name(&d).map(String::from).ok_or_else(|| ApiError::bad_request(format!("bad domain {d:?}")))
+    crate::blocking::parse::normalize_name(&d)
+        .map(String::from)
+        .ok_or_else(|| ApiError::bad_request(format!("bad domain {d:?}")))
 }
 
 /// Validated request: the candidate blocking config, list to fetch, label.
@@ -167,9 +169,19 @@ struct Plan {
 }
 
 fn plan(cfg: &Config, r: &ImpactReq) -> ApiResult<Plan> {
-    let n = [r.catalog_id.is_some(), r.url.is_some(), r.remove_list.is_some(), r.rule.is_some()].iter().filter(|b| **b).count();
+    let n = [
+        r.catalog_id.is_some(),
+        r.url.is_some(),
+        r.remove_list.is_some(),
+        r.rule.is_some(),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
     if n != 1 {
-        return Err(ApiError::bad_request("give exactly one of catalog_id, url, remove_list, rule"));
+        return Err(ApiError::bad_request(
+            "give exactly one of catalog_id, url, remove_list, rule",
+        ));
     }
     let mut b = cfg.blocking.clone();
     if let Some(gs) = &r.groups
@@ -177,7 +189,11 @@ fn plan(cfg: &Config, r: &ImpactReq) -> ApiResult<Plan> {
     {
         return Err(ApiError::bad_request(format!("unknown group {g}")));
     }
-    let targets = |name: &str| r.groups.as_ref().is_none_or(|gs| gs.iter().any(|g| g == name));
+    let targets = |name: &str| {
+        r.groups
+            .as_ref()
+            .is_none_or(|gs| gs.iter().any(|g| g == name))
+    };
     let mut fetch = None;
     let label;
     // A name no config list uses, so the candidate list never collides.
@@ -190,7 +206,9 @@ fn plan(cfg: &Config, r: &ImpactReq) -> ApiResult<Plan> {
     };
     if let Some(id) = &r.catalog_id {
         let cat = crate::blocking::catalog::get();
-        let e = cat.get(id).ok_or_else(|| ApiError::bad_request(format!("unknown catalog id {id}")))?;
+        let e = cat
+            .get(id)
+            .ok_or_else(|| ApiError::bad_request(format!("unknown catalog id {id}")))?;
         let mut l = ListConfig::url(e.url.clone());
         if let Some(f) = e.format {
             l.format = f;
@@ -232,7 +250,14 @@ fn plan(cfg: &Config, r: &ImpactReq) -> ApiResult<Plan> {
                 }
             }
         }
-        label = format!("{} {d}", if rule.action == RuleAction::Block { "blocking" } else { "allowing" });
+        label = format!(
+            "{} {d}",
+            if rule.action == RuleAction::Block {
+                "blocking"
+            } else {
+                "allowing"
+            }
+        );
     }
     if let Some((name, _)) = &fetch {
         for g in b.groups.iter_mut().filter(|g| targets(&g.name)) {
@@ -250,13 +275,25 @@ fn plan(cfg: &Config, r: &ImpactReq) -> ApiResult<Plan> {
     {
         return Err(ApiError::bad_request("days must be 1..=90"));
     }
-    Ok(Plan { cand: b, fetch, label })
+    Ok(Plan {
+        cand: b,
+        fetch,
+        label,
+    })
 }
 
 async fn fetch_list(l: &ListConfig) -> anyhow::Result<crate::blocking::parse::Parsed> {
     let url = l.url.as_deref().unwrap_or_default();
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
-    let bytes = client.get(url).send().await?.error_for_status()?.bytes().await?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
     let l = l.clone();
     tokio::task::spawn_blocking(move || crate::blocking::parse_bytes(&l, &bytes)).await?
 }
@@ -264,41 +301,76 @@ async fn fetch_list(l: &ListConfig) -> anyhow::Result<crate::blocking::parse::Pa
 /// Client IP -> device name from the devices plugin (empty when it is not configured).
 async fn device_names(server: &Server) -> HashMap<IpAddr, String> {
     let name = server.resolver.config().api.devices_plugin;
-    let Ok(out) = server.plugins.call(&name, "list", "null").await else { return HashMap::new() };
+    let Ok(out) = server.plugins.call(&name, "list", "null").await else {
+        return HashMap::new();
+    };
     let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
     v.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|d| Some((d.get("ip")?.as_str()?.parse().ok()?, d.get("name")?.as_str()?.to_string())))
+        .filter_map(|d| {
+            Some((
+                d.get("ip")?.as_str()?.parse().ok()?,
+                d.get("name")?.as_str()?.to_string(),
+            ))
+        })
         .collect()
 }
 
 pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
     let cfg = state.cfg();
     let p = plan(&cfg, &r)?;
-    let ql = super::querylog_plugin(&cfg).ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;
+    let ql = super::querylog_plugin(&cfg)
+        .ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;
     let live = state.server.resolver.blocker().clone();
     let key = key_of(&r, live.generation(), &crate::cluster::config_hash(&cfg));
     {
         let mut jobs = JOBS.lock().unwrap();
         let now = now_ms();
-        jobs.retain(|e| e.job.finished_ms.is_none_or(|f| now - f < (CACHE_SECS * 1000) as i64) || e.job.state != JobState::Done);
+        jobs.retain(|e| {
+            e.job
+                .finished_ms
+                .is_none_or(|f| now - f < (CACHE_SECS * 1000) as i64)
+                || e.job.state != JobState::Done
+        });
         if !r.fresh
-            && let Some(e) = jobs.iter().find(|e| e.key == key && matches!(e.job.state, JobState::Done | JobState::Queued | JobState::Fetching | JobState::Running))
+            && let Some(e) = jobs.iter().find(|e| {
+                e.key == key
+                    && matches!(
+                        e.job.state,
+                        JobState::Done | JobState::Queued | JobState::Fetching | JobState::Running
+                    )
+            })
         {
             let mut j = e.job.clone();
             j.cached = j.state == JobState::Done;
             return ok(j);
         }
         while jobs.len() >= KEEP_JOBS {
-            let Some(i) = jobs.iter().position(|e| e.job.finished_ms.is_some()) else { break };
+            let Some(i) = jobs.iter().position(|e| e.job.finished_ms.is_some()) else {
+                break;
+            };
             jobs.remove(i);
         }
     }
     let id = format!("imp-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let job = Job { id: id.clone(), state: JobState::Queued, request: r.clone(), progress: Progress::default(), created_ms: now_ms(), finished_ms: None, cached: false, error: None, result: None };
+    let job = Job {
+        id: id.clone(),
+        state: JobState::Queued,
+        request: r.clone(),
+        progress: Progress::default(),
+        created_ms: now_ms(),
+        finished_ms: None,
+        cached: false,
+        error: None,
+        result: None,
+    };
     let cancel = Arc::new(AtomicBool::new(false));
-    JOBS.lock().unwrap().push(Entry { job: job.clone(), key, cancel: cancel.clone() });
+    JOBS.lock().unwrap().push(Entry {
+        job: job.clone(),
+        key,
+        cancel: cancel.clone(),
+    });
     let st = state.server.clone();
     let jid = id.clone();
     tokio::spawn(async move {
@@ -318,10 +390,23 @@ pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
             }
         });
     });
-    Ok(ApiResponse { status: 202, body: Some(serde_json::to_value(job).unwrap()), raw: None, headers: vec![] })
+    Ok(ApiResponse {
+        status: 202,
+        body: Some(serde_json::to_value(job).unwrap()),
+        raw: None,
+        headers: vec![],
+    })
 }
 
-async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: Blocker, cancel: &AtomicBool) -> Result<ImpactResult, String> {
+async fn run(
+    server: &Server,
+    id: &str,
+    ql: &str,
+    r: ImpactReq,
+    p: Plan,
+    live: Blocker,
+    cancel: &AtomicBool,
+) -> Result<ImpactResult, String> {
     let days = r.days.unwrap_or(7);
     let heavy = r.heavy.unwrap_or(500).max(1);
     // Live snapshot (shares the compiled table) so a rebuild mid-run doesn't skew the baseline.
@@ -340,10 +425,14 @@ async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: B
     }
     if let Some((name, l)) = &p.fetch {
         update(id, |j| j.state = JobState::Fetching);
-        let parsed = fetch_list(l).await.map_err(|e| format!("fetching list: {e:#}"))?;
+        let parsed = fetch_list(l)
+            .await
+            .map_err(|e| format!("fetching list: {e:#}"))?;
         list_entries = Some(parsed.entries.len());
         let (cand, name) = (cand.clone(), name.clone());
-        tokio::task::spawn_blocking(move || cand.set_list(&name, parsed)).await.map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || cand.set_list(&name, parsed))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -360,8 +449,13 @@ async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: B
             return Err("cancelled".into());
         }
         let params = json!({"since": since_ms, "limit": PAGE, "cursor": cursor});
-        let out = server.plugins.call(ql, "pairs", &params.to_string()).await.map_err(|e| format!("query log: {e:#}"))?;
-        let v: Value = serde_json::from_str(&out).map_err(|_| "query log returned invalid JSON".to_string())?;
+        let out = server
+            .plugins
+            .call(ql, "pairs", &params.to_string())
+            .await
+            .map_err(|e| format!("query log: {e:#}"))?;
+        let v: Value = serde_json::from_str(&out)
+            .map_err(|_| "query log returned invalid JSON".to_string())?;
         if let Some(t) = v["total"].as_u64() {
             update(id, |j| j.progress.pairs_total = Some(t));
         }
@@ -371,7 +465,12 @@ async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: B
             .flatten()
             .filter_map(|r| {
                 let int = |i: usize| r.get(i).and_then(Value::as_u64).unwrap_or(0);
-                Some(Pair { client: r.get(0)?.as_str()?.parse().ok()?, name: r.get(1)?.as_str()?.to_string(), queries: int(2), rewritten: int(4) })
+                Some(Pair {
+                    client: r.get(0)?.as_str()?.parse().ok()?,
+                    name: r.get(1)?.as_str()?.to_string(),
+                    queries: int(2),
+                    rewritten: int(4),
+                })
             })
             .collect();
         let n = page.len() as u64;
@@ -403,27 +502,60 @@ async fn run(server: &Server, id: &str, ql: &str, r: ImpactReq, p: Plan, live: B
         let internal = format!("list:{name}");
         for d in &mut report.by_domain {
             if let Some(s) = d.source.as_mut() {
-                *s = s.split(',').map(|x| if x == internal { format!("candidate:{label}") } else { x.to_string() }).collect::<Vec<_>>().join(",");
+                *s = s
+                    .split(',')
+                    .map(|x| {
+                        if x == internal {
+                            format!("candidate:{label}")
+                        } else {
+                            x.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
             }
         }
     }
-    Ok(ImpactResult { label, days, since_ms, list_entries, truncated, heavy, report })
+    Ok(ImpactResult {
+        label,
+        days,
+        since_ms,
+        list_entries,
+        truncated,
+        heavy,
+        report,
+    })
 }
 
 pub fn get(id: &str) -> ApiResult<ApiResponse> {
     let jobs = JOBS.lock().unwrap();
-    let e = jobs.iter().find(|e| e.job.id == id).ok_or_else(|| ApiError::not_found(format!("no impact job {id}")))?;
+    let e = jobs
+        .iter()
+        .find(|e| e.job.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("no impact job {id}")))?;
     ok(&e.job)
 }
 
 pub fn list() -> ApiResult<ApiResponse> {
-    let jobs: Vec<Job> = JOBS.lock().unwrap().iter().rev().map(|e| Job { result: None, ..e.job.clone() }).collect();
+    let jobs: Vec<Job> = JOBS
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|e| Job {
+            result: None,
+            ..e.job.clone()
+        })
+        .collect();
     ok(jobs)
 }
 
 pub fn cancel(id: &str) -> ApiResult<ApiResponse> {
     let mut jobs = JOBS.lock().unwrap();
-    let e = jobs.iter_mut().find(|e| e.job.id == id).ok_or_else(|| ApiError::not_found(format!("no impact job {id}")))?;
+    let e = jobs
+        .iter_mut()
+        .find(|e| e.job.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("no impact job {id}")))?;
     if e.job.finished_ms.is_none() {
         e.cancel.store(true, Ordering::Relaxed);
         e.job.state = JobState::Cancelled;
@@ -451,28 +583,107 @@ mod tests {
         let c = cfg();
         let bad = |r: ImpactReq| plan(&c, &r).err().unwrap().message;
         assert!(bad(ImpactReq::default()).contains("exactly one"));
-        assert!(bad(ImpactReq { url: Some("ftp://x/y".into()), ..Default::default() }).contains("http"));
-        assert!(bad(ImpactReq { catalog_id: Some("nope".into()), ..Default::default() }).contains("unknown catalog"));
-        assert!(bad(ImpactReq { remove_list: Some("zzz".into()), ..Default::default() }).contains("no list"));
-        assert!(bad(ImpactReq { rule: Some(CandidateRule { domain: "a b".into(), action: RuleAction::Block }), ..Default::default() }).contains("bad domain"));
-        assert!(bad(ImpactReq { remove_list: Some("ads".into()), groups: Some(vec!["x".into()]), ..Default::default() }).contains("unknown group"));
-        assert!(bad(ImpactReq { remove_list: Some("ads".into()), days: Some(0), ..Default::default() }).contains("days"));
+        assert!(
+            bad(ImpactReq {
+                url: Some("ftp://x/y".into()),
+                ..Default::default()
+            })
+            .contains("http")
+        );
+        assert!(
+            bad(ImpactReq {
+                catalog_id: Some("nope".into()),
+                ..Default::default()
+            })
+            .contains("unknown catalog")
+        );
+        assert!(
+            bad(ImpactReq {
+                remove_list: Some("zzz".into()),
+                ..Default::default()
+            })
+            .contains("no list")
+        );
+        assert!(
+            bad(ImpactReq {
+                rule: Some(CandidateRule {
+                    domain: "a b".into(),
+                    action: RuleAction::Block
+                }),
+                ..Default::default()
+            })
+            .contains("bad domain")
+        );
+        assert!(
+            bad(ImpactReq {
+                remove_list: Some("ads".into()),
+                groups: Some(vec!["x".into()]),
+                ..Default::default()
+            })
+            .contains("unknown group")
+        );
+        assert!(
+            bad(ImpactReq {
+                remove_list: Some("ads".into()),
+                days: Some(0),
+                ..Default::default()
+            })
+            .contains("days")
+        );
 
-        let p = plan(&c, &ImpactReq { remove_list: Some("ads".into()), groups: Some(vec!["kids".into()]), ..Default::default() }).unwrap();
+        let p = plan(
+            &c,
+            &ImpactReq {
+                remove_list: Some("ads".into()),
+                groups: Some(vec!["kids".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(p.cand.groups[0].lists, ["ads"]);
         assert!(p.cand.groups[1].lists.is_empty());
-        let p = plan(&c, &ImpactReq { url: Some("https://lists.example/smarttv.txt".into()), exceptions: vec!["*.YouTube.com".into()], ..Default::default() }).unwrap();
+        let p = plan(
+            &c,
+            &ImpactReq {
+                url: Some("https://lists.example/smarttv.txt".into()),
+                exceptions: vec!["*.YouTube.com".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(p.label, "lists.example");
         assert_eq!(p.cand.groups[1].lists, ["ads", "whatif-url"]);
         assert_eq!(p.cand.groups[0].allow, ["youtube.com"]);
-        let p = plan(&c, &ImpactReq { rule: Some(CandidateRule { domain: "Ads.Example.".into(), action: RuleAction::Block }), ..Default::default() }).unwrap();
-        assert_eq!((p.label.as_str(), p.cand.groups[0].block.as_slice()), ("blocking ads.example", ["ads.example".to_string()].as_slice()));
+        let p = plan(
+            &c,
+            &ImpactReq {
+                rule: Some(CandidateRule {
+                    domain: "Ads.Example.".into(),
+                    action: RuleAction::Block,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (p.label.as_str(), p.cand.groups[0].block.as_slice()),
+            (
+                "blocking ads.example",
+                ["ads.example".to_string()].as_slice()
+            )
+        );
     }
 
     #[test]
     fn cache_key_ignores_fresh_and_tracks_generation() {
-        let r = ImpactReq { remove_list: Some("ads".into()), ..Default::default() };
-        let f = ImpactReq { fresh: true, ..r.clone() };
+        let r = ImpactReq {
+            remove_list: Some("ads".into()),
+            ..Default::default()
+        };
+        let f = ImpactReq {
+            fresh: true,
+            ..r.clone()
+        };
         assert_eq!(key_of(&r, 1, "h"), key_of(&f, 1, "h"));
         assert_ne!(key_of(&r, 1, "h"), key_of(&r, 2, "h"));
         assert_ne!(key_of(&r, 1, "h"), key_of(&r, 1, "i"));

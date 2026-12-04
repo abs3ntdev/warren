@@ -38,10 +38,36 @@ struct Line {
 
 impl Line {
     fn from(e: &QueryEvent, tags: u32) -> Self {
-        Self { t: e.timestamp_ms, c: e.client.clone(), n: e.name.clone(), q: e.qtype, r: e.rcode, a: e.answers.clone(), d: e.decision.clone(), ru: e.rule.clone(), g: e.group.clone(), l: e.latency_us, tg: tags }
+        Self {
+            t: e.timestamp_ms,
+            c: e.client.clone(),
+            n: e.name.clone(),
+            q: e.qtype,
+            r: e.rcode,
+            a: e.answers.clone(),
+            d: e.decision.clone(),
+            ru: e.rule.clone(),
+            g: e.group.clone(),
+            l: e.latency_us,
+            tg: tags,
+        }
     }
     fn into_event(self) -> (QueryEvent, u32) {
-        (QueryEvent { timestamp_ms: self.t, client: self.c, name: self.n, qtype: self.q, rcode: self.r, answers: self.a, decision: self.d, rule: self.ru, group: self.g, latency_us: self.l }, self.tg)
+        (
+            QueryEvent {
+                timestamp_ms: self.t,
+                client: self.c,
+                name: self.n,
+                qtype: self.q,
+                rcode: self.r,
+                answers: self.a,
+                decision: self.d,
+                rule: self.ru,
+                group: self.g,
+                latency_us: self.l,
+            },
+            self.tg,
+        )
     }
 }
 
@@ -82,7 +108,14 @@ pub struct Spool {
 impl Spool {
     /// Opens (and recovers the counts of) an existing spool file.
     pub fn open(plugin: &str, path: PathBuf, max_bytes: u64) -> Self {
-        let mut s = Self { plugin: plugin.into(), path, max_bytes, events: 0, bytes: 0, oldest_ms: None };
+        let mut s = Self {
+            plugin: plugin.into(),
+            path,
+            max_bytes,
+            events: 0,
+            bytes: 0,
+            oldest_ms: None,
+        };
         if let Ok(f) = std::fs::File::open(&s.path) {
             for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
                 if s.oldest_ms.is_none() {
@@ -124,14 +157,21 @@ impl Spool {
             serde_json::to_writer(&mut buf, &Line::from(e, *t)).map_err(std::io::Error::other)?;
             buf.push(b'\n');
         }
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         f.write_all(&buf)?;
         self.events += batch.len() as u64;
         self.bytes += buf.len() as u64;
         if self.oldest_ms.is_none() {
             self.oldest_ms = batch.first().map(|(e, _)| e.timestamp_ms);
         }
-        let dropped = if self.bytes > self.max_bytes { self.trim()? } else { 0 };
+        let dropped = if self.bytes > self.max_bytes {
+            self.trim()?
+        } else {
+            0
+        };
         if dropped > 0 {
             tracing::warn!(target: "warren::plugin", plugin = %self.plugin, "query-log spool full ({} bytes): dropped {dropped} oldest events", self.max_bytes);
             crate::metrics::global().plugin_log_spool_dropped(&self.plugin, dropped);
@@ -183,7 +223,10 @@ impl Spool {
         }
         self.events = lines.len() as u64;
         self.bytes = lines.iter().map(|l| l.len() as u64 + 1).sum();
-        self.oldest_ms = lines.first().and_then(|l| serde_json::from_str::<Line>(l).ok()).map(|x| x.t);
+        self.oldest_ms = lines
+            .first()
+            .and_then(|l| serde_json::from_str::<Line>(l).ok())
+            .map(|x| x.t);
         Ok(())
     }
 
@@ -201,7 +244,11 @@ impl Spool {
         let mut done = 0usize;
         let mut res = Ok(());
         for c in lines.chunks(chunk.max(1)) {
-            let batch: Vec<_> = c.iter().filter_map(|l| serde_json::from_str::<Line>(l).ok()).map(Line::into_event).collect();
+            let batch: Vec<_> = c
+                .iter()
+                .filter_map(|l| serde_json::from_str::<Line>(l).ok())
+                .map(Line::into_event)
+                .collect();
             let n = c.len();
             if let Err(e) = send(batch).await {
                 res = Err(format!("{e:#}"));
@@ -232,18 +279,38 @@ mod tests {
     use super::*;
 
     fn ev(i: u64) -> (QueryEvent, u32) {
-        (QueryEvent { timestamp_ms: i, client: "10.0.0.1".into(), name: format!("n{i}.test"), qtype: 1, rcode: Some(0), answers: vec!["1.2.3.4".into()], decision: "forwarder:allowed".into(), rule: None, group: Some("default".into()), latency_us: 5 }, (i % 3) as u32)
+        (
+            QueryEvent {
+                timestamp_ms: i,
+                client: "10.0.0.1".into(),
+                name: format!("n{i}.test"),
+                qtype: 1,
+                rcode: Some(0),
+                answers: vec!["1.2.3.4".into()],
+                decision: "forwarder:allowed".into(),
+                rule: None,
+                group: Some("default".into()),
+                latency_us: 5,
+            },
+            (i % 3) as u32,
+        )
     }
 
     #[tokio::test]
     async fn spool_appends_caps_oldest_and_replays_in_order() {
-        let dir = std::env::temp_dir().join(format!("warren-spool-{}-{}", std::process::id(), super::super::bg::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "warren-spool-{}-{}",
+            std::process::id(),
+            super::super::bg::now_ms()
+        ));
         let path = dir.join("log-spool.jsonl");
         let one = serde_json::to_vec(&Line::from(&ev(10).0, 1)).unwrap().len() as u64 + 1;
         let mut s = Spool::open("t", path.clone(), one * 10);
-        s.append(&(0..6).map(ev).collect::<Vec<_>>(), "down").unwrap();
+        s.append(&(0..6).map(ev).collect::<Vec<_>>(), "down")
+            .unwrap();
         assert_eq!(s.events, 6);
-        s.append(&(6..12).map(ev).collect::<Vec<_>>(), "down").unwrap();
+        s.append(&(6..12).map(ev).collect::<Vec<_>>(), "down")
+            .unwrap();
         // Over the cap: trimmed to <= 90% keeping the newest.
         assert!(s.bytes <= one * 9, "{} > {}", s.bytes, one * 9);
         let st = statuses()["t"].clone();
@@ -263,14 +330,26 @@ mod tests {
                 calls += 1;
                 let ok = calls == 1;
                 if ok {
-                    g2.lock().unwrap().extend(b.iter().map(|(e, _)| e.timestamp_ms));
+                    g2.lock()
+                        .unwrap()
+                        .extend(b.iter().map(|(e, _)| e.timestamp_ms));
                 }
-                async move { if ok { Ok(()) } else { Err(anyhow::anyhow!("still down")) } }
+                async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("still down"))
+                    }
+                }
             })
             .await;
         assert!(r.is_err());
         assert_eq!(s.events, pending - 2);
-        assert_eq!(*got.lock().unwrap(), vec![oldest, oldest + 1], "oldest first");
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![oldest, oldest + 1],
+            "oldest first"
+        );
         let g3 = got.clone();
         s.replay(100, |b| {
             g3.lock().unwrap().extend(b.iter().map(|(e, t)| {

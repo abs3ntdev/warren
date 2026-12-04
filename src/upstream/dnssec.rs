@@ -92,7 +92,13 @@ fn state() -> &'static State {
 
 /// Status for `label` (unknown if never checked).
 pub fn status(label: &str) -> DnssecStatus {
-    state().map.read().unwrap().get(label).cloned().unwrap_or_default()
+    state()
+        .map
+        .read()
+        .unwrap()
+        .get(label)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Score multiplier for `label` (1.0 unless `penalize` is on and it does not validate).
@@ -103,7 +109,9 @@ pub fn penalty(label: &str) -> f64 {
         return 1.0;
     }
     match s.map.read().unwrap().get(label) {
-        Some(st) if st.validates == Some(false) => f64::from_bits(s.penalty_bits.load(Ordering::Relaxed)),
+        Some(st) if st.validates == Some(false) => {
+            f64::from_bits(s.penalty_bits.load(Ordering::Relaxed))
+        }
         _ => 1.0,
     }
 }
@@ -147,8 +155,12 @@ async fn ask(u: &Upstream, name: &str, timeout: Duration) -> Result<Message, Str
 fn judge_good(name: &str, r: Result<Message, String>) -> Probe {
     match r {
         Err(e) => Probe::Unknown(format!("{name}: {e}")),
-        Ok(m) if m.metadata.response_code == ResponseCode::NoError && m.metadata.authentic_data => Probe::Pass,
-        Ok(m) if m.metadata.response_code == ResponseCode::NoError => Probe::Fail(format!("{name}: no AD bit")),
+        Ok(m) if m.metadata.response_code == ResponseCode::NoError && m.metadata.authentic_data => {
+            Probe::Pass
+        }
+        Ok(m) if m.metadata.response_code == ResponseCode::NoError => {
+            Probe::Fail(format!("{name}: no AD bit"))
+        }
         Ok(m) => Probe::Fail(format!("{name}: {}", m.metadata.response_code)),
     }
 }
@@ -157,7 +169,10 @@ fn judge_bad(name: &str, r: Result<Message, String>) -> Probe {
     match r {
         Err(e) => Probe::Unknown(format!("{name}: {e}")),
         Ok(m) if m.metadata.response_code == ResponseCode::ServFail => Probe::Pass,
-        Ok(m) => Probe::Fail(format!("{name}: {} instead of SERVFAIL (bogus answer accepted)", m.metadata.response_code)),
+        Ok(m) => Probe::Fail(format!(
+            "{name}: {} instead of SERVFAIL (bogus answer accepted)",
+            m.metadata.response_code
+        )),
     }
 }
 
@@ -171,12 +186,37 @@ async fn check_one(u: &Upstream, cfg: &DnssecCheckConfig) -> (Option<bool>, Stri
     for n in &cfg.bad_names {
         probes.push(judge_bad(n, ask(u, n, t).await));
     }
-    let fails: Vec<&str> = probes.iter().filter_map(|p| if let Probe::Fail(d) = p { Some(d.as_str()) } else { None }).collect();
-    let unknown: Vec<&str> = probes.iter().filter_map(|p| if let Probe::Unknown(d) = p { Some(d.as_str()) } else { None }).collect();
+    let fails: Vec<&str> = probes
+        .iter()
+        .filter_map(|p| {
+            if let Probe::Fail(d) = p {
+                Some(d.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let unknown: Vec<&str> = probes
+        .iter()
+        .filter_map(|p| {
+            if let Probe::Unknown(d) = p {
+                Some(d.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
     if !fails.is_empty() {
         (Some(false), fails.join("; "))
     } else if unknown.is_empty() && !probes.is_empty() {
-        (Some(true), format!("AD on {} signed name(s), SERVFAIL on {} bogus name(s)", cfg.names.len(), cfg.bad_names.len()))
+        (
+            Some(true),
+            format!(
+                "AD on {} signed name(s), SERVFAIL on {} bogus name(s)",
+                cfg.names.len(),
+                cfg.bad_names.len()
+            ),
+        )
     } else if unknown.is_empty() {
         (None, "no probes".into())
     } else {
@@ -184,9 +224,17 @@ async fn check_one(u: &Upstream, cfg: &DnssecCheckConfig) -> (Option<bool>, Stri
     }
 }
 
-pub(crate) fn record(label: &str, validates: Option<bool>, detail: String, cfg: &DnssecCheckConfig) {
+pub(crate) fn record(
+    label: &str,
+    validates: Option<bool>,
+    detail: String,
+    cfg: &DnssecCheckConfig,
+) {
     let s = state();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut m = s.map.write().unwrap();
     let st = m.entry(label.to_string()).or_default();
     match validates {
@@ -207,14 +255,17 @@ pub(crate) fn record(label: &str, validates: Option<bool>, detail: String, cfg: 
     }
     st.checked_at = Some(now);
     st.detail = detail;
-    s.penalty_bits.store(cfg.penalty.max(1.0).to_bits(), Ordering::Relaxed);
+    s.penalty_bits
+        .store(cfg.penalty.max(1.0).to_bits(), Ordering::Relaxed);
     let any = cfg.penalize && m.values().any(|v| v.validates == Some(false));
     s.any_penalty.store(any, Ordering::Relaxed);
 }
 
 /// One full round over `upstreams` (also used by tests).
 pub async fn check_all(upstreams: &[Upstream], cfg: &DnssecCheckConfig) {
-    let rounds = upstreams.iter().map(|u| async move { (u.label(), check_one(u, cfg).await) });
+    let rounds = upstreams
+        .iter()
+        .map(|u| async move { (u.label(), check_one(u, cfg).await) });
     for (label, (v, d)) in futures::future::join_all(rounds).await {
         record(&label, v, d, cfg);
     }
@@ -237,7 +288,12 @@ pub async fn run(resolver: crate::pipeline::Resolver, mut stop: watch::Receiver<
             state().any_penalty.store(false, Ordering::Relaxed);
             continue;
         }
-        let ups: Vec<Upstream> = cfg.upstream.servers.iter().filter_map(|s| Upstream::parse(s).ok()).collect();
+        let ups: Vec<Upstream> = cfg
+            .upstream
+            .servers
+            .iter()
+            .filter_map(|s| Upstream::parse(s).ok())
+            .collect();
         check_all(&ups, &dc).await;
     }
 }
@@ -250,24 +306,51 @@ pub fn render(o: &mut String) {
     let mut rows: Vec<_> = m.iter().collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let _ = writeln!(o, "# HELP warren_upstream_dnssec_validates Upstream DNSSEC validation (1 validates, 0 does not, -1 unknown).\n# TYPE warren_upstream_dnssec_validates gauge");
+    let _ = writeln!(
+        o,
+        "# HELP warren_upstream_dnssec_validates Upstream DNSSEC validation (1 validates, 0 does not, -1 unknown).\n# TYPE warren_upstream_dnssec_validates gauge"
+    );
     for (l, st) in &rows {
         let v = match st.validates {
             Some(true) => 1,
             Some(false) => 0,
             None => -1,
         };
-        let _ = writeln!(o, "warren_upstream_dnssec_validates{{upstream=\"{}\"}} {v}", esc(l));
+        let _ = writeln!(
+            o,
+            "warren_upstream_dnssec_validates{{upstream=\"{}\"}} {v}",
+            esc(l)
+        );
     }
-    let _ = writeln!(o, "# HELP warren_upstream_dnssec_regressed 1 if the upstream validated before and does not now.\n# TYPE warren_upstream_dnssec_regressed gauge");
+    let _ = writeln!(
+        o,
+        "# HELP warren_upstream_dnssec_regressed 1 if the upstream validated before and does not now.\n# TYPE warren_upstream_dnssec_regressed gauge"
+    );
     for (l, st) in &rows {
-        let _ = writeln!(o, "warren_upstream_dnssec_regressed{{upstream=\"{}\"}} {}", esc(l), st.regressed as u8);
+        let _ = writeln!(
+            o,
+            "warren_upstream_dnssec_regressed{{upstream=\"{}\"}} {}",
+            esc(l),
+            st.regressed as u8
+        );
     }
-    let _ = writeln!(o, "# HELP warren_upstream_dnssec_last_check_timestamp_seconds Unix time of the last DNSSEC check.\n# TYPE warren_upstream_dnssec_last_check_timestamp_seconds gauge");
+    let _ = writeln!(
+        o,
+        "# HELP warren_upstream_dnssec_last_check_timestamp_seconds Unix time of the last DNSSEC check.\n# TYPE warren_upstream_dnssec_last_check_timestamp_seconds gauge"
+    );
     for (l, st) in &rows {
-        let _ = writeln!(o, "warren_upstream_dnssec_last_check_timestamp_seconds{{upstream=\"{}\"}} {}", esc(l), st.checked_at.unwrap_or(0));
+        let _ = writeln!(
+            o,
+            "warren_upstream_dnssec_last_check_timestamp_seconds{{upstream=\"{}\"}} {}",
+            esc(l),
+            st.checked_at.unwrap_or(0)
+        );
     }
-    let _ = writeln!(o, "# HELP warren_upstream_dnssec_regressions_total Times an upstream stopped validating DNSSEC.\n# TYPE warren_upstream_dnssec_regressions_total counter\nwarren_upstream_dnssec_regressions_total {}", s.regressions.load(Ordering::Relaxed));
+    let _ = writeln!(
+        o,
+        "# HELP warren_upstream_dnssec_regressions_total Times an upstream stopped validating DNSSEC.\n# TYPE warren_upstream_dnssec_regressions_total counter\nwarren_upstream_dnssec_regressions_total {}",
+        s.regressions.load(Ordering::Relaxed)
+    );
 }
 
 #[cfg(test)]
@@ -283,21 +366,44 @@ mod tests {
 
     #[test]
     fn judging() {
-        assert_eq!(judge_good("a", resp(ResponseCode::NoError, true)), Probe::Pass);
-        assert!(matches!(judge_good("a", resp(ResponseCode::NoError, false)), Probe::Fail(_)));
-        assert!(matches!(judge_good("a", Err("timeout".into())), Probe::Unknown(_)));
-        assert_eq!(judge_bad("b", resp(ResponseCode::ServFail, false)), Probe::Pass);
-        assert!(matches!(judge_bad("b", resp(ResponseCode::NoError, false)), Probe::Fail(_)));
+        assert_eq!(
+            judge_good("a", resp(ResponseCode::NoError, true)),
+            Probe::Pass
+        );
+        assert!(matches!(
+            judge_good("a", resp(ResponseCode::NoError, false)),
+            Probe::Fail(_)
+        ));
+        assert!(matches!(
+            judge_good("a", Err("timeout".into())),
+            Probe::Unknown(_)
+        ));
+        assert_eq!(
+            judge_bad("b", resp(ResponseCode::ServFail, false)),
+            Probe::Pass
+        );
+        assert!(matches!(
+            judge_bad("b", resp(ResponseCode::NoError, false)),
+            Probe::Fail(_)
+        ));
     }
 
     #[test]
     fn regression_and_penalty() {
-        let cfg = DnssecCheckConfig { penalize: true, penalty: 4.0, ..Default::default() };
+        let cfg = DnssecCheckConfig {
+            penalize: true,
+            penalty: 4.0,
+            ..Default::default()
+        };
         let l = "udp://192.0.2.77:53";
         record(l, Some(true), "ok".into(), &cfg);
         assert_eq!(penalty(l), 1.0);
         record(l, None, "timeout".into(), &cfg);
-        assert_eq!(status(l).validates, Some(true), "unknown keeps last verdict");
+        assert_eq!(
+            status(l).validates,
+            Some(true),
+            "unknown keeps last verdict"
+        );
         record(l, Some(false), "no AD".into(), &cfg);
         let st = status(l);
         assert!(st.regressed && st.validates == Some(false) && st.checked_at.is_some());

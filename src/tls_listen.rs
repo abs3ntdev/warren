@@ -73,7 +73,9 @@ impl TlsConfig {
         match (&self.cert_file, &self.key_file, &self.acme) {
             (Some(_), Some(_), None) | (None, None, Some(_)) => {}
             (None, None, None) => bail!("set `cert_file` + `key_file` or `acme`"),
-            (Some(_), None, _) | (None, Some(_), _) => bail!("`cert_file` and `key_file` go together"),
+            (Some(_), None, _) | (None, Some(_), _) => {
+                bail!("`cert_file` and `key_file` go together")
+            }
             (Some(_), Some(_), Some(_)) => bail!("`cert_file` and `acme` are mutually exclusive"),
         }
         if !self.doh_path.starts_with('/') {
@@ -122,7 +124,8 @@ impl CertStore {
             bail!("no certificate in PEM");
         }
         let key = PrivateKeyDer::from_pem_slice(key_pem).context("parsing private key PEM")?;
-        let ck = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider()).context("loading key pair")?;
+        let ck = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+            .context("loading key pair")?;
         self.0.store(Some(Arc::new(ck)));
         Ok(())
     }
@@ -151,7 +154,11 @@ pub fn pem_not_after(pem: &[u8]) -> Option<SystemTime> {
     leaf_not_after(der.as_ref())
 }
 
-fn server_config(store: Arc<CertStore>, alpn: &[&[u8]], tls13_only: bool) -> Result<rustls::ServerConfig> {
+fn server_config(
+    store: Arc<CertStore>,
+    alpn: &[&[u8]],
+    tls13_only: bool,
+) -> Result<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let b = rustls::ServerConfig::builder_with_provider(provider);
     let b = if tls13_only {
@@ -169,7 +176,13 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 }
 
 /// Poll `cert`/`key` mtimes and reinstall on change (a bad pair keeps the previous certificate).
-async fn watch_files(store: Arc<CertStore>, cert: PathBuf, key: PathBuf, every: Duration, mut stop: watch::Receiver<bool>) {
+async fn watch_files(
+    store: Arc<CertStore>,
+    cert: PathBuf,
+    key: PathBuf,
+    every: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
     let mut seen = (mtime(&cert), mtime(&key));
     loop {
         tokio::select! {
@@ -205,7 +218,13 @@ pub async fn start(
     let store = Arc::new(CertStore::default());
     if let (Some(c), Some(k)) = (&cfg.cert_file, &cfg.key_file) {
         load_files(&store, c, k)?;
-        tasks.spawn(watch_files(store.clone(), c.clone(), k.clone(), Duration::from_secs(10), stop.clone()));
+        tasks.spawn(watch_files(
+            store.clone(),
+            c.clone(),
+            k.clone(),
+            Duration::from_secs(10),
+            stop.clone(),
+        ));
     }
     if let Some(a) = &cfg.acme {
         let dir = state_dir.join("acme");
@@ -219,34 +238,60 @@ pub async fn start(
     let cfg = Arc::new(cfg.clone());
     let mut bound = Bound::default();
     if !cfg.dot_listen.is_empty() {
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(store.clone(), &[b"dot"], false)?));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(
+            store.clone(),
+            &[b"dot"],
+            false,
+        )?));
         for a in &cfg.dot_listen {
-            let l = TcpListener::bind(a).await.with_context(|| format!("binding dot {a}"))?;
+            let l = TcpListener::bind(a)
+                .await
+                .with_context(|| format!("binding dot {a}"))?;
             let local = l.local_addr()?;
             tracing::info!("dot listening on {local}");
             bound.dot.push(local);
-            tasks.spawn(serve_dot(l, acceptor.clone(), resolver.clone(), cfg.clone(), stop.clone()));
+            tasks.spawn(serve_dot(
+                l,
+                acceptor.clone(),
+                resolver.clone(),
+                cfg.clone(),
+                stop.clone(),
+            ));
         }
     }
     if !cfg.doh_listen.is_empty() {
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(store.clone(), &[b"h2", b"http/1.1"], false)?));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(
+            store.clone(),
+            &[b"h2", b"http/1.1"],
+            false,
+        )?));
         for a in &cfg.doh_listen {
-            let l = TcpListener::bind(a).await.with_context(|| format!("binding doh {a}"))?;
+            let l = TcpListener::bind(a)
+                .await
+                .with_context(|| format!("binding doh {a}"))?;
             let local = l.local_addr()?;
             tracing::info!("doh listening on https://{local}{}", cfg.doh_path);
             bound.doh.push(local);
-            tasks.spawn(serve_doh(l, acceptor.clone(), resolver.clone(), cfg.clone(), stop.clone()));
+            tasks.spawn(serve_doh(
+                l,
+                acceptor.clone(),
+                resolver.clone(),
+                cfg.clone(),
+                stop.clone(),
+            ));
         }
     }
     if !cfg.doq_listen.is_empty() {
         let tls = server_config(store.clone(), &[b"doq"], true)?;
-        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).context("doq tls config")?;
+        let quic =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).context("doq tls config")?;
         let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic));
         let mut tc = quinn::TransportConfig::default();
         tc.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         sc.transport_config(Arc::new(tc));
         for a in &cfg.doq_listen {
-            let ep = quinn::Endpoint::server(sc.clone(), *a).with_context(|| format!("binding doq {a}"))?;
+            let ep = quinn::Endpoint::server(sc.clone(), *a)
+                .with_context(|| format!("binding doq {a}"))?;
             let local = ep.local_addr()?;
             tracing::info!("doq listening on {local}");
             bound.doq.push(local);
@@ -256,7 +301,13 @@ pub async fn start(
     Ok((bound, store))
 }
 
-async fn serve_dot(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver: Resolver, cfg: Arc<TlsConfig>, mut stop: watch::Receiver<bool>) {
+async fn serve_dot(
+    l: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    resolver: Resolver,
+    cfg: Arc<TlsConfig>,
+    mut stop: watch::Receiver<bool>,
+) {
     loop {
         tokio::select! {
             _ = stop.changed() => return,
@@ -296,32 +347,67 @@ async fn serve_dot(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver
 fn min_ttl(resp: &[u8]) -> u32 {
     hickory_proto::op::Message::from_vec(resp)
         .ok()
-        .and_then(|m| m.answers.iter().chain(m.authorities.iter()).map(|r| r.ttl).min())
+        .and_then(|m| {
+            m.answers
+                .iter()
+                .chain(m.authorities.iter())
+                .map(|r| r.ttl)
+                .min()
+        })
         .unwrap_or(0)
 }
 
 type DohBody = http_body_util::Full<bytes::Bytes>;
 
-fn doh_resp(status: http::StatusCode, ctype: &str, body: Vec<u8>, ttl: Option<u32>) -> hyper::Response<DohBody> {
-    let mut b = hyper::Response::builder().status(status).header(http::header::CONTENT_TYPE, ctype);
+fn doh_resp(
+    status: http::StatusCode,
+    ctype: &str,
+    body: Vec<u8>,
+    ttl: Option<u32>,
+) -> hyper::Response<DohBody> {
+    let mut b = hyper::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, ctype);
     if let Some(t) = ttl {
         b = b.header(http::header::CACHE_CONTROL, format!("max-age={t}"));
     }
-    b.body(http_body_util::Full::new(bytes::Bytes::from(body))).expect("valid response")
+    b.body(http_body_util::Full::new(bytes::Bytes::from(body)))
+        .expect("valid response")
 }
 
 /// RFC 8484 request handling: GET `?dns=<base64url>` or POST `application/dns-message`.
-async fn doh_handle(req: hyper::Request<hyper::body::Incoming>, peer: IpAddr, resolver: Resolver, path: Arc<str>) -> hyper::Response<DohBody> {
+async fn doh_handle(
+    req: hyper::Request<hyper::body::Incoming>,
+    peer: IpAddr,
+    resolver: Resolver,
+    path: Arc<str>,
+) -> hyper::Response<DohBody> {
     use base64::Engine;
     use http_body_util::BodyExt;
     const MAX: usize = 65535;
-    let bad = |m: &str| doh_resp(http::StatusCode::BAD_REQUEST, "text/plain", m.as_bytes().to_vec(), None);
+    let bad = |m: &str| {
+        doh_resp(
+            http::StatusCode::BAD_REQUEST,
+            "text/plain",
+            m.as_bytes().to_vec(),
+            None,
+        )
+    };
     if req.uri().path() != &*path {
-        return doh_resp(http::StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec(), None);
+        return doh_resp(
+            http::StatusCode::NOT_FOUND,
+            "text/plain",
+            b"not found".to_vec(),
+            None,
+        );
     }
     let query = match *req.method() {
         http::Method::GET => {
-            let Some(q) = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("dns="))) else {
+            let Some(q) = req
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("dns=")))
+            else {
                 return bad("missing dns parameter");
             };
             match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(q.trim_end_matches('=')) {
@@ -330,32 +416,77 @@ async fn doh_handle(req: hyper::Request<hyper::body::Incoming>, peer: IpAddr, re
             }
         }
         http::Method::POST => {
-            let ct = req.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let ct = req
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
             if !ct.starts_with("application/dns-message") {
-                return doh_resp(http::StatusCode::UNSUPPORTED_MEDIA_TYPE, "text/plain", b"expected application/dns-message".to_vec(), None);
+                return doh_resp(
+                    http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "text/plain",
+                    b"expected application/dns-message".to_vec(),
+                    None,
+                );
             }
             let limited = http_body_util::Limited::new(req.into_body(), MAX);
             match limited.collect().await {
                 Ok(b) => b.to_bytes().to_vec(),
-                Err(_) => return doh_resp(http::StatusCode::PAYLOAD_TOO_LARGE, "text/plain", b"too large".to_vec(), None),
+                Err(_) => {
+                    return doh_resp(
+                        http::StatusCode::PAYLOAD_TOO_LARGE,
+                        "text/plain",
+                        b"too large".to_vec(),
+                        None,
+                    );
+                }
             }
         }
-        _ => return doh_resp(http::StatusCode::METHOD_NOT_ALLOWED, "text/plain", b"GET or POST".to_vec(), None),
+        _ => {
+            return doh_resp(
+                http::StatusCode::METHOD_NOT_ALLOWED,
+                "text/plain",
+                b"GET or POST".to_vec(),
+                None,
+            );
+        }
     };
     crate::metrics::global().transport(Transport::Doh);
-    let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer, &query, true).await } else { resolver.handle_bytes(peer, &query).await };
+    let resp = if resolver.ratelimit().enabled() {
+        resolver.handle_bytes_limited(peer, &query, true).await
+    } else {
+        resolver.handle_bytes(peer, &query).await
+    };
     match resp {
         Some(resp) => {
             let ttl = min_ttl(&resp);
-            doh_resp(http::StatusCode::OK, "application/dns-message", resp, Some(ttl))
+            doh_resp(
+                http::StatusCode::OK,
+                "application/dns-message",
+                resp,
+                Some(ttl),
+            )
         }
         // Dropped by ACL / malformed: DoH has no silent drop, answer 400/403.
-        None if hickory_proto::op::Message::from_vec(&query).is_err() => bad("malformed dns message"),
-        None => doh_resp(http::StatusCode::FORBIDDEN, "text/plain", b"refused".to_vec(), None),
+        None if hickory_proto::op::Message::from_vec(&query).is_err() => {
+            bad("malformed dns message")
+        }
+        None => doh_resp(
+            http::StatusCode::FORBIDDEN,
+            "text/plain",
+            b"refused".to_vec(),
+            None,
+        ),
     }
 }
 
-async fn serve_doh(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver: Resolver, cfg: Arc<TlsConfig>, mut stop: watch::Receiver<bool>) {
+async fn serve_doh(
+    l: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    resolver: Resolver,
+    cfg: Arc<TlsConfig>,
+    mut stop: watch::Receiver<bool>,
+) {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     let path: Arc<str> = cfg.doh_path.as_str().into();
     loop {
@@ -385,7 +516,12 @@ async fn serve_doh(l: TcpListener, acceptor: tokio_rustls::TlsAcceptor, resolver
     }
 }
 
-async fn serve_doq(ep: quinn::Endpoint, resolver: Resolver, cfg: Arc<TlsConfig>, mut stop: watch::Receiver<bool>) {
+async fn serve_doq(
+    ep: quinn::Endpoint,
+    resolver: Resolver,
+    cfg: Arc<TlsConfig>,
+    mut stop: watch::Receiver<bool>,
+) {
     loop {
         tokio::select! {
             _ = stop.changed() => {
@@ -457,10 +593,28 @@ mod tests {
             acl: vec![],
         };
         assert!(base.validate().is_err());
-        let files = TlsConfig { cert_file: Some("c".into()), key_file: Some("k".into()), ..base.clone() };
+        let files = TlsConfig {
+            cert_file: Some("c".into()),
+            key_file: Some("k".into()),
+            ..base.clone()
+        };
         files.validate().unwrap();
-        assert!(TlsConfig { key_file: None, ..files.clone() }.validate().is_err());
-        assert!(TlsConfig { doh_path: "dns".into(), ..files }.validate().is_err());
+        assert!(
+            TlsConfig {
+                key_file: None,
+                ..files.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TlsConfig {
+                doh_path: "dns".into(),
+                ..files
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -489,14 +643,25 @@ mod tests {
         load_files(&store, &cp, &kp).unwrap();
         let first = store.0.load_full().unwrap().cert[0].clone();
         let (tx, rx) = watch::channel(false);
-        tokio::spawn(watch_files(store.clone(), cp.clone(), kp.clone(), Duration::from_millis(20), rx));
+        tokio::spawn(watch_files(
+            store.clone(),
+            cp.clone(),
+            kp.clone(),
+            Duration::from_millis(20),
+            rx,
+        ));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (c2, k2) = pair("two.test");
         // Bump mtimes explicitly (coarse filesystem timestamps).
         std::fs::write(&cp, &c2).unwrap();
         std::fs::write(&kp, &k2).unwrap();
         let later = SystemTime::now() + Duration::from_secs(5);
-        std::fs::File::options().write(true).open(&cp).unwrap().set_modified(later).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cp)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
         for _ in 0..200 {
             if store.0.load_full().unwrap().cert[0] != first {
                 break;

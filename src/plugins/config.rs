@@ -85,7 +85,9 @@ pub struct HooksConfig {
 impl HooksConfig {
     /// Whether hook `name` may run (see `allow`).
     pub fn allows(&self, name: &str) -> bool {
-        self.allow.as_ref().is_none_or(|a| a.iter().any(|h| h == name))
+        self.allow
+            .as_ref()
+            .is_none_or(|a| a.iter().any(|h| h == name))
     }
 }
 
@@ -102,14 +104,22 @@ pub struct BlocklistHook {
 
 impl Default for BlocklistHook {
     fn default() -> Self {
-        Self { interval_secs: 3600, list_name: None, cache_max_age_secs: None }
+        Self {
+            interval_secs: 3600,
+            list_name: None,
+            cache_max_age_secs: None,
+        }
     }
 }
 
 impl PluginConfig {
     /// Name of the blocklist this plugin feeds (`hooks.blocklist.list_name` or the plugin name).
     pub fn blocklist_name(&self) -> String {
-        self.hooks.blocklist.as_ref().and_then(|b| b.list_name.clone()).unwrap_or_else(|| self.name.clone())
+        self.hooks
+            .blocklist
+            .as_ref()
+            .and_then(|b| b.list_name.clone())
+            .unwrap_or_else(|| self.name.clone())
     }
 }
 
@@ -133,7 +143,13 @@ pub struct LogHook {
 
 impl Default for LogHook {
     fn default() -> Self {
-        Self { batch_size: 500, flush_ms: 1000, queue: 10_000, spool_max_mb: 0, spool_retry_secs: 30 }
+        Self {
+            batch_size: 500,
+            flush_ms: 1000,
+            queue: 10_000,
+            spool_max_mb: 0,
+            spool_retry_secs: 30,
+        }
     }
 }
 
@@ -161,7 +177,13 @@ pub struct RulesHook {
 
 impl Default for RulesHook {
     fn default() -> Self {
-        Self { interval_secs: 60, cache_max_age_secs: None, provider: None, ptr: false, groups: false }
+        Self {
+            interval_secs: 60,
+            cache_max_age_secs: None,
+            provider: None,
+            ptr: false,
+            groups: false,
+        }
     }
 }
 
@@ -199,7 +221,9 @@ pub struct CapabilitiesConfig {
 impl CapabilitiesConfig {
     /// Whether `host.call-plugin(target, method)` is allowed.
     pub fn may_call(&self, target: &str, method: &str) -> bool {
-        self.call_plugins.get(target).is_some_and(|m| m.iter().any(|x| x == "*" || x == method))
+        self.call_plugins
+            .get(target)
+            .is_some_and(|m| m.iter().any(|x| x == "*" || x == method))
     }
 }
 
@@ -241,14 +265,27 @@ pub struct LimitsConfig {
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { memory_mb: 64, bg_timeout_ms: 10_000, fuel: None, control_timeout_ms: None, hot_timeout_us: 2000, instances: 4, breaker_failures: 5, breaker_secs: 30 }
+        Self {
+            memory_mb: 64,
+            bg_timeout_ms: 10_000,
+            fuel: None,
+            control_timeout_ms: None,
+            hot_timeout_us: 2000,
+            instances: 4,
+            breaker_failures: 5,
+            breaker_secs: 30,
+        }
     }
 }
 
 impl PluginConfig {
     /// Rewrite provider name of this plugin's rules (`hooks.rules.provider` or `plugin:<name>`).
     pub fn provider(&self) -> String {
-        self.hooks.rules.as_ref().and_then(|r| r.provider.clone()).unwrap_or_else(|| super::provider_name(&self.name))
+        self.hooks
+            .rules
+            .as_ref()
+            .and_then(|r| r.provider.clone())
+            .unwrap_or_else(|| super::provider_name(&self.name))
     }
 
     /// File the module is loaded from: `path` (resolved against `base_dir`) or the store
@@ -263,12 +300,20 @@ impl PluginConfig {
 
     pub fn validate(&self) -> Result<()> {
         let n = &self.name;
-        if n.is_empty() || !n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+        if n.is_empty()
+            || !n
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
             bail!("plugin {n:?}: name must be non-empty [a-z0-9_-]");
         }
         match (&self.path, &self.source) {
-            (Some(_), Some(_)) | (None, None) => bail!("plugin {n}: set exactly one of path or source"),
-            (None, Some(_)) if self.sha256.is_none() => bail!("plugin {n}: source requires a sha256 pin"),
+            (Some(_), Some(_)) | (None, None) => {
+                bail!("plugin {n}: set exactly one of path or source")
+            }
+            (None, Some(_)) if self.sha256.is_none() => {
+                bail!("plugin {n}: source requires a sha256 pin")
+            }
             _ => {}
         }
         if let Some(h) = &self.sha256
@@ -278,17 +323,29 @@ impl PluginConfig {
         }
         let lg = &self.hooks.log;
         if lg.batch_size == 0 || lg.flush_ms == 0 || lg.queue == 0 || lg.batch_size > lg.queue {
-            bail!("plugin {n}: hooks.log batch_size, flush_ms and queue must be > 0 and batch_size <= queue");
+            bail!(
+                "plugin {n}: hooks.log batch_size, flush_ms and queue must be > 0 and batch_size <= queue"
+            );
         }
         if let Some(b) = &self.hooks.blocklist {
             if b.interval_secs == 0 {
                 bail!("plugin {n}: hooks.blocklist.interval_secs must be > 0");
             }
-            if b.list_name.as_ref().is_some_and(|l| l.is_empty() || !l.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))) {
+            if b.list_name.as_ref().is_some_and(|l| {
+                l.is_empty()
+                    || !l
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+            }) {
                 bail!("plugin {n}: hooks.blocklist.list_name must be non-empty [A-Za-z0-9-_.:]");
             }
         }
-        if self.hooks.rules.as_ref().is_some_and(|r| r.interval_secs == 0) {
+        if self
+            .hooks
+            .rules
+            .as_ref()
+            .is_some_and(|r| r.interval_secs == 0)
+        {
             bail!("plugin {n}: hooks.rules.interval_secs must be > 0");
         }
         for (k, s) in &self.secrets {
@@ -297,8 +354,15 @@ impl PluginConfig {
             }
         }
         let l = &self.limits;
-        if l.memory_mb == 0 || l.bg_timeout_ms == 0 || l.hot_timeout_us == 0 || l.instances == 0 || l.breaker_failures == 0 {
-            bail!("plugin {n}: limits.memory_mb, bg_timeout_ms, hot_timeout_us, instances and breaker_failures must be > 0");
+        if l.memory_mb == 0
+            || l.bg_timeout_ms == 0
+            || l.hot_timeout_us == 0
+            || l.instances == 0
+            || l.breaker_failures == 0
+        {
+            bail!(
+                "plugin {n}: limits.memory_mb, bg_timeout_ms, hot_timeout_us, instances and breaker_failures must be > 0"
+            );
         }
         if l.control_timeout_ms == Some(0) {
             bail!("plugin {n}: limits.control_timeout_ms must be > 0");

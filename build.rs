@@ -6,26 +6,36 @@ use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
     let o = Command::new("git").args(args).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn main() {
     println!("cargo:rerun-if-env-changed=WARREN_GIT_SHA");
-    let sha = std::env::var("WARREN_GIT_SHA").ok().filter(|s| !s.is_empty()).map(|s| s.chars().take(12).collect::<String>()).or_else(|| {
-        // Rebuild when HEAD moves (works in worktrees: ask git for the real paths).
-        for p in ["HEAD", "packed-refs"] {
-            if let Some(path) = git(&["rev-parse", "--git-path", p]) {
+    let sha = std::env::var("WARREN_GIT_SHA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(12).collect::<String>())
+        .or_else(|| {
+            // Rebuild when HEAD moves (works in worktrees: ask git for the real paths).
+            for p in ["HEAD", "packed-refs"] {
+                if let Some(path) = git(&["rev-parse", "--git-path", p]) {
+                    println!("cargo:rerun-if-changed={path}");
+                }
+            }
+            if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"])
+                && let Some(path) = git(&["rev-parse", "--git-path", &r])
+            {
                 println!("cargo:rerun-if-changed={path}");
             }
-        }
-        if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"])
-            && let Some(path) = git(&["rev-parse", "--git-path", &r])
-        {
-            println!("cargo:rerun-if-changed={path}");
-        }
-        git(&["rev-parse", "--short=12", "HEAD"])
-    });
-    println!("cargo:rustc-env=WARREN_GIT_SHA={}", sha.as_deref().unwrap_or("unknown"));
+            git(&["rev-parse", "--short=12", "HEAD"])
+        });
+    println!(
+        "cargo:rustc-env=WARREN_GIT_SHA={}",
+        sha.as_deref().unwrap_or("unknown")
+    );
     ui_dir();
 }
 
@@ -39,7 +49,8 @@ fn ui_dir() {
     let dir = if built.join("index.html").is_file() {
         built
     } else {
-        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ui-placeholder");
+        let out =
+            std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ui-placeholder");
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(
             out.join("index.html"),

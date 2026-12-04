@@ -10,7 +10,10 @@ fn rule(p: &str, ip: Option<&str>) -> RewriteRule {
     RewriteRule {
         pattern: p.into(),
         target: match ip {
-            Some(ip) => RewriteTarget::Answer { ips: vec![ip.parse().unwrap()], ttl: 300 },
+            Some(ip) => RewriteTarget::Answer {
+                ips: vec![ip.parse().unwrap()],
+                ttl: 300,
+            },
             None => RewriteTarget::Upstream,
         },
         view: ViewSpec::default(),
@@ -25,10 +28,40 @@ fn main() {
     if std::env::var_os("ICOUNT_NO_DEDUPE").is_some() {
         s.configure(false, &[]);
     }
-    s.sink("static").publish(vec![rule("*.asdf.cafe", Some("192.168.0.229")), rule("pangolin.asdf.cafe", None), rule("*.lan", Some("192.168.0.1"))]);
-    s.sink("pangolin").publish((0..200).map(|i| rule(&format!("svc{i}.asdf.cafe"), Some("192.168.0.229"))).collect());
-    s.sink("docker").publish((0..200).map(|i| rule(&format!("ctr{i}.asdf.cafe"), Some(if i % 10 == 0 { "192.168.0.50" } else { "192.168.0.229" }))).collect());
-    let mix = ["svc17.asdf.cafe", "ctr10.asdf.cafe", "ctr11.asdf.cafe", "unknown.asdf.cafe", "a.b.c.asdf.cafe", "pangolin.asdf.cafe", "host.lan", "www.example.com"];
+    s.sink("static").publish(vec![
+        rule("*.asdf.cafe", Some("192.168.0.229")),
+        rule("pangolin.asdf.cafe", None),
+        rule("*.lan", Some("192.168.0.1")),
+    ]);
+    s.sink("pangolin").publish(
+        (0..200)
+            .map(|i| rule(&format!("svc{i}.asdf.cafe"), Some("192.168.0.229")))
+            .collect(),
+    );
+    s.sink("docker").publish(
+        (0..200)
+            .map(|i| {
+                rule(
+                    &format!("ctr{i}.asdf.cafe"),
+                    Some(if i % 10 == 0 {
+                        "192.168.0.50"
+                    } else {
+                        "192.168.0.229"
+                    }),
+                )
+            })
+            .collect(),
+    );
+    let mix = [
+        "svc17.asdf.cafe",
+        "ctr10.asdf.cafe",
+        "ctr11.asdf.cafe",
+        "unknown.asdf.cafe",
+        "a.b.c.asdf.cafe",
+        "pangolin.asdf.cafe",
+        "host.lan",
+        "www.example.com",
+    ];
     let names: &[&str] = match mode.as_str() {
         "mix" => &mix,
         "covered" => &["svc17.asdf.cafe"],

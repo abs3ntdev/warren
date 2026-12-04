@@ -83,8 +83,16 @@ pub fn hostname() -> String {
 
 impl Alerter {
     pub fn new(cfg: NtfyConfig) -> Self {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default();
-        Self { cfg, client, last: Mutex::new(HashMap::new()), window: Mutex::new(Vec::new()) }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        Self {
+            cfg,
+            client,
+            last: Mutex::new(HashMap::new()),
+            window: Mutex::new(Vec::new()),
+        }
     }
 
     /// Rate-limit gate. Returns true if the alert may be sent (and records it).
@@ -112,7 +120,13 @@ impl Alerter {
     }
 
     /// Send unconditionally (no rate limiting).
-    pub async fn send(&self, title: &str, message: &str, prio: Priority, tags: &[&str]) -> Result<()> {
+    pub async fn send(
+        &self,
+        title: &str,
+        message: &str,
+        prio: Priority,
+        tags: &[&str],
+    ) -> Result<()> {
         let url = format!("{}/{}", self.cfg.url.trim_end_matches('/'), self.cfg.topic);
         let node = self.cfg.node.clone().unwrap_or_else(hostname);
         let mut req = self
@@ -125,15 +139,26 @@ impl Alerter {
             req = req.header("Tags", tags.join(","));
         }
         if let Some(f) = &self.cfg.token_file {
-            let tok = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+            let tok =
+                std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
             req = req.bearer_auth(tok.trim());
         }
-        req.send().await?.error_for_status().context("ntfy rejected alert")?;
+        req.send()
+            .await?
+            .error_for_status()
+            .context("ntfy rejected alert")?;
         Ok(())
     }
 
     /// Rate-limited send. Returns whether it was sent.
-    pub async fn notify(&self, key: &str, title: &str, message: &str, prio: Priority, tags: &[&str]) -> bool {
+    pub async fn notify(
+        &self,
+        key: &str,
+        title: &str,
+        message: &str,
+        prio: Priority,
+        tags: &[&str],
+    ) -> bool {
         if !self.admit(key) {
             crate::metrics::global().alert(false);
             tracing::debug!(key, "alert suppressed");
@@ -174,7 +199,12 @@ pub fn current() -> Option<std::sync::Arc<Alerter>> {
 }
 
 /// Fire-and-forget rate-limited alert via the global alerter (no-op if unconfigured).
-pub fn fire(key: impl Into<String>, title: impl Into<String>, message: impl Into<String>, prio: Priority) {
+pub fn fire(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    message: impl Into<String>,
+    prio: Priority,
+) {
     let Some(a) = current() else { return };
     let (key, title, message) = (key.into(), title.into(), message.into());
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -218,7 +248,11 @@ mod tests {
                         if let Some(i) = text.find("\r\n\r\n") {
                             let len = text
                                 .lines()
-                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap())
+                                })
                                 .unwrap_or(0);
                             if buf.len() >= i + 4 + len {
                                 break;
@@ -226,7 +260,11 @@ mod tests {
                         }
                     }
                     tx.send(String::from_utf8_lossy(&buf).to_string()).unwrap();
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
                 });
             }
         });
@@ -248,7 +286,16 @@ mod tests {
             max_per_hour: 2,
             node: Some("tower".into()),
         });
-        assert!(a.notify("list:x", "Blocklist update failed", "list x: 404", Priority::High, &["warning"]).await);
+        assert!(
+            a.notify(
+                "list:x",
+                "Blocklist update failed",
+                "list x: 404",
+                Priority::High,
+                &["warning"]
+            )
+            .await
+        );
         let req = rx.recv().await.unwrap();
         let lower = req.to_ascii_lowercase();
         assert!(req.starts_with("POST /dns "), "{req}");
@@ -262,7 +309,10 @@ mod tests {
         assert!(a.notify("list:y", "t", "m", Priority::High, &[]).await);
         assert!(!a.notify("list:z", "t", "m", Priority::High, &[]).await);
         a.clear("list:x");
-        assert!(!a.notify("list:x", "t", "m", Priority::High, &[]).await, "still capped");
+        assert!(
+            !a.notify("list:x", "t", "m", Priority::High, &[]).await,
+            "still capped"
+        );
         rx.recv().await.unwrap();
         assert!(rx.try_recv().is_err());
         std::fs::remove_dir_all(&dir).ok();

@@ -34,8 +34,17 @@ pub struct Pause {
 
 impl Pause {
     pub fn from_rule(r: &TempRule) -> Self {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        Self { id: r.id, expires_at: r.expires_at, forever: r.expires_at > now + FOREVER.as_secs() / 2, group: r.group.clone(), client: r.client.map(|c| c.to_string()) }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Self {
+            id: r.id,
+            expires_at: r.expires_at,
+            forever: r.expires_at > now + FOREVER.as_secs() / 2,
+            group: r.group.clone(),
+            client: r.client.map(|c| c.to_string()),
+        }
     }
 }
 
@@ -151,7 +160,8 @@ pub struct RuleRemoveReq {
 }
 
 fn parse_ip(s: &str) -> ApiResult<IpAddr> {
-    s.parse().map_err(|_| ApiError::bad_request(format!("bad client ip {s:?}")))
+    s.parse()
+        .map_err(|_| ApiError::bad_request(format!("bad client ip {s:?}")))
 }
 
 fn host_net(ip: IpAddr) -> IpNet {
@@ -179,12 +189,37 @@ pub fn client_info(state: &AppState, ip: &str) -> ApiResult<ClientInfo> {
     let r = &state.server.resolver;
     let cfg = state.cfg();
     let group = r.blocker().group_for(addr);
-    let group_exact = group.as_ref().is_some_and(|g| cfg.blocking.groups.iter().any(|x| &x.name == g && x.clients.contains(&host_net(addr))));
-    let dynamic = if group_exact { None } else { r.blocker().dynamic_members().remove(&addr).filter(|d| Some(&d.group) == group.as_ref()) };
-    let group_source = group.as_ref().map(|_| dynamic.map(|d| d.source).unwrap_or_else(|| "config".into()));
-    let view = cfg.views.iter().find(|v| v.clients.is_empty() || v.clients.iter().any(|n| n.contains(&addr))).map(|v| v.name.clone());
+    let group_exact = group.as_ref().is_some_and(|g| {
+        cfg.blocking
+            .groups
+            .iter()
+            .any(|x| &x.name == g && x.clients.contains(&host_net(addr)))
+    });
+    let dynamic = if group_exact {
+        None
+    } else {
+        r.blocker()
+            .dynamic_members()
+            .remove(&addr)
+            .filter(|d| Some(&d.group) == group.as_ref())
+    };
+    let group_source = group
+        .as_ref()
+        .map(|_| dynamic.map(|d| d.source).unwrap_or_else(|| "config".into()));
+    let view = cfg
+        .views
+        .iter()
+        .find(|v| v.clients.is_empty() || v.clients.iter().any(|n| n.contains(&addr)))
+        .map(|v| v.name.clone());
     let temps = r.temp_rules();
-    let pause = temps.pause_for(None, Some(addr)).or_else(|| group.as_deref().and_then(|g| temps.pause_for(Some(g), None))).or_else(|| temps.pause_for(None, None));
+    let pause = temps
+        .pause_for(None, Some(addr))
+        .or_else(|| {
+            group
+                .as_deref()
+                .and_then(|g| temps.pause_for(Some(g), None))
+        })
+        .or_else(|| temps.pause_for(None, None));
     Ok(ClientInfo {
         ip: addr.to_string(),
         group,
@@ -193,7 +228,11 @@ pub fn client_info(state: &AppState, ip: &str) -> ApiResult<ClientInfo> {
         view,
         blocked: cfg.acl.deny.iter().any(|n| n.contains(&addr)),
         pause: pause.as_ref().map(Pause::from_rule),
-        temp_rules: temps.list().into_iter().filter(|t| t.client == Some(addr)).collect(),
+        temp_rules: temps
+            .list()
+            .into_iter()
+            .filter(|t| t.client == Some(addr))
+            .collect(),
     })
 }
 
@@ -201,21 +240,26 @@ pub async fn client_group(state: &AppState, ip: &str, r: ClientGroupReq) -> ApiR
     let addr = parse_ip(ip)?;
     let net = host_net(addr);
     let label = r.group.clone().unwrap_or_else(|| "none".into());
-    modify(state, None, &format!("api: client {addr} -> group {label}"), |cur, files, _| {
-        let mut gs: Vec<GroupConfig> = cur.blocking.groups.clone();
-        if let Some(g) = &r.group
-            && !gs.iter().any(|x| &x.name == g)
-        {
-            return Err(ApiError::not_found(format!("no group {g}")));
-        }
-        for g in gs.iter_mut() {
-            g.clients.retain(|c| *c != net);
-            if r.group.as_ref() == Some(&g.name) {
-                g.clients.push(net);
+    modify(
+        state,
+        None,
+        &format!("api: client {addr} -> group {label}"),
+        |cur, files, _| {
+            let mut gs: Vec<GroupConfig> = cur.blocking.groups.clone();
+            if let Some(g) = &r.group
+                && !gs.iter().any(|x| &x.name == g)
+            {
+                return Err(ApiError::not_found(format!("no group {g}")));
             }
-        }
-        set_groups(files, &gs)
-    })
+            for g in gs.iter_mut() {
+                g.clients.retain(|c| *c != net);
+                if r.group.as_ref() == Some(&g.name) {
+                    g.clients.push(net);
+                }
+            }
+            set_groups(files, &gs)
+        },
+    )
     .await?;
     ok(client_info(state, ip)?)
 }
@@ -224,17 +268,30 @@ pub async fn client_block(state: &AppState, ip: &str, r: ClientBlockReq) -> ApiR
     let addr = parse_ip(ip)?;
     let net = host_net(addr);
     let verb = if r.blocked { "blocked" } else { "unblocked" };
-    modify(state, None, &format!("api: client {addr} {verb}"), |cur, files, _| {
-        let mut deny = cur.acl.deny.clone();
-        deny.retain(|n| *n != net);
-        if r.blocked {
-            deny.push(net);
-        }
-        edit::set_section(files, &["acl"], "deny", &json!(deny.iter().map(|n| n.to_string()).collect::<Vec<_>>())).map_err(|e| ApiError::bad_request(format!("{e:#}")))
-    })
+    modify(
+        state,
+        None,
+        &format!("api: client {addr} {verb}"),
+        |cur, files, _| {
+            let mut deny = cur.acl.deny.clone();
+            deny.retain(|n| *n != net);
+            if r.blocked {
+                deny.push(net);
+            }
+            edit::set_section(
+                files,
+                &["acl"],
+                "deny",
+                &json!(deny.iter().map(|n| n.to_string()).collect::<Vec<_>>()),
+            )
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+        },
+    )
     .await?;
     if !r.blocked && state.cfg().acl.deny.iter().any(|n| n.contains(&addr)) {
-        return Err(ApiError::conflict(format!("{addr} is still inside a wider acl.deny network; edit the config")));
+        return Err(ApiError::conflict(format!(
+            "{addr} is still inside a wider acl.deny network; edit the config"
+        )));
     }
     ok(client_info(state, ip)?)
 }
@@ -243,7 +300,14 @@ pub fn client_pause(state: &AppState, ip: &str, r: PauseReq) -> ApiResult<ApiRes
     let addr = parse_ip(ip)?;
     let t = state.server.resolver.temp_rules();
     t.resume(None, Some(addr));
-    t.add_for_client(ANY, TempAction::Allow, None, Some(addr), ttl(r.ttl_secs)?, Some("pause".into()));
+    t.add_for_client(
+        ANY,
+        TempAction::Allow,
+        None,
+        Some(addr),
+        ttl(r.ttl_secs)?,
+        Some("pause".into()),
+    );
     ok(client_info(state, ip)?)
 }
 
@@ -254,13 +318,24 @@ pub fn client_resume(state: &AppState, ip: &str) -> ApiResult<ApiResponse> {
 }
 
 pub fn global_pause(state: &AppState) -> Option<Pause> {
-    state.server.resolver.temp_rules().pause_for(None, None).as_ref().map(Pause::from_rule)
+    state
+        .server
+        .resolver
+        .temp_rules()
+        .pause_for(None, None)
+        .as_ref()
+        .map(Pause::from_rule)
 }
 
 /// Pause (`Some(req)`) or resume (`None`) blocking for everyone. Mirrored to `cluster.peers`
 /// (same API path, same bearer: peers share the synced config and so the same tokens)
 /// unless `from_peer` (prevents loops).
-pub async fn pause_set(state: &AppState, req: Option<PauseReq>, auth: Option<&str>, from_peer: bool) -> ApiResult<ApiResponse> {
+pub async fn pause_set(
+    state: &AppState,
+    req: Option<PauseReq>,
+    auth: Option<&str>,
+    from_peer: bool,
+) -> ApiResult<ApiResponse> {
     let t = state.server.resolver.temp_rules();
     let body = match &req {
         Some(r) => {
@@ -274,8 +349,15 @@ pub async fn pause_set(state: &AppState, req: Option<PauseReq>, auth: Option<&st
             None
         }
     };
-    let peers = if from_peer { vec![] } else { sync_peers(state, body, auth).await };
-    ok(PauseState { pause: global_pause(state), peers })
+    let peers = if from_peer {
+        vec![]
+    } else {
+        sync_peers(state, body, auth).await
+    };
+    ok(PauseState {
+        pause: global_pause(state),
+        peers,
+    })
 }
 
 async fn sync_peers(state: &AppState, body: Option<Value>, auth: Option<&str>) -> Vec<PeerSync> {
@@ -283,12 +365,22 @@ async fn sync_peers(state: &AppState, body: Option<Value>, auth: Option<&str>) -
     if peers.is_empty() {
         return vec![];
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap_or_default();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
     let mut out = Vec::with_capacity(peers.len());
     for peer in peers {
-        let url = format!("{}{}/pause?from_peer=1", peer.trim_end_matches('/'), super::PREFIX);
+        let url = format!(
+            "{}{}/pause?from_peer=1",
+            peer.trim_end_matches('/'),
+            super::PREFIX
+        );
         let mut rb = match &body {
-            Some(b) => client.post(&url).header("content-type", "application/json").body(b.to_string()),
+            Some(b) => client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(b.to_string()),
             None => client.delete(&url),
         };
         if let Some(a) = auth {
@@ -307,15 +399,28 @@ async fn sync_peers(state: &AppState, body: Option<Value>, auth: Option<&str>) -
 fn target_groups(state: &AppState, r: &RuleReq) -> ApiResult<Option<String>> {
     let cfg = state.cfg();
     let check = |g: &str| -> ApiResult<()> {
-        if cfg.blocking.groups.iter().any(|x| x.name == g) { Ok(()) } else { Err(ApiError::bad_request(format!("unknown group {g}"))) }
+        if cfg.blocking.groups.iter().any(|x| x.name == g) {
+            Ok(())
+        } else {
+            Err(ApiError::bad_request(format!("unknown group {g}")))
+        }
     };
     match r.scope {
         Scope::Everyone => Ok(None),
         Scope::Group => {
             let g = match (&r.group, &r.client) {
                 (Some(g), _) => g.clone(),
-                (None, Some(c)) => state.server.resolver.blocker().group_for(parse_ip(c)?).ok_or_else(|| ApiError::bad_request(format!("client {c} is in no group")))?,
-                (None, None) => return Err(ApiError::bad_request("scope group needs `group` or `client`")),
+                (None, Some(c)) => state
+                    .server
+                    .resolver
+                    .blocker()
+                    .group_for(parse_ip(c)?)
+                    .ok_or_else(|| ApiError::bad_request(format!("client {c} is in no group")))?,
+                (None, None) => {
+                    return Err(ApiError::bad_request(
+                        "scope group needs `group` or `client`",
+                    ));
+                }
             };
             check(&g)?;
             Ok(Some(g))
@@ -333,49 +438,103 @@ pub async fn rule_add(state: &AppState, r: RuleReq) -> ApiResult<ApiResponse> {
     let domain = norm_domain(&r.domain)?;
     let group = target_groups(state, &r)?;
     let client = match r.scope {
-        Scope::Client => Some(parse_ip(r.client.as_deref().ok_or_else(|| ApiError::bad_request("scope client needs `client`"))?)?),
+        Scope::Client => {
+            Some(parse_ip(r.client.as_deref().ok_or_else(|| {
+                ApiError::bad_request("scope client needs `client`")
+            })?)?)
+        }
         _ => None,
     };
     if let Some(s) = r.ttl_secs {
-        let rule = state.server.resolver.temp_rules().add_for_client(&domain, r.action, group.clone(), client, ttl(Some(s))?, r.reason.clone());
-        return created(RuleResult { kind: "temp".into(), rule: Some(rule), domain, action: r.action, groups: group.into_iter().collect() });
+        let rule = state.server.resolver.temp_rules().add_for_client(
+            &domain,
+            r.action,
+            group.clone(),
+            client,
+            ttl(Some(s))?,
+            r.reason.clone(),
+        );
+        return created(RuleResult {
+            kind: "temp".into(),
+            rule: Some(rule),
+            domain,
+            action: r.action,
+            groups: group.into_iter().collect(),
+        });
     }
     if client.is_some() {
-        return Err(ApiError::bad_request("permanent rules apply to a group or everyone; assign the client its own group first"));
+        return Err(ApiError::bad_request(
+            "permanent rules apply to a group or everyone; assign the client its own group first",
+        ));
     }
-    let verb = if r.action == TempAction::Allow { "allow" } else { "block" };
+    let verb = if r.action == TempAction::Allow {
+        "allow"
+    } else {
+        "block"
+    };
     let label = group.clone().unwrap_or_else(|| "all groups".into());
     let mut touched = vec![];
-    modify(state, None, &format!("api: {verb} {domain} ({label})"), |cur, files, _| {
-        let mut gs = cur.blocking.groups.clone();
-        for g in gs.iter_mut().filter(|g| group.as_ref().is_none_or(|n| &g.name == n)) {
-            let (add, other) = if r.action == TempAction::Allow { (&mut g.allow, &mut g.block) } else { (&mut g.block, &mut g.allow) };
-            other.retain(|d| *d != domain);
-            if !add.contains(&domain) {
-                add.push(domain.clone());
+    modify(
+        state,
+        None,
+        &format!("api: {verb} {domain} ({label})"),
+        |cur, files, _| {
+            let mut gs = cur.blocking.groups.clone();
+            for g in gs
+                .iter_mut()
+                .filter(|g| group.as_ref().is_none_or(|n| &g.name == n))
+            {
+                let (add, other) = if r.action == TempAction::Allow {
+                    (&mut g.allow, &mut g.block)
+                } else {
+                    (&mut g.block, &mut g.allow)
+                };
+                other.retain(|d| *d != domain);
+                if !add.contains(&domain) {
+                    add.push(domain.clone());
+                }
+                touched.push(g.name.clone());
             }
-            touched.push(g.name.clone());
-        }
-        if touched.is_empty() {
-            return Err(ApiError::not_found("no groups configured"));
-        }
-        set_groups(files, &gs)
-    })
+            if touched.is_empty() {
+                return Err(ApiError::not_found("no groups configured"));
+            }
+            set_groups(files, &gs)
+        },
+    )
     .await?;
-    created(RuleResult { kind: "config".into(), rule: None, domain, action: r.action, groups: touched })
+    created(RuleResult {
+        kind: "config".into(),
+        rule: None,
+        domain,
+        action: r.action,
+        groups: touched,
+    })
 }
 
 pub async fn rule_remove(state: &AppState, r: RuleRemoveReq) -> ApiResult<ApiResponse> {
     let domain = norm_domain(&r.domain)?;
-    let verb = if r.action == TempAction::Allow { "allow" } else { "block" };
-    modify(state, None, &format!("api: undo {verb} {domain}"), |cur, files, _| {
-        let mut gs = cur.blocking.groups.clone();
-        for g in gs.iter_mut().filter(|g| r.groups.contains(&g.name)) {
-            let l = if r.action == TempAction::Allow { &mut g.allow } else { &mut g.block };
-            l.retain(|d| *d != domain);
-        }
-        set_groups(files, &gs)
-    })
+    let verb = if r.action == TempAction::Allow {
+        "allow"
+    } else {
+        "block"
+    };
+    modify(
+        state,
+        None,
+        &format!("api: undo {verb} {domain}"),
+        |cur, files, _| {
+            let mut gs = cur.blocking.groups.clone();
+            for g in gs.iter_mut().filter(|g| r.groups.contains(&g.name)) {
+                let l = if r.action == TempAction::Allow {
+                    &mut g.allow
+                } else {
+                    &mut g.block
+                };
+                l.retain(|d| *d != domain);
+            }
+            set_groups(files, &gs)
+        },
+    )
     .await?;
     ok(json!({"removed": true}))
 }

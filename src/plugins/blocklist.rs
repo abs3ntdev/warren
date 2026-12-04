@@ -58,7 +58,12 @@ pub struct ListData {
 
 impl ListData {
     pub fn len_hint(&self) -> usize {
-        self.entries.len() + self.raw.iter().map(|r| r.text.lines().count()).sum::<usize>()
+        self.entries.len()
+            + self
+                .raw
+                .iter()
+                .map(|r| r.text.lines().count())
+                .sum::<usize>()
     }
 }
 
@@ -98,12 +103,16 @@ pub fn to_parsed(data: &ListData) -> crate::blocking::parse::Parsed {
         }
     }
     for r in &data.raw {
-        let f: Format = r.format.as_deref().and_then(|f| serde_json::from_value(serde_json::Value::String(f.to_string())).ok()).unwrap_or_else(|| {
-            if let Some(f) = &r.format {
-                tracing::warn!(format = %f, "plugin list: unknown raw format, auto-detecting");
-            }
-            Format::Auto
-        });
+        let f: Format = r
+            .format
+            .as_deref()
+            .and_then(|f| serde_json::from_value(serde_json::Value::String(f.to_string())).ok())
+            .unwrap_or_else(|| {
+                if let Some(f) = &r.format {
+                    tracing::warn!(format = %f, "plugin list: unknown raw format, auto-detecting");
+                }
+                Format::Auto
+            });
         let p = parse::parse(&r.text, f);
         out.stats.lines += p.stats.lines;
         out.stats.entries += p.stats.entries;
@@ -125,14 +134,19 @@ impl ListSink for BlockerSink {
         let name2 = name.to_string();
         let run = move || b.set_list(&name2, parsed);
         match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
             _ => run(),
         }
     }
 }
 
 fn norm(d: &str) -> String {
-    d.trim().trim_end_matches('.').trim_start_matches("*.").to_ascii_lowercase()
+    d.trim()
+        .trim_end_matches('.')
+        .trim_start_matches("*.")
+        .to_ascii_lowercase()
 }
 
 /// Convert and normalize a plugin result; empty / invalid domains are dropped.
@@ -156,7 +170,17 @@ pub fn from_wit(d: wit::ListData) -> ListData {
             })
         })
         .collect();
-    ListData { entries, raw: d.raw.into_iter().map(|r| RawList { text: r.text, format: r.format }).collect() }
+    ListData {
+        entries,
+        raw: d
+            .raw
+            .into_iter()
+            .map(|r| RawList {
+                text: r.text,
+                format: r.format,
+            })
+            .collect(),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,7 +199,14 @@ pub struct ListCache {
 
 impl ListCache {
     pub fn new(state_dir: &Path, plugin: &str, key: String, max_age_secs: Option<u64>) -> Self {
-        Self { path: state_dir.join("plugins").join(plugin).join("blocklist.json"), key, max_age_secs }
+        Self {
+            path: state_dir
+                .join("plugins")
+                .join(plugin)
+                .join("blocklist.json"),
+            key,
+            max_age_secs,
+        }
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -183,13 +214,18 @@ impl ListCache {
     pub fn load(&self) -> Option<(ListData, u64)> {
         let c: CacheFile = serde_json::from_slice(&std::fs::read(&self.path).ok()?).ok()?;
         let age = crate::providers::now().saturating_sub(c.fetched_at_unix);
-        (c.key == self.key && self.max_age_secs.is_none_or(|m| age <= m)).then_some((c.list, c.fetched_at_unix))
+        (c.key == self.key && self.max_age_secs.is_none_or(|m| age <= m))
+            .then_some((c.list, c.fetched_at_unix))
     }
     pub fn store(&self, list: &ListData) -> Result<()> {
         let dir = self.path.parent().expect("cache dir");
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let tmp = self.path.with_extension("json.tmp");
-        let body = serde_json::to_vec(&CacheFile { fetched_at_unix: crate::providers::now(), key: self.key.clone(), list: list.clone() })?;
+        let body = serde_json::to_vec(&CacheFile {
+            fetched_at_unix: crate::providers::now(),
+            key: self.key.clone(),
+            list: list.clone(),
+        })?;
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -211,7 +247,14 @@ pub(crate) async fn run(
     let cfg = inst.cfg().clone();
     let list = cfg.blocklist_name();
     let sname = status_name(&list);
-    let interval = Duration::from_secs(cfg.hooks.blocklist.as_ref().map(|b| b.interval_secs).unwrap_or(3600).max(1));
+    let interval = Duration::from_secs(
+        cfg.hooks
+            .blocklist
+            .as_ref()
+            .map(|b| b.interval_secs)
+            .unwrap_or(3600)
+            .max(1),
+    );
     let Some(h) = inst.v2() else { return };
     loop {
         let t0 = std::time::Instant::now();
@@ -222,11 +265,21 @@ pub(crate) async fn run(
                 }
                 let n = sink.set_plugin_list(&list, &data);
                 statuses.ok(&sname, n);
-                crate::metrics::global().plugin_call(&cfg.name, super::hot::BLOCKLIST, "ok", t0.elapsed());
+                crate::metrics::global().plugin_call(
+                    &cfg.name,
+                    super::hot::BLOCKLIST,
+                    "ok",
+                    t0.elapsed(),
+                );
                 tracing::info!(plugin = %cfg.name, list = %list, entries = n, "plugin blocklist updated");
             }
             Err(e) => {
-                crate::metrics::global().plugin_call(&cfg.name, super::hot::BLOCKLIST, "error", t0.elapsed());
+                crate::metrics::global().plugin_call(
+                    &cfg.name,
+                    super::hot::BLOCKLIST,
+                    "error",
+                    t0.elapsed(),
+                );
                 tracing::warn!(plugin = %cfg.name, list = %list, "plugin blocklist fetch failed, keeping last list: {e:#}");
                 statuses.failed(&sname, &e);
                 crate::metrics::global().list_failed(&list);
@@ -241,14 +294,21 @@ mod tests {
     use super::*;
 
     fn e(d: &str, kind: EntryKind, m: MatchKind) -> ListEntry {
-        ListEntry { domain: d.into(), kind, matching: m }
+        ListEntry {
+            domain: d.into(),
+            kind,
+            matching: m,
+        }
     }
 
     #[test]
     fn blocker_sink_applies_all_entry_kinds_and_raw_text() {
         use crate::blocking::BlockDecision as D;
         let b = crate::blocking::Blocker::default();
-        let g: crate::config::GroupConfig = serde_json::from_value(serde_json::json!({"name": "g", "clients": ["0.0.0.0/0"], "lists": ["pl"]})).unwrap();
+        let g: crate::config::GroupConfig = serde_json::from_value(
+            serde_json::json!({"name": "g", "clients": ["0.0.0.0/0"], "lists": ["pl"]}),
+        )
+        .unwrap();
         b.set_groups(&[g]);
         let data = ListData {
             entries: vec![
@@ -257,7 +317,10 @@ mod tests {
                 e("only.test", EntryKind::Block, MatchKind::Exact),
                 e("sub.test", EntryKind::Block, MatchKind::SubdomainsOnly),
             ],
-            raw: vec![RawList { text: "0.0.0.0 hosts.test\n||adb.test^\n".into(), format: None }],
+            raw: vec![RawList {
+                text: "0.0.0.0 hosts.test\n||adb.test^\n".into(),
+                format: None,
+            }],
         };
         assert_eq!(BlockerSink(b.clone()).set_plugin_list("pl", &data), 6);
         assert_eq!(b.list_status()[0].entries, 6);
@@ -275,10 +338,21 @@ mod tests {
     #[test]
     fn cache_round_trip_key_and_age() {
         let d = std::env::temp_dir().join(format!("warren-blcache-{}", std::process::id()));
-        let data = ListData { entries: vec![e("a.test", EntryKind::Block, MatchKind::Suffix)], raw: vec![] };
-        ListCache::new(&d, "p", "k1".into(), None).store(&data).unwrap();
-        assert_eq!(ListCache::new(&d, "p", "k1".into(), None).load().unwrap().0, data);
-        assert!(ListCache::new(&d, "p", "k2".into(), None).load().is_none(), "config change invalidates");
+        let data = ListData {
+            entries: vec![e("a.test", EntryKind::Block, MatchKind::Suffix)],
+            raw: vec![],
+        };
+        ListCache::new(&d, "p", "k1".into(), None)
+            .store(&data)
+            .unwrap();
+        assert_eq!(
+            ListCache::new(&d, "p", "k1".into(), None).load().unwrap().0,
+            data
+        );
+        assert!(
+            ListCache::new(&d, "p", "k2".into(), None).load().is_none(),
+            "config change invalidates"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 

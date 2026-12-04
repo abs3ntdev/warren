@@ -63,11 +63,21 @@ impl Blocker {
     /// call from `spawn_blocking`.
     pub fn overlap(&self) -> Arc<Overlap> {
         let c = self.cur.load_full();
-        if let Some(o) = CACHE.lock().unwrap().iter().find(|o| o.generation == c.generation) {
+        if let Some(o) = CACHE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| o.generation == c.generation)
+        {
             return o.clone();
         }
         let t0 = std::time::Instant::now();
-        let lists: Vec<&str> = c.sources.iter().take_while(|s| s.kind == SourceKind::List).map(|s| s.name.as_str()).collect();
+        let lists: Vec<&str> = c
+            .sources
+            .iter()
+            .take_while(|s| s.kind == SourceKind::List)
+            .map(|s| s.name.as_str())
+            .collect();
         let n = lists.len();
         let mut pairs = vec![vec![0usize; n]; n];
         let mut unique = vec![0usize; n];
@@ -76,7 +86,11 @@ impl Blocker {
         for (_, mask) in c.set.iter() {
             hit.clear();
             // block bits only: allow entries are exemptions, not coverage
-            hit.extend(source_bytes(mask, n).filter(|(_, b)| b & 0x0F != 0).map(|(i, _)| i));
+            hit.extend(
+                source_bytes(mask, n)
+                    .filter(|(_, b)| b & 0x0F != 0)
+                    .map(|(i, _)| i),
+            );
             match hit.len() {
                 0 => continue,
                 1 => unique[hit[0]] += 1,
@@ -95,7 +109,15 @@ impl Blocker {
         let o = Arc::new(Overlap {
             generation: c.generation,
             total,
-            lists: lists.iter().enumerate().map(|(i, l)| OverlapList { name: l.to_string(), entries: pairs[i][i], unique: unique[i] }).collect(),
+            lists: lists
+                .iter()
+                .enumerate()
+                .map(|(i, l)| OverlapList {
+                    name: l.to_string(),
+                    entries: pairs[i][i],
+                    unique: unique[i],
+                })
+                .collect(),
             pairs,
             compute_ms: t0.elapsed().as_secs_f64() * 1e3,
         });
@@ -111,15 +133,26 @@ impl Blocker {
     /// regardless of group (the explain trace shows which one decides for a client).
     pub fn matches(&self, name: &str) -> Vec<RuleMatch> {
         let c = self.cur.load_full();
-        let Some(key) = parse::normalize_name(name) else { return Vec::new() };
+        let Some(key) = parse::normalize_name(name) else {
+            return Vec::new();
+        };
         let n = c.sources.len();
         let mut out = Vec::new();
         set::for_each_suffix(key.as_bytes(), |start, h| {
             let rule = &key[start..];
-            let Some(mask) = c.set.get_hashed(h, rule.as_bytes()) else { return };
+            let Some(mask) = c.set.get_hashed(h, rule.as_bytes()) else {
+                return;
+            };
             for (i, b) in source_bytes(mask, n) {
                 let src = &c.sources[i];
-                for (bit, action, matching) in [(0, "block", "suffix"), (1, "block", "exact"), (2, "block", "subdomains"), (4, "allow", "suffix"), (5, "allow", "exact"), (6, "allow", "subdomains")] {
+                for (bit, action, matching) in [
+                    (0, "block", "suffix"),
+                    (1, "block", "exact"),
+                    (2, "block", "subdomains"),
+                    (4, "allow", "suffix"),
+                    (5, "allow", "exact"),
+                    (6, "allow", "subdomains"),
+                ] {
                     if b >> bit & 1 == 0 {
                         continue;
                     }
@@ -130,7 +163,11 @@ impl Blocker {
                     };
                     if applies {
                         out.push(RuleMatch {
-                            kind: if src.kind == SourceKind::List { "list" } else { "group" },
+                            kind: if src.kind == SourceKind::List {
+                                "list"
+                            } else {
+                                "group"
+                            },
                             source: src.name.clone(),
                             rule: rule.to_string(),
                             action,
@@ -141,7 +178,12 @@ impl Blocker {
             }
         });
         // deepest rule first, then source name
-        out.sort_by(|a, b| b.rule.len().cmp(&a.rule.len()).then_with(|| a.source.cmp(&b.source)));
+        out.sort_by(|a, b| {
+            b.rule
+                .len()
+                .cmp(&a.rule.len())
+                .then_with(|| a.source.cmp(&b.source))
+        });
         out
     }
 }
@@ -198,12 +240,24 @@ mod tests {
     fn matches_lists_and_rules() {
         let b = blocker();
         let m = b.matches("Sub.Z.test.");
-        let srcs: Vec<(&str, &str, &str)> = m.iter().map(|r| (r.source.as_str(), r.rule.as_str(), r.action)).collect();
-        assert!(srcs.contains(&("a", "z.test", "block")) && srcs.contains(&("b", "z.test", "block")) && srcs.contains(&("c", "z.test", "block")), "{srcs:?}");
+        let srcs: Vec<(&str, &str, &str)> = m
+            .iter()
+            .map(|r| (r.source.as_str(), r.rule.as_str(), r.action))
+            .collect();
+        assert!(
+            srcs.contains(&("a", "z.test", "block"))
+                && srcs.contains(&("b", "z.test", "block"))
+                && srcs.contains(&("c", "z.test", "block")),
+            "{srcs:?}"
+        );
         let m = b.matches("ok.y.test");
         assert_eq!(m[0].action, "allow");
         assert_eq!(m[0].source, "c");
-        assert!(b.matches("own.test").iter().any(|r| r.kind == "group" && r.source == "lan"));
+        assert!(
+            b.matches("own.test")
+                .iter()
+                .any(|r| r.kind == "group" && r.source == "lan")
+        );
         assert!(b.matches("nothing.example").is_empty());
         assert_eq!(super::by_list(&b.matches("z.test")).len(), 3);
     }

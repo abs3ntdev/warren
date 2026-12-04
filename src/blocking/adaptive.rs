@@ -38,7 +38,14 @@ pub struct Adaptive {
 
 impl Default for Adaptive {
     fn default() -> Self {
-        Self { counter: Mutex::new(Counter { cfg: None, counts: HashMap::new() }), storms: Default::default(), extended_total: AtomicU64::new(0) }
+        Self {
+            counter: Mutex::new(Counter {
+                cfg: None,
+                counts: HashMap::new(),
+            }),
+            storms: Default::default(),
+            extended_total: AtomicU64::new(0),
+        }
     }
 }
 
@@ -73,7 +80,8 @@ impl Adaptive {
         e.1 = e.1.saturating_add(1);
         let hot = e.1 > thr;
         if c.counts.len() > cap {
-            c.counts.retain(|_, (t, _)| now_ms.saturating_sub(*t) < WINDOW_MS);
+            c.counts
+                .retain(|_, (t, _)| now_ms.saturating_sub(*t) < WINDOW_MS);
             if c.counts.len() > cap {
                 let mut v: Vec<_> = c.counts.drain().collect();
                 v.sort_by_key(|(_, (_, n))| std::cmp::Reverse(*n));
@@ -82,9 +90,18 @@ impl Adaptive {
             }
         }
         let storms = self.storms.load();
-        let stale = storms.iter().any(|p| c.counts.get(p).is_none_or(|(t, _)| now_ms.saturating_sub(*t) >= WINDOW_MS));
+        let stale = storms.iter().any(|p| {
+            c.counts
+                .get(p)
+                .is_none_or(|(t, _)| now_ms.saturating_sub(*t) >= WINDOW_MS)
+        });
         if hot != storms.contains(&key) || stale {
-            let next: HashSet<Pair> = c.counts.iter().filter(|(_, (t, n))| *n > thr && now_ms.saturating_sub(*t) < WINDOW_MS).map(|(k, _)| k.clone()).collect();
+            let next: HashSet<Pair> = c
+                .counts
+                .iter()
+                .filter(|(_, (t, n))| *n > thr && now_ms.saturating_sub(*t) < WINDOW_MS)
+                .map(|(k, _)| k.clone())
+                .collect();
             self.storms.store(Arc::new(next));
         }
     }
@@ -118,7 +135,12 @@ mod tests {
         let c1: IpAddr = "192.168.0.5".parse().unwrap();
         let c2: IpAddr = "192.168.0.6".parse().unwrap();
         let a = Adaptive::default();
-        a.configure(Some(&AdaptiveTtl { enabled: true, threshold_per_hour: 3, ttl: 3600, max_entries: 64 }));
+        a.configure(Some(&AdaptiveTtl {
+            enabled: true,
+            threshold_per_hour: 3,
+            ttl: 3600,
+            max_entries: 64,
+        }));
         for _ in 0..3 {
             a.observe(c1, "x.sentry.io", 1000);
         }

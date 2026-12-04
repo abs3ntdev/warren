@@ -107,7 +107,11 @@ pub struct TestMatch {
 
 /// config list name -> catalog id, for configured lists with a URL in the catalog.
 fn configured(cat: &Catalog, cfg: &Config) -> BTreeMap<String, String> {
-    cfg.blocking.lists.iter().filter_map(|(n, l)| Some((n.clone(), cat.match_url(l.url.as_deref()?)?.id.clone()))).collect()
+    cfg.blocking
+        .lists
+        .iter()
+        .filter_map(|(n, l)| Some((n.clone(), cat.match_url(l.url.as_deref()?)?.id.clone())))
+        .collect()
 }
 
 fn raw_hash(state: &AppState) -> Option<String> {
@@ -118,23 +122,41 @@ fn raw_hash(state: &AppState) -> Option<String> {
 pub fn get(state: &AppState) -> CatalogResp {
     let cat = catalog::get();
     let cfg = state.cfg();
-    let by_id: BTreeMap<String, String> = configured(&cat, &cfg).into_iter().map(|(n, id)| (id, n)).collect();
+    let by_id: BTreeMap<String, String> = configured(&cat, &cfg)
+        .into_iter()
+        .map(|(n, id)| (id, n))
+        .collect();
     let stats = state.server.resolver.blocker().stats();
-    let live: BTreeMap<String, BlockList> = blocklists(state).into_iter().map(|l| (l.name.clone(), l)).collect();
+    let live: BTreeMap<String, BlockList> = blocklists(state)
+        .into_iter()
+        .map(|l| (l.name.clone(), l))
+        .collect();
     let lists = cat
         .lists
         .iter()
         .map(|e| {
-            let live = by_id.get(&e.id).and_then(|n| live.get(n)).map(|l| LiveList {
-                name: l.name.clone(),
-                url: l.url.clone().unwrap_or_default(),
-                entries: l.entries,
-                unique: stats.lists.iter().find(|s| s.name == l.name).map(|s| s.unique).unwrap_or(0),
-                updated_at: l.updated_at,
-                error: l.error.clone(),
-                used_by: l.used_by.clone(),
-            });
-            CatalogList { entry: e.clone(), enabled: live.is_some(), live }
+            let live = by_id
+                .get(&e.id)
+                .and_then(|n| live.get(n))
+                .map(|l| LiveList {
+                    name: l.name.clone(),
+                    url: l.url.clone().unwrap_or_default(),
+                    entries: l.entries,
+                    unique: stats
+                        .lists
+                        .iter()
+                        .find(|s| s.name == l.name)
+                        .map(|s| s.unique)
+                        .unwrap_or(0),
+                    updated_at: l.updated_at,
+                    error: l.error.clone(),
+                    used_by: l.used_by.clone(),
+                });
+            CatalogList {
+                entry: e.clone(),
+                enabled: live.is_some(),
+                live,
+            }
         })
         .collect();
     let matched: BTreeSet<&String> = by_id.values().collect();
@@ -145,8 +167,18 @@ pub fn get(state: &AppState) -> CatalogResp {
         hash: raw_hash(state),
         providers: cat.providers.clone(),
         lists,
-        unmatched: cfg.blocking.lists.keys().filter(|n| !matched.contains(n)).cloned().collect(),
-        bytes_per_entry: if stats.stored > 0 { bytes / stats.stored as f64 } else { 0.0 },
+        unmatched: cfg
+            .blocking
+            .lists
+            .keys()
+            .filter(|n| !matched.contains(n))
+            .cloned()
+            .collect(),
+        bytes_per_entry: if stats.stored > 0 {
+            bytes / stats.stored as f64
+        } else {
+            0.0
+        },
     }
 }
 
@@ -158,11 +190,17 @@ pub async fn apply(state: &AppState, r: CatalogApply) -> ApiResult<ApiResponse> 
         }
     }
     if let Some(id) = r.enable.iter().find(|id| r.disable.contains(id)) {
-        return Err(ApiError::bad_request(format!("{id} is both enabled and disabled")));
+        return Err(ApiError::bad_request(format!(
+            "{id} is both enabled and disabled"
+        )));
     }
     let mut enabled = Vec::new();
     let mut disabled = Vec::new();
-    let what = format!("api: catalog +[{}] -[{}]", r.enable.join(","), r.disable.join(","));
+    let what = format!(
+        "api: catalog +[{}] -[{}]",
+        r.enable.join(","),
+        r.disable.join(",")
+    );
     modify(state, r.hash.as_deref(), &what, |cur, files, _| {
         let have = configured(&cat, cur);
         let mut lists = cur.blocking.lists.clone();
@@ -189,7 +227,11 @@ pub async fn apply(state: &AppState, r: CatalogApply) -> ApiResult<ApiResponse> 
                 continue;
             }
             let e = cat.get(id).expect("checked");
-            let name = if lists.contains_key(id) { format!("catalog-{id}") } else { id.clone() };
+            let name = if lists.contains_key(id) {
+                format!("catalog-{id}")
+            } else {
+                id.clone()
+            };
             if lists.contains_key(&name) {
                 return Err(ApiError::conflict(format!("list name {name} is taken")));
             }
@@ -198,7 +240,10 @@ pub async fn apply(state: &AppState, r: CatalogApply) -> ApiResult<ApiResponse> 
                 l.format = f;
             }
             lists.insert(name.clone(), l);
-            for g in groups.iter_mut().filter(|g| r.groups.as_ref().is_none_or(|gs| gs.contains(&g.name))) {
+            for g in groups
+                .iter_mut()
+                .filter(|g| r.groups.as_ref().is_none_or(|gs| gs.contains(&g.name)))
+            {
                 if !g.lists.contains(&name) {
                     g.lists.push(name.clone());
                 }
@@ -223,14 +268,23 @@ pub async fn apply(state: &AppState, r: CatalogApply) -> ApiResult<ApiResponse> 
             crate::blocking::refresh_all(&blocker, &b, &dir).await;
         });
     }
-    ok(CatalogApplied { enabled, disabled, catalog: get(state) })
+    ok(CatalogApplied {
+        enabled,
+        disabled,
+        catalog: get(state),
+    })
 }
 
 pub async fn overlap(state: &AppState) -> ApiResult<ApiResponse> {
     let b = state.server.resolver.blocker().clone();
-    let o = tokio::task::spawn_blocking(move || b.overlap()).await.map_err(|e| ApiError::internal(e.into()))?;
+    let o = tokio::task::spawn_blocking(move || b.overlap())
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?;
     let catalog_ids = configured(&catalog::get(), &state.cfg());
-    ok(OverlapResp { overlap: (*o).clone(), catalog_ids })
+    ok(OverlapResp {
+        overlap: (*o).clone(),
+        catalog_ids,
+    })
 }
 
 pub async fn test(state: &AppState, q: TestQuery) -> ApiResult<ApiResponse> {
@@ -239,10 +293,39 @@ pub async fn test(state: &AppState, q: TestQuery) -> ApiResult<ApiResponse> {
         return Err(ApiError::bad_request("bad domain"));
     }
     let ids = configured(&catalog::get(), &state.cfg());
-    let matches: Vec<TestMatch> =
-        state.server.resolver.blocker().matches(&name).into_iter().map(|m| TestMatch { catalog_id: if m.kind == "list" { ids.get(&m.source).cloned() } else { None }, m }).collect();
-    let qtype: RecordType = q.qtype.as_deref().unwrap_or("A").to_uppercase().parse().map_err(|e| ApiError::bad_request(format!("bad qtype: {e}")))?;
-    let client: IpAddr = q.client.as_deref().unwrap_or("127.0.0.1").parse().map_err(|_| ApiError::bad_request("bad client ip"))?;
-    let explain = state.server.resolver.explain(&name, qtype, client).await.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let matches: Vec<TestMatch> = state
+        .server
+        .resolver
+        .blocker()
+        .matches(&name)
+        .into_iter()
+        .map(|m| TestMatch {
+            catalog_id: if m.kind == "list" {
+                ids.get(&m.source).cloned()
+            } else {
+                None
+            },
+            m,
+        })
+        .collect();
+    let qtype: RecordType = q
+        .qtype
+        .as_deref()
+        .unwrap_or("A")
+        .to_uppercase()
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("bad qtype: {e}")))?;
+    let client: IpAddr = q
+        .client
+        .as_deref()
+        .unwrap_or("127.0.0.1")
+        .parse()
+        .map_err(|_| ApiError::bad_request("bad client ip"))?;
+    let explain = state
+        .server
+        .resolver
+        .explain(&name, qtype, client)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     ok(json!({"name": name, "matches": matches, "explain": explain}))
 }

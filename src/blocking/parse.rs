@@ -92,7 +92,10 @@ pub fn normalize_name(raw: &str) -> Option<Box<str>> {
             return None;
         }
         // underscores appear in real lists (e.g. _dmarc, srv-style names); accept them.
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
             return None;
         }
     }
@@ -140,13 +143,26 @@ struct Ctx {
 
 pub fn parse(text: &str, format: Format) -> Parsed {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let detected = if format == Format::Auto { detect(text) } else { format };
-    let mut out = Parsed { stats: ParseStats { detected, ..Default::default() }, ..Default::default() };
+    let detected = if format == Format::Auto {
+        detect(text)
+    } else {
+        format
+    };
+    let mut out = Parsed {
+        stats: ParseStats {
+            detected,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     if detected == Format::Ips {
         parse_ips(text, &mut out);
         return out;
     }
-    let mut ctx = Ctx { rpz_origin: None, rpz_paren: false };
+    let mut ctx = Ctx {
+        rpz_origin: None,
+        rpz_paren: false,
+    };
     for raw in text.lines() {
         out.stats.lines += 1;
         let mut line = parse_line(raw, detected, &mut ctx);
@@ -180,7 +196,11 @@ pub fn parse(text: &str, format: Format) -> Parsed {
         for (d, kind, matching) in items {
             match normalize_name(&d) {
                 Some(domain) => {
-                    out.entries.push(Entry { domain, kind, matching });
+                    out.entries.push(Entry {
+                        domain,
+                        kind,
+                        matching,
+                    });
                     out.stats.entries += 1;
                 }
                 None => *out.stats.skipped.entry("invalid_name").or_default() += 1,
@@ -198,7 +218,10 @@ fn parse_ips(text: &str, out: &mut Parsed) {
         if t.is_empty() {
             continue;
         }
-        let net = t.parse::<ipnet::IpNet>().ok().or_else(|| t.parse::<IpAddr>().ok().map(ipnet::IpNet::from));
+        let net = t
+            .parse::<ipnet::IpNet>()
+            .ok()
+            .or_else(|| t.parse::<IpAddr>().ok().map(ipnet::IpNet::from));
         match net {
             Some(n) => {
                 out.ips.push(n.trunc());
@@ -229,7 +252,10 @@ fn guess_line(raw: &str) -> Format {
         Format::Adblock
     } else if t.starts_with("*.") {
         Format::Wildcard
-    } else if ["local=/", "server=/", "address=/"].iter().any(|p| t.starts_with(p)) {
+    } else if ["local=/", "server=/", "address=/"]
+        .iter()
+        .any(|p| t.starts_with(p))
+    {
         Format::Dnsmasq
     } else if t.starts_with("local-zone:") {
         Format::Unbound
@@ -291,10 +317,15 @@ fn parse_line(raw: &str, f: Format, ctx: &mut Ctx) -> Line {
                 .filter(|n| !HOSTS_SKIP.contains(&n.to_ascii_lowercase().as_str()))
                 .map(|n| (n.to_string(), Block, m))
                 .collect();
-            if names.is_empty() { Line::Skip("hosts_local") } else { Line::Entries(names) }
+            if names.is_empty() {
+                Line::Skip("hosts_local")
+            } else {
+                Line::Entries(names)
+            }
         }
         Format::Adblock => {
-            if t.starts_with('!') || t.starts_with('#') || (t.starts_with('[') && t.ends_with(']')) {
+            if t.starts_with('!') || t.starts_with('#') || (t.starts_with('[') && t.ends_with(']'))
+            {
                 return Line::Ignore;
             }
             let (kind, body) = match t.strip_prefix("@@") {
@@ -313,7 +344,10 @@ fn parse_line(raw: &str, f: Format, ctx: &mut Ctx) -> Line {
             let Some(rest) = body.strip_prefix("||") else {
                 return Line::Skip("adblock_unsupported");
             };
-            let d = rest.strip_suffix('^').or_else(|| rest.strip_suffix("^|")).unwrap_or(rest);
+            let d = rest
+                .strip_suffix('^')
+                .or_else(|| rest.strip_suffix("^|"))
+                .unwrap_or(rest);
             if d.contains('/') || d.contains('^') || d.contains(':') {
                 return Line::Skip("adblock_path");
             }
@@ -338,9 +372,16 @@ fn parse_line(raw: &str, f: Format, ctx: &mut Ctx) -> Line {
             };
             let mut parts: Vec<&str> = v.split('/').collect();
             parts.pop(); // trailing ip/upstream (possibly empty)
-            let names: Vec<_> =
-                parts.into_iter().filter(|p| !p.is_empty()).map(|p| (p.to_string(), Block, Suffix)).collect();
-            if names.is_empty() { Line::Skip("dnsmasq_unsupported") } else { Line::Entries(names) }
+            let names: Vec<_> = parts
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| (p.to_string(), Block, Suffix))
+                .collect();
+            if names.is_empty() {
+                Line::Skip("dnsmasq_unsupported")
+            } else {
+                Line::Entries(names)
+            }
         }
         Format::Rpz => parse_rpz(t, ctx),
         Format::Unbound => {
@@ -356,7 +397,11 @@ fn parse_line(raw: &str, f: Format, ctx: &mut Ctx) -> Line {
             };
             let mut it = rest.split_whitespace();
             let name = it.next().unwrap_or("").trim_matches('"');
-            let ty = it.next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+            let ty = it
+                .next()
+                .unwrap_or("")
+                .trim_matches('"')
+                .to_ascii_lowercase();
             let kind = match ty.as_str() {
                 "transparent" | "typetransparent" => Allow,
                 _ => Block,
@@ -472,13 +517,20 @@ fn clash_rule(v: &str) -> Line {
     let name = it.next().unwrap_or("").to_string();
     match ty.as_str() {
         "DOMAIN" => Line::One(name, Kind::Block, Match::Exact),
-        "DOMAIN-SUFFIX" | "HOST-SUFFIX" => Line::One(name.trim_start_matches('.').into(), Kind::Block, Match::Suffix),
+        "DOMAIN-SUFFIX" | "HOST-SUFFIX" => Line::One(
+            name.trim_start_matches('.').into(),
+            Kind::Block,
+            Match::Suffix,
+        ),
         _ => Line::Skip("clash_unsupported_rule"),
     }
 }
 
 fn looks_like_domain(s: &str) -> bool {
-    s.contains('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) || !s.is_ascii()
+    s.contains('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        || !s.is_ascii()
 }
 
 /// Guess the format of a list from its first ~200 non-comment lines.
@@ -515,16 +567,34 @@ pub fn detect(text: &str) -> Format {
         let upper = t.to_ascii_uppercase();
         let v: Option<usize> = if t.starts_with("||") || t.starts_with("@@||") {
             Some(3)
-        } else if ["local=/", "server=/", "address=/"].iter().any(|p| t.starts_with(p)) {
+        } else if ["local=/", "server=/", "address=/"]
+            .iter()
+            .any(|p| t.starts_with(p))
+        {
             Some(4)
         } else if t.starts_with("local-zone:") || t.starts_with("local-data:") || t == "server:" {
             Some(6)
-        } else if t.starts_with('$') || upper.contains(" CNAME ") || upper.contains(" SOA ") || upper.split_whitespace().any(|w| w == "NS") {
+        } else if t.starts_with('$')
+            || upper.contains(" CNAME ")
+            || upper.contains(" SOA ")
+            || upper.split_whitespace().any(|w| w == "NS")
+        {
             Some(5)
         } else if t == "payload:"
-            || ["DOMAIN,", "DOMAIN-SUFFIX,", "DOMAIN-KEYWORD,", "IP-CIDR,", "DOMAIN-WILDCARD,"]
-                .iter()
-                .any(|p| upper.starts_with(p) || upper.trim_start_matches(['-', ' ', '\'', '"']).starts_with(p))
+            || [
+                "DOMAIN,",
+                "DOMAIN-SUFFIX,",
+                "DOMAIN-KEYWORD,",
+                "IP-CIDR,",
+                "DOMAIN-WILDCARD,",
+            ]
+            .iter()
+            .any(|p| {
+                upper.starts_with(p)
+                    || upper
+                        .trim_start_matches(['-', ' ', '\'', '"'])
+                        .starts_with(p)
+            })
             || t.starts_with("- '")
             || t.starts_with("- \"")
             || t.starts_with("- +.")
@@ -570,13 +640,20 @@ mod tests {
     use super::*;
 
     fn one(text: &str, f: Format) -> Vec<(String, Kind, Match)> {
-        parse(text, f).entries.into_iter().map(|e| (e.domain.into(), e.kind, e.matching)).collect()
+        parse(text, f)
+            .entries
+            .into_iter()
+            .map(|e| (e.domain.into(), e.kind, e.matching))
+            .collect()
     }
 
     #[test]
     fn normalize_rules() {
         assert_eq!(normalize_name("Foo.COM.").as_deref(), Some("foo.com"));
-        assert_eq!(normalize_name("bücher.de").as_deref(), Some("xn--bcher-kva.de"));
+        assert_eq!(
+            normalize_name("bücher.de").as_deref(),
+            Some("xn--bcher-kva.de")
+        );
         assert!(normalize_name("").is_none());
         assert!(normalize_name(&"a".repeat(64)).is_none());
         assert!(normalize_name(&format!("{}.com", vec!["a".repeat(60); 5].join("."))).is_none());
@@ -593,7 +670,10 @@ mod tests {
 
     #[test]
     fn adblock_rules() {
-        let p = parse("[Adblock Plus]\n! c\n||a.com^\n@@||b.com^\n||c.com^$third-party\n||d.com/x^\n||*.e.com^\n/re/\n", Format::Adblock);
+        let p = parse(
+            "[Adblock Plus]\n! c\n||a.com^\n@@||b.com^\n||c.com^$third-party\n||d.com/x^\n||*.e.com^\n/re/\n",
+            Format::Adblock,
+        );
         assert_eq!(p.entries.len(), 2);
         assert_eq!(p.entries[1].kind, Kind::Allow);
         assert_eq!(p.stats.skipped.len(), 4);
@@ -601,7 +681,10 @@ mod tests {
 
     #[test]
     fn dnsmasq_multi() {
-        let e = one("local=/a.com/\nserver=/b.com/c.com/\naddress=/d.com/0.0.0.0\n", Format::Dnsmasq);
+        let e = one(
+            "local=/a.com/\nserver=/b.com/c.com/\naddress=/d.com/0.0.0.0\n",
+            Format::Dnsmasq,
+        );
         let names: Vec<_> = e.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(names, ["a.com", "b.com", "c.com", "d.com"]);
     }
@@ -624,9 +707,18 @@ mod tests {
     fn auto_falls_back_per_line_on_mixed_lists() {
         let p = parse("*.ads.example\n||tracker.example^\n", Format::Auto);
         let d: Vec<_> = p.entries.iter().map(|e| (&*e.domain, e.matching)).collect();
-        assert_eq!(d, [("ads.example", Match::SubdomainsOnly), ("tracker.example", Match::Suffix)]);
+        assert_eq!(
+            d,
+            [
+                ("ads.example", Match::SubdomainsOnly),
+                ("tracker.example", Match::Suffix)
+            ]
+        );
         assert!(p.stats.skipped.is_empty(), "{:?}", p.stats);
-        let p = parse("# t\n0.0.0.0 ads.test\n0.0.0.0 tracker.test\n||adblock.test^\n", Format::Auto);
+        let p = parse(
+            "# t\n0.0.0.0 ads.test\n0.0.0.0 tracker.test\n||adblock.test^\n",
+            Format::Auto,
+        );
         assert_eq!(p.entries.len(), 3, "{:?}", p.entries);
         assert!(p.stats.skipped.is_empty());
         // Explicit formats stay strict.
@@ -634,5 +726,4 @@ mod tests {
         assert_eq!(p.entries.len(), 1);
         assert_eq!(p.stats.skipped.get("hosts_bad_ip"), Some(&1));
     }
-
 }

@@ -46,7 +46,12 @@ pub struct SnapshotCache {
 
 impl SnapshotCache {
     pub fn new(state_dir: &Path, name: &str, key_hash: String, max_age_secs: Option<u64>) -> Self {
-        Self { path: state_dir.join("providers").join(format!("{name}.json")), key_hash, max_age_secs, last: Mutex::new(None) }
+        Self {
+            path: state_dir.join("providers").join(format!("{name}.json")),
+            key_hash,
+            max_age_secs,
+            last: Mutex::new(None),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -95,7 +100,12 @@ impl SnapshotCache {
         if last.as_deref() == Some(rules) {
             return Ok(false);
         }
-        let f = CacheFile { version: VERSION, fetched_at: super::now(), key_hash: self.key_hash.clone(), rules: rules.to_vec() };
+        let f = CacheFile {
+            version: VERSION,
+            fetched_at: super::now(),
+            key_hash: self.key_hash.clone(),
+            rules: rules.to_vec(),
+        };
         if let Some(p) = self.path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -119,7 +129,11 @@ mod tests {
     }
 
     fn rules() -> Vec<RewriteRule> {
-        vec![RewriteRule { pattern: "a.example".into(), target: RewriteTarget::Upstream, view: Default::default() }]
+        vec![RewriteRule {
+            pattern: "a.example".into(),
+            target: RewriteTarget::Upstream,
+            view: Default::default(),
+        }]
     }
 
     #[test]
@@ -132,13 +146,26 @@ mod tests {
         let c2 = SnapshotCache::new(&d, "p", key_hash(&["e", "o"]), None);
         assert_eq!(c2.load().unwrap().0, rules());
         // hash mismatch
-        assert!(SnapshotCache::new(&d, "p", key_hash(&["e", "other"]), None).load().is_none());
+        assert!(
+            SnapshotCache::new(&d, "p", key_hash(&["e", "other"]), None)
+                .load()
+                .is_none()
+        );
         // max age
-        let mut f: CacheFile = serde_json::from_str(&std::fs::read_to_string(c.path()).unwrap()).unwrap();
+        let mut f: CacheFile =
+            serde_json::from_str(&std::fs::read_to_string(c.path()).unwrap()).unwrap();
         f.fetched_at -= 100;
         std::fs::write(c.path(), serde_json::to_string(&f).unwrap()).unwrap();
-        assert!(SnapshotCache::new(&d, "p", key_hash(&["e", "o"]), Some(10)).load().is_none());
-        assert!(SnapshotCache::new(&d, "p", key_hash(&["e", "o"]), Some(1000)).load().is_some());
+        assert!(
+            SnapshotCache::new(&d, "p", key_hash(&["e", "o"]), Some(10))
+                .load()
+                .is_none()
+        );
+        assert!(
+            SnapshotCache::new(&d, "p", key_hash(&["e", "o"]), Some(1000))
+                .load()
+                .is_some()
+        );
         // unknown version
         f.version = 99;
         std::fs::write(c.path(), serde_json::to_string(&f).unwrap()).unwrap();

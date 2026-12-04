@@ -64,10 +64,21 @@ pub fn answer_failure(resp: &Message) -> Option<FailureKind> {
 }
 
 impl FailureLog {
-    pub fn record(&self, label: &str, req: &Message, kind: FailureKind, message: String, rcode: Option<u16>, elapsed: Duration) {
+    pub fn record(
+        &self,
+        label: &str,
+        req: &Message,
+        kind: FailureKind,
+        message: String,
+        rcode: Option<u16>,
+        elapsed: Duration,
+    ) {
         let q = req.queries.first();
         let f = Failure {
-            ts: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            ts: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
             qname: q.map(|q| q.name.to_ascii()).unwrap_or_default(),
             qtype: q.map(|q| q.query_type.to_string()).unwrap_or_default(),
             client: None,
@@ -79,7 +90,9 @@ impl FailureLog {
         let mut m = self.rings.lock().unwrap();
         let ring = match m.get_mut(label) {
             Some(r) => r,
-            None => m.entry(label.to_string()).or_insert_with(|| VecDeque::with_capacity(CAPACITY)),
+            None => m
+                .entry(label.to_string())
+                .or_insert_with(|| VecDeque::with_capacity(CAPACITY)),
         };
         if ring.len() == CAPACITY {
             ring.pop_front();
@@ -89,7 +102,12 @@ impl FailureLog {
 
     /// Newest first.
     pub fn recent(&self, label: &str) -> Vec<Failure> {
-        self.rings.lock().unwrap().get(label).map(|r| r.iter().rev().cloned().collect()).unwrap_or_default()
+        self.rings
+            .lock()
+            .unwrap()
+            .get(label)
+            .map(|r| r.iter().rev().cloned().collect())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -106,7 +124,10 @@ mod tests {
 
     fn req(name: &str) -> Message {
         let mut m = Message::query();
-        m.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::AAAA));
+        m.add_query(Query::query(
+            Name::from_ascii(name).unwrap(),
+            RecordType::AAAA,
+        ));
         m
     }
 
@@ -114,7 +135,14 @@ mod tests {
     fn ring_is_bounded_and_newest_first() {
         let l = FailureLog::default();
         for i in 0..(CAPACITY + 7) {
-            l.record("udp://x:53", &req(&format!("n{i}.test.")), FailureKind::Timeout, "timeout".into(), None, Duration::from_millis(1500));
+            l.record(
+                "udp://x:53",
+                &req(&format!("n{i}.test.")),
+                FailureKind::Timeout,
+                "timeout".into(),
+                None,
+                Duration::from_millis(1500),
+            );
         }
         let r = l.recent("udp://x:53");
         assert_eq!(r.len(), CAPACITY);

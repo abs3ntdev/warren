@@ -40,11 +40,15 @@ pub struct StaleQuery {
 
 impl StaleQuery {
     fn all(&self) -> bool {
-        matches!(&self.all, Some(Value::Bool(true))) || matches!(&self.all, Some(Value::String(s)) if s == "true") || self.all.as_ref().and_then(Value::as_u64) == Some(1)
+        matches!(&self.all, Some(Value::Bool(true)))
+            || matches!(&self.all, Some(Value::String(s)) if s == "true")
+            || self.all.as_ref().and_then(Value::as_u64) == Some(1)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, PartialOrd, Ord,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleKind {
     Rewrite,
@@ -145,7 +149,12 @@ fn candidates(cfg: &Config) -> Vec<Candidate> {
     let norm = crate::rewrite::normalize;
     for r in &cfg.rewrites {
         let pat = norm(&r.name);
-        let rule = RuleRef { kind: RuleKind::Rewrite, name: r.name.clone(), group: None, schedule: None };
+        let rule = RuleRef {
+            kind: RuleKind::Rewrite,
+            name: r.name.clone(),
+            group: None,
+            schedule: None,
+        };
         if r.action == Some(RewriteAction::Upstream) {
             let (domain, matching) = match pat.strip_prefix("*.") {
                 Some(b) => (b.to_string(), "subdomains"),
@@ -158,9 +167,22 @@ fn candidates(cfg: &Config) -> Vec<Candidate> {
                 detail: "action upstream".into(),
             });
         } else {
-            let ans: Vec<String> = r.answer.as_ref().map(|a| a.to_vec().iter().map(|ip| ip.to_string()).collect()).unwrap_or_default();
-            let detail = if ans.is_empty() && r.answers.is_some() { "per-view answers".to_string() } else { format!("answer {}", ans.join(", ")) };
-            out.push(Candidate { rule, spec: json!({"stage": "rewrite", "rule": format!("static:{pat}")}), approximate: false, detail });
+            let ans: Vec<String> = r
+                .answer
+                .as_ref()
+                .map(|a| a.to_vec().iter().map(|ip| ip.to_string()).collect())
+                .unwrap_or_default();
+            let detail = if ans.is_empty() && r.answers.is_some() {
+                "per-view answers".to_string()
+            } else {
+                format!("answer {}", ans.join(", "))
+            };
+            out.push(Candidate {
+                rule,
+                spec: json!({"stage": "rewrite", "rule": format!("static:{pat}")}),
+                approximate: false,
+                detail,
+            });
         }
     }
     for g in &cfg.blocking.groups {
@@ -176,7 +198,12 @@ fn candidates(cfg: &Config) -> Vec<Candidate> {
         }
         for d in &g.block {
             out.push(Candidate {
-                rule: RuleRef { kind: RuleKind::Block, name: d.clone(), group: Some(g.name.clone()), schedule: None },
+                rule: RuleRef {
+                    kind: RuleKind::Block,
+                    name: d.clone(),
+                    group: Some(g.name.clone()),
+                    schedule: None,
+                },
                 spec: json!({"group": g.name, "stage": "blocking", "rule": norm(d)}),
                 approximate: false,
                 detail: "block (suffix)".into(),
@@ -185,7 +212,12 @@ fn candidates(cfg: &Config) -> Vec<Candidate> {
         for s in &g.schedules {
             for d in &s.block {
                 out.push(Candidate {
-                    rule: RuleRef { kind: RuleKind::ScheduleBlock, name: d.clone(), group: Some(g.name.clone()), schedule: Some(s.name.clone()) },
+                    rule: RuleRef {
+                        kind: RuleKind::ScheduleBlock,
+                        name: d.clone(),
+                        group: Some(g.name.clone()),
+                        schedule: Some(s.name.clone()),
+                    },
                     spec: json!({"group": g.name, "stage": "blocking", "rule": norm(d)}),
                     approximate: false,
                     detail: format!("schedule {} {}-{}", s.name, s.start, s.end),
@@ -205,17 +237,41 @@ fn candidates(cfg: &Config) -> Vec<Candidate> {
 }
 
 fn path_of(r: &RuleRef) -> ApiResult<Vec<Sel<'_>>> {
-    let group = || r.group.as_deref().ok_or_else(|| ApiError::bad_request(format!("{:?} rule {} needs `group`", r.kind, r.name)));
+    let group = || {
+        r.group.as_deref().ok_or_else(|| {
+            ApiError::bad_request(format!("{:?} rule {} needs `group`", r.kind, r.name))
+        })
+    };
     Ok(match r.kind {
         RuleKind::Rewrite => vec![Sel::Key("rewrites"), Sel::Named("name", &r.name)],
         RuleKind::Forwarder => vec![Sel::Key("forwarders"), Sel::Named("zone", &r.name)],
         RuleKind::Allow | RuleKind::Block => {
-            let k = if r.kind == RuleKind::Allow { "allow" } else { "block" };
-            vec![Sel::Key("blocking"), Sel::Key("groups"), Sel::Named("name", group()?), Sel::Key(k), Sel::Str(&r.name)]
+            let k = if r.kind == RuleKind::Allow {
+                "allow"
+            } else {
+                "block"
+            };
+            vec![
+                Sel::Key("blocking"),
+                Sel::Key("groups"),
+                Sel::Named("name", group()?),
+                Sel::Key(k),
+                Sel::Str(&r.name),
+            ]
         }
         RuleKind::ScheduleBlock => {
-            let s = r.schedule.as_deref().ok_or_else(|| ApiError::bad_request(format!("schedule_block rule {} needs `schedule`", r.name)))?;
-            vec![Sel::Key("blocking"), Sel::Key("groups"), Sel::Named("name", group()?), Sel::Key("schedules"), Sel::Named("name", s), Sel::Key("block"), Sel::Str(&r.name)]
+            let s = r.schedule.as_deref().ok_or_else(|| {
+                ApiError::bad_request(format!("schedule_block rule {} needs `schedule`", r.name))
+            })?;
+            vec![
+                Sel::Key("blocking"),
+                Sel::Key("groups"),
+                Sel::Named("name", group()?),
+                Sel::Key("schedules"),
+                Sel::Named("name", s),
+                Sel::Key("block"),
+                Sel::Str(&r.name),
+            ]
         }
     })
 }
@@ -234,7 +290,9 @@ pub async fn list(state: &AppState, q: StaleQuery) -> ApiResult<ApiResponse> {
         return Err(ApiError::bad_request("days must be 1..=3650"));
     }
     let cfg = state.cfg();
-    let plugin = querylog_plugin(&cfg).ok_or_else(|| ApiError::not_found("no query-log plugin configured: rule hits come from the query history"))?;
+    let plugin = querylog_plugin(&cfg).ok_or_else(|| {
+        ApiError::not_found("no query-log plugin configured: rule hits come from the query history")
+    })?;
     let cands = candidates(&cfg);
     let since_ms = crate::plugins::bg::now_ms() as i64 - days as i64 * 86_400_000;
     let specs: Vec<Value> = cands
@@ -249,14 +307,31 @@ pub async fn list(state: &AppState, q: StaleQuery) -> ApiResult<ApiResponse> {
     let raw = state
         .server
         .plugins
-        .call(&plugin, "rule_hits", &json!({"since": since_ms, "rules": specs}).to_string())
+        .call(
+            &plugin,
+            "rule_hits",
+            &json!({"since": since_ms, "rules": specs}).to_string(),
+        )
         .await
         .map_err(|e| ApiError::new(502, "plugin_error", format!("{e:#}")))?;
-    let v: Value = serde_json::from_str(&raw).map_err(|_| ApiError::new(502, "plugin_error", format!("plugin {plugin} returned invalid JSON")))?;
+    let v: Value = serde_json::from_str(&raw).map_err(|_| {
+        ApiError::new(
+            502,
+            "plugin_error",
+            format!("plugin {plugin} returned invalid JSON"),
+        )
+    })?;
     let mut hits: BTreeMap<usize, (u64, u64, Option<i64>)> = BTreeMap::new();
     for h in v["hits"].as_array().into_iter().flatten() {
         let id = h["id"].as_u64().unwrap_or(u64::MAX) as usize;
-        hits.insert(id, (h["hits"].as_u64().unwrap_or(0), h["hits_since"].as_u64().unwrap_or(0), h["last_hit_ms"].as_i64()));
+        hits.insert(
+            id,
+            (
+                h["hits"].as_u64().unwrap_or(0),
+                h["hits_since"].as_u64().unwrap_or(0),
+                h["last_hit_ms"].as_i64(),
+            ),
+        );
     }
     let history_start_ms = v["oldest_ms"].as_i64();
     let (files, hash) = match &state.server.config_path {
@@ -274,11 +349,26 @@ pub async fn list(state: &AppState, q: StaleQuery) -> ApiResult<ApiResponse> {
         .map(|(i, c)| {
             let (h, w, last) = hits.get(&i).copied().unwrap_or((0, 0, None));
             let file = path_of(&c.rule).ok().and_then(|p| edit::locate(&files, &p));
-            StaleRule { status: classify(h, w, last).into(), rule: c.rule, source: "config".into(), file, hits: h, hits_in_window: w, last_hit_ms: last, approximate: c.approximate, detail: c.detail }
+            StaleRule {
+                status: classify(h, w, last).into(),
+                rule: c.rule,
+                source: "config".into(),
+                file,
+                hits: h,
+                hits_in_window: w,
+                last_hit_ms: last,
+                approximate: c.approximate,
+                detail: c.detail,
+            }
         })
         .filter(|r| q.all() || r.status != "active")
         .collect();
-    rules.sort_by(|a, b| a.last_hit_ms.unwrap_or(0).cmp(&b.last_hit_ms.unwrap_or(0)).then_with(|| a.rule.cmp(&b.rule)));
+    rules.sort_by(|a, b| {
+        a.last_hit_ms
+            .unwrap_or(0)
+            .cmp(&b.last_hit_ms.unwrap_or(0))
+            .then_with(|| a.rule.cmp(&b.rule))
+    });
     ok(StaleResp {
         days,
         querylog_plugin: plugin,
@@ -296,19 +386,39 @@ pub async fn remove(state: &AppState, r: StaleRemoveReq) -> ApiResult<ApiRespons
         return Err(ApiError::bad_request("no rules given"));
     }
     let mut removed = vec![];
-    let label = if r.rules.len() == 1 { format!("{:?} {}", r.rules[0].kind, r.rules[0].name).to_lowercase() } else { format!("{} rules", r.rules.len()) };
-    modify(state, r.hash.as_deref(), &format!("api: removed unused {label}"), |_, files, _| {
-        let mut cur = files.clone();
-        for rule in &r.rules {
-            let path = path_of(rule)?;
-            let (next, file) = edit::remove_element(&cur, &path).map_err(|_| ApiError::not_found(format!("{:?} rule {} not found in the config", rule.kind, rule.name)))?;
-            cur = next;
-            removed.push(RemovedRule { rule: rule.clone(), file });
-        }
-        Ok(cur)
-    })
+    let label = if r.rules.len() == 1 {
+        format!("{:?} {}", r.rules[0].kind, r.rules[0].name).to_lowercase()
+    } else {
+        format!("{} rules", r.rules.len())
+    };
+    modify(
+        state,
+        r.hash.as_deref(),
+        &format!("api: removed unused {label}"),
+        |_, files, _| {
+            let mut cur = files.clone();
+            for rule in &r.rules {
+                let path = path_of(rule)?;
+                let (next, file) = edit::remove_element(&cur, &path).map_err(|_| {
+                    ApiError::not_found(format!(
+                        "{:?} rule {} not found in the config",
+                        rule.kind, rule.name
+                    ))
+                })?;
+                cur = next;
+                removed.push(RemovedRule {
+                    rule: rule.clone(),
+                    file,
+                });
+            }
+            Ok(cur)
+        },
+    )
     .await?;
-    ok(StaleRemoved { removed, config_hash: crate::cluster::config_hash(&state.cfg()) })
+    ok(StaleRemoved {
+        removed,
+        config_hash: crate::cluster::config_hash(&state.cfg()),
+    })
 }
 
 #[cfg(test)]
@@ -335,11 +445,30 @@ mod tests {
         .unwrap();
         let c = candidates(&cfg);
         let kinds: Vec<RuleKind> = c.iter().map(|c| c.rule.kind).collect();
-        assert_eq!(kinds, [RuleKind::Rewrite, RuleKind::Rewrite, RuleKind::Allow, RuleKind::Block, RuleKind::ScheduleBlock, RuleKind::Forwarder]);
-        assert_eq!(c[0].spec, json!({"stage": "rewrite", "rule": "static:*.lan.test"}));
+        assert_eq!(
+            kinds,
+            [
+                RuleKind::Rewrite,
+                RuleKind::Rewrite,
+                RuleKind::Allow,
+                RuleKind::Block,
+                RuleKind::ScheduleBlock,
+                RuleKind::Forwarder
+            ]
+        );
+        assert_eq!(
+            c[0].spec,
+            json!({"stage": "rewrite", "rule": "static:*.lan.test"})
+        );
         assert_eq!(c[1].spec["matching"], "exact");
-        assert_eq!(c[3].spec, json!({"group": "kids", "stage": "blocking", "rule": "bad.test"}));
-        assert_eq!(c[3].rule.name, "Bad.Test", "name stays as written so remove can find it");
+        assert_eq!(
+            c[3].spec,
+            json!({"group": "kids", "stage": "blocking", "rule": "bad.test"})
+        );
+        assert_eq!(
+            c[3].rule.name, "Bad.Test",
+            "name stays as written so remove can find it"
+        );
         assert!(c[2].approximate && !c[3].approximate);
     }
 }

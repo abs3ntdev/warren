@@ -41,16 +41,26 @@ async fn start(d: &Path) -> Arc<Server> {
         ],
     });
     let path = write_cfg(d, &cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap()
+    Server::start(Config::load(&path).unwrap(), Some(path))
+        .await
+        .unwrap()
 }
 
 async fn call(d: &Path, method: &str, params: Value) -> Value {
-    warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "insights", "method": method, "params": params})).await.unwrap()
+    warren::control::call(
+        &d.join("control.sock"),
+        "plugins.call",
+        json!({"name": "insights", "method": method, "params": params}),
+    )
+    .await
+    .unwrap()
 }
 
 async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, Value) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
     let status = out[9..12].parse().unwrap();
@@ -59,8 +69,16 @@ async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, Value) {
 }
 
 fn warren(d: &Path, args: &[&str]) -> (bool, String) {
-    let o = std::process::Command::new(env!("CARGO_BIN_EXE_warren")).arg("--socket").arg(d.join("control.sock")).args(args).output().unwrap();
-    (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_warren"))
+        .arg("--socket")
+        .arg(d.join("control.sock"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -88,7 +106,12 @@ async fn insights_top_why_and_http_route() {
     }
     let c = &v["clients"][0];
     assert_eq!(c["client"], "127.0.0.1", "{v}");
-    assert_eq!(c["name"], "laptop", "device name from devices.list via call-plugin: {v} {}", call(&d, "stats", json!(null)).await);
+    assert_eq!(
+        c["name"],
+        "laptop",
+        "device name from devices.list via call-plugin: {v} {}",
+        call(&d, "stats", json!(null)).await
+    );
     assert_eq!(c["queries"], 9);
     assert_eq!(c["blocked"], 3);
     assert_eq!(c["new_domains"], 3);
@@ -98,7 +121,10 @@ async fn insights_top_why_and_http_route() {
     // CLI sugar over the plugin.
     let (ok, out) = warren(&d, &["top", "--blocked"]);
     assert!(ok, "{out}");
-    assert!(out.contains("laptop (127.0.0.1): 9 queries, 3 blocked") && out.contains("ads.test"), "{out}");
+    assert!(
+        out.contains("laptop (127.0.0.1): 9 queries, 3 blocked") && out.contains("ads.test"),
+        "{out}"
+    );
     let (ok, out) = warren(&d, &["top", "--client", "127.0.0.1", "--json"]);
     assert!(ok && out.contains("\"popular.test\""), "{out}");
 
@@ -106,7 +132,10 @@ async fn insights_top_why_and_http_route() {
     let (ok, out) = warren(&d, &["why", "ads.test", "--client", "127.0.0.1"]);
     assert!(ok, "{out}");
     assert!(out.starts_with("BLOCKED by"), "{out}");
-    assert!(out.contains("warren allow ads.test --for 1h --group lan"), "{out}");
+    assert!(
+        out.contains("warren allow ads.test --for 1h --group lan"),
+        "{out}"
+    );
     let (_, out) = warren(&d, &["why", "popular.test", "--json"]);
     let j: Value = serde_json::from_str(&out).unwrap();
     assert!(j.get("suggestion").is_none(), "{j}");
@@ -146,11 +175,18 @@ async fn overhead() {
         if mode >= 2 {
             // pg-querylog: real PostgreSQL when WARREN_BENCH_PG=<port> (password in WARREN_BENCH_PG_PASSWORD,
             // user `warren`, db `dns`), else a closed port (same query-path cost, failing batches).
-            let (port, ok) = match std::env::var("WARREN_BENCH_PG").ok().and_then(|p| p.parse::<u16>().ok()) {
+            let (port, ok) = match std::env::var("WARREN_BENCH_PG")
+                .ok()
+                .and_then(|p| p.parse::<u16>().ok())
+            {
                 Some(p) => (p, true),
                 None => (9, false),
             };
-            std::fs::write(d.join("pgpass"), std::env::var("WARREN_BENCH_PG_PASSWORD").unwrap_or_default()).unwrap();
+            std::fs::write(
+                d.join("pgpass"),
+                std::env::var("WARREN_BENCH_PG_PASSWORD").unwrap_or_default(),
+            )
+            .unwrap();
             let user = if ok { "warren" } else { "x" };
             plugins.push(json!({ "name": "pg", "path": build_plugin("pg-querylog"), "capabilities": { "allow_net": [format!("127.0.0.1:{port}")] },
                      "secrets": { "password": { "file": d.join("pgpass") } },
@@ -165,13 +201,18 @@ async fn overhead() {
             "plugins": plugins,
         });
         let path = write_cfg(&d, &cfg);
-        let server = Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap();
+        let server = Server::start(Config::load(&path).unwrap(), Some(path))
+            .await
+            .unwrap();
         let reqs: Arc<Vec<Vec<u8>>> = Arc::new(
             (0..64)
                 .map(|i| {
                     let mut m = hickory_proto::op::Message::query();
                     m.metadata.recursion_desired = true;
-                    m.add_query(hickory_proto::op::Query::query(hickory_proto::rr::Name::from_ascii(format!("h{i}.perf.test.")).unwrap(), hickory_proto::rr::RecordType::A));
+                    m.add_query(hickory_proto::op::Query::query(
+                        hickory_proto::rr::Name::from_ascii(format!("h{i}.perf.test.")).unwrap(),
+                        hickory_proto::rr::RecordType::A,
+                    ));
                     m.to_vec().unwrap()
                 })
                 .collect(),
@@ -196,8 +237,16 @@ async fn overhead() {
         let qps = PER as f64 / t.elapsed().as_secs_f64();
         if mode >= 2 {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            let v = warren::control::call(&d.join("control.sock"), "plugins.call", json!({"name": "pg", "method": "stats", "params": null})).await;
-            println!("  pg stats: {}", v.map(|v| v.to_string()).unwrap_or_else(|e| e.to_string()));
+            let v = warren::control::call(
+                &d.join("control.sock"),
+                "plugins.call",
+                json!({"name": "pg", "method": "stats", "params": null}),
+            )
+            .await;
+            println!(
+                "  pg stats: {}",
+                v.map(|v| v.to_string()).unwrap_or_else(|e| e.to_string())
+            );
         }
         server.shutdown().await;
         std::fs::remove_dir_all(&d).ok();
@@ -214,7 +263,12 @@ async fn overhead() {
         v[v.len() / 2]
     };
     for (n, v) in ["off", "insights", "insights+pg"].iter().zip(r.iter()) {
-        println!("  {n:<12} {:?}", v.iter().map(|x| (*x / 1000.0).round() as u64).collect::<Vec<_>>());
+        println!(
+            "  {n:<12} {:?}",
+            v.iter()
+                .map(|x| (*x / 1000.0).round() as u64)
+                .collect::<Vec<_>>()
+        );
     }
     let (b, i, p) = (med(&mut r[0]), med(&mut r[1]), med(&mut r[2]));
     println!(
