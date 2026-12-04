@@ -191,7 +191,7 @@ jobs:
   # Each plugin as an OCI artifact: ghcr.io/<owner>/warren-plugin-<name>:<crate version>
   # (+ :latest on main). Pull with `warren plugin pull <ref> --sha256 <layer digest>`.
   plugins-oci:
-    needs: [test, clippy, plugins, build-maintenance, real-browser, format]
+    needs: [test, clippy, plugins, build-maintenance, real-browser, format, ui]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -261,7 +261,7 @@ jobs:
           path: target/${{ matrix.target }}/release/warren
 
   image:
-    needs: [test, clippy, build, plugins, build-maintenance, real-browser, format]
+    needs: [test, clippy, build, plugins, build-maintenance, real-browser, format, ui]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

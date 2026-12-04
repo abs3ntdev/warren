@@ -76,7 +76,7 @@ test('backup download uses bearer fetch and a local JSON blob, mobile upload err
 	const downloadButton = page.getByRole('button', { name: 'Download configuration backup' });
 	await expect(downloadButton).toBeEnabled();
 	await downloadButton.click();
-	await expect(page.getByRole('alert')).toContainText('unavailable in demo mode');
+	await expect(page.getByRole('alert').filter({ hasText: 'unavailable in demo mode' })).toContainText('unavailable in demo mode');
 	expect(exports).toBe(0);
 	await page.evaluate(() => localStorage.setItem('warren.mock', '0'));
 	const downloadEvent = page.waitForEvent('download');
@@ -89,10 +89,10 @@ test('backup download uses bearer fetch and a local JSON blob, mobile upload err
 	expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual(backup);
 	expect(exports).toBe(1);
 	await upload(page, { ...backup, version: 2 });
-	await expect(page.getByRole('alert')).toContainText('Unsupported backup format or version');
+	await expect(page.getByRole('alert').filter({ hasText: 'Unsupported backup format or version' })).toContainText('Unsupported backup format or version');
 	expect(previews).toBe(0);
 	await upload(page, { ...backup, plugins: [{ path: '/etc/shadow' }] });
-	await expect(page.getByRole('alert')).toContainText('Unknown backup field');
+	await expect(page.getByRole('alert').filter({ hasText: 'Unknown backup field' })).toContainText('Unknown backup field');
 	await expect(page.getByRole('button', { name: 'Restore configuration' })).toHaveCount(0);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

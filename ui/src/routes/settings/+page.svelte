@@ -76,7 +76,7 @@
 
 <PageHeader title="Settings" sub={doc ? `config ${doc.hash}` : ''} />
 
-<DnsSettings refreshKey={dnsRefresh} externalDirty={dirty} ondirty={(value) => dnsDirty = value} onchange={load} />
+<DnsSettings refreshKey={dnsRefresh} externalDirty={!doc || dirty} ondirty={(value) => dnsDirty = value} onchange={load} />
 
 <div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
 	<div class="card flex min-w-0 flex-col">
@@ -99,10 +99,10 @@
 			{#if Object.keys(files).length > 1}<p class="mb-2 text-sm text-muted">Directory config ({Object.keys(files).length} fragments). All fragments are validated and applied together.</p>{/if}
 			{#each Object.keys(files) as name (name)}
 				<h4 class="mt-2 font-mono text-xs text-muted">{name}</h4>
-				<textarea class="input min-h-[28rem] w-full max-w-full resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={files[name]} aria-label={`config fragment ${name}`} readonly={app.readOnly || dnsDirty}></textarea>
+				<textarea class="input min-h-[28rem] w-full max-w-full resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={files[name]} aria-label={`config fragment ${name}`} readonly={!doc || app.readOnly || dnsDirty}></textarea>
 			{/each}
 		{:else}
-			<textarea class="input min-h-[28rem] w-full max-w-full flex-1 resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={text} aria-label="config text" readonly={app.readOnly || dnsDirty}></textarea>
+			<textarea class="input min-h-[28rem] w-full max-w-full flex-1 resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={text} aria-label="config text" readonly={!doc || app.readOnly || dnsDirty}></textarea>
 		{/if}
 		{#if diff}
 			<div class="mt-3 rounded-lg border border-line p-3 text-sm">

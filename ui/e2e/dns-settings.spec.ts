@@ -60,6 +60,8 @@ test('DNS settings stale hash offers reload and JSONC drafts lock forms', async 
 	const upstream = settings.getByRole('textbox', { name: 'Upstream servers', exact: true });
 	await expect(upstream).toBeVisible();
 	const editor = page.getByLabel('config text');
+	// Structured settings can load before JSONC. Wait for its editable loaded draft.
+	await expect(editor).toBeEditable();
 	await editor.fill((await editor.inputValue()) + '\n');
 	await expect(upstream).toBeDisabled();
 	await page.getByRole('button', { name: 'Revert', exact: true }).click();
