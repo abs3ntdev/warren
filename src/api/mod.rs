@@ -9,6 +9,7 @@
 //! Contract: `docs/API.md`; machine-readable shapes: [`schema_json`] (`docs/api.schema.json`).
 
 pub mod auth;
+pub mod cache;
 pub mod bypass;
 pub mod catalog;
 pub mod clients;
@@ -610,6 +611,8 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["onboarding", "apple", "download", t]) => onboarding::download(state, t),
         ("GET", ["onboarding", "check"]) => onboarding::check(state, from_query(q)?).await,
         ("GET", ["ratelimit"]) => ok(state.server.resolver.ratelimit().status(&state.cfg().ratelimit, 50)),
+        ("GET", ["cache"]) => cache::list(state, from_query(q)?).await,
+        ("POST", ["cache", "purge"]) => cache::purge(state, from_body(b)?).await,
         ("POST", ["cache", "flush"]) => {
             state.server.resolver.cache().clear();
             ok(json!({"flushed": true}))
@@ -1551,6 +1554,7 @@ pub fn schema_json() -> String {
         use bypass::{BypassResp, BypassSettings, Toggles};
         add!(BypassResp, BypassSettings, Toggles);
     }
+    add!(cache::CacheQuery, cache::CachePurge, crate::cache::management::CachePage);
     add!(stale::StaleQuery, stale::StaleResp, stale::StaleRemoveReq, stale::StaleRemoved);
     add!(plugins::InspectReq, plugins::Inspected, plugins::PluginWrite, plugins::EnableReq, plugins::Permission, plugins::PluginDiff, plugins::PeerPlugin, crate::metrics::PluginCallStats);
     let defs = g.take_definitions(true);

@@ -338,6 +338,161 @@
       ],
       "type": "object"
     },
+    "CachePage": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/CacheRow"
+          },
+          "type": "array"
+        },
+        "matched": {
+          "description": "Total entries matching the filters, including earlier pages.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "negative": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": "string"
+        },
+        "stale": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "description": "Counts of all retained entries, independent of filters and pagination.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scope",
+        "enabled",
+        "total",
+        "negative",
+        "stale",
+        "matched",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "CachePurge": {
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "description": "Exact DNS name, case-insensitive, optional trailing dot. All types/variants are removed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain"
+      ],
+      "type": "object"
+    },
+    "CacheQuery": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Keyset cursor returned by the previous page. Live cache pages are not snapshots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Default 50, maximum 200.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "record_type": {
+          "description": "DNS record type, e.g. A, AAAA, HTTPS.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "search": {
+          "description": "Case-insensitive domain substring, not a regular expression (max 253 bytes).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CacheRow": {
+      "properties": {
+        "answers": {
+          "description": "At most 32 answer records, each preview limited to 512 characters.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "answers_truncated": {
+          "type": "boolean"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "record_type": {
+          "type": "string"
+        },
+        "remaining_ttl": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale": {
+          "description": "TTL has expired, but the entry has not yet been removed.",
+          "type": "boolean"
+        },
+        "stale_servable": {
+          "type": "boolean"
+        },
+        "status": {
+          "description": "positive, nxdomain or nodata.",
+          "type": "string"
+        },
+        "variant": {
+          "description": "Cache key suffix: record type, optional DNS class and DNSSEC flag.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "record_type",
+        "variant",
+        "status",
+        "answers",
+        "answers_truncated",
+        "remaining_ttl",
+        "stale",
+        "stale_servable"
+      ],
+      "type": "object"
+    },
     "CandidateRule": {
       "additionalProperties": false,
       "description": "A single candidate rule (suffix match, like group `allow` / `block`).",
@@ -4726,6 +4881,15 @@
     },
     "UpstreamFailures": {
       "$ref": "#/$defs/UpstreamFailures"
+    },
+    "cache::CachePurge": {
+      "$ref": "#/$defs/CachePurge"
+    },
+    "cache::CacheQuery": {
+      "$ref": "#/$defs/CacheQuery"
+    },
+    "crate::cache::management::CachePage": {
+      "$ref": "#/$defs/CachePage"
     },
     "crate::metrics::PluginCallStats": {
       "$ref": "#/$defs/PluginCallStats"

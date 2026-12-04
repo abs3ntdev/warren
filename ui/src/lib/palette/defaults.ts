@@ -22,6 +22,7 @@ for (const [href, label, keywords] of [
 	['/insights/new-domains', 'New domains', ['first seen', 'newly observed', 'insights']],
 	['/rewrites', 'Rewrites & views', ['dns', 'records', 'local']],
 	['/history', 'Config history', ['history', 'revisions', 'rollback']],
+	['/cache', 'Cache', ['dns', 'ttl', 'purge', 'negative', 'flush']],
 	['/upstreams', 'Upstreams', ['resolvers', 'forwarders', 'latency']],
 	['/broken', 'Why is this site broken?', ['fix', 'broken site', 'unblock', 'troubleshoot', 'allow']],
 	['/settings', 'Settings', ['config', 'jsonc']]
@@ -39,12 +40,13 @@ for (const [id, title, keywords] of [
 registerCommand({
 	id: 'cmd:flush-cache',
 	title: 'Flush cache',
-	subtitle: 'POST /cache/flush',
+	subtitle: 'This node only · requires confirmation',
 	keywords: ['clear', 'dns cache'],
 	admin: true,
 	run: async (ctx) => {
+		if (!confirm('Clear every DNS cache entry on this node? Other nodes and client DNS caches are unchanged.')) return;
 		await api.flushCache();
-		ctx.notify('Cache flushed');
+		ctx.notify('Cache flushed on this node');
 		ctx.close();
 	}
 });

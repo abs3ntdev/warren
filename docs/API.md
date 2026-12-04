@@ -185,8 +185,44 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 | GET | `/upstreams` | `{strategy, divergence_total, dnssec_check, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences, dnssec: {validates: true\|false\|null, checked_at, detail, regressed}}]}`. `dnssec` comes from the background `upstream.dnssec_check` (`validates: null` = unknown / not checked yet, `regressed` = validated before, does not now). |
 | GET | `/upstreams/{label}/failures` | `{upstream, failures: [{ts, qname, qtype, client, kind, message, rcode, elapsed_ms}]}`: last 50 failures of a configured upstream, newest first. `label` is the URL-encoded `upstream` from `/upstreams` (e.g. `udp%3A%2F%2F9.9.9.9%3A53`); unknown -> 404. `kind`: `error` (transport), `timeout`, `servfail`, `refused` (`rcode` set for the last two). `ts` is unix ms. In memory only, recorded on the failure path only. `client` is `null` (not tracked at the upstream layer yet). |
 | GET | `/ratelimit` | `{enabled, qps, burst, action, limit_private, exempt, limited_total, tracked_clients, evicted_total, clients: [{client, limited, tokens, limiting}]}`: per-client rate limit (`ratelimit`, off by default), top 50 limited clients (most limited first). `limiting` = limited within the last 2 s. |
-| POST | `/cache/flush` | `{flushed: true}` |
+| GET | `/cache` | `{scope: "node", enabled, total, negative, stale, matched, entries: [{domain, record_type, variant, status, answers, answers_truncated, remaining_ttl, stale, stale_servable}], next_cursor}` (read role). |
+| POST | `/cache/purge` | Body `{domain}` → `{domain, removed, scope: "node"}` (admin). Exact hostname, all cached types, classes, DNSSEC and other key variants. |
+| POST | `/cache/flush` | `{flushed: true}` (admin, unchanged). Clears this node's entire cache. |
 | GET | `/topology` | `Topology` (below) |
+
+### DNS cache inspection and purge
+
+The UI **Cache** page and these endpoints act on **this node only**. They do not sync to peers,
+clear browser/OS caches, change rewrites or blocking rules, or issue DNS queries. Inspect each node
+separately when troubleshooting a cluster. Concurrent requests or background prefetches can refill
+an entry after a purge. Purge is not a persistent block or a cancellation of in-flight DNS work.
+
+`GET /cache` includes retained negative and expired entries. `status` is `positive`, `nxdomain`
+(name does not exist), or `nodata` (empty NoError answer). `remaining_ttl` is seconds at inspection,
+zero after expiry. `stale_servable` means an expired entry remains inside the configured serve-stale
+window. Entries beyond that window can remain retained until looked up or evicted, but are not usable.
+The `variant` distinguishes record type, optional DNS class and DNSSEC DO flag. This is cached
+upstream data only, not a listing of every configured rewrite, blocked name or historical query.
+
+Search is a case-insensitive **domain substring**, not a regex, maximum 253 ASCII bytes (letters,
+digits, dot, hyphen and underscore). An optional trailing dot is ignored. `record_type` is a DNS
+record type, case-insensitive. `limit` is 1–200 (default 50). Use `next_cursor` as the next request's
+URL-encoded `after`, keeping filters unchanged. Rows sort by cache key. Counts cover all retained
+entries (`total`, `negative`, `stale`) or all filter matches (`matched`), independent of the cursor.
+Pages are live, not transactional snapshots, so concurrent cache changes can alter counts/pages.
+A response retains only one bounded page in memory and previews at most 32 answer records per row,
+512 characters each (`answers_truncated` reports clipping). Inspection scans the cache on a blocking
+worker without touching lookup counters or adding query-path state. Refresh rather than polling rapidly.
+
+`POST /cache/purge` accepts a DNS owner name, including underscore service labels, optional single
+trailing dot and any ASCII case. It normalizes to lowercase without the final dot. Empty labels,
+labels over 63 bytes, total names over 253 bytes, URLs, wildcards, escapes and malformed names
+return 400. Use ASCII/Punycode for international names. The purge is **exact**, not a suffix match:
+`example.com` does not remove `www.example.com` or CNAME target caches. `removed: 0` is a successful
+no-op, so a hostname need not exist on the current UI page (or in the cache). All mutations require
+admin authorization. Cache persistence on the normal save/shutdown cycle records the updated contents.
+
+### Topology
 
 `GET /topology` (read role) is one aggregate snapshot for the UI topology map, so the map needs a single
 poll instead of ten. It only reads config, provider/plugin status, the upstream scoreboard and cumulative

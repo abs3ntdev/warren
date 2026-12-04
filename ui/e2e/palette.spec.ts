@@ -92,8 +92,15 @@ test('actions: flush cache', async ({ page, apiCalls }) => {
 	await page.keyboard.press('Control+k');
 	await box(page).fill('flush');
 	await expect(page.getByRole('option').first()).toContainText('Flush cache');
+	let confirmed = false;
+	page.once('dialog', async (dialog) => {
+		expect(dialog.message()).toContain('this node');
+		confirmed = true;
+		await dialog.accept();
+	});
 	await page.keyboard.press('Enter');
-	await expect(page.getByRole('status')).toContainText('Cache flushed');
+	await expect(page.getByRole('status')).toContainText('Cache flushed on this node');
+	expect(confirmed).toBe(true);
 	expect(apiCalls.some((c) => c.method === 'POST' && c.path === '/cache/flush')).toBe(true);
 });
 

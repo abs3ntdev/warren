@@ -29,6 +29,7 @@
 		{ href: '/blocklists', label: 'Blocklists', icon: 'M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z' },
 		{ href: '/rewrites', label: 'Rewrites', icon: 'M4 7h12l-3-3M20 17H8l3 3' },
 		{ href: '/history', label: 'History', icon: 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4' },
+		{ href: '/cache', label: 'Cache', icon: 'M4 4h16v6H4zM4 14h16v6H4zM7 7h.01M7 17h.01' },
 		{ href: '/upstreams', label: 'Upstreams', icon: 'M12 3v18M5 10l7-7 7 7' },
 		{ href: '/plugins', label: 'Plugins', icon: 'M9 3v4M15 3v4M7 7h10v5a5 5 0 0 1-10 0zM12 17v4' },
 		{ href: '/settings', label: 'Settings', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 9 4.6V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 9h.1a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.6 2z' }
@@ -80,10 +81,10 @@
 			<div class="flex gap-2"><SearchButton compact /><button class="btn" aria-label="Menu" onclick={() => (menu = !menu)}>☰</button></div>
 		</header>
 
-		<aside class="{menu ? 'block' : 'hidden'} fixed inset-x-0 top-[57px] bottom-0 z-20 border-r border-line bg-panel p-3 md:sticky md:top-0 md:block md:h-screen md:w-56 md:shrink-0">
+		<aside class="{menu ? 'flex' : 'hidden'} fixed inset-x-0 top-[57px] bottom-0 z-20 flex-col border-r border-line bg-panel p-3 md:sticky md:top-0 md:flex md:h-screen md:w-56 md:shrink-0">
 			<a href="/" class="mb-6 hidden items-center gap-2 px-2 pt-2 text-lg font-semibold md:flex"><img src="/favicon.svg" alt="" class="h-7 w-7" />warren</a>
 			<div class="mb-3 hidden md:block"><SearchButton /></div>
-			<nav class="space-y-0.5">
+			<nav class="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
 				{#each nav as n (n.href)}
 					<a
 						href={n.href}
@@ -94,7 +95,7 @@
 					</a>
 				{/each}
 			</nav>
-			<div class="absolute inset-x-3 bottom-3 space-y-2 text-xs text-muted">
+			<div class="mt-3 shrink-0 space-y-2 text-xs text-muted">
 				{#if mockEnabled()}<div class="rounded-md bg-warn/15 px-2 py-1 text-warn">demo data (mock API)</div>{/if}
 				{#if syncLabel}<a href="/settings" class="flex items-center gap-2 hover:text-fg" data-testid="sync-indicator"><span class="h-2 w-2 rounded-full {syncLabel.c}"></span>{syncLabel.t}</a>{/if}
 				{#if app.user}

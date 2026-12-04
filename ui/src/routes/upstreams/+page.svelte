@@ -38,14 +38,10 @@
 	const ms = (n: number) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
 	const penalty = (r: { score: number; latency_ms: number | null }) => (r.latency_ms ? r.score - r.latency_ms : 0);
 	const pct = (n: number) => `${(n * 100).toFixed(n < 0.01 && n > 0 ? 2 : 1)}%`;
-	async function flush() {
-		await api.flushCache();
-		app.notify('Cache flushed');
-	}
 </script>
 
 <PageHeader title="Upstreams" sub={u ? `strategy ${u.strategy} · ${fmtInt(u.divergence_total)} answer divergences seen · ranked by effective latency (lower is better)` : ''}>
-	{#snippet actions()}<button class="btn" onclick={flush}>Flush cache</button>{/snippet}
+	{#snippet actions()}<a class="btn" href="/cache">Manage cache</a>{/snippet}
 </PageHeader>
 
 <div class="grid gap-4 md:grid-cols-2">

@@ -155,6 +155,8 @@ export const api = {
 	appleToken: (r: AppleProfileReq) => request<DownloadToken>('POST', '/onboarding/apple/token', { body: r }),
 	deviceCheck: (client: string) => request<DeviceCheck>('GET', '/onboarding/check', { query: { client } }),
 	recentEncrypted: () => request<RecentClient[]>('GET', '/onboarding/check'),
+	cache: (query: { search?: string; record_type?: string; after?: string; limit?: number } = {}) => request<import('./types').CachePage>('GET', '/cache', { query }),
+	purgeCache: (domain: string) => request<{ domain: string; removed: number; scope: 'node' }>('POST', '/cache/purge', { body: { domain } }),
 	flushCache: () => request<{ flushed: boolean }>('POST', '/cache/flush'),
 
 	// query history (query-log plugin)

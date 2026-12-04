@@ -367,6 +367,28 @@ export interface Rollback {
 	config_hash: string;
 }
 
+export interface CacheRow {
+	domain: string;
+	record_type: string;
+	variant: string;
+	status: 'positive' | 'nxdomain' | 'nodata';
+	answers: string[];
+	answers_truncated: boolean;
+	remaining_ttl: number;
+	stale: boolean;
+	stale_servable: boolean;
+}
+export interface CachePage {
+	scope: 'node';
+	enabled: boolean;
+	total: number;
+	negative: number;
+	stale: number;
+	matched: number;
+	entries: CacheRow[];
+	next_cursor: string | null;
+}
+
 export type Role = 'read' | 'admin';
 
 /** How the caller authenticated: static API token, local password, legacy token exchange, OIDC. */

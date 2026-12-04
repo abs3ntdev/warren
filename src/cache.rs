@@ -1,6 +1,7 @@
 //! Response cache with serve-stale (RFC 8767), prefetch signalling and disk persistence.
 
 pub mod predict;
+pub mod management;
 
 use std::path::Path;
 use std::sync::Arc;

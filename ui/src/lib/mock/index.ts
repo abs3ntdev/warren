@@ -659,6 +659,10 @@ export async function handle(req: Request): Promise<Response> {
 	}
 	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
 
+	if (path === '/cache' || path.startsWith('/cache/')) {
+		const { cacheMock } = await import('./cache');
+		return cacheMock(m, path, p, req);
+	}
 	if (path.startsWith('/onboarding')) {
 		const { onboardingMock } = await import('./onboarding');
 		const r = await onboardingMock(m, path, p, req, { json, err, role });
@@ -815,8 +819,6 @@ export async function handle(req: Request): Promise<Response> {
 					})
 				});
 			}
-			case path === '/cache/flush':
-				return json({ flushed: true });
 			case path === '/querylog/search': {
 				const limit = Math.min(Math.max(Number(p.get('limit') ?? 100), 1), 1000);
 				let rs = filterRows(p);

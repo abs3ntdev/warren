@@ -100,3 +100,33 @@ Server path (lookup + response bytes). "before" is the previous `message().to_ve
 | heap / entry (100k A) | 594 B | 712 B | +118 B (wire + offsets) |
 
 The insert and memory costs are paid once per upstream answer. Hits dominate a resolver's traffic.
+
+## Cache management lookup regression check (2026-12-04)
+
+The cache inspection/purge API and UI add only cold methods in `cache/management.rs`.
+`Cache` and `Entry` fields, insertion, lookup, wire handling and the resolver pipeline are unchanged.
+Inspection does not call `get` or increment hit/miss counters. No index, timer, lock or counter was
+added to DNS resolution. Management scans still briefly acquire the cache's existing shard read locks.
+
+Measured the existing `benches/lookup.rs` end-to-end `Resolver::handle_bytes` benchmark before
+(commit `29a821549a0e`) and after this feature on the same Ryzen 9 5900X Linux host, rustc 1.99.0,
+release profile (fat LTO), Valgrind 3.27.1. Separate executables were saved before editing the cache
+module and after implementing it. For each executable and variant:
+
+```sh
+cargo bench --bench lookup --no-run
+WARREN_LOOKUP_ITERS=10000 valgrind --tool=cachegrind <lookup-binary> default
+WARREN_LOOKUP_ITERS=110000 valgrind --tool=cachegrind <lookup-binary> default
+# Repeat both counts with blocking_group.
+# Instructions/lookup = (I_refs(110000) - I_refs(10000)) / 100000.
+```
+
+| Variant | Before I refs (10k / 110k) | After I refs (10k / 110k) | Before instr/lookup | After instr/lookup | Change |
+|---|---|---|---|---|---|
+| default (local rewrite) | 163,827,038 / 1,636,993,707 | 163,827,052 / 1,636,993,697 | 14,731.66669 | 14,731.66645 | effectively zero (-0.000002%) |
+| blocking_group | 247,977,446 / 2,485,382,042 | 247,977,471 / 2,484,982,440 | 22,374.04596 | 22,370.04969 | -0.01786% |
+
+No measured lookup regression. The larger iteration counts reduce process-startup noise seen with
+100/1100 samples. This checks the existing rewrite and blocking variants with management idle,
+not latency under concurrent management scans or every transport/cache-hit workload. Pages are live
+bounded-memory scans, not a new per-query bookkeeping system.

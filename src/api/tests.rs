@@ -46,12 +46,18 @@ fn config_text(d: &Path) -> String {
 }
 
 async fn setup(tag: &str) -> (PathBuf, Arc<AppState>) {
+    setup_cache(tag, false).await
+}
+
+async fn setup_cache(tag: &str, enabled: bool) -> (PathBuf, Arc<AppState>) {
     ENV.call_once(|| unsafe { std::env::set_var("WARREN_TEST_API_ADMIN", ADMIN) });
     let d = tmp(tag);
     std::fs::write(d.join("list.txt"), "tracker.example\n").unwrap();
     std::fs::write(d.join("reader.token"), format!("{READER}\n")).unwrap();
     let path = d.join("warren.jsonc");
-    std::fs::write(&path, config_text(&d)).unwrap();
+    let text = config_text(&d);
+    let text = if enabled { text.replace("\"cache\": { \"enabled\": false }", "\"cache\": { \"enabled\": true, \"min_ttl\": 0, \"negative_ttl\": 0 }") } else { text };
+    std::fs::write(&path, text).unwrap();
     let server = Server::start(Config::load(&path).unwrap(), Some(path)).await.unwrap();
     (d, AppState::new(server))
 }
@@ -70,6 +76,92 @@ async fn call(s: &AppState, method: &str, path: &str, tok: Option<&str>, body: O
 
 fn code(v: &Value) -> &str {
     v["error"]["code"].as_str().unwrap_or("")
+}
+
+// Primary owner of the management contract: real cache + real auth/router, no upstream mock
+// reproduces the behavior under test. Covers bounded inspection and exact all-variant removal.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_inspection_and_exact_purge() {
+    use hickory_proto::{op::{Message, ResponseCode}, rr::{Name, RData, Record, rdata::{A, TXT}}};
+    let (d, s) = setup_cache("cache", true).await;
+    let cache = s.server.resolver.cache();
+    let mut positive = Message::response(1, hickory_proto::op::OpCode::Query);
+    positive.add_answer(Record::from_rdata(Name::from_ascii("app.example.").unwrap(), 300, RData::A(A("203.0.113.9".parse().unwrap()))));
+    for key in ["app.example|A", "app.example|AAAA", "app.example|A|do", "app.example|A|CH", "sub.app.example|A", "unrelated.example|A"] {
+        cache.insert(key.into(), &positive);
+    }
+    let mut negative = Message::response(2, hickory_proto::op::OpCode::Query);
+    negative.metadata.response_code = ResponseCode::NXDomain;
+    cache.insert("missing.example|A".into(), &negative);
+    negative.metadata.response_code = ResponseCode::NoError;
+    cache.insert("empty.example|AAAA".into(), &negative);
+    for i in 0..205 { cache.insert(format!("filler{i:03}.example|A"), &positive); }
+    let mut large = Message::response(3, hickory_proto::op::OpCode::Query);
+    for _ in 0..40 {
+        large.add_answer(Record::from_rdata(Name::from_ascii("text.example.").unwrap(), 300, RData::TXT(TXT::try_new(vec![vec![b'x'; 250]; 3].into_iter()).unwrap())));
+    }
+    cache.insert("text.example|TXT".into(), &large);
+    let before = serde_json::to_value(cache.stats()).unwrap();
+    assert_eq!(call(&s, "GET", "/cache", None, None).await.0, 401);
+    let (_, default_page) = call(&s, "GET", "/cache", Some(READER), None).await;
+    assert_eq!(default_page["entries"].as_array().unwrap().len(), 50);
+    let (status, first) = call(&s, "GET", "/cache?limit=200", Some(READER), None).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["scope"], "node");
+    assert_eq!(first["total"], 214);
+    assert_eq!(first["negative"], 2);
+    assert_eq!(first["stale"], 2);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 200);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let query = format!("/cache?limit=200&after={}", form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>());
+    let (_, second) = call(&s, "GET", &query, Some(READER), None).await;
+    assert_eq!(second["entries"].as_array().unwrap().len(), 14);
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(second["matched"], 214);
+    let keys: std::collections::BTreeSet<_> = first["entries"].as_array().unwrap().iter().chain(second["entries"].as_array().unwrap()).map(|r| format!("{}|{}", r["domain"], r["variant"])).collect();
+    assert_eq!(keys.len(), 214, "pagination must neither repeat nor omit stable entries");
+    let (_, filtered) = call(&s, "GET", "/cache?search=APP.EXAMPLE.&record_type=a", Some(READER), None).await;
+    assert_eq!(filtered["matched"], 4); // Three A variants and the child, not AAAA.
+    assert!(filtered["entries"][0]["remaining_ttl"].as_u64().unwrap() > 0);
+    assert!(filtered["entries"][0]["answers"][0].as_str().unwrap().contains("203.0.113.9"));
+    let (_, neg) = call(&s, "GET", "/cache?search=missing.example", Some(READER), None).await;
+    assert_eq!(neg["entries"][0]["status"], "nxdomain");
+    assert_eq!(neg["entries"][0]["remaining_ttl"], 0);
+    assert_eq!(neg["entries"][0]["stale_servable"], true);
+    let (_, nodata) = call(&s, "GET", "/cache?search=empty.example", Some(READER), None).await;
+    assert_eq!(nodata["entries"][0]["status"], "nodata");
+    let (_, preview) = call(&s, "GET", "/cache?record_type=TXT", Some(READER), None).await;
+    let row = &preview["entries"][0];
+    assert_eq!(row["answers"].as_array().unwrap().len(), 32);
+    assert_eq!(row["answers_truncated"], true);
+    assert!(row["answers"].as_array().unwrap().iter().all(|a| a.as_str().unwrap().chars().count() <= 512));
+    assert_eq!(serde_json::to_value(cache.stats()).unwrap(), before, "inspection must not count cache hits or misses");
+    for path in ["/cache?limit=0", "/cache?limit=201", "/cache?record_type=NOT_A_TYPE", "/cache?search=.*", "/cache?after=%0A"] {
+        assert_eq!(call(&s, "GET", path, Some(READER), None).await.0, 400, "{path}");
+    }
+    assert_eq!(call(&s, "POST", "/cache/purge", Some(READER), Some(json!({"domain": "app.example"}))).await.0, 403);
+    for name in ["", ".", "app..example", "app.example..", "https://app.example/path", "*.example", "bad name", "-bad.example", "bad-.example", "bad|A", "é.example"] {
+        assert_eq!(call(&s, "POST", "/cache/purge", Some(ADMIN), Some(json!({"domain": name}))).await.0, 400, "{name}");
+    }
+    for name in [format!("{}.example", "x".repeat(64)), format!("{}.{}.{}.{}", "x".repeat(63), "y".repeat(63), "z".repeat(63), "a".repeat(62))] {
+        assert_eq!(call(&s, "POST", "/cache/purge", Some(ADMIN), Some(json!({"domain": name}))).await.0, 400);
+    }
+    for name in ["_sip._tcp.example.".to_owned(), format!("{}.{}.{}.{}", "x".repeat(63), "y".repeat(63), "z".repeat(63), "a".repeat(61))] {
+        assert_eq!(call(&s, "POST", "/cache/purge", Some(ADMIN), Some(json!({"domain": name}))).await.0, 200);
+    }
+    let (status, purged) = call(&s, "POST", "/cache/purge", Some(ADMIN), Some(json!({"domain": "APP.Example."}))).await;
+    assert_eq!(status, 200, "{purged}");
+    assert_eq!(purged, json!({"domain": "app.example", "removed": 4, "scope": "node"}));
+    assert!(cache.get("app.example|A").is_none());
+    assert!(cache.get("app.example|A|do").is_none());
+    assert!(cache.get("sub.app.example|A").is_some());
+    assert!(cache.get("unrelated.example|A").is_some());
+    let (_, absent) = call(&s, "POST", "/cache/purge", Some(ADMIN), Some(json!({"domain": "absent.example"}))).await;
+    assert_eq!(absent["removed"], 0);
+    assert_eq!(call(&s, "POST", "/cache/flush", Some(ADMIN), None).await.1, json!({"flushed": true}));
+    assert_eq!(cache.stats().entries, 0);
+    s.server.shutdown().await;
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[tokio::test(flavor = "multi_thread")]
