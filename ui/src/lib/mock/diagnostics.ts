@@ -7,6 +7,7 @@ const targets = [
 	{ id: 'upstream-0', label: 'Configured upstream 1 (demo)', target: 'udp://192.0.2.53:53' },
 	{ id: 'upstream-1', label: 'Configured upstream 2 (demo)', target: 'tcp://192.0.2.54:53' },
 	{ id: 'upstream-2', label: 'Configured upstream 3 (demo)', target: 'tls://192.0.2.55:853#dns.example.com' },
+	{ id: 'upstream-3', label: 'Configured upstream 4 (demo)', target: 'https://192.0.2.56:443/dns-query#dns.example.com' },
 	{ id: 'local-0-udp', label: 'This node (udp, demo)', target: 'udp://127.0.0.1:53' },
 	{ id: 'local-0-tcp', label: 'This node (tcp, demo)', target: 'tcp://127.0.0.1:53' }
 ];
@@ -23,6 +24,7 @@ function validName(name: string): boolean {
 }
 
 function validTarget(target: string): boolean {
+	if (target.startsWith('https://')) return targets.some((t) => t.target === target);
 	if (target.length > 512 || !/^(udp|tcp|tls):\/\//.test(target)) return false;
 	try {
 		const url = new URL(target);
@@ -54,7 +56,7 @@ export async function diagnosticsMock(method: string, path: string, req: Request
 	if (Object.keys(p).some((k) => !['name', 'record_type', 'target', 'timeout_ms'].includes(k)) || typeof p.name !== 'string' || typeof p.record_type !== 'string' || typeof p.target !== 'string') return fail(400, 'name, record_type and target are required');
 	if (!validName(p.name)) return fail(400, "name must be an ASCII DNS name or '.' for the DNS root");
 	if (!types.includes(p.record_type.toUpperCase())) return fail(400, 'unsupported DNS record type');
-	if (!validTarget(p.target)) return fail(400, 'Use a literal DNS endpoint on port 53, or DoT on port 853 with a certificate name');
+	if (!validTarget(p.target)) return fail(400, 'Use a literal DNS endpoint on port 53, DoT on port 853 with a certificate name, or an exact configured DoH target');
 	const timeout = p.timeout_ms ?? 3000;
 	if (!Number.isInteger(timeout) || timeout < 1 || timeout > 10000) return fail(400, 'timeout_ms must be between 1 and 10000');
 	const name = p.name === '.' ? '.' : `${p.name.replace(/\.$/, '').toLowerCase()}.`;

@@ -17,7 +17,7 @@ Rust DNS server replacing Technitium on Tower (UnPlex, Unraid, x86_64) and DietP
    - Docker provider: containers on network `shipyard` -> Caddy IP for `<name>.asdf.cafe` (configurable)
 4. Local zones / conditional forwarding: `lan` and `0.168.192.in-addr.arpa` -> 192.168.0.1.
 5. Blocking: per-client-group via CIDR map; list URLs (domain lists, hagezi wildcard format = suffix match), allowlist, blocked list; response NXDOMAIN TTL 30; refresh 24h.
-6. Cache -> upstream forwarders (DoT/DoH/UDP, race).
+6. Cache -> upstream forwarders (default tier, then optional `upstream.fallback_servers` on failure only). Default and conditional forwarders accept UDP, TCP, DoT (`tls://`), DoH (`https://`), forced HTTP/3 DoH (`h3://`), DoQ (`quic://`), and supported `sdns://` resolver stamps. DoH uses POST to `/path`. Configure literal UDP `upstream.bootstrap_servers` to resolve endpoint hostnames. For literal endpoints such as `https://[IPv6]:port/path#dns-name`, the optional fragment sets the verified certificate identity without resolving that name. Without it, the certificate must cover the IP. No userinfo or query string.
 7. Rebinding protection: strip private IPs from upstream answers unless domain is in private_domains (home.arpa, lan, asdf.cafe) or rule is local.
 
 Every decision is recorded in a `Trace` so `explain <name> --client <ip>` returns which stage/rule decided.

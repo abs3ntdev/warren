@@ -292,7 +292,7 @@ pub async fn run(resolver: crate::pipeline::Resolver, mut stop: watch::Receiver<
             .upstream
             .servers
             .iter()
-            .filter_map(|s| Upstream::parse(s).ok())
+            .filter_map(|s| Upstream::parse_with_bootstrap(s, &cfg.upstream.bootstrap_servers).ok())
             .collect();
         check_all(&ups, &dc).await;
     }

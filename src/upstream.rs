@@ -1,8 +1,14 @@
-//! Upstream DNS transports (UDP, TCP, DoT) and parallel racing.
+//! Upstream DNS transports (UDP, TCP, DoT, DoH) and parallel racing.
 
+pub(crate) mod bootstrap;
 pub mod dnssec;
+mod doh;
+#[cfg(test)]
+mod doh_tests;
 pub mod failures;
+mod quic_client;
 pub mod score;
+mod stamp;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,64 +23,308 @@ use tokio::net::{TcpStream, UdpSocket};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upstream {
+    Named {
+        host: String,
+        port: u16,
+        transport: Transport,
+        bootstrap: bootstrap::Bootstrap,
+    },
+    Quic {
+        addr: SocketAddr,
+        sni: String,
+        path: Option<String>,
+    },
+    Stamp(String),
     Udp(SocketAddr),
     Tcp(SocketAddr),
-    Tls { addr: SocketAddr, sni: String },
+    Tls {
+        addr: SocketAddr,
+        sni: String,
+    },
+    Https {
+        addr: SocketAddr,
+        sni: String,
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transport {
+    Stamp(String),
+    Udp,
+    Tcp,
+    Tls,
+    Https(String),
+    Quic,
+    H3(String),
+}
+
+impl Transport {
+    fn endpoint(&self, addr: SocketAddr, sni: String) -> Upstream {
+        match self {
+            Self::Stamp(_) => unreachable!("hostname stamps use their verified connector"),
+            Self::Udp => Upstream::Udp(addr),
+            Self::Tcp => Upstream::Tcp(addr),
+            Self::Tls => Upstream::Tls { addr, sni },
+            Self::Https(path) => Upstream::Https {
+                addr,
+                sni,
+                path: path.clone(),
+            },
+            Self::Quic => Upstream::Quic {
+                addr,
+                sni,
+                path: None,
+            },
+            Self::H3(path) => Upstream::Quic {
+                addr,
+                sni,
+                path: Some(path.clone()),
+            },
+        }
+    }
 }
 
 fn parse_addr(s: &str, default_port: u16) -> Result<SocketAddr> {
     if let Ok(a) = s.parse::<SocketAddr>() {
         return Ok(a);
     }
-    let ip: std::net::IpAddr = s
-        .trim_matches(['[', ']'])
-        .parse()
-        .with_context(|| format!("bad address {s}"))?;
+    let ip: std::net::IpAddr =
+        if let Some(inner) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inner.parse::<std::net::Ipv6Addr>()?.into()
+        } else {
+            s.parse().with_context(|| format!("bad address {s}"))?
+        };
     Ok(SocketAddr::new(ip, default_port))
 }
 
+fn valid_host(host: &str) -> Result<()> {
+    rustls::pki_types::DnsName::try_from(host).context("invalid DNS hostname")?;
+    anyhow::ensure!(
+        host.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')),
+        "invalid hostname"
+    );
+    Ok(())
+}
+
 impl Upstream {
-    /// Parse `udp://ip[:port]`, `tcp://ip[:port]`, `tls://ip[:port]#sni`, or bare `ip[:port]` (UDP).
+    /// Parse a literal upstream endpoint. HTTPS uses `https://IP[:port]/path[#dns-name]`.
     pub fn parse(s: &str) -> Result<Self> {
-        if let Some(rest) = s.strip_prefix("udp://") {
-            Ok(Self::Udp(parse_addr(rest, 53)?))
-        } else if let Some(rest) = s.strip_prefix("tcp://") {
-            Ok(Self::Tcp(parse_addr(rest, 53)?))
-        } else if let Some(rest) = s.strip_prefix("tls://") {
-            let (addr, sni) = rest
-                .split_once('#')
-                .ok_or_else(|| anyhow!("tls upstream needs `#sni`"))?;
-            Ok(Self::Tls {
-                addr: parse_addr(addr, 853)?,
-                sni: sni.to_string(),
-            })
-        } else if s.contains("://") {
-            bail!("unsupported upstream scheme in {s}")
-        } else {
-            Ok(Self::Udp(parse_addr(s, 53)?))
+        if s.starts_with("sdns://") {
+            if let Some((host, port, bootstrap)) = stamp::bootstrap_host(s)? {
+                return Ok(Self::Named {
+                    host,
+                    port,
+                    transport: Transport::Stamp(s.into()),
+                    bootstrap,
+                });
+            }
+            return Ok(Self::Stamp(s.into()));
         }
+        let (scheme, rest) = s.split_once("://").unwrap_or(("udp", s));
+        let (base, fragment) = rest
+            .split_once('#')
+            .map_or((rest, None), |(a, b)| (a, Some(b)));
+        let (authority, path) = base.find('/').map_or((base, ""), |i| base.split_at(i));
+        let (transport, default_port) = match scheme {
+            "udp" => (Transport::Udp, 53),
+            "tcp" => (Transport::Tcp, 53),
+            "tls" => (Transport::Tls, 853),
+            "quic" => (Transport::Quic, 853),
+            "https" | "h3" => {
+                // Reuse literal DoH validation for path, port and certificate overrides.
+                if let Ok(Self::Https { addr, sni, path }) = doh::parse(rest) {
+                    return Ok(if scheme == "https" {
+                        Self::Https { addr, sni, path }
+                    } else {
+                        Self::Quic {
+                            addr,
+                            sni,
+                            path: Some(path),
+                        }
+                    });
+                }
+                doh::parse(&format!("127.0.0.1{path}"))?;
+                (
+                    if scheme == "https" {
+                        Transport::Https(path.into())
+                    } else {
+                        Transport::H3(path.into())
+                    },
+                    443,
+                )
+            }
+            _ => bail!("unsupported upstream scheme {scheme}"),
+        };
+        anyhow::ensure!(
+            path.is_empty() || matches!(transport, Transport::Https(_) | Transport::H3(_)),
+            "unexpected path"
+        );
+        if let Ok(addr) = parse_addr(authority, default_port) {
+            anyhow::ensure!(
+                !matches!(transport, Transport::Https(_) | Transport::H3(_)),
+                "invalid HTTPS endpoint"
+            );
+            anyhow::ensure!(addr.port() != 0, "invalid port");
+            if let Some(name) = fragment {
+                anyhow::ensure!(
+                    matches!(transport, Transport::Tls | Transport::Quic),
+                    "unexpected fragment"
+                );
+                valid_host(name)?;
+            }
+            return Ok(transport.endpoint(
+                addr,
+                fragment
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| addr.ip().to_string()),
+            ));
+        }
+        anyhow::ensure!(
+            fragment.is_none(),
+            "#sni is only valid for literal endpoints"
+        );
+        let (host, port) = match authority.split_once(':') {
+            Some((host, p)) => (host, p.parse()?),
+            None => (authority, default_port),
+        };
+        anyhow::ensure!(port != 0, "invalid port");
+        valid_host(host)?;
+        Ok(Self::Named {
+            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            port,
+            transport,
+            bootstrap: Default::default(),
+        })
     }
 
+    pub fn parse_with_bootstrap(s: &str, servers: &[String]) -> Result<Self> {
+        let mut u = Self::parse(s)?;
+        if let Self::Named { bootstrap, .. } = &mut u
+            && (!servers.is_empty() || bootstrap.is_empty())
+        {
+            *bootstrap = bootstrap::Bootstrap::new(servers)?;
+        }
+        Ok(u)
+    }
+
+    pub fn literal_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Udp(a)
+            | Self::Tcp(a)
+            | Self::Tls { addr: a, .. }
+            | Self::Https { addr: a, .. }
+            | Self::Quic { addr: a, .. } => Some(*a),
+            _ => None,
+        }
+    }
     pub fn label(&self) -> String {
         match self {
+            Self::Stamp(s) => s.clone(),
+            Self::Quic {
+                addr,
+                sni,
+                path: Some(path),
+            } => doh::label(*addr, sni, path).replacen("https://", "h3://", 1),
+            Self::Quic {
+                addr,
+                sni,
+                path: None,
+            } => {
+                if sni == &addr.ip().to_string() {
+                    format!("quic://{addr}")
+                } else {
+                    format!("quic://{addr}#{sni}")
+                }
+            }
+            Self::Named {
+                host,
+                port,
+                transport,
+                ..
+            } => {
+                let (scheme, path) = match transport {
+                    Transport::Stamp(s) => return s.clone(),
+                    Transport::Udp => ("udp", ""),
+                    Transport::Tcp => ("tcp", ""),
+                    Transport::Tls => ("tls", ""),
+                    Transport::Quic => ("quic", ""),
+                    Transport::H3(p) => ("h3", p.as_str()),
+                    Transport::Https(p) => ("https", p.as_str()),
+                };
+                format!("{scheme}://{host}:{port}{path}")
+            }
             Self::Udp(a) => format!("udp://{a}"),
             Self::Tcp(a) => format!("tcp://{a}"),
+            Self::Tls { addr, sni } if sni == &addr.ip().to_string() => format!("tls://{addr}"),
             Self::Tls { addr, sni } => format!("tls://{addr}#{sni}"),
+            Self::Https { addr, sni, path } => doh::label(*addr, sni, path),
         }
     }
 
     pub async fn query(&self, req: &Message) -> Result<Message> {
+        if let Self::Named {
+            host,
+            port,
+            transport,
+            bootstrap,
+        } = self
+        {
+            let addrs = bootstrap.resolve(host, *port).await?;
+            let mut last = anyhow!("no address for {host}");
+            for (i, addr) in addrs.iter().enumerate() {
+                let attempt = async {
+                    if let Transport::Stamp(s) = transport {
+                        return stamp::query_at(s, *addr, req).await;
+                    }
+                    transport
+                        .endpoint(*addr, host.clone())
+                        .literal_query(req)
+                        .await
+                };
+                let result = if i + 1 < addrs.len() {
+                    tokio::time::timeout(Duration::from_millis(500), attempt)
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                } else {
+                    attempt.await
+                };
+                match result {
+                    Ok(msg) => return Ok(msg),
+                    Err(e) => last = e,
+                }
+            }
+            return Err(last);
+        }
+        self.literal_query(req).await
+    }
+
+    async fn literal_query(&self, req: &Message) -> Result<Message> {
+        if let Self::Stamp(s) = self {
+            return stamp::query(s, req).await;
+        }
+        if let Self::Quic { addr, sni, path } = self {
+            return quic_client::query(*addr, sni, path.as_deref(), req).await;
+        }
+        if let Self::Https { addr, sni, path } = self {
+            return doh::query(*addr, sni, path, req, tls_connector()).await;
+        }
         let bytes = req.to_vec()?;
         let resp = match self {
             Self::Udp(a) => {
                 let resp = udp_exchange(*a, &bytes).await?;
-                let msg = Message::from_vec(&resp)?;
+                let msg = check(req, Message::from_vec(&resp)?)?;
                 if msg.metadata.truncation {
                     let mut s = TcpStream::connect(a).await?;
                     stream_exchange(&mut s, &bytes).await?
                 } else {
-                    return check(req, msg);
+                    return Ok(msg);
                 }
+            }
+            Self::Https { .. } | Self::Named { .. } | Self::Stamp(_) | Self::Quic { .. } => {
+                unreachable!("non-stream transports handled above")
             }
             Self::Tcp(_) | Self::Tls { .. } => self.pooled_exchange(&bytes).await?,
         };
@@ -85,6 +335,9 @@ impl Upstream {
 impl Upstream {
     async fn connect(&self) -> Result<Box<dyn Conn>> {
         let conn: Box<dyn Conn> = match self {
+            Self::Https { .. } | Self::Named { .. } | Self::Stamp(_) | Self::Quic { .. } => {
+                bail!("endpoint does not use the DNS stream pool")
+            }
             Self::Udp(a) | Self::Tcp(a) => Box::new(TcpStream::connect(a).await?),
             Self::Tls { addr, sni } => {
                 let tcp = TcpStream::connect(addr).await?;
@@ -164,9 +417,36 @@ fn pool_put(label: &str, conn: Box<dyn Conn>) {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidResponse(&'static str);
+
+impl std::fmt::Display for InvalidResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upstream response {} mismatch", self.0)
+    }
+}
+impl std::error::Error for InvalidResponse {}
+
 fn check(req: &Message, resp: Message) -> Result<Message> {
+    use hickory_proto::op::{MessageType, ResponseCode};
     if resp.metadata.id != req.metadata.id {
-        bail!("upstream response id mismatch");
+        return Err(InvalidResponse("id").into());
+    }
+    if resp.metadata.message_type != MessageType::Response
+        || resp.metadata.op_code != req.metadata.op_code
+    {
+        return Err(InvalidResponse("header").into());
+    }
+    let questionless_error = resp.queries.is_empty()
+        && matches!(
+            resp.metadata.response_code,
+            ResponseCode::FormErr
+                | ResponseCode::ServFail
+                | ResponseCode::NotImp
+                | ResponseCode::Refused
+        );
+    if !questionless_error && resp.queries != req.queries {
+        return Err(InvalidResponse("question").into());
     }
     Ok(resp)
 }
@@ -387,7 +667,41 @@ mod tests {
                 sni: "one.one.one.one".into()
             }
         );
-        assert!(Upstream::parse("tls://1.1.1.1").is_err());
+        assert_eq!(
+            Upstream::parse("tls://1.1.1.1").unwrap().label(),
+            "tls://1.1.1.1:853"
+        );
+        for (endpoint, label) in [
+            ("tcp://DNS.test:5353", "tcp://dns.test:5353"),
+            ("udp://DNS.test", "udp://dns.test:53"),
+            (
+                "https://DNS.test/dns-query",
+                "https://dns.test:443/dns-query",
+            ),
+            ("h3://DNS.test/dns-query", "h3://dns.test:443/dns-query"),
+            ("quic://DNS.test", "quic://dns.test:853"),
+            ("tls://DNS.test", "tls://dns.test:853"),
+        ] {
+            assert!(Upstream::parse_with_bootstrap(endpoint, &[]).is_err());
+            assert_eq!(
+                Upstream::parse_with_bootstrap(endpoint, &["127.0.0.1:5353".into()])
+                    .unwrap()
+                    .label(),
+                label
+            );
+        }
+        assert_eq!(
+            Upstream::parse("quic://[::1]#resolver.test")
+                .unwrap()
+                .label(),
+            "quic://[::1]:853#resolver.test"
+        );
+        assert_eq!(
+            Upstream::parse("h3://[::1]/dns-query#resolver.test")
+                .unwrap()
+                .label(),
+            "h3://[::1]:443/dns-query#resolver.test"
+        );
         assert!(Upstream::parse("https://x").is_err());
     }
 
@@ -431,10 +745,7 @@ mod tests {
                         let mut buf = vec![0u8; len as usize];
                         s.read_exact(&mut buf).await.unwrap();
                         let req = Message::from_vec(&buf).unwrap();
-                        let resp =
-                            Message::response(req.metadata.id, hickory_proto::op::OpCode::Query)
-                                .to_vec()
-                                .unwrap();
+                        let resp = req.into_response().to_vec().unwrap();
                         s.write_u16(resp.len() as u16).await.unwrap();
                         s.write_all(&resp).await.unwrap();
                         s.flush().await.unwrap();

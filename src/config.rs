@@ -352,8 +352,13 @@ impl Default for AclConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct UpstreamConfig {
-    /// Upstream URLs raced in parallel: `udp://1.1.1.1:53`, `tcp://...`, `tls://1.1.1.1:853#cloudflare-dns.com`.
+    /// Literal DNS resolver IPs (optional port, optional `udp://`) used exclusively to bootstrap hostname upstreams. Empty disables hostname endpoints; no system DNS fallback.
+    pub bootstrap_servers: Vec<String>,
+    /// Primary upstream endpoints: UDP (bare IP or `udp://`), `tcp://`, `tls://`, `https://`, `h3://`, `quic://` or a supported `sdns://` stamp. Hostname endpoints need bootstrap servers.
     pub servers: Vec<String>,
+    /// Optional second tier raced only if the default upstream race fails without a DNS response.
+    /// Conditional forwarders never use it. Each tier uses the configured timeout independently.
+    pub fallback_servers: Vec<String>,
     pub timeout_ms: u64,
     /// How long an idle pooled TCP/TLS upstream connection is kept for reuse (0 disables pooling).
     pub idle_timeout_ms: u64,
@@ -408,11 +413,13 @@ pub enum UpstreamStrategy {
 impl Default for UpstreamConfig {
     fn default() -> Self {
         Self {
+            bootstrap_servers: Vec::new(),
             servers: vec![
                 "tls://1.1.1.1:853#cloudflare-dns.com".into(),
                 "tls://9.9.9.9:853#dns.quad9.net".into(),
             ],
             timeout_ms: 3000,
+            fallback_servers: Vec::new(),
             idle_timeout_ms: 30_000,
             strategy: UpstreamStrategy::RaceAll,
             fastest_n: 2,
@@ -581,8 +588,21 @@ pub struct ViewConfig {
 #[serde(deny_unknown_fields)]
 pub struct ForwarderConfig {
     pub zone: String,
+    /// AdGuard route semantics (DS matches its parent). Empty servers select the default route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adguard: Option<AdguardMatch>,
     /// Upstream URLs (same syntax as `upstream.servers`); bare `ip` or `ip:port` means UDP.
     pub servers: Vec<String>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AdguardMatch {
+    Suffix,
+    Subdomains,
+    SingleLabel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1333,6 +1353,19 @@ impl Config {
             }
         }
         let u = &self.upstream;
+        for s in &u.bootstrap_servers {
+            let a = crate::upstream::bootstrap::server(s)?;
+            let local = self.server.listen.iter().any(|l| {
+                l.port() == a.port()
+                    && (l.ip() == a.ip()
+                        || (l.ip().is_unspecified()
+                            && (a.ip().is_loopback()
+                                || std::net::UdpSocket::bind(SocketAddr::new(a.ip(), 0)).is_ok())))
+            });
+            if local {
+                bail!("bootstrap server {a} points at a local DNS listener");
+            }
+        }
         if !(0.0..=1.0).contains(&u.explore) || !(0.0..=1.0).contains(&u.consistency_sample) {
             bail!("upstream: `explore` and `consistency_sample` must be within 0..1");
         }
@@ -1343,9 +1376,11 @@ impl Config {
             .upstream
             .servers
             .iter()
+            .chain(&self.upstream.fallback_servers)
             .chain(self.forwarders.iter().flat_map(|f| f.servers.iter()))
         {
-            crate::upstream::Upstream::parse(s).with_context(|| format!("upstream {s}"))?;
+            crate::upstream::Upstream::parse_with_bootstrap(s, &u.bootstrap_servers)
+                .with_context(|| format!("upstream {s}"))?;
         }
         // Lists may also come from `blocklist-source` plugins (`hooks.blocklist`).
         let plugin_lists: Vec<String> = self

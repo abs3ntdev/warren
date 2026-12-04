@@ -222,15 +222,17 @@ fn check(backup: &Backup) -> ApiResult<()> {
             ));
         }
     }
-    // Normal DNS upstream parser accepts only literal-IP UDP/TCP/TLS addresses, not
-    // file references or credential-bearing arbitrary URLs. Full config validation follows.
+    // Endpoint parsing is structural only. Preview must not look up hostnames, read local
+    // files or fetch URLs supplied by an uploaded backup. Full config validation follows.
     for s in c
         .upstream
         .servers
         .iter()
+        .chain(&c.upstream.fallback_servers)
         .chain(c.forwarders.iter().flat_map(|f| &f.servers))
     {
-        crate::upstream::Upstream::parse(s).map_err(bad)?;
+        crate::upstream::Upstream::parse_with_bootstrap(s, &c.upstream.bootstrap_servers)
+            .map_err(bad)?;
     }
     Ok(())
 }

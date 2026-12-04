@@ -162,11 +162,12 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             json!({"flushed": true})
         }
         "upstreams" => {
-            let labels: Vec<String> = r
-                .config()
+            let cfg = r.config();
+            let labels: Vec<String> = cfg
                 .upstream
                 .servers
                 .iter()
+                .chain(&cfg.upstream.fallback_servers)
                 .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
                 .map(|u| u.label())
                 .collect();

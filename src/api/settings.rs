@@ -9,6 +9,8 @@ use super::{ApiError, ApiResponse, ApiResult, AppState, edit, files_hash, modify
 
 const FIELDS: &[&str] = &[
     "upstream.servers",
+    "upstream.bootstrap_servers",
+    "upstream.fallback_servers",
     "upstream.timeout_ms",
     "upstream.strategy",
     "upstream.fastest_n",

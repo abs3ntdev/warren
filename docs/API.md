@@ -483,11 +483,12 @@ changes upstream selection or purges a cache.
 | GET | `/diagnostics/dns` | none | Configured/local targets, supported record types, timeout/concurrency limits and access requirements |
 | POST | `/diagnostics/dns` (admin) | `{name, record_type, target, timeout_ms?}` | `{ok, name, record_type, target, elapsed_ms, timeout_ms, transport_note, error, rcode, flags, answer, authority, additional, edns?}` |
 
-Targets use `udp://IP[:53]`, `tcp://IP[:53]` or `tls://IP[:853]#certificate-name`.
-Custom endpoints use their transport's standard DNS port; an exact configured upstream or
-local listener may use its configured nonstandard port. Targets must be literal, nonzero,
-non-unspecified, non-multicast/non-broadcast addresses. DoT verifies its certificate identity.
-There is no arbitrary HTTP fetch, hostname-target resolution or insecure-TLS option.
+Custom targets use `udp://IP[:53]`, `tcp://IP[:53]` or `tls://IP[:853]#certificate-name`.
+A hostname, DoH (including HTTP/3), DoQ or DNS stamp requires an exact configured target returned by GET, including the scheme, port, path and certificate identity. These targets may come from the default, fallback or conditional-forwarder list. Ports 443 and 853 do not authorize arbitrary HTTPS or QUIC probes.
+Custom UDP, TCP and DoT endpoints use their transport's standard DNS port; an exact configured upstream or
+local listener may use its configured nonstandard port. Destination addresses must be nonzero,
+non-unspecified, non-multicast/non-broadcast addresses. Custom DoT requires a DNS certificate name. An exact configured literal DoT endpoint without a fragment verifies the IP SAN.
+Only configured hostname endpoints use the configured bootstrap resolvers. There is no arbitrary hostname lookup, HTTP fetch or insecure-TLS option.
 
 Direct upstream probes bypass Warren's resolver pipeline, cache and upstream health scoreboard.
 Selecting a local listener deliberately queries its normal pipeline, so normal blocking,

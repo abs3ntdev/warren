@@ -13,6 +13,7 @@ type Context = {
 };
 const fields: Record<string, DnsValue> = {
 	'upstream.servers': ['udp://1.1.1.1:53'], 'upstream.timeout_ms': 2000,
+	'upstream.bootstrap_servers': [], 'upstream.fallback_servers': [],
 	'upstream.strategy': 'race_all', 'upstream.fastest_n': 2,
 	forwarders: [], 'server.listen': ['0.0.0.0:53'], 'server.http_listen': '127.0.0.1:8053',
 	'server.tls.dot_listen': null, 'server.tls.doh_listen': null, 'server.tls.doq_listen': null,
@@ -49,19 +50,35 @@ function document(config: Record<string, unknown>, ctx: Context): DnsSettingsDoc
 	}
 	return { hash: ctx.hash(), values, tls_enabled: !!tls, sync_mode: ctx.sync().mode as DnsSettingsDoc['sync_mode'], restart_fields: [...Object.keys(fields).filter(key => key.startsWith('server.')), 'server.tls'] };
 }
-function endpoint(value: string) {
-	const parsed = new URL(value.includes('://') ? value : `udp://${value}`);
-	return ['udp:', 'tcp:', 'tls:'].includes(parsed.protocol) && !!parsed.hostname;
+function endpoint(value: string, named: boolean, bootstrap = false) {
+	// Demo does a structural preview. The real API validates decoded stamp contents as well.
+	if (value.startsWith('sdns://')) return !bootstrap && /^sdns:\/\/[A-Za-z0-9_-]+$/.test(value);
+	const input = value.includes('://') ? value : `udp://${value}`;
+	const m = /^(udp|tcp|tls|quic|h3|https):\/\/(\[[a-f0-9:.]+\]|[a-z0-9.-]+)(?::(\d+))?(\/[^?#\\\s]*)?(?:#([a-z0-9.-]+))?$/i.exec(input);
+	if (!m || (m[3] && (+m[3] === 0 || +m[3] > 65535))) return false;
+	const [,scheme,host,,path,identity] = m;
+	const literal = host.startsWith('[') || /^(?:\d+\.){3}\d+$/.test(host);
+	if (literal && !host.startsWith('[') && new URL(`https://${host}`).hostname !== host) return false;
+	if (host.startsWith('[')) new URL(`https://${host}`); // validate IPv6 syntax
+	if (bootstrap && (scheme !== 'udp' || !literal)) return false;
+	const dnsName = (s: string) => s.length <= 253 && !/^\d+(?:\.\d+)*$/.test(s) && s.replace(/\.$/, '').split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+	if (!literal && (!named || !dnsName(host))) return false;
+	if (!!path !== ['https','h3'].includes(scheme)) return false;
+	if (identity && (!literal || !['tls','https','h3','quic'].includes(scheme) || !dnsName(identity))) return false;
+	return true;
 }
 function validate(config: Record<string, unknown>, selected: string[]) {
-	// Legacy dashboard fixtures include HTTPS endpoints not supported by the real core.
 	// Only validate edited demo endpoints, so unrelated listener edits remain usable.
-	const servers = at(config, 'upstream.servers');
-	if (selected.includes('upstream.servers') && (!Array.isArray(servers) || !servers.length || servers.some(v => typeof v !== 'string' || !endpoint(v)))) throw new Error('upstream.servers must contain valid UDP, TCP or TLS endpoints');
+	const bootstrap = at(config, 'upstream.bootstrap_servers') ?? [];
+	if (!Array.isArray(bootstrap) || !bootstrap.every(v => typeof v === 'string' && endpoint(v, false, true))) throw new Error('Bootstrap servers must be literal UDP endpoints');
+	for (const field of ['upstream.servers', 'upstream.fallback_servers']) {
+		const servers = at(config, field) ?? fields[field];
+		if ((selected.includes(field) || selected.includes('upstream.bootstrap_servers')) && (!Array.isArray(servers) || (!servers.length && field === 'upstream.servers') || servers.some(v => typeof v !== 'string' || !endpoint(v, !!bootstrap.length)))) throw new Error(`${field} must contain valid resolver endpoints. Hostnames need bootstrap servers.`);
+	}
 	const timeout = at(config, 'upstream.timeout_ms');
 	if (timeout !== undefined && (!Number.isInteger(timeout) || Number(timeout) < 1)) throw new Error('upstream.timeout_ms must be a positive integer');
 	for (const row of (at(config, 'forwarders') ?? []) as { zone: string; servers: string[] }[]) {
-		if (!row.zone || !row.servers?.length || row.servers.some(v => !endpoint(v))) throw new Error('conditional forwarders need a zone and valid servers');
+		if (!row.zone || !row.servers?.length || row.servers.some(v => !endpoint(v, !!bootstrap.length))) throw new Error('conditional forwarders need a zone and valid servers');
 	}
 	if (at(config, 'server.tls')) {
 		const cert = at(config, 'server.tls.cert_file');

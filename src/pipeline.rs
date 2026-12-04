@@ -159,7 +159,25 @@ impl Outcome {
 
 struct Forwarder {
     zone: String,
+    route: String,
+    adguard: Option<crate::config::AdguardMatch>,
     servers: Vec<Upstream>,
+}
+
+impl Forwarder {
+    fn matches(&self, name: &str, qtype: RecordType) -> bool {
+        use crate::config::AdguardMatch;
+        let name = if self.adguard.is_some() && qtype == RecordType::DS {
+            name.split_once('.').map_or("", |(_, parent)| parent)
+        } else {
+            name
+        };
+        match self.adguard {
+            Some(AdguardMatch::SingleLabel) => !name.is_empty() && !name.contains('.'),
+            Some(AdguardMatch::Subdomains) => name != self.zone && in_zone(name, &self.zone),
+            _ => in_zone(name, &self.zone),
+        }
+    }
 }
 
 /// Config-derived parts swapped atomically on reload.
@@ -172,6 +190,7 @@ struct Runtime {
     /// `acl.deny`: clients dropped even when inside `acl.allow`.
     deny: Vec<IpNet>,
     upstreams: Vec<Upstream>,
+    fallback_upstreams: Vec<Upstream>,
     forwarders: Vec<Forwarder>,
     private_domains: Vec<String>,
     /// Split-horizon views in config order (first match wins).
@@ -199,7 +218,7 @@ impl Runtime {
         upstream::score::configure(&cfg.upstream);
         let parse = |v: &[String]| {
             v.iter()
-                .map(|s| Upstream::parse(s))
+                .map(|s| Upstream::parse_with_bootstrap(s, &cfg.upstream.bootstrap_servers))
                 .collect::<Result<Vec<_>>>()
         };
         let mut forwarders = cfg
@@ -207,19 +226,30 @@ impl Runtime {
             .iter()
             .map(|f| {
                 Ok(Forwarder {
+                    route: match f.adguard {
+                        Some(mode) => format!("[adguard:{mode:?}:{}]", normalize(&f.zone)),
+                        None => normalize(&f.zone),
+                    },
+                    adguard: f.adguard,
                     zone: normalize(&f.zone),
                     servers: parse(&f.servers)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         // Most specific zone first.
-        forwarders.sort_by_key(|f| std::cmp::Reverse(f.zone.len()));
+        forwarders.sort_by_key(|f| {
+            std::cmp::Reverse((
+                f.zone.len(),
+                f.adguard == Some(crate::config::AdguardMatch::Subdomains),
+            ))
+        });
         Ok(Self {
             cfg: cfg.clone(),
             cache,
             acl: cfg.acl.allow.clone(),
             deny: cfg.acl.deny.clone(),
             upstreams: parse(&cfg.upstream.servers)?,
+            fallback_upstreams: parse(&cfg.upstream.fallback_servers)?,
             forwarders,
             private_domains: cfg
                 .rebinding
@@ -886,9 +916,14 @@ impl Resolver {
         // 4. Conditional forwarders.
         let mut servers = &rt.upstreams;
         let mut route = "";
-        if let Some(f) = rt.forwarders.iter().find(|f| in_zone(&name, &f.zone)) {
+        if let Some(f) = rt
+            .forwarders
+            .iter()
+            .find(|f| f.matches(&name, q.query_type))
+            .filter(|f| f.adguard.is_none() || !f.servers.is_empty())
+        {
             servers = &f.servers;
-            route = &f.zone;
+            route = &f.route;
             local = true;
             trace.step(
                 Stage::Forwarder,
@@ -1118,6 +1153,7 @@ impl Resolver {
         q: &Query,
         dnssec: bool,
         servers: &[Upstream],
+        default_route: bool,
         rt: &Runtime,
     ) -> Result<(Message, String)> {
         let mut up_req = Message::query();
@@ -1127,12 +1163,13 @@ impl Resolver {
         e.set_max_payload(1232);
         e.set_dnssec_ok(dnssec);
         up_req.set_edns(e);
-        upstream::race(
-            servers,
-            &up_req,
-            Duration::from_millis(rt.cfg.upstream.timeout_ms),
-        )
-        .await
+        let timeout = Duration::from_millis(rt.cfg.upstream.timeout_ms);
+        match upstream::race(servers, &up_req, timeout).await {
+            Err(_) if default_route && !rt.fallback_upstreams.is_empty() => {
+                upstream::race(&rt.fallback_upstreams, &up_req, timeout).await
+            }
+            result => result,
+        }
     }
 
     /// Fetch + rebinding + cache insert, coalesced per (cache key, route). Returns
@@ -1166,12 +1203,13 @@ impl Resolver {
     ) -> (Flight, bool) {
         let me = self.clone();
         let fkey = format!("{key}@{route}");
+        let default_route = !local && route.is_empty();
         let (res, joined) = self
             .inner
             .flights
             .run(fkey, move || async move {
                 let (mut up, label) = me
-                    .fetch(&q, dnssec, &servers, &rt)
+                    .fetch(&q, dnssec, &servers, default_route, &rt)
                     .await
                     .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                 let name = normalize(&q.name.to_ascii());
@@ -1283,7 +1321,7 @@ impl Resolver {
                 continue;
             }
             // Upstream set for the route as of now (forwarder zones may have changed on reload).
-            let servers = match rt.forwarders.iter().find(|f| f.zone == ctx.route) {
+            let servers = match rt.forwarders.iter().find(|f| f.route == ctx.route) {
                 Some(f) => f.servers.clone(),
                 None if ctx.route.is_empty() => rt.upstreams.clone(),
                 None => continue,

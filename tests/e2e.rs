@@ -73,6 +73,87 @@ struct Harness {
     upstream_hits: Arc<AtomicUsize>,
 }
 
+#[tokio::test]
+async fn imported_adguard_routes_select_the_correct_dns_peer() {
+    let (default, d) = fake_upstream("93.184.216.34").await;
+    let (private, p) = fake_upstream("93.184.216.35").await;
+    let dir = std::env::temp_dir().join(format!(
+        "warren-routes-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("upstreams.txt");
+    std::fs::write(&file, format!("# defaults\n{default}\n[/corp.example/alt.example/]{private} udp://{private}\n[/public.corp.example/]#\n[/*.dev.example/]{private}\n[//]{private}\n")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_warren"))
+        .arg("import-adguard-upstreams")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut cfg =
+        Config::from_jsonc(std::str::from_utf8(&output.stdout).unwrap(), "CLI output").unwrap();
+    assert_eq!(
+        cfg.forwarders
+            .iter()
+            .find(|f| f.zone == "alt.example")
+            .unwrap()
+            .servers
+            .len(),
+        2
+    );
+    cfg.forwarders.push(
+        serde_json::from_value(json!({"zone":"native.example","servers":[private.to_string()]}))
+            .unwrap(),
+    );
+    cfg.server.listen = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.server.http_listen = None;
+    cfg.server.control_socket = dir.join("control.sock");
+    cfg.server.state_dir = dir.clone();
+    let server = Server::start(cfg, None).await.unwrap();
+    let harness = Harness {
+        server,
+        dir: dir.clone(),
+        socket: dir.join("control.sock"),
+        upstream_hits: d.clone(),
+    };
+    use RecordType::{A, DS};
+    for (name, qt, private) in [
+        ("corp.example", A, true),
+        ("x.alt.example", A, true),
+        ("x.public.corp.example", A, false),
+        ("dev.example", A, false),
+        ("x.y.dev.example", A, true),
+        ("printer", A, true),
+        ("other.example", A, false),
+        ("x.dev.example", DS, false),
+        ("public.corp.example", DS, true),
+        ("native.example", DS, true),
+    ] {
+        let before = (d.load(Ordering::SeqCst), p.load(Ordering::SeqCst));
+        let resp = harness.query_from("127.0.0.1", name, qt).await.unwrap();
+        assert_eq!(
+            resp.metadata.response_code,
+            ResponseCode::NoError,
+            "{name}/{qt}"
+        );
+        assert_eq!(
+            (
+                d.load(Ordering::SeqCst) > before.0,
+                p.load(Ordering::SeqCst) > before.1
+            ),
+            (!private, private),
+            "{name}/{qt}"
+        );
+    }
+    harness.server.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 impl Harness {
     async fn start(extra: &str) -> Self {
         let (up, upstream_hits) = fake_upstream("93.184.216.34").await;

@@ -30,7 +30,7 @@ pub struct DnsQuery {
     /// DNS name, including service-label underscores, or '.' for the DNS root.
     pub name: String,
     pub record_type: String,
-    /// Literal UDP/TCP/DoT endpoint, optionally selected from metadata.
+    /// Literal UDP/TCP/DoT endpoint or an exact configured target from metadata.
     pub target: String,
     /// Per-probe deadline, default 3000ms, maximum 10000ms.
     pub timeout_ms: Option<u64>,
@@ -50,19 +50,40 @@ fn safe_addr(addr: SocketAddr) -> bool {
         }
 }
 
-fn endpoint(up: &Upstream) -> SocketAddr {
-    match up {
-        Upstream::Udp(a) | Upstream::Tcp(a) | Upstream::Tls { addr: a, .. } => *a,
-    }
-}
-
 fn targets(cfg: &Config, listeners: &[SocketAddr]) -> Vec<Value> {
     let mut result = Vec::new();
-    for (i, target) in cfg.upstream.servers.iter().enumerate() {
-        if let Ok(up) = Upstream::parse(target)
-            && safe_addr(endpoint(&up))
-        {
-            result.push(json!({"id": format!("upstream-{i}"), "label": format!("Configured upstream {}", i + 1), "target": up.label()}));
+    let groups = std::iter::once((
+        "upstream".to_string(),
+        "Configured upstream".to_string(),
+        &cfg.upstream.servers,
+    ))
+    .chain(std::iter::once((
+        "fallback".to_string(),
+        "Fallback upstream".to_string(),
+        &cfg.upstream.fallback_servers,
+    )))
+    .chain(cfg.forwarders.iter().enumerate().map(|(i, f)| {
+        (
+            format!("forwarder-{i}"),
+            format!("Forwarder for {}", f.zone),
+            &f.servers,
+        )
+    }));
+    for (group, label, servers) in groups {
+        for (i, target) in servers.iter().enumerate() {
+            if let Ok(up) = Upstream::parse(target)
+                && up.literal_addr().is_none_or(safe_addr)
+            {
+                // Keep the configured stamp, hostname, port, resource and identity together.
+                let target = if target.contains("://") {
+                    target.clone()
+                } else {
+                    up.label()
+                };
+                if target.len() <= 512 {
+                    result.push(json!({"id": format!("{group}-{i}"), "label": format!("{label} {}", i + 1), "target": target}));
+                }
+            }
         }
     }
     for (i, addr) in listeners.iter().enumerate() {
@@ -129,24 +150,29 @@ fn validate(
             "timeout_ms must be between 1 and 10000",
         ));
     }
-    if req.target.len() > 512
-        || !["udp://", "tcp://", "tls://"]
-            .iter()
-            .any(|s| req.target.starts_with(s))
-    {
+    if req.target.len() > 512 {
+        return Err(ApiError::bad_request("target exceeds 512 bytes"));
+    }
+    let advertised = targets(cfg, listeners);
+    let exact = advertised
+        .iter()
+        .any(|t| t["target"].as_str() == Some(req.target.as_str()));
+    let custom_scheme = ["udp://", "tcp://", "tls://"]
+        .iter()
+        .any(|s| req.target.starts_with(s));
+    if !exact && !custom_scheme {
         return Err(ApiError::bad_request(
-            "target must be a literal udp://, tcp:// or tls:// DNS endpoint",
+            "target must be an exact configured endpoint or a literal UDP/TCP/DoT address",
         ));
     }
-    let up = Upstream::parse(&req.target)
-        .map_err(|_| ApiError::bad_request("target must use a literal IP address"))?;
-    let addr = endpoint(&up);
-    if !safe_addr(addr) {
+    let up = Upstream::parse_with_bootstrap(&req.target, &cfg.upstream.bootstrap_servers)
+        .map_err(|_| ApiError::bad_request("invalid DNS endpoint"))?;
+    if up.literal_addr().is_some_and(|addr| !safe_addr(addr)) {
         return Err(ApiError::bad_request(
             "unspecified, multicast, broadcast and zero-port targets are not allowed",
         ));
     }
-    if let Upstream::Tls { sni, .. } = &up {
+    if !exact && let Upstream::Tls { sni, .. } = &up {
         // Require a DNS certificate identity, never disable verification or resolve this name.
         if sni.len() > 253
             || sni.parse::<IpAddr>().is_ok()
@@ -163,15 +189,10 @@ fn validate(
             ));
         }
     }
-    let default_port = if matches!(up, Upstream::Tls { .. }) {
-        853
-    } else {
-        53
-    };
-    let configured = targets(cfg, listeners)
-        .iter()
-        .any(|t| t["target"].as_str() == Some(up.label().as_str()));
-    if addr.port() != default_port && !configured {
+    if !exact
+        && !matches!(&up, Upstream::Udp(a) | Upstream::Tcp(a) if a.port() == 53)
+        && !matches!(&up, Upstream::Tls {addr, ..} if addr.port() == 853)
+    {
         return Err(ApiError::bad_request(
             "custom targets must use DNS port 53 or DoT port 853, unless the exact endpoint is configured",
         ));
@@ -233,11 +254,14 @@ pub async fn query(state: &AppState, body: &[u8]) -> ApiResult<ApiResponse> {
     };
     let mut output = json!({"name": name.to_string(), "record_type": kind.to_string(), "target": up.label(),
         "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0, "timeout_ms": timeout,
-        "transport_note": format!("{scope_note}. {}", if matches!(up, Upstream::Udp(_)) { "UDP, with TCP fallback on truncated replies" } else if matches!(up, Upstream::Tls { .. }) { "DoT, certificate verification required" } else { "TCP" }),
+        "transport_note": format!("{scope_note}. {}", match up { Upstream::Udp(_) => "UDP, with TCP fallback on truncated replies", Upstream::Tcp(_) => "TCP", Upstream::Tls { .. } => "DoT, certificate verification required", Upstream::Https { .. } => "DoH, certificate verification required", _ => "Using the configured DNS transport and identity" }),
         "ok": false, "error": null, "rcode": null, "flags": null, "answer": [], "authority": [], "additional": []});
     match result {
         Err(_) => {
             output["error"] = json!({"code": "timeout", "message": format!("No complete DNS response within {timeout}ms")})
+        }
+        Ok(Err(e)) if e.is::<crate::upstream::InvalidResponse>() => {
+            output["error"] = json!({"code": "invalid_response", "message": format!("{e:#}")})
         }
         Ok(Err(e)) => {
             output["error"] = json!({"code": "query_failed", "message": format!("{e:#}")})

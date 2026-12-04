@@ -1292,6 +1292,7 @@ pub fn upstreams(state: &AppState) -> Value {
         .upstream
         .servers
         .iter()
+        .chain(&cfg.upstream.fallback_servers)
         .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
         .map(|u| u.label())
         .collect();
@@ -1311,6 +1312,7 @@ pub fn upstream_failures(state: &AppState, label: &str) -> ApiResult<ApiResponse
         .upstream
         .servers
         .iter()
+        .chain(&cfg.upstream.fallback_servers)
         .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
         .any(|u| u.label() == label)
     {

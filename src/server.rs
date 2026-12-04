@@ -494,6 +494,7 @@ fn upstreams_down(cfg: &crate::config::Config) -> Option<String> {
         .upstream
         .servers
         .iter()
+        .chain(&cfg.upstream.fallback_servers)
         .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
         .map(|u| u.label())
         .collect();

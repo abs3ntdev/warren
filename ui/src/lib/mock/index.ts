@@ -121,7 +121,7 @@ const localNames: [string, string[]][] = [
 	['nas.lan', ['192.168.0.81']],
 	['ha.lan', ['192.168.0.82']]
 ];
-export const upstreamLabels = ['https://dns.quad9.net/dns-query', 'tls://1.1.1.1', 'https://dns.google/dns-query', 'udp://9.9.9.10'];
+export const upstreamLabels = ['https://9.9.9.9/dns-query#dns.quad9.net', 'tls://1.1.1.1', 'https://8.8.8.8/dns-query#dns.google', 'udp://9.9.9.10'];
 
 function ipFor(name: string): string[] {
 	let h = 0;

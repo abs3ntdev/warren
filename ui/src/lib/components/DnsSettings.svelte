@@ -111,7 +111,11 @@
 			<div class="min-w-0 space-y-3">
 				<h3 class="label">Upstream resolution · reload</h3>
 				<label class="block text-sm">Upstream servers, one per line<textarea class="input mt-1 min-h-24 w-full font-mono text-xs" aria-label="Upstream servers" value={lines(values['upstream.servers'])} oninput={e => set('upstream.servers', split(e.currentTarget.value))}></textarea></label>
-				<p class="text-xs text-muted">UDP: udp://1.1.1.1:53 · TCP: tcp://1.1.1.1:53 · TLS: tls://1.1.1.1:853#cloudflare-dns.com</p>
+				<p class="text-xs text-muted">UDP: udp://1.1.1.1:53 · TCP: tcp://1.1.1.1:53 · TLS: tls://1.1.1.1:853#cloudflare-dns.com · HTTPS: https://1.1.1.1/dns-query#cloudflare-dns.com. Use h3:// for HTTP/3, quic:// for DoQ, or paste a supported sdns:// resolver stamp.</p>
+				<p class="text-xs text-muted">For a literal HTTPS endpoint, #dns-name sets its certificate identity. Without it the certificate must cover the IP. Hostname endpoints need a bootstrap resolver. Credentials and query strings are not supported.</p>
+				<label class="block text-sm">Bootstrap servers, one literal UDP endpoint per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Bootstrap servers" value={lines(values['upstream.bootstrap_servers'])} oninput={e => set('upstream.bootstrap_servers', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">Fallback upstream servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Fallback upstream servers" value={lines(values['upstream.fallback_servers'])} oninput={e => set('upstream.fallback_servers', split(e.currentTarget.value))}></textarea></label>
+				<p class="text-xs text-muted">Fallback runs only if the default upstream tier fails. NXDOMAIN is a reply, not a failure. Conditional forwarders never use this tier.</p>
 				<div class="grid grid-cols-2 gap-3">
 					<label class="text-sm">Timeout (ms)<input class="input mt-1 w-full" type="number" min="1" value={Number(values['upstream.timeout_ms'])} oninput={e => set('upstream.timeout_ms', e.currentTarget.valueAsNumber)} /></label>
 					<label class="text-sm">Strategy<select class="input mt-1 w-full" value={String(values['upstream.strategy'])} onchange={e => set('upstream.strategy', e.currentTarget.value)}><option value="race_all">Race all</option><option value="fastest_n">Fastest N</option></select></label>

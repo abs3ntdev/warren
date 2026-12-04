@@ -86,7 +86,11 @@ async fn diagnostic_api_security_transports_failures_and_admission() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_target = format!("tcp://{}", tcp.local_addr().unwrap());
     let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tls_target = format!("tls://{}#dns.test", tls.local_addr().unwrap());
+    // A configured literal may verify the IP SAN; custom DoT still requires a DNS name.
+    let tls_target = format!("tls://{}", tls.local_addr().unwrap());
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_addr = doh.local_addr().unwrap();
+    let doh_target = format!("https://{doh_addr}/dns-query#dns.test");
     let cert = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
     let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -151,7 +155,7 @@ async fn diagnostic_api_security_transports_failures_and_admission() {
     let path = dir.join("warren.jsonc");
     std::fs::write(&path, json!({
         "server":{"listen":["127.0.0.1:0"],"http_listen":null,"control_socket":dir.join("c.sock"),"state_dir":dir.join("state")},
-        "upstream":{"servers":[udp_target,tcp_target,silent_target,tls_target],"dnssec_check":{"enabled":false}},
+        "upstream":{"servers":[udp_target,tcp_target,silent_target,tls_target,doh_target],"dnssec_check":{"enabled":false}},
         "rewrites":[{"name":"answer.test","answer":"10.0.0.77"}],
         "api":{"tokens":[{"name":"admin","role":"admin","secret":{"file":"admin.token"}},{"name":"reader","role":"read","secret":{"file":"reader.token"}}]}
     }).to_string()).unwrap();
@@ -201,6 +205,15 @@ async fn diagnostic_api_security_transports_failures_and_admission() {
         "tls://127.0.0.1:853",
         "tls://127.0.0.1:853#127.0.0.1",
         "https://127.0.0.1:53",
+        "https://127.0.0.1:53/dns-query#dns.test",
+        "https://127.0.0.1:443/dns-query#dns.test",
+        "tcp://unlisted.example.test:53",
+        "https://unlisted.example.test/dns-query",
+        "quic://127.0.0.1:853#dns.test",
+        "h3://127.0.0.1:443/dns-query#dns.test",
+        &format!("https://{doh_addr}/other#dns.test"),
+        &format!("https://{doh_addr}/dns-query#other.test"),
+        &format!("https://{doh_addr}/dns-query"),
     ] {
         assert_eq!(
             call(
@@ -215,6 +228,25 @@ async fn diagnostic_api_security_transports_failures_and_admission() {
             "{bad}"
         );
     }
+    // Rejected HTTPS targets must not even open a connection to the configured socket.
+    let mut accepted = Box::pin(doh.accept());
+    assert!(futures::poll!(&mut accepted).is_pending());
+    let exact = call(
+        &state,
+        "POST",
+        Some("diagnostic-admin"),
+        Some(probe(&doh_target, "answer.test")),
+    );
+    let (response, _) = tokio::join!(exact, async {
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), accepted)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    });
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body.unwrap()["error"]["code"], "query_failed");
     for bad in [
         json!({"name":""}),
         json!({"name":".."}),

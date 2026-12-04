@@ -33,7 +33,10 @@
     "deny": [], // clients always dropped ("block this client" in the UI)
   },
   "upstream": {
+    // "bootstrap_servers": ["udp://1.1.1.1:53"], // required for hostname endpoints
+    // "fallback_servers": ["https://9.9.9.9/dns-query#dns.quad9.net"], // default resolver failures only
     "servers": [
+      // Optional DoH: "https://1.1.1.1/dns-query#cloudflare-dns.com",
       "tls://1.1.1.1:853#cloudflare-dns.com",
       "tls://1.0.0.1:853#cloudflare-dns.com",
       "tls://9.9.9.9:853#dns.quad9.net",

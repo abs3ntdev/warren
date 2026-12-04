@@ -86,6 +86,13 @@ pub enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Convert a local AdGuard upstream rule file into a validated configuration snippet.
+    ImportAdguardUpstreams {
+        file: PathBuf,
+        /// Literal bootstrap resolver for hostname targets (repeatable).
+        #[arg(long = "bootstrap-server")]
+        bootstrap: Vec<String>,
+    },
     /// Convert a Technitium appdata directory (apps/*/dnsApp.config, zones/*.zone) to warren JSONC.
     ImportTechnitium {
         dir: PathBuf,
@@ -672,6 +679,13 @@ async fn run(cli: Cli) -> Result<()> {
             print(cli.json, &v, |_| {
                 format!("{state}: recorded={recorded} alerted={alerted}")
             });
+        }
+        Cmd::ImportAdguardUpstreams { file, bootstrap } => {
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let snippet = crate::import::adguard::snippet(&text, bootstrap)?;
+            Config::from_jsonc(&snippet, "generated")?;
+            println!("{snippet}");
         }
         Cmd::ImportTechnitium { dir, output } => {
             let imp = crate::import::import(dir)?;

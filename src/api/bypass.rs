@@ -316,14 +316,13 @@ fn upstream_ips(cfg: &Config) -> HashSet<IpAddr> {
     cfg.upstream
         .servers
         .iter()
+        .chain(&cfg.upstream.fallback_servers)
         .chain(cfg.forwarders.iter().flat_map(|f| f.servers.iter()))
         .filter_map(|s| {
-            let rest = s.split_once("://").map_or(s.as_str(), |(_, r)| r);
-            let host = rest.split('#').next()?;
-            host.parse::<std::net::SocketAddr>()
+            crate::upstream::Upstream::parse(s)
+                .ok()?
+                .literal_addr()
                 .map(|a| a.ip())
-                .ok()
-                .or_else(|| host.trim_matches(['[', ']']).parse().ok())
         })
         .collect()
 }

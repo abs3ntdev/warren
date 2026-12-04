@@ -81,6 +81,14 @@
       },
       "type": "object"
     },
+    "AdguardMatch": {
+      "enum": [
+        "suffix",
+        "subdomains",
+        "single_label"
+      ],
+      "type": "string"
+    },
     "AllowReq": {
       "additionalProperties": false,
       "properties": {
@@ -1365,7 +1373,7 @@
           "type": "string"
         },
         "target": {
-          "description": "Literal UDP/TCP/DoT endpoint, optionally selected from metadata.",
+          "description": "Literal UDP/TCP/DoT endpoint or an exact configured target from metadata.",
           "type": "string"
         },
         "timeout_ms": {
@@ -1810,6 +1818,17 @@
     "ForwarderConfig": {
       "additionalProperties": false,
       "properties": {
+        "adguard": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdguardMatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "AdGuard route semantics (DS matches its parent). Empty servers select the default route."
+        },
         "servers": {
           "description": "Upstream URLs (same syntax as `upstream.servers`); bare `ip` or `ip:port` means UDP.",
           "items": {
@@ -5623,6 +5642,14 @@
     "UpstreamConfig": {
       "additionalProperties": false,
       "properties": {
+        "bootstrap_servers": {
+          "default": [],
+          "description": "Literal DNS resolver IPs (optional port, optional `udp://`) used exclusively to bootstrap hostname upstreams. Empty disables hostname endpoints; no system DNS fallback.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "consistency_sample": {
           "default": 0.0,
           "description": "Fraction of upstream queries (0..1) raced against every upstream to compare answers\n(rcode, answer present, record types, 0.0.0.0 sinkholes; IPs/TTLs ignored for CDNs).\nDivergence raises an alert. 0 (default) disables; ~0.01 is a good value.",
@@ -5668,6 +5695,14 @@
           "format": "double",
           "type": "number"
         },
+        "fallback_servers": {
+          "default": [],
+          "description": "Optional second tier raced only if the default upstream race fails without a DNS response.\nConditional forwarders never use it. Each tier uses the configured timeout independently.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "fastest_n": {
           "default": 2,
           "description": "Upstreams raced per query with `strategy: fastest_n`.",
@@ -5687,7 +5722,7 @@
             "tls://1.1.1.1:853#cloudflare-dns.com",
             "tls://9.9.9.9:853#dns.quad9.net"
           ],
-          "description": "Upstream URLs raced in parallel: `udp://1.1.1.1:53`, `tcp://...`, `tls://1.1.1.1:853#cloudflare-dns.com`.",
+          "description": "Primary upstream endpoints: UDP (bare IP or `udp://`), `tcp://`, `tls://`, `https://`, `h3://`, `quic://` or a supported `sdns://` stamp. Hostname endpoints need bootstrap servers.",
           "items": {
             "type": "string"
           },

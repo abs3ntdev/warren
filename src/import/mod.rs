@@ -6,6 +6,7 @@
 //! review it. Apps that may hold secrets (e.g. the Postgres query logger) are
 //! never read.
 
+pub mod adguard;
 pub mod zone;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -412,6 +413,7 @@ fn import_zones(dir: &Path, out: &mut Import) -> Result<()> {
             .collect();
         if !fwd.is_empty() {
             out.config.forwarders.push(ForwarderConfig {
+                adguard: None,
                 zone: zone.clone(),
                 servers: fwd.into_iter().collect(),
             });
