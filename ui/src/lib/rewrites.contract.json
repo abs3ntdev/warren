@@ -1,0 +1,10 @@
+{
+  "document": {
+    "hash": "contract-revision",
+    "rewrites": [
+      {"name":"split.lan", "answer":["10.0.0.1"], "action":null, "ttl":60, "answers":{"lan":"10.0.0.2","tailnet":["100.64.0.2"]}, "views":["lan"]},
+      {"name":"scalar.lan", "answer":"10.0.0.3", "action":null, "ttl":null}
+    ]
+  },
+  "views": [{"name":"lan", "clients":["10.0.0.0/8"], "providers":["static","docker"]}]
+}

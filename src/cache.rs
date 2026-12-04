@@ -200,6 +200,16 @@ impl Cache {
         }
     }
 
+    /// Whether existing entries have the requested lookup policy and capacity.
+    /// Persistence scheduling and predictive prefetch do not change cached entries.
+    pub(crate) fn matches_policy(&self, cfg: &CacheConfig) -> bool {
+        let old = &self.cfg;
+        (old.enabled, old.max_entries, old.min_ttl, old.max_ttl, old.negative_ttl,
+            old.serve_stale_secs, old.stale_answer_ttl, old.prefetch_secs)
+            == (cfg.enabled, cfg.max_entries, cfg.min_ttl, cfg.max_ttl, cfg.negative_ttl,
+                cfg.serve_stale_secs, cfg.stale_answer_ttl, cfg.prefetch_secs)
+    }
+
     fn ttl_of(&self, m: &Message) -> u32 {
         let ttl = if m.answers.is_empty() {
             // Negative answer: SOA minimum (RFC 2308), else configured default.

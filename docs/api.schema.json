@@ -3966,8 +3966,6 @@
     "Rewrite": {
       "properties": {
         "action": {
-          "default": "answer",
-          "description": "`answer` (default) or `upstream`.",
           "type": "string"
         },
         "answer": {
@@ -3978,8 +3976,20 @@
           },
           "type": "array"
         },
+        "answers": {
+          "additionalProperties": {
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "covered_by": {
-          "description": "Set when this rule is suppressed as redundant: `provider:pattern` of the rule that\nanswers instead (e.g. `static:*.asdf.cafe`). Ignored on write.",
           "type": [
             "string",
             "null"
@@ -3989,36 +3999,39 @@
           "type": "string"
         },
         "ptr": {
-          "description": "PTR target name (`action: ptr`, reverse names published by plugins with\n`hooks.rules.ptr`). Read-only.",
           "type": [
             "string",
             "null"
           ]
         },
         "shadowed_by": {
-          "description": "Set on a provider rule that never answers because a higher-precedence rule for the same\nname does (e.g. a config rewrite beats a plugin's DHCP name): `provider:pattern` of the winner.\nRead-only; a name conflict report.",
           "type": [
             "string",
             "null"
           ]
         },
         "source": {
-          "default": "config",
-          "description": "`config` (editable) or the provider name (read-only). Ignored on write.",
           "type": "string"
         },
         "ttl": {
-          "default": null,
           "format": "uint32",
           "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
+        },
+        "views": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "name"
+        "name",
+        "action",
+        "source"
       ],
       "type": "object"
     },
@@ -4107,6 +4120,25 @@
           "type": "boolean"
         }
       },
+      "type": "object"
+    },
+    "RewritesDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "rewrites": {
+          "items": {
+            "$ref": "#/$defs/RewriteConfig"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hash",
+        "rewrites"
+      ],
       "type": "object"
     },
     "Rollback": {
@@ -5997,6 +6029,9 @@
     "crate::cache::management::CachePage": {
       "$ref": "#/$defs/CachePage"
     },
+    "crate::config::ViewConfig": {
+      "$ref": "#/$defs/ViewConfig"
+    },
     "crate::metrics::PluginCallStats": {
       "$ref": "#/$defs/PluginCallStats"
     },
@@ -6023,6 +6058,9 @@
     },
     "plugins::PluginWrite": {
       "$ref": "#/$defs/PluginWrite"
+    },
+    "rewrites::RewritesDocument": {
+      "$ref": "#/$defs/RewritesDocument"
     },
     "settings::DnsSettingsChange": {
       "$ref": "#/$defs/DnsSettingsChange"

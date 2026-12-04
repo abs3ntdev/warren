@@ -1,0 +1,17 @@
+{
+  "plugins": [
+    {"name": "pangolin", "bundle": true, "publish": true},
+    {"name": "rebinding", "bundle": true, "publish": true},
+    {"name": "failover-a", "bundle": true, "publish": true},
+    {"name": "pg-querylog", "bundle": true, "publish": true},
+    {"name": "blocklist-http", "bundle": true, "publish": true},
+    {"name": "tailscale", "bundle": true, "publish": true},
+    {"name": "devices", "bundle": true, "publish": true},
+    {"name": "config-history", "bundle": true, "publish": true},
+    {"name": "insights", "bundle": true, "publish": true},
+    {"name": "example-leases", "bundle": false, "publish": false}
+  ],
+  "rust_fixtures": ["tests/plugins/misbehave", "tests/plugins/hotprobe"],
+  "rust_sdk": "sdk/rust",
+  "go_example": "sdk/go/examples/blocklist"
+}

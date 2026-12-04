@@ -88,10 +88,10 @@ async fn api(s: &Server, method: &str, path: &str, body: Option<Value>) -> (u16,
 }
 
 async fn add_rewrite(s: &Server, name: &str, ip: &str) -> u16 {
-    let (_, cur) = api(s, "GET", "/rewrites", None).await;
-    let mut rs: Vec<Value> = cur.as_array().unwrap().iter().filter(|r| r["source"] == "config").cloned().collect();
-    rs.push(json!({"name": name, "answer": [ip]}));
-    api(s, "PUT", "/rewrites", Some(Value::Array(rs))).await.0
+    let (status, mut document) = api(s, "GET", "/rewrites/config", None).await;
+    assert_eq!(status, 200, "{document}");
+    document["rewrites"].as_array_mut().unwrap().push(json!({"name": name, "answer": [ip]}));
+    api(s, "PUT", "/rewrites", Some(document)).await.0
 }
 
 fn has(s: &Server, name: &str) -> bool {

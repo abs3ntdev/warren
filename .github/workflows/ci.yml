@@ -15,6 +15,19 @@ env:
   WARREN_GIT_SHA: ${{ github.sha }}
 
 jobs:
+  build-maintenance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: just check-build
+      - run: |
+          for recipe in check lint-scripts ui cross docker install plugins go-example go-bindings; do
+            just --dry-run "$recipe"
+          done
+
   clippy:
     runs-on: ubuntu-latest
     env:
@@ -49,22 +62,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2
+      - name: Read plugin cache workspaces
+        id: plugin-cache
+        run: |
+          {
+            echo 'workspaces<<EOF'
+            python3 scripts/plugins.py workspaces
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            plugins/pangolin
-            plugins/rebinding
-            plugins/failover-a
-            plugins/pg-querylog
-            plugins/blocklist-http
-            plugins/tailscale
-            plugins/devices
-            plugins/config-history
-            plugins/insights
-            plugins/example-leases
-            tests/plugins/misbehave
-            tests/plugins/hotprobe
+          workspaces: ${{ steps.plugin-cache.outputs.workspaces }}
       # mold: much faster linking of the many large wasmtime test binaries.
       - uses: rui314/setup-mold@v1
       - uses: acifani/setup-tinygo@v2
@@ -74,9 +82,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-tools@1.263.0,cargo-nextest
-      - run: |
-          cd sdk/go/examples/blocklist
-          tinygo build -target=wasip2 -no-debug --wit-package ../../wit --wit-world plugin -o "$RUNNER_TEMP/go-blocklist.wasm" .
+      - run: python3 scripts/plugins.py go-build --output "$RUNNER_TEMP/go-blocklist.wasm"
       # pg_querylog test uses docker (available on ubuntu runners); go_sdk test uses the TinyGo build above.
       - run: cargo nextest run --no-fail-fast
         env:
@@ -113,6 +119,40 @@ jobs:
           name: ui-playwright
           path: ui/test-results
 
+  # Exercise the real API and embedded production UI using the existing static binary.
+  real-browser:
+    needs: [build]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: warren-x86_64-unknown-linux-musl
+          path: bin
+      - run: chmod +x ../bin/warren
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e:real
+        env:
+          CI: "true"
+          WARREN_REAL_BINARY: ../bin/warren
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: real-browser-playwright
+          path: ui/test-results/real
+
   plugins:
     runs-on: ubuntu-latest
     steps:
@@ -120,25 +160,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2
+      - name: Read plugin cache workspaces
+        id: plugin-cache
+        run: |
+          {
+            echo 'workspaces<<EOF'
+            python3 scripts/plugins.py workspaces
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            plugins/pangolin
-            plugins/rebinding
-            plugins/failover-a
-            plugins/pg-querylog
-            plugins/blocklist-http
-            plugins/tailscale
-            plugins/devices
-            plugins/config-history
-            plugins/insights
-            plugins/example-leases
+          workspaces: ${{ steps.plugin-cache.outputs.workspaces }}
       - run: |
-          mkdir -p plugins/dist
-          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history insights example-leases; do
-            (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2)
-            cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_${p//-/_}.wasm plugins/dist/$p.wasm
-          done
+          python3 scripts/plugins.py build
           sha256sum plugins/dist/*.wasm
       - uses: actions/upload-artifact@v5
         with:
@@ -148,7 +182,7 @@ jobs:
   # Each plugin as an OCI artifact: ghcr.io/<owner>/warren-plugin-<name>:<crate version>
   # (+ :latest on main). Pull with `warren plugin pull <ref> --sha256 <layer digest>`.
   plugins-oci:
-    needs: [test, clippy, plugins]
+    needs: [test, clippy, plugins, build-maintenance, real-browser]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -164,8 +198,8 @@ jobs:
       - run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
       - run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history insights; do
-            version=$(sed -n 's/^version = "\(.*\)"/\1/p' "plugins/$p/Cargo.toml" | head -1)
+          for p in $(python3 scripts/plugins.py list --group publish); do
+            version=$(python3 scripts/plugins.py version --group publish --name "$p")
             ref="ghcr.io/$owner/warren-plugin-$p"
             cd plugins/dist
             oras push "$ref:$version" --artifact-type application/vnd.warren.plugin.v1 "$p.wasm:application/wasm"
@@ -218,7 +252,7 @@ jobs:
           path: target/${{ matrix.target }}/release/warren
 
   image:
-    needs: [test, clippy, build, plugins]
+    needs: [test, clippy, build, plugins, build-maintenance, real-browser]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -238,6 +272,8 @@ jobs:
         with:
           name: warren-plugins
           path: plugins/dist
+      - name: Stage distributable plugins from the manifest
+        run: python3 scripts/plugins.py stage --group bundle --output plugins/bundle
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

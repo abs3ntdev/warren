@@ -31,6 +31,8 @@ pub struct Server {
     /// Peer config sync (`cluster.sync`).
     pub sync: crate::config_sync::ConfigSync,
     shutdown: watch::Sender<bool>,
+    /// Wake the persistence loop on reload so interval changes do not wait out the old timer.
+    cache_reconfigured: tokio::sync::Notify,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
 
@@ -117,6 +119,7 @@ impl Server {
             ),
             sync: crate::config_sync::ConfigSync::new(config_path.clone()),
             shutdown,
+            cache_reconfigured: tokio::sync::Notify::new(),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
 
@@ -131,9 +134,8 @@ impl Server {
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
         tasks.spawn(latency_sampler(rx.clone()));
         tasks.spawn(crate::upstream::dnssec::run(server.resolver.clone(), rx.clone()));
-        if cfg.cache.enabled && cfg.cache.persist {
-            tasks.spawn(cache_persister(server.clone(), rx.clone()));
-        }
+        // Always present: enabled/persist can be turned on by a later reload.
+        tasks.spawn(cache_persister(server.clone(), rx.clone()));
         // Providers register after `static` (done in Resolver::new), giving static > pangolin > docker.
         // They stop on shutdown; config reload does not restart them.
         for h in crate::providers::start(
@@ -189,7 +191,13 @@ impl Server {
             .as_ref()
             .context("server started without a config path")?;
         let cfg = Config::load(path)?;
+        let old = self.resolver.config();
+        let cache_schedule_changed = (old.cache.enabled, old.cache.persist, old.cache.persist_interval_secs)
+            != (cfg.cache.enabled, cfg.cache.persist, cfg.cache.persist_interval_secs);
         self.resolver.reload(&cfg)?;
+        if cache_schedule_changed {
+            self.cache_reconfigured.notify_one();
+        }
         // A plugin whose new version fails to load keeps its previous instance.
         self.plugins.apply(&cfg.plugins).await;
         crate::alerts::configure(&cfg.alerts);
@@ -580,8 +588,12 @@ async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
         let secs = server.resolver.config().cache.persist_interval_secs.max(10);
         tokio::select! {
             _ = stop.changed() => return,
+            _ = server.cache_reconfigured.notified() => continue,
             _ = tokio::time::sleep(Duration::from_secs(secs)) => {
-                if let Err(e) = server.save_cache() {
+                let cfg = server.resolver.config();
+                if cfg.cache.enabled && cfg.cache.persist
+                    && let Err(e) = server.save_cache()
+                {
                     tracing::warn!("periodic cache persist failed: {e:#}");
                 }
             }

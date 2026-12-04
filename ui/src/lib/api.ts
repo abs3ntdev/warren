@@ -49,6 +49,7 @@ import type {
 	SearchLeaks,
 	ClientAttribution
 } from './types';
+import type { RewritesDocument } from './rewrites';
 
 export const BASE = '/api/v1';
 const TOKEN_KEY = 'warren.token';
@@ -201,7 +202,8 @@ export const api = {
 	refreshLists: () => request<RefreshResult[]>('POST', '/blocklists/refresh'),
 
 	rewrites: () => request<Rewrite[]>('GET', '/rewrites'),
-	saveRewrites: (rw: Rewrite[]) => request<Rewrite[]>('PUT', '/rewrites', { body: rw.filter((r) => r.source === 'config') }),
+	rewriteConfig: () => request<RewritesDocument>('GET', '/rewrites/config'),
+	saveRewrites: (document: RewritesDocument) => request<RewritesDocument>('PUT', '/rewrites', { body: document }),
 	views: () => request<View[]>('GET', '/views'),
 
 	config: () => request<ConfigDoc>('GET', '/config'),

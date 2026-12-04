@@ -23,7 +23,10 @@ pub mod impact;
 pub mod topology;
 pub mod oidc;
 pub mod plugins;
+pub mod rewrites;
 pub mod settings;
+
+pub use rewrites::Rewrite;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -407,40 +410,6 @@ pub struct RefreshResult {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
-pub struct Rewrite {
-    pub name: String,
-    #[serde(default)]
-    pub answer: Vec<IpAddr>,
-    /// `answer` (default) or `upstream`.
-    #[serde(default = "answer_action")]
-    pub action: String,
-    #[serde(default)]
-    pub ttl: Option<u32>,
-    /// `config` (editable) or the provider name (read-only). Ignored on write.
-    #[serde(default = "config_source")]
-    pub source: String,
-    /// Set when this rule is suppressed as redundant: `provider:pattern` of the rule that
-    /// answers instead (e.g. `static:*.asdf.cafe`). Ignored on write.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub covered_by: Option<String>,
-    /// PTR target name (`action: ptr`, reverse names published by plugins with
-    /// `hooks.rules.ptr`). Read-only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ptr: Option<String>,
-    /// Set on a provider rule that never answers because a higher-precedence rule for the same
-    /// name does (e.g. a config rewrite beats a plugin's DHCP name): `provider:pattern` of the winner.
-    /// Read-only; a name conflict report.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shadowed_by: Option<String>,
-}
-fn answer_action() -> String {
-    "answer".into()
-}
-fn config_source() -> String {
-    "config".into()
-}
-
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigDoc {
     /// Content hash of the raw config files; pass back as `hash` on writes (409 if stale).
@@ -544,7 +513,10 @@ fn percent_decode(s: &str) -> String {
 
 /// Dispatch one request. Never panics on bad input; errors become JSON error bodies.
 pub async fn handle(state: &AppState, req: ApiRequest) -> ApiResponse {
-    match route(state, &req).await {
+    // Keep the management dispatch future out of every caller's async state. Its
+    // mutation branches include config validation and reload, which otherwise
+    // multiply debug stack usage through nested handler futures.
+    match Box::pin(route(state, &req)).await {
         Ok(r) => r,
         Err(e) => {
             let headers = match e.retry_after {
@@ -651,9 +623,13 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("POST", ["blocklists", "refresh"]) | ("POST", ["lists", "refresh"]) => ok(refresh(state).await),
         ("PUT", ["blocklists", name]) | ("PUT", ["lists", name]) => list_upsert(state, Some(name), from_body(b)?).await,
         ("DELETE", ["blocklists", name]) | ("DELETE", ["lists", name]) => list_delete(state, name).await,
-        ("GET", ["rewrites"]) => ok(rewrites(state)),
-        ("PUT", ["rewrites"]) => rewrites_put(state, from_body(b)?).await,
-        ("GET", ["views"]) => ok(Vec::<Value>::new()),
+        ("GET", ["rewrites"]) => ok(rewrites::list(state)),
+        ("GET", ["rewrites", "config"]) => rewrites::get(state),
+        ("PUT", ["rewrites"]) => {
+            let document = from_body(b).map_err(|e| ApiError::bad_request(format!("expected {{hash, rewrites}} from GET /rewrites/config: {}", e.message)))?;
+            rewrites::put(state, document).await
+        }
+        ("GET", ["views"]) => ok(rewrites::views(state)),
         ("GET", ["config"]) => ok(config_doc(state)?),
         ("PUT", ["config"]) => config_put(state, from_body(b)?).await,
         ("POST", ["config", "apply"]) => config_apply(state, from_body(b)?).await,
@@ -1277,78 +1253,6 @@ pub async fn refresh(state: &AppState) -> Vec<RefreshResult> {
         .collect()
 }
 
-pub fn rewrites(state: &AppState) -> Vec<Rewrite> {
-    let cfg = state.cfg();
-    let store = state.server.resolver.rewrites();
-    let covered = |source: &str, name: &str| {
-        let n = crate::rewrite::normalize(name);
-        store.suppressed_for(&n).into_iter().find(|s| s.provider == source).map(|s| s.covered_by)
-    };
-    let mut out: Vec<Rewrite> = cfg
-        .rewrites
-        .iter()
-        .map(|r| Rewrite {
-            name: r.name.clone(),
-            answer: r.answer.as_ref().map(|a| a.to_vec()).unwrap_or_default(),
-            action: if r.action == Some(crate::config::RewriteAction::Upstream) { "upstream".into() } else { "answer".into() },
-            ttl: r.ttl,
-            source: "config".into(),
-            covered_by: covered("static", &r.name),
-            ptr: None,
-            shadowed_by: None,
-        })
-        .collect();
-    let shadowed = |provider: &str, rule: &crate::rewrite::RewriteRule| {
-        if rule.pattern.starts_with("*.") || !rule.view.is_empty() {
-            return None;
-        }
-        store.lookup(&rule.pattern).filter(|m| m.provider != provider && m.rule.pattern == rule.pattern).map(|m| format!("{}:{}", m.provider, m.rule.pattern))
-    };
-    for (provider, rule) in store.all() {
-        if provider == "static" {
-            continue;
-        }
-        let shadowed_by = shadowed(&provider, &rule);
-        let (answer, action, ttl) = match rule.target {
-            crate::rewrite::RewriteTarget::Answer { ips, ttl } => (ips, "answer", Some(ttl)),
-            crate::rewrite::RewriteTarget::Upstream => (vec![], "upstream", None),
-        };
-        let covered_by = covered(&provider, &rule.pattern);
-        out.push(Rewrite { name: rule.pattern, answer, action: action.into(), ttl, source: provider, covered_by, ptr: None, shadowed_by });
-    }
-    for (provider, p) in store.all_ptr() {
-        let shadowed_by = store.lookup(&p.pattern).filter(|m| m.provider != provider).map(|m| format!("{}:{}", m.provider, m.rule.pattern));
-        out.push(Rewrite { name: p.pattern, answer: vec![], action: "ptr".into(), ttl: Some(p.ttl), source: provider, covered_by: None, ptr: Some(p.name), shadowed_by });
-    }
-    out
-}
-
-pub async fn rewrites_put(state: &AppState, rs: Vec<Rewrite>) -> ApiResult<ApiResponse> {
-    let mut v = vec![];
-    for r in rs.into_iter().filter(|r| r.source == "config") {
-        let mut o = serde_json::Map::new();
-        o.insert("name".into(), json!(r.name));
-        match r.action.as_str() {
-            "answer" => {
-                if r.answer.is_empty() {
-                    return Err(ApiError::bad_request(format!("rewrite {}: answer is empty", r.name)));
-                }
-                o.insert("answer".into(), if r.answer.len() == 1 { json!(r.answer[0]) } else { json!(r.answer) });
-            }
-            "upstream" => {
-                o.insert("action".into(), json!("upstream"));
-            }
-            a => return Err(ApiError::bad_request(format!("rewrite {}: bad action {a}", r.name))),
-        }
-        if let Some(t) = r.ttl {
-            o.insert("ttl".into(), json!(t));
-        }
-        v.push(Value::Object(o));
-    }
-    modify(state, None, "api: rewrites updated", |_, files, _| edit::set_section(files, &[], "rewrites", &Value::Array(v)).map_err(|e| ApiError::bad_request(format!("{e:#}")))).await?;
-    ok(rewrites(state))
-}
-
 pub fn config_doc(state: &AppState) -> ApiResult<ConfigDoc> {
     let path = state.server.config_path.as_ref().ok_or_else(|| ApiError::not_found("server started without a config path"))?;
     let (dir, files) = edit::read_sources(path)?;
@@ -1567,6 +1471,7 @@ pub fn schema_json() -> String {
         add!(BypassResp, BypassSettings, Toggles);
     }
     add!(cache::CacheQuery, cache::CachePurge, crate::cache::management::CachePage);
+    add!(rewrites::RewritesDocument, crate::config::ViewConfig);
     add!(settings::DnsSettingsChange, diagnostics::DnsQuery);
     add!(backups::Backup, backups::PreviewReq, backups::RestoreReq, backups::PreviewResp, backups::RestoreResp);
     add!(stale::StaleQuery, stale::StaleResp, stale::StaleRemoveReq, stale::StaleRemoved);

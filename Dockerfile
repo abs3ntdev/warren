@@ -21,7 +21,7 @@ ARG TARGETARCH
 #   docker buildx build --build-arg WARREN_GIT_SHA=$(git rev-parse --short=12 HEAD) ...
 ARG WARREN_GIT_SHA=unknown
 ENV WARREN_GIT_SHA=$WARREN_GIT_SHA
-RUN apt-get update && apt-get install -y --no-install-recommends cmake clang python3-pip \
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang python3 python3-pip \
  && pip3 install --break-system-packages ziglang \
  && cargo install --locked cargo-zigbuild \
  && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl wasm32-wasip2
@@ -35,11 +35,7 @@ RUN case "$TARGETARCH" in \
     esac \
  && cargo zigbuild --release --locked --target "$T" \
  && cp "target/$T/release/warren" /warren \
- && mkdir -p /plugins \
- && for p in pangolin rebinding failover-a pg-querylog blocklist-http tailscale devices config-history insights; do \
-      (cd plugins/$p && cargo build --release --locked --target wasm32-wasip2) \
-      && cp plugins/$p/target/wasm32-wasip2/release/warren_plugin_$(echo $p | tr - _).wasm /plugins/$p.wasm || exit 1; \
-    done
+ && python3 scripts/plugins.py build --group bundle --output /plugins
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /warren /usr/local/bin/warren

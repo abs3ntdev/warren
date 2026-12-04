@@ -77,7 +77,10 @@ async fn api_over_http() {
     // Read token: GET ok, write forbidden.
     let r = c.get(format!("{base}/rewrites")).bearer_auth("e2e-reader-secret").send().await.unwrap();
     assert_eq!(r.status(), 200);
-    let body = json!([{"name": "nas.lan", "answer": ["10.0.0.9"]}]);
+    let document = c.get(format!("{base}/rewrites/config")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(document.status(), 200);
+    let document = js(document).await;
+    let body = json!({"hash": document["hash"], "rewrites": [{"name": "nas.lan", "answer": ["10.0.0.9"]}]});
     let r = c.put(format!("{base}/rewrites")).bearer_auth("e2e-reader-secret").header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
     assert_eq!(r.status(), 403);
     assert_eq!(js(r).await["error"]["code"], "forbidden");

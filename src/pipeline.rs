@@ -152,6 +152,9 @@ struct Forwarder {
 /// Config-derived parts swapped atomically on reload.
 struct Runtime {
     cfg: Config,
+    /// The cache generation travels with this runtime snapshot, so lookups need no
+    /// extra lock or atomic load. Reload changes policy by replacing this Arc.
+    cache: Arc<Cache>,
     acl: Vec<IpNet>,
     /// `acl.deny`: clients dropped even when inside `acl.allow`.
     deny: Vec<IpNet>,
@@ -176,7 +179,7 @@ impl Runtime {
         self.views.iter().find(|v| v.clients.is_empty() || v.clients.iter().any(|n| n.contains(&client)))
     }
 
-    fn new(cfg: &Config) -> Result<Self> {
+    fn new(cfg: &Config, cache: Arc<Cache>) -> Result<Self> {
         upstream::set_idle_timeout(Duration::from_millis(cfg.upstream.idle_timeout_ms));
         upstream::score::configure(&cfg.upstream);
         let parse = |v: &[String]| v.iter().map(|s| Upstream::parse(s)).collect::<Result<Vec<_>>>();
@@ -189,6 +192,7 @@ impl Runtime {
         forwarders.sort_by_key(|f| std::cmp::Reverse(f.zone.len()));
         Ok(Self {
             cfg: cfg.clone(),
+            cache,
             acl: cfg.acl.allow.clone(),
             deny: cfg.acl.deny.clone(),
             upstreams: parse(&cfg.upstream.servers)?,
@@ -208,7 +212,6 @@ struct Inner {
     rt: RwLock<Arc<Runtime>>,
     rewrites: RewriteStore,
     blocker: Blocker,
-    cache: Arc<Cache>,
     temp: TempRules,
     /// In-flight upstream fetches keyed by cache key + forwarder zone. Only touched on cache miss / refresh.
     flights: crate::singleflight::Group<String, Flight>,
@@ -309,13 +312,12 @@ impl Resolver {
         let rewrites = RewriteStore::default();
         let me = Self {
             inner: Arc::new(Inner {
-                rt: RwLock::new(Arc::new(Runtime::new(cfg)?)),
+                rt: RwLock::new(Arc::new(Runtime::new(cfg, Arc::new(Cache::new(&cfg.cache)))?)),
                 blocker: {
                     let b = Blocker::new(&cfg.blocking);
                     b.spawn_schedule_ticker();
                     b
                 },
-                cache: Arc::new(Cache::new(&cfg.cache)),
                 temp: TempRules::default(),
                 flights: Default::default(),
                 rewrites,
@@ -344,8 +346,18 @@ impl Resolver {
     }
 
     /// Apply a new config (does not rebind listeners).
+    /// Cache policy/capacity changes start a cold cache with reset cache counters.
+    /// Unchanged cache policy keeps warm entries. Requests, refreshes and persistence
+    /// already using an older runtime may finish against its retired cache, but cannot
+    /// populate the new generation.
     pub fn reload(&self, cfg: &Config) -> Result<()> {
-        let rt = Runtime::new(cfg)?;
+        let current = self.rt();
+        let cache = if current.cache.matches_policy(&cfg.cache) {
+            current.cache.clone()
+        } else {
+            Arc::new(Cache::new(&cfg.cache))
+        };
+        let rt = Runtime::new(cfg, cache)?;
         self.publish_static(cfg);
         self.inner.blocker.configure(&cfg.blocking);
         self.inner.predictor.set_max_names(cfg.cache.predictive.max_names);
@@ -372,8 +384,10 @@ impl Resolver {
     pub fn blocker(&self) -> &Blocker {
         &self.inner.blocker
     }
-    pub fn cache(&self) -> &Cache {
-        &self.inner.cache
+    /// Current cache generation. Holding this Arc pins that generation across reload.
+    /// Call again for subsequent management operations to observe the current policy.
+    pub fn cache(&self) -> Arc<Cache> {
+        self.rt().cache.clone()
     }
     pub fn temp_rules(&self) -> &TempRules {
         &self.inner.temp
@@ -408,10 +422,9 @@ impl Resolver {
         blocker.copy_lists_from(&self.inner.blocker);
         let me = Self {
             inner: Arc::new(Inner {
-                rt: RwLock::new(Arc::new(Runtime::new(cfg)?)),
-                blocker,
                 // Read-only view of the live cache so both sides of a diff see the same upstream answers.
-                cache: self.inner.cache.clone(),
+                rt: RwLock::new(Arc::new(Runtime::new(cfg, self.cache())?)),
+                blocker,
                 temp: self.inner.temp.detached_copy(),
                 flights: Default::default(),
                 rewrites,
@@ -715,7 +728,7 @@ impl Resolver {
         if rt.cfg.cache.predictive.enabled && !self.inner.sandbox {
             self.predict_record(&key, route, &q, dnssec, local);
         }
-        if let Some(hit) = self.inner.cache.get(&key) {
+        if let Some(hit) = rt.cache.get(&key) {
             if hit.predicted {
                 crate::cache::predict::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -800,7 +813,7 @@ impl Resolver {
                 // Per-group verdict computed once here; cache hits then test a single bit.
                 let verdict = (!info.is_empty()).then(|| me.inner.blocker.answer_verdict(&info));
                 if !me.inner.sandbox {
-                    me.inner.cache.insert_origin(key, &up, info.clone(), verdict, predicted);
+                    rt.cache.insert_origin(key, &up, info.clone(), verdict, predicted);
                 }
                 Ok(Arc::new(Fetched { msg: up, label, steps: scratch.steps, info, verdict }))
             })
@@ -863,7 +876,7 @@ impl Resolver {
         let budget = (pc.max_qps as u64 * pc.interval_secs.max(1)) as usize;
         let mut n = 0;
         for (key, ctx, _) in self.inner.predictor.candidates(t, pc.min_count, budget) {
-            if self.inner.cache.ttl_left(&key).is_some_and(|l| l > pc.lead_secs) {
+            if rt.cache.ttl_left(&key).is_some_and(|l| l > pc.lead_secs) {
                 continue;
             }
             // Upstream set for the route as of now (forwarder zones may have changed on reload).
@@ -1240,7 +1253,7 @@ mod tests {
         // Hit on the predicted entry is attributed.
         let hits = crate::cache::predict::hits_total();
         for _ in 0..100 {
-            if r.inner.cache.get("popular.test|A").is_some_and(|h| h.predicted) {
+            if r.cache().get("popular.test|A").is_some_and(|h| h.predicted) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

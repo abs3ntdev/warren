@@ -304,6 +304,8 @@ export interface Rewrite {
 	answer: string[];
 	action: 'answer' | 'upstream' | 'ptr';
 	ttl: number | null;
+	answers?: Record<string, string[]> | null;
+	views?: string[];
 	/** PTR target (`action: ptr`, reverse names from plugins with `hooks.rules.ptr`). */
 	ptr?: string | null;
 	/** Provider rule that never answers: `provider:pattern` of the higher-precedence rule for the same name. */
@@ -314,8 +316,11 @@ export interface Rewrite {
 	covered_by?: string | null;
 }
 
-/** `GET /views` returns `[]` until views land server-side; element shape is not specified yet. */
-export type View = unknown;
+export interface View {
+	name: string;
+	clients: string[];
+	providers?: string[];
+}
 
 export interface Snapshot {
 	id: string;

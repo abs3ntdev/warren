@@ -386,7 +386,7 @@ from the devices plugin. A warning is one client + domain at or above `heavy` qu
 
 ## Rewrites
 
-`Rewrite = {name, answer: [ip], action: answer|upstream|ptr, ttl, source, covered_by?, ptr?, shadowed_by?}`.
+`Rewrite = {name, answer: [ip], action: answer|upstream|ptr, ttl, source, answers?: {view: [ip]}, views?: [name], covered_by?, ptr?, shadowed_by?}`.
 `source` is `config` (editable) or the provider (`pangolin`, `docker`, `tailscale`, `plugin:<name>`, or a
 plugin's `hooks.rules.provider`, any label such as `dhcp` or `unifi`), which is read-only. `action: ptr` rows are reverse names
 (`in-addr.arpa` / `ip6.arpa`) from plugins with `hooks.rules.ptr`, `ptr` is the target name.
@@ -395,9 +395,25 @@ rule for the same name does (name conflict, e.g. a config rewrite beats a plugin
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/rewrites` | none | `[Rewrite]` (config first, then providers) |
-| PUT | `/rewrites` | `[Rewrite]` (entries with `source != config` are ignored) | `[Rewrite]`. Replaces `rewrites` |
-| GET | `/views` | none | `[]` (until views land) |
+| GET | `/rewrites` | none | `[Rewrite]` display inventory (config first, then providers), not the editable document |
+| GET | `/rewrites/config` | none | `RewritesDocument = {hash, rewrites: [RewriteConfig]}` containing only editable static configuration |
+| PUT | `/rewrites` | `RewritesDocument` with the hash from `/rewrites/config` | Updated `RewritesDocument`. Replaces static `rewrites` after revision checking |
+| GET | `/views` | none | `[ViewConfig]`, the configured views in matching order |
+
+`RewriteConfig = {name, answer?: ip|[ip], action?: answer|upstream, ttl?, answers?: {view: ip|[ip]}, views?: [name]}`
+uses the configuration representation, preserving per-view answers and view restrictions. Fetch
+`/rewrites/config` before editing and submit its `hash` with the complete static rewrite array.
+Do not save the `/rewrites` display inventory: legacy bare-array PUT bodies return `400`, rather
+than silently losing split-horizon fields or copying provider-derived rows. Stale hashes return
+`409`. An identity-only sibling `local.jsonc` overlay is preserved. If that overlay defines
+rewrites, this editable document workflow returns `409` rather than flattening its rules. Use
+directory configuration or the JSONC editor for that layout. Shared configuration must also
+validate independently, so views referenced by shared rewrites must be defined there.
+
+`ViewConfig = {name, clients: [CIDR], providers?: [name]}`. Views match clients in configuration
+order, with the first matching view winning. Empty `clients` is a catch-all and empty `providers`
+allows all rewrite providers. Rewrite `answers` may include `default` for clients without a
+matching per-view answer.
 
 ### Unused rules
 

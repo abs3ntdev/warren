@@ -426,7 +426,7 @@ const configText = () => `{
   },
   "cache": { "enabled": true, "max_entries": 100000 },
   "rewrites": ${JSON.stringify(
-		rewritesState.filter((r) => r.source === 'config').map((r) => ({ name: r.name, ...(r.answer.length ? { answer: r.answer } : {}), ...(r.action === 'upstream' ? { action: 'upstream' } : {}), ...(r.ttl ? { ttl: r.ttl } : {}) })),
+		rewritesState.filter((r) => r.source === 'config').map((r) => ({ name: r.name, ...(r.answer.length ? { answer: r.answer } : {}), ...(r.action === 'upstream' ? { action: 'upstream' } : {}), ...(r.ttl != null ? { ttl: r.ttl } : {}), ...(r.answers ? { answers: r.answers } : {}), ...(r.views?.length ? { views: r.views } : {}) })),
 		null,
 		2
 	).replace(/\n/g, '\n  ')},
@@ -672,6 +672,11 @@ export async function handle(req: Request): Promise<Response> {
 	if (path === '/settings/dns' || path === '/settings/dns/preview') {
 		const { dnsSettingsMock } = await import('./dns-settings');
 		return dnsSettingsMock(m, path, req, { text: currentText, hash: () => cfgHash, save: saveDemoConfig, sync: () => syncState, json, err });
+	}
+	if ((path === '/rewrites' && (m === 'GET' || m === 'PUT')) || ((path === '/rewrites/config' || path === '/views') && m === 'GET')) {
+		const { rewritesMock } = await import('./rewrites');
+		const bumpHash = () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0'));
+		return rewritesMock({ rewrites: () => rewritesState, setRewrites: (r) => (rewritesState = r), hash: () => cfgHash, bumpHash, json, err }, m, path, req);
 	}
 
 	if (path === '/cache' || path.startsWith('/cache/')) {
@@ -994,15 +999,6 @@ export async function handle(req: Request): Promise<Response> {
 				listsState[i] = { ...listsState[i], name: l.name, url: l.url ?? null, path: l.path ?? null, format: l.format ?? 'auto' };
 				return json({ ...listsState[i], used_by: usedBy(l.name) });
 			}
-			case path === '/rewrites' && m === 'GET':
-				return json(rewritesState);
-			case path === '/rewrites' && m === 'PUT': {
-				const rw = await body<Rewrite[]>();
-				rewritesState = [...rw.map((r) => ({ ...r, source: 'config' })), ...rewritesState.filter((r) => r.source !== 'config')];
-				return json(rewritesState);
-			}
-			case path === '/views':
-				return json([]);
 			case path === '/config' && m === 'GET':
 				return json(configDoc(currentText()));
 			case path === '/config' && m === 'PUT': {

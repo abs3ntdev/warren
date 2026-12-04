@@ -1,6 +1,6 @@
 # AGENTS.md
 
-warren (formerly splitdns) is a Rust DNS server (replacing Technitium) managed by agents through a CLI with `--json`, a Unix control socket and JSONC config in git. Read `SPEC.md` for the full roadmap. Phase 1 (this code) is the core server.
+warren (formerly splitdns) is a Rust DNS server (replacing Technitium) managed by agents through a CLI with `--json`, a Unix control socket and JSONC config in git. Read `SPEC.md` for the roadmap, but use current source and this file for implemented architecture: the server includes the core resolver, background query logging, plugins and the embedded web UI.
 
 ## Build and test
 
@@ -57,7 +57,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe
 ```
 
 HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`; `503` + `status: degraded` + `reason` when every upstream is down per `health {upstream_failures: 3, upstream_down_secs: 30}`, computed from the upstream scoreboard's `failing_since` only on request, zero query-path cost), `GET /metrics` (Prometheus) and `GET /plugins/<name>/<method>?k=v` (generic: plugin `control.call(method, {"k": "v"})`, JSON; 404 unknown plugin, 400 plugin error), e.g. `/plugins/insights/summary?since=1h` for a Grafana JSON/Infinity datasource.
-Every other path on `http_listen` is the embedded web UI (`src/ui.rs`, rust-embed of `ui/build`, chosen by `build.rs`; a placeholder page when `ui/build` is missing so `cargo test` needs no node): GET/HEAD files with mime types, `/_app/immutable/*` cached for a year, everything else `no-cache`, unknown route-like paths get `index.html`, missing assets (`/_app/*` or a known file extension) 404. `api.ui: false` disables it. Build the UI first (`just ui`) for a real bundle; the Dockerfile and CI do.
+Every other path on `http_listen` is the embedded web UI (`src/ui.rs`, rust-embed of `ui/build`, chosen by `build.rs`; a placeholder page when `ui/build` is missing so `cargo test` needs no node): GET/HEAD files with mime types, `/_app/immutable/*` cached for a year, everything else `no-cache`, unknown route-like paths get `index.html`, missing assets (`/_app/*` or a known file extension) 404. `api.ui: false` disables UI serving at runtime without removing embedded assets or disabling the API, health or metrics endpoints. This runtime toggle is the accepted deployment control, and no build-time UI exclusion feature is required. Build the UI first (`just ui`) for a real bundle; the Dockerfile and CI do.
 Control method `vrrp.state {state}` backs `notify-state`.
 
 ## Pipeline (src/pipeline.rs)
@@ -69,7 +69,7 @@ Every stage appends a `TraceStep {stage, decision, rule, detail}`. `decided_by` 
 3. `rewrite`: most specific wins (exact > longer wildcard > shorter). `answer` IPs or `action = "upstream"` to punch a hole in a wildcard. Ties go to the earliest registered provider (`static` first).
 4. `forwarder`: conditional forwarding by zone suffix (longest zone wins). Forwarded names skip blocking and rebinding.
 5. `blocking`: client -> group by longest CIDR match; group `allow` > `block` > lists. Suffix matching. NXDOMAIN with SOA TTL `blocking.nxdomain_ttl` (alias `blocked_ttl`), overridden per group by `groups[].blocked_ttl`, raised by `blocking.adaptive_ttl {threshold_per_hour, ttl, max_entries}` for (client, name) pairs blocked more than N times an hour. `src/blocking/adaptive.rs`: counted on the log drain thread (needs a query-log plugin), storms published as an ArcSwap set read only in the cold `blocked_ttl_slow`. The blocked path calls out-of-line `nxdomain_blocked`, which reads one precomputed `fixed_blocked_ttl` when no override is set. Metrics `warren_blocked_ttl_extended_total`, `warren_blocked_ttl_hot_pairs`. Cachegrind vs e6ef9eb: default 14,724.00 -> 14,724.67, blocking_group 22,712.99 -> 22,350.99.
-6. `cache` then `upstream`: moka cache with serve-stale and prefetch (background refresh when stale or near expiry). Upstreams (`udp://`, `tcp://`, `tls://ip:853#sni`) are raced, first success wins.
+6. `cache` then `upstream`: quick_cache cache with resolver-managed TTL, serve-stale and prefetch (background refresh when stale or near expiry). Upstreams (`udp://`, `tcp://`, `tls://ip:853#sni`) are raced, first success wins. Cache policy/capacity changes on reload publish a fresh cache generation with reset cache counters; unchanged policy retains warm entries. In-flight requests keep their old generation and cannot refill its replacement. The background persister follows runtime enable/persist/interval changes; manual save remains explicit.
 7. `rebinding`: strip private A/AAAA from upstream answers unless name is under `rebinding.private_domains`.
 
 ## Layout
@@ -140,7 +140,7 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
   The built-in pangolin provider stays until side-by-side validation is done.
 - Reference plugins (all on `sdk/rust`, API 0.2): `plugins/pangolin` (rules), `plugins/rebinding` (response.post),
   `plugins/failover-a` (request.resolve + TCP health checks in `rules`, shared via kv), `plugins/pg-querylog`
-  (query-log -> PostgreSQL over allow_net, simple-query protocol + SCRAM), `plugins/blocklist-http` (blocklist-source).
+  (query-log -> PostgreSQL over allow_net, using `postgres-protocol` message framing and authentication helpers), `plugins/blocklist-http` (blocklist-source).
   `plugins/tailscale` (rules: tailnet devices -> `<host>.<suffix>` A/AAAA; secrets `api_key` or
   `oauth_client_id`+`oauth_client_secret`; tag filters; tests in `tests/plugin_tailscale.rs`). There is no built-in
   tailscale provider.
@@ -279,6 +279,8 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 
 Dockerfile (cargo-zigbuild static musl, distroless, amd64+arm64), `deploy/docker/docker-compose.yml` (Unraid), `deploy/systemd/` (DietPi unit + sync timer), `deploy/sync.sh` (git pull, validate, reload, rollback), `deploy/keepalived/` (conf, `check_dns.sh` real dig, `notify.sh`), `deploy/grafana/warren.json`. `just check` runs build/clippy/test/shellcheck, `just cross` builds both musl targets, `just plugins` builds the WASM plugins into `plugins/dist/`. CI: `.github/workflows/ci.yml`. Tailscale split DNS setup is in deploy/README.md.
 
-## Not yet implemented (later phases)
+## Roadmap boundary
 
-query log, DoH upstreams.
+Query logging is implemented through background query-log hooks and the pg-querylog plugin, with query-history API and UI integration. DoH upstreams remain unimplemented (DoH client listeners are implemented).
+
+`docs/library-audit.md` distinguishes the historical 2026-12-02 audit from current decisions. Hyper HTTP, quick_cache, postgres-protocol and the release profile are already in place, not pending migrations.

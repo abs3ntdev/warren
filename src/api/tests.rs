@@ -360,13 +360,15 @@ async fn groups_allow_lists_rewrites_edit_config_preserving_comments() {
     // Rewrites: replace config entries; provider rules are read-only (none here).
     let (_, v) = call(&s, "GET", "/rewrites", Some(READER), None).await;
     assert_eq!(v, json!([{"name": "nas.lan", "answer": ["10.0.0.5"], "action": "answer", "ttl": null, "source": "config"}]));
-    let body = json!([{"name": "nas.lan", "answer": ["10.0.0.6", "10.0.0.7"]}, {"name": "*.ext.lan", "action": "upstream"}]);
+    let (st, document) = call(&s, "GET", "/rewrites/config", Some(READER), None).await;
+    assert_eq!(st, 200, "{document}");
+    let body = json!({"hash": document["hash"], "rewrites": [{"name": "nas.lan", "answer": ["10.0.0.6", "10.0.0.7"]}, {"name": "*.ext.lan", "action": "upstream"}]});
     let (st, v) = call(&s, "PUT", "/rewrites", Some(ADMIN), Some(body)).await;
     assert_eq!(st, 200, "{v}");
-    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v["rewrites"].as_array().unwrap().len(), 2);
     assert_eq!(s.server.resolver.config().rewrites.len(), 2);
     assert!(std::fs::read_to_string(&path).unwrap().contains("// warren test config"));
-    assert_eq!(call(&s, "PUT", "/rewrites", Some(ADMIN), Some(json!([{"name": "x.lan", "answer": []}]))).await.0, 400);
+    assert_eq!(call(&s, "PUT", "/rewrites", Some(ADMIN), Some(json!({"hash": v["hash"], "rewrites": [{"name": "x.lan", "answer": []}]}))).await.0, 400);
 
     // Snapshots were recorded for API changes.
     let (_, snaps) = call(&s, "GET", "/snapshots", Some(READER), None).await;
