@@ -311,6 +311,9 @@
   //     "admin_groups": ["warren-admins"], "read_groups": ["warren-readers"]
   //   }
   // },
+  // The web UI is built into the binary and served on http_listen (everything except /api/*,
+  // /health, /metrics, /plugins/*). Turn it off with:
+  // "api": { "ui": false },
   // With a wildcard listen, list the keepalived VIPs for the "Connect a device" page:
   // "api": { "advertise_addresses": ["192.168.0.101", "fd44:1169:b238:ea01::101"] },
   //

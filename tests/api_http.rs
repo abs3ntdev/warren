@@ -105,8 +105,58 @@ async fn api_over_http() {
     assert_eq!(c.get(format!("{base}/status")).bearer_auth(&tok).send().await.unwrap().status(), 401);
     let health = base.replace("/api/v1", "/health");
     assert_eq!(c.get(&health).send().await.unwrap().status(), 200);
-    assert_eq!(c.get(base.replace("/api/v1", "/nope")).send().await.unwrap().status(), 404);
+    assert_eq!(c.get(base.replace("/api/v1", "/nope.txt")).send().await.unwrap().status(), 404);
 
     server.shutdown().await;
     std::fs::remove_dir_all(d).ok();
+}
+
+/// Embedded web UI on `http_listen`: API / health / metrics / plugins win, other GETs are UI files
+/// or the SPA shell, `api.ui: false` turns it off.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_routing() {
+    let (d, server, base) = start().await;
+    let root = format!("http://{}", server.http_addr.unwrap());
+    let c = reqwest::Client::new();
+
+    // API precedence: unknown API paths stay JSON 404/401, never index.html.
+    let r = c.get(format!("{base}/status")).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let r = c.get(format!("{base}/no-such-endpoint")).bearer_auth("e2e-reader-secret").send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
+    let r = c.get(format!("{root}/health")).send().await.unwrap();
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
+    let r = c.get(format!("{root}/metrics")).send().await.unwrap();
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/plain"));
+    let r = c.get(format!("{root}/plugins/nope/x")).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
+
+    // UI: index, SPA fallback for client routes, 404 for missing assets.
+    let r = c.get(format!("{root}/")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(r.headers()["cache-control"], "no-cache");
+    let index = r.text().await.unwrap();
+    let r = c.get(format!("{root}/clients/192.168.0.5")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), index);
+    assert_eq!(c.get(format!("{root}/_app/immutable/missing.js")).send().await.unwrap().status(), 404);
+    // Real build embedded: assets referenced by index.html come back with long caching.
+    if let Some(i) = index.find("/_app/immutable/") {
+        let end = index[i..].find('"').unwrap();
+        let r = c.get(format!("{root}{}", &index[i..i + end])).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable");
+    }
+
+    // `api.ui: false`: non-API paths are plain 404 again.
+    let path = d.join("warren.jsonc");
+    let cfg = std::fs::read_to_string(&path).unwrap().replace("\"cors_origins\"", "\"ui\": false,\n    \"cors_origins\"");
+    std::fs::write(&path, cfg).unwrap();
+    server.reload().await.unwrap();
+    let r = c.get(format!("{root}/clients")).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
 }

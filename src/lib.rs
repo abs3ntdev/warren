@@ -24,4 +24,5 @@ pub mod snapshot;
 pub mod temp_rules;
 pub mod tls_listen;
 pub mod bypass;
+pub mod ui;
 pub mod upstream;

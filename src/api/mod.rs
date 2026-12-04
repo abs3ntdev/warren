@@ -181,6 +181,11 @@ impl AppState {
         self.cfg().api.plugin_max_mb
     }
 
+    /// `api.ui`: serve the embedded web UI on non-API paths.
+    pub fn ui_enabled(&self) -> bool {
+        self.server.resolver.config().api.ui
+    }
+
     pub fn trusted_proxies(&self) -> Vec<ipnet::IpNet> {
         self.cfg().api.trusted_proxies
     }

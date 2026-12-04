@@ -197,6 +197,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
+      # The web UI is embedded into the binary (build.rs, src/ui.rs): build it first. WARREN_GIT_SHA
+      # (workflow env) reaches both vite and build.rs so the UI drift banner matches the server.
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile && pnpm build
+        working-directory: ui
+      - run: test -f ui/build/_app/version.json
       - run: cargo zigbuild --release --locked --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v5
         with:

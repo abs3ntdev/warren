@@ -53,6 +53,7 @@
         "session_ttl_secs": 43200,
         "tokens": [],
         "trusted_proxies": [],
+        "ui": true,
         "users": []
       }
     },
@@ -509,6 +510,11 @@
           "items": {
             "type": "string"
           }
+        },
+        "ui": {
+          "description": "Serve the embedded web UI on `server.http_listen` (every path except `/api/*`, `/health`,\n`/metrics` and `/plugins/*`; unknown routes get `index.html`). Default true.",
+          "type": "boolean",
+          "default": true
         },
         "users": {
           "description": "Local users for `POST /auth/login` (username + password, argon2id PHC hashes). Manage with\n`warren user add|passwd|remove`. Tokens and users share one namespace for `/auth/login`.",

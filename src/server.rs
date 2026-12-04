@@ -509,9 +509,15 @@ async fn serve_http_with(l: TcpListener, handler: HttpHandler, api: Option<Arc<c
                 let api = api.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let api = api.clone().filter(|_| req.uri().path().starts_with(crate::api::PREFIX));
-                        let fixed = api.is_none().then(|| handler(req.uri().path(), req.uri().query()));
+                        let path = req.uri().path();
+                        // Web UI: any non-reserved path when the API state is present and `api.ui` is on.
+                        let ui = api.as_ref().is_some_and(|a| !crate::ui::reserved(path) && a.ui_enabled());
+                        let api = api.clone().filter(|_| path.starts_with(crate::api::PREFIX));
+                        let fixed = (api.is_none() && !ui).then(|| handler(path, req.uri().query()));
                         async move {
+                            if ui {
+                                return Ok::<_, std::convert::Infallible>(crate::ui::serve(req.method(), req.uri().path()));
+                            }
                             if let Some(api) = api {
                                 return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req, Some(peer.ip())).await);
                             }

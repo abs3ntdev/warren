@@ -57,6 +57,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"explain","params":{"name":"app.asdf.cafe
 ```
 
 HTTP on `server.http_listen`: `GET /health` (JSON incl. `config_hash`, `providers`, `version`; `503` + `status: degraded` + `reason` when every upstream is down per `health {upstream_failures: 3, upstream_down_secs: 30}`, computed from the upstream scoreboard's `failing_since` only on request, zero query-path cost), `GET /metrics` (Prometheus) and `GET /plugins/<name>/<method>?k=v` (generic: plugin `control.call(method, {"k": "v"})`, JSON; 404 unknown plugin, 400 plugin error), e.g. `/plugins/insights/summary?since=1h` for a Grafana JSON/Infinity datasource.
+Every other path on `http_listen` is the embedded web UI (`src/ui.rs`, rust-embed of `ui/build`, chosen by `build.rs`; a placeholder page when `ui/build` is missing so `cargo test` needs no node): GET/HEAD files with mime types, `/_app/immutable/*` cached for a year, everything else `no-cache`, unknown route-like paths get `index.html`, missing assets (`/_app/*` or a known file extension) 404. `api.ui: false` disables it. Build the UI first (`just ui`) for a real bundle; the Dockerfile and CI do.
 Control method `vrrp.state {state}` backs `notify-state`.
 
 ## Pipeline (src/pipeline.rs)

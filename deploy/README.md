@@ -28,6 +28,11 @@ just cross            # dist/warren-{x86_64,aarch64}-unknown-linux-musl (cargo-z
 just docker           # buildx linux/amd64 + linux/arm64
 ```
 
+The web UI (`ui/`, SvelteKit static build) is embedded into the binary: `ui/build` is compiled in when it
+exists (`just cross` runs `just ui` first, the Dockerfile has a node stage, CI builds it before
+`cargo zigbuild`, all with the same `WARREN_GIT_SHA`). A plain `cargo build` without `ui/build` serves a
+placeholder page instead. The DietPi binary copied out of the arm64 image carries the same UI.
+
 CI (`.github/workflows/ci.yml`) runs clippy/tests/shellcheck, builds both musl targets and pushes `ghcr.io/<repo>` on main/tags.
 
 ## DietPi (aarch64)
@@ -41,6 +46,38 @@ systemctl enable --now warren warren-sync.timer keepalived
 
 The service runs as a `DynamicUser` with `CAP_NET_BIND_SERVICE`. The control socket is `/var/lib/warren/control.sock`; run CLI commands as root.
 `sync.sh` uses `WARREN_CONFIG_REPO` (default `/etc/warren`) and `WARREN_BRANCH` (default `main`).
+
+### DietPi listen addresses (VIP holder)
+
+A `0.0.0.0:53` UDP socket answers from the interface's primary address, not the VIP the query was sent to,
+so clients querying `192.168.0.53` drop the reply. On nodes that can hold the VIP list explicit listen
+addresses and allow binding the VIP while this node is BACKUP:
+
+```jsonc
+// local.jsonc
+"server": {
+  "listen": ["127.0.0.1:53", "192.168.0.<node>:53", "192.168.0.53:53", "[<vip v6>]:53"]
+}
+```
+
+```sh
+printf 'net.ipv4.ip_nonlocal_bind=1\nnet.ipv6.ip_nonlocal_bind=1\n' > /etc/sysctl.d/99-warren-vip.conf
+sysctl --system
+```
+
+## Web UI behind Caddy
+
+warren serves the UI itself on `server.http_listen` (`api.ui`, default true): `/api/*`, `/health`,
+`/metrics` and `/plugins/*` go to the server, everything else is the SPA. No static file root is needed,
+just proxy everything:
+
+```caddy
+dns.example.com {
+	reverse_proxy 127.0.0.1:8053
+}
+```
+
+Add the proxy to `api.trusted_proxies` if it is not on loopback so client IPs come from `X-Forwarded-For`.
 
 ## Tower (Unraid)
 

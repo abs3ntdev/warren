@@ -54,6 +54,8 @@ psl = "2"
 openidconnect = { version = "4", default-features = false }
 argon2 = { version = "0.5", features = ["std"] }
 rpassword = "7"
+rust-embed = { version = "8", features = ["interpolate-folder-path", "debug-embed", "mime-guess"] }
+mime_guess = "2"
 
 [dev-dependencies]
 criterion = "0.8"

@@ -14,7 +14,11 @@ lint-scripts:
     shellcheck deploy/sync.sh deploy/keepalived/*.sh
 
 # Static musl binaries for Tower (x86_64) and DietPi (aarch64) into dist/.
-cross:
+# Web UI (embedded into the binary by build.rs). Same commit as the server for the drift banner.
+ui:
+    cd ui && pnpm install --frozen-lockfile && WARREN_GIT_SHA=$(git rev-parse --short=12 HEAD) pnpm build
+
+cross: ui
     mkdir -p dist
     for t in {{targets}}; do \
       rustup target add $t; \

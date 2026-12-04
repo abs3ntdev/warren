@@ -173,6 +173,9 @@ pub struct ApiConfig {
     pub plugin_max_mb: u64,
     /// Time limit for one API plugin pull, seconds.
     pub plugin_pull_timeout_secs: u64,
+    /// Serve the embedded web UI on `server.http_listen` (every path except `/api/*`, `/health`,
+    /// `/metrics` and `/plugins/*`; unknown routes get `index.html`). Default true.
+    pub ui: bool,
 }
 
 /// Local login user.
@@ -263,6 +266,7 @@ impl Default for ApiConfig {
             plugin_registries: vec!["ghcr.io".into()],
             plugin_max_mb: 32,
             plugin_pull_timeout_secs: 60,
+            ui: true,
         }
     }
 }

@@ -1,2 +1,8 @@
 target/
 .git/
+ui/node_modules/
+ui/build/
+ui/.svelte-kit/
+ui/test-results/
+ui/build-e2e/
+**/target/
