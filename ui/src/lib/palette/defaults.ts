@@ -24,8 +24,10 @@ for (const [href, label, keywords] of [
 	['/history', 'Config history', ['history', 'revisions', 'rollback']],
 	['/cache', 'Cache', ['dns', 'ttl', 'purge', 'negative', 'flush']],
 	['/upstreams', 'Upstreams', ['resolvers', 'forwarders', 'latency']],
+	['/tools/dns', 'DNS workbench', ['lookup', 'dig', 'query', 'resolver', 'diagnostics', 'test']],
+	['/backups', 'Backups', ['export', 'import', 'restore', 'download', 'recovery', 'migration']],
 	['/broken', 'Why is this site broken?', ['fix', 'broken site', 'unblock', 'troubleshoot', 'allow']],
-	['/settings', 'Settings', ['config', 'jsonc']]
+	['/settings', 'Settings', ['config', 'jsonc', 'dns settings', 'upstreams', 'forwarders', 'listeners', 'tls']]
 ] as [string, string, string[]][])
 	registerPage({ href, label, keywords });
 

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import '../app.css';
+	import { beforeNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { app } from '#lib/stores.svelte.ts';
 	import { api, mockEnabled } from '#lib/api.ts';
@@ -12,6 +13,7 @@
 
 	let { children } = $props();
 	let menu = $state(false);
+	let menuButton = $state<HTMLButtonElement>();
 	let dark = $state(document.documentElement.classList.contains('dark'));
 
 	const nav = [
@@ -31,6 +33,8 @@
 		{ href: '/history', label: 'History', icon: 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4' },
 		{ href: '/cache', label: 'Cache', icon: 'M4 4h16v6H4zM4 14h16v6H4zM7 7h.01M7 17h.01' },
 		{ href: '/upstreams', label: 'Upstreams', icon: 'M12 3v18M5 10l7-7 7 7' },
+		{ href: '/tools/dns', label: 'DNS workbench', icon: 'M4 4h16v16H4zM7 8l3 3-3 3M12 15h5' },
+		{ href: '/backups', label: 'Backups', icon: 'M5 4h14v16H5zM8 4v6h8V4M8 20v-6h8v6' },
 		{ href: '/plugins', label: 'Plugins', icon: 'M9 3v4M15 3v4M7 7h10v5a5 5 0 0 1-10 0zM12 17v4' },
 		{ href: '/settings', label: 'Settings', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 9 4.6V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 9h.1a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.6 2z' }
 	];
@@ -65,11 +69,19 @@
 						? { t: `in sync (${sync.mode})`, c: 'bg-accent' }
 						: { t: `sync ${sync.pending ? 'pending' : 'unknown'}`, c: 'bg-warn' }
 	);
-	$effect(() => {
-		void page.url.pathname;
-		menu = false;
-	});
+	// Close when navigation starts, not in a deferred pathname effect that can
+	// overwrite a menu opened immediately after a route finishes rendering.
+	beforeNavigate(() => (menu = false));
+
+	function dismissMenu(event: KeyboardEvent) {
+		if (event.key === 'Escape' && menu) {
+			menu = false;
+			menuButton?.focus();
+		}
+	}
 </script>
+
+<svelte:window onkeydown={dismissMenu} />
 
 {#if !app.authed}
 	<Login />
@@ -78,16 +90,17 @@
 		<!-- mobile top bar -->
 		<header class="sticky top-0 z-30 flex items-center justify-between border-b border-line bg-panel/90 px-4 py-3 backdrop-blur md:hidden">
 			<a href="/" class="flex items-center gap-2 font-semibold"><img src="/favicon.svg" alt="" class="h-6 w-6" />warren</a>
-			<div class="flex gap-2"><SearchButton compact /><button class="btn" aria-label="Menu" onclick={() => (menu = !menu)}>☰</button></div>
+			<div class="flex gap-2"><SearchButton compact /><button bind:this={menuButton} class="btn" aria-label="Menu" aria-expanded={menu} aria-controls="primary-sidebar" onclick={() => (menu = !menu)}>☰</button></div>
 		</header>
 
-		<aside class="{menu ? 'flex' : 'hidden'} fixed inset-x-0 top-[57px] bottom-0 z-20 flex-col border-r border-line bg-panel p-3 md:sticky md:top-0 md:flex md:h-screen md:w-56 md:shrink-0">
+		<aside id="primary-sidebar" class="{menu ? 'flex' : 'hidden'} fixed inset-x-0 top-[57px] bottom-0 z-20 min-h-0 flex-col overflow-hidden border-r border-line bg-panel p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:sticky md:top-0 md:flex md:h-dvh md:w-56 md:shrink-0">
 			<a href="/" class="mb-6 hidden items-center gap-2 px-2 pt-2 text-lg font-semibold md:flex"><img src="/favicon.svg" alt="" class="h-7 w-7" />warren</a>
 			<div class="mb-3 hidden md:block"><SearchButton /></div>
-			<nav class="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+			<nav aria-label="Primary" class="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain">
 				{#each nav as n (n.href)}
 					<a
 						href={n.href}
+						aria-current={active(n.href) ? 'page' : undefined}
 						class="flex items-center gap-3 rounded-lg px-3 py-2 text-sm {active(n.href) ? 'bg-accent/15 font-medium text-accent' : 'text-muted hover:bg-panel2 hover:text-fg'}"
 					>
 						<svg viewBox="0 0 24 24" class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={n.icon} /></svg>
@@ -107,7 +120,7 @@
 				<div class="truncate font-mono text-[10px]" data-testid="ui-build" title="UI build (git commit)">ui {__WARREN_UI_VERSION__} · {__WARREN_UI_COMMIT__}</div>
 				<div class="flex items-center justify-between">
 					<button class="hover:text-fg" onclick={toggleTheme}>{dark ? '☀ light' : '☾ dark'}</button>
-					<button class="hover:text-fg" onclick={() => app.logout()}>sign out</button>
+					<button class="hover:text-fg" onclick={() => { menu = false; app.logout(); }}>sign out</button>
 				</div>
 			</div>
 		</aside>

@@ -9,10 +9,12 @@
 //! Contract: `docs/API.md`; machine-readable shapes: [`schema_json`] (`docs/api.schema.json`).
 
 pub mod auth;
+pub mod backups;
 pub mod cache;
 pub mod bypass;
 pub mod catalog;
 pub mod clients;
+pub mod diagnostics;
 pub mod edit;
 pub mod stale;
 pub mod http;
@@ -21,6 +23,7 @@ pub mod impact;
 pub mod topology;
 pub mod oidc;
 pub mod plugins;
+pub mod settings;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -563,6 +566,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         // The random, short-lived token is the credential (a phone scanning a QR code has no bearer token).
         ("GET", ["onboarding", "apple", "download", _]) => Access::Public,
         ("GET", ["onboarding", "apple", "profile"]) => Access::Admin,
+        ("POST", ["settings", "dns", "preview"]) => Access::Read,
         ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
         ("GET", _) | ("POST", ["auth", "logout"]) | ("POST", ["config", "diff"]) => Access::Read,
         _ => Access::Admin,
@@ -586,6 +590,14 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
     let b = &req.body;
     let q = &req.query;
     match (m.as_str(), p.as_slice()) {
+        ("GET", ["settings", "dns"]) => settings::get(state),
+        ("POST", ["settings", "dns", "preview"]) => settings::preview(state, from_body(b)?).await,
+        ("PUT", ["settings", "dns"]) => settings::put(state, from_body(b)?).await,
+        ("GET", ["diagnostics", "dns"]) => diagnostics::metadata(state),
+        ("POST", ["diagnostics", "dns"]) => diagnostics::query(state, b).await,
+        ("POST", ["backups", "export"]) => backups::export(state).await,
+        ("POST", ["backups", "preview"]) => backups::preview(state, from_body(b)?).await,
+        ("POST", ["backups", "restore"]) => backups::restore(state, from_body(b)?).await,
         ("POST", ["auth", "login"]) => login(state, req.client_ip, from_body(b)?).await,
         ("GET", ["auth", "config"]) => ok(auth_config(&auth)),
         ("GET", ["auth", "oidc", "start"]) => Ok(oidc_start(&auth).await),
@@ -708,7 +720,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
 fn known_path(p: &[&str]) -> bool {
     matches!(
         p.first().copied(),
-        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights" | "onboarding" | "bypass")
+        Some("clients" | "pause" | "rules" | "auth" | "status" | "overview" | "stats" | "explain" | "upstreams" | "cache" | "groups" | "services" | "allow" | "temp-rules" | "blocklists" | "lists" | "rewrites" | "views" | "config" | "snapshots" | "history" | "plugins" | "querylog" | "devices" | "ratelimit" | "topology" | "cluster" | "insights" | "onboarding" | "bypass" | "settings" | "diagnostics" | "backups")
     )
 }
 
@@ -1555,6 +1567,8 @@ pub fn schema_json() -> String {
         add!(BypassResp, BypassSettings, Toggles);
     }
     add!(cache::CacheQuery, cache::CachePurge, crate::cache::management::CachePage);
+    add!(settings::DnsSettingsChange, diagnostics::DnsQuery);
+    add!(backups::Backup, backups::PreviewReq, backups::RestoreReq, backups::PreviewResp, backups::RestoreResp);
     add!(stale::StaleQuery, stale::StaleResp, stale::StaleRemoveReq, stale::StaleRemoved);
     add!(plugins::InspectReq, plugins::Inspected, plugins::PluginWrite, plugins::EnableReq, plugins::Permission, plugins::PluginDiff, plugins::PeerPlugin, crate::metrics::PluginCallStats);
     let defs = g.take_definitions(true);

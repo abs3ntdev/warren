@@ -477,6 +477,12 @@ const currentText = () => liveText ?? configText();
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const err = (status: number, code: string, message: string) => json({ error: { code, message } }, status);
 const configDoc = (text: string) => ({ hash: cfgHash, config_hash: `c${cfgHash}`, dir: false, text, files: { 'warren.jsonc': text } });
+function saveDemoConfig(text: string, source: string): void {
+	cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
+	liveText = text;
+	snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: source });
+	recordHistory(source, text);
+}
 const usedBy = (list: string) => groups.filter((g) => g.lists.includes(list) || g.schedules.some((s) => s.lists.includes(list))).map((g) => g.name);
 const noContent = () => new Response(null, { status: 204 });
 
@@ -657,7 +663,16 @@ export async function handle(req: Request): Promise<Response> {
 		const sess = session[0] === 'mock' && session.length >= 4;
 		return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: sess ? nowS() + 43200 : null, method: sess ? 'password' : 'token' });
 	}
-	if (role === 'read' && m !== 'GET' && path !== '/config/diff') return err(403, 'forbidden', 'admin role required');
+	if (role === 'read' && m !== 'GET' && path !== '/config/diff' && path !== '/settings/dns/preview') return err(403, 'forbidden', 'admin role required');
+
+	if (path === '/diagnostics/dns') {
+		const { diagnosticsMock } = await import('./diagnostics');
+		return (await diagnosticsMock(m, path, req, role))!;
+	}
+	if (path === '/settings/dns' || path === '/settings/dns/preview') {
+		const { dnsSettingsMock } = await import('./dns-settings');
+		return dnsSettingsMock(m, path, req, { text: currentText, hash: () => cfgHash, save: saveDemoConfig, sync: () => syncState, json, err });
+	}
 
 	if (path === '/cache' || path.startsWith('/cache/')) {
 		const { cacheMock } = await import('./cache');

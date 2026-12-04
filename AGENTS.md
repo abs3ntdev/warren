@@ -246,6 +246,29 @@ both become `runtime::Loaded`. Do not edit the v0.1 WIT (existing plugins depend
 
 ## Ops: import, temp rules, snapshots, diff
 
+- Structured DNS settings (`src/api/settings.rs`, `ui/src/lib/components/DnsSettings.svelte`,
+  Settings page): typed forms coexist with JSONC. `GET /api/v1/settings/dns`,
+  `POST /settings/dns/preview` (read), `PUT /settings/dns` (admin). Selected leaves use the
+  existing CST editor and raw-file hash guard; PUT also requires the reviewed candidate hash.
+  Ordinary form preview validates and shows field differences without querying upstreams.
+  DNS/HTTP/encrypted listener configuration binds at startup, so changes need a service restart.
+  Do not automatically restart a node or claim that reload rebinds its listeners.
+- DNS workbench (`src/api/diagnostics.rs`, UI `/tools/dns`): read-only target metadata and
+  admin-only explicit DNS probes over existing UDP/TCP/DoT transports. Direct probes do not
+  pass through the resolver, cache or health scoreboard. Local-listener probes intentionally
+  exercise normal DNS behavior. Literal targets, standard custom ports (or exact configured
+  endpoints), verified DoT identity, bounded deadlines/concurrency/response size. No routing
+  edits, background queries, hostname-target resolution or arbitrary HTTP fetch capability.
+  Public API boundary coverage is in `tests/dns_diagnostics.rs`.
+- Portable backups (`src/api/backups.rs`, UI `/backups`): admin-only export/preview/restore.
+  Explicit versioned allowlist includes resolver/forwarding/cache/ACL and blocking policy,
+  full groups, views, rewrites and safe HTTP(S) list definitions. Preserves node identity,
+  auth, TLS, cluster settings, local overlays, plugins, providers and local file dependencies.
+  Uploads cannot name config file paths. Preview performs no network requests. Restore binds
+  current files and exact candidate hashes, uses normal CST/reload/snapshot rollback, and follows
+  existing cluster sync policy. Never describe this as a full disaster recovery archive or
+  guarantee that URL paths/topology contain no sensitive information. Demo actions are disabled.
+  Security and recovery acceptance: `tests/backups.rs`; browser workflow: `ui/e2e/backups.spec.ts`.
 - `src/import/`: `import-technitium` reads only `apps/{Advanced Blocking,DNS Rebinding Protection,Drop Requests}/dnsApp.config` and `zones/*.zone`. Other apps (e.g. the Postgres query logger, which holds credentials) are listed as TODOs and **never opened**. Mapping: groups + `networkGroupMap` -> `blocking.groups[].clients`, `blockListUrls`/`adblockListUrls` -> named `blocking.lists`, `allowed`/`blocked` -> `allow`/`block`, `blockingAnswerTtl` -> `nxdomain_ttl`, update interval -> `refresh_secs`, rebinding `privateDomains` -> `rebinding.private_domains`, Drop Requests `allowedNetworks` -> `acl.allow`, blocked `ANY` -> `acl.drop_any`. Unsupported bits (regex lists, `blockAsNxDomain=false`, extra private nets, CNAME/PTR records) become `# TODO:` comments. Zone files are Technitium binary: `import/zone.rs` scans for embedded wire-format RRs (A/AAAA/CNAME/PTR and FWD `0xFF01`). Forwarder zones -> `[[forwarders]]`, primary zones -> `[[rewrites]]`. Review TODOs before applying; zone files can hold several record versions, so check mixed public/private answers.
 - `src/temp_rules.rs`: `TempRules::attach(path)` loads + persists on every change (expired rules are dropped). Server attaches `state_dir/temp_rules.json` at start.
 - `src/snapshot.rs`: `SnapshotStore` in `state_dir/snapshots/<unix_millis>-<hash>.json` stores raw source files (comments kept) + `cluster::config_hash`. Recorded by `Server` on start and every successful `reload_with_reason` (deduped if files unchanged, keeps 100). Rollback refuses snapshots that don't validate and, in directory mode, removes `*.jsonc` / `*.json` files not in the snapshot.

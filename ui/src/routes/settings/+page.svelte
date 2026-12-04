@@ -4,6 +4,9 @@
 		import type { ConfigDiff, ConfigDoc } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import ClusterSync from '#lib/components/ClusterSync.svelte';
+	import DnsSettings from '#lib/components/DnsSettings.svelte';
+	let dnsRefresh = $state(0);
+	let dnsDirty = $state(false);
 
 	let doc = $state<ConfigDoc | null>(null);
 	let text = $state('');
@@ -52,6 +55,7 @@
 			if (doc.dir) await api.applyConfig({ files, hash: doc.hash, source: 'web ui edit' });
 			else await api.saveConfig(text, doc.hash);
 			app.notify('Config saved, validated and reloaded');
+			dnsRefresh += 1;
 			await load();
 		} catch (e) {
 			if (e instanceof ApiError && e.conflict) stale = true;
@@ -72,6 +76,8 @@
 
 <PageHeader title="Settings" sub={doc ? `config ${doc.hash}` : ''} />
 
+<DnsSettings refreshKey={dnsRefresh} externalDirty={dirty} ondirty={(value) => dnsDirty = value} onchange={load} />
+
 <div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
 	<div class="card flex min-w-0 flex-col">
 		<div class="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -79,9 +85,10 @@
 			<div class="flex flex-wrap gap-2">
 				<button class="btn" disabled={!dirty || busy} onclick={() => doc && ((text = doc.text ?? ''), (files = { ...doc.files }))}>Revert</button>
 				<button class="btn" disabled={!dirty || busy || previewText == null} title={previewText == null ? 'preview needs a single-file config' : ''} onclick={preview}>Preview impact</button>
-				<button class="btn-primary" disabled={!dirty || busy || stale || app.readOnly} onclick={apply}>Validate & apply</button>
+				<button class="btn-primary" disabled={!dirty || busy || stale || app.readOnly || dnsDirty} onclick={apply}>Validate & apply</button>
 			</div>
 		</div>
+		{#if dnsDirty}<p class="mb-2 text-sm text-muted">Save or discard structured DNS changes before editing JSONC.</p>{/if}
 		{#if stale}
 			<div class="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/50 p-3 text-sm text-warn" role="alert">
 				<span>The config changed on disk since it was loaded. Copy your edits, then reload to continue.</span>
@@ -92,10 +99,10 @@
 			{#if Object.keys(files).length > 1}<p class="mb-2 text-sm text-muted">Directory config ({Object.keys(files).length} fragments). All fragments are validated and applied together.</p>{/if}
 			{#each Object.keys(files) as name (name)}
 				<h4 class="mt-2 font-mono text-xs text-muted">{name}</h4>
-				<textarea class="input min-h-[28rem] w-full max-w-full resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={files[name]} aria-label={`config fragment ${name}`} readonly={app.readOnly}></textarea>
+				<textarea class="input min-h-[28rem] w-full max-w-full resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={files[name]} aria-label={`config fragment ${name}`} readonly={app.readOnly || dnsDirty}></textarea>
 			{/each}
 		{:else}
-			<textarea class="input min-h-[28rem] w-full max-w-full flex-1 resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={text} aria-label="config text" readonly={app.readOnly}></textarea>
+			<textarea class="input min-h-[28rem] w-full max-w-full flex-1 resize-y font-mono text-xs leading-relaxed" spellcheck="false" bind:value={text} aria-label="config text" readonly={app.readOnly || dnsDirty}></textarea>
 		{/if}
 		{#if diff}
 			<div class="mt-3 rounded-lg border border-line p-3 text-sm">

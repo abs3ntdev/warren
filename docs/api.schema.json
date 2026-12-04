@@ -1,5 +1,37 @@
 {
   "$defs": {
+    "AclConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "default": [
+            "127.0.0.1/32",
+            "::1/128",
+            "192.168.0.0/16",
+            "100.64.0.0/10"
+          ],
+          "description": "Client networks allowed to query. Everything else is silently dropped.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deny": {
+          "default": [],
+          "description": "Clients (IPs or CIDRs) whose queries are always dropped, even inside `allow`\n(\"block this client\" in the UI).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "drop_any": {
+          "default": true,
+          "description": "Silently drop ANY queries.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "AclInfo": {
       "properties": {
         "allow": {
@@ -16,6 +48,37 @@
         "allow",
         "drop_any"
       ],
+      "type": "object"
+    },
+    "AdaptiveTtl": {
+      "additionalProperties": false,
+      "description": "`blocking.adaptive_ttl`.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "max_entries": {
+          "default": 65536,
+          "description": "Tracked (client, name) pairs (bounded map on the log drain thread; expired, then the\nleast-hit pairs are evicted).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threshold_per_hour": {
+          "default": 60,
+          "description": "Blocked answers for the same client and name within one hour before the longer TTL applies.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl": {
+          "default": 3600,
+          "description": "TTL (seconds) once over the threshold.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "AllowReq": {
@@ -146,6 +209,36 @@
           "type": "string"
         }
       ]
+    },
+    "Backup": {
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "$ref": "#/$defs/PortableConfig"
+        },
+        "excluded": {
+          "description": "Export-time omissions. Informational only, never interpreted as paths or settings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "format": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "format",
+        "version",
+        "config",
+        "excluded"
+      ],
+      "type": "object"
     },
     "BlockList": {
       "properties": {
@@ -293,6 +386,85 @@
           "default": {},
           "description": "Group name -> `block_encrypted_dns`.",
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "CacheConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_entries": {
+          "default": 100000,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_ttl": {
+          "default": 86400,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_ttl": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "negative_ttl": {
+          "default": 300,
+          "description": "TTL for cached negative answers without SOA.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "persist": {
+          "default": true,
+          "description": "Persist cache to `state_dir/cache.bin` periodically and on shutdown.",
+          "type": "boolean"
+        },
+        "persist_interval_secs": {
+          "default": 300,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "predictive": {
+          "$ref": "#/$defs/PredictiveConfig",
+          "default": {
+            "enabled": false,
+            "interval_secs": 60,
+            "lead_secs": 300,
+            "max_names": 5000,
+            "max_qps": 20,
+            "min_count": 3
+          },
+          "description": "Predictive prefetch: learn hour-of-week popularity and refresh names before they\nare expected (or before expiry when likely re-queried soon). Off by default."
+        },
+        "prefetch_secs": {
+          "default": 10,
+          "description": "Refresh entries in background when remaining TTL drops below this.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "serve_stale_secs": {
+          "default": 259200,
+          "description": "How long past expiry an entry may be served stale (RFC 8767).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_answer_ttl": {
+          "default": 30,
+          "description": "TTL given to clients for stale answers.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -1182,6 +1354,125 @@
       ],
       "type": "object"
     },
+    "DnsQuery": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "DNS name, including service-label underscores, or '.' for the DNS root.",
+          "type": "string"
+        },
+        "record_type": {
+          "type": "string"
+        },
+        "target": {
+          "description": "Literal UDP/TCP/DoT endpoint, optionally selected from metadata.",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Per-probe deadline, default 3000ms, maximum 10000ms.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "record_type",
+        "target"
+      ],
+      "type": "object"
+    },
+    "DnsSettingsChange": {
+      "additionalProperties": false,
+      "properties": {
+        "changes": {
+          "additionalProperties": true,
+          "description": "Selected dotted fields only. Unselected settings are never rewritten.",
+          "type": "object"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "preview_hash": {
+          "default": null,
+          "description": "Candidate file hash returned by preview, required for PUT.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "hash",
+        "changes"
+      ],
+      "type": "object"
+    },
+    "DnssecCheckConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "bad_names": {
+          "default": [
+            "dnssec-failed.org."
+          ],
+          "description": "Names with broken signatures a validating upstream must answer SERVFAIL.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "initial_delay_secs": {
+          "default": 30,
+          "description": "Seconds after start before the first check (default 30).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interval_secs": {
+          "default": 600,
+          "description": "Seconds between checks (default 600).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "names": {
+          "default": [
+            "isc.org.",
+            "ietf.org."
+          ],
+          "description": "Signed names a validating upstream must answer with AD=1.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "penalize": {
+          "default": false,
+          "description": "Multiply the routing score of non-validating upstreams by `penalty` (default off).",
+          "type": "boolean"
+        },
+        "penalty": {
+          "default": 3.0,
+          "format": "double",
+          "type": "number"
+        },
+        "timeout_ms": {
+          "default": 3000,
+          "description": "Per-query timeout in ms.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "DomainCount": {
       "properties": {
         "domain": {
@@ -1516,6 +1807,26 @@
         }
       ]
     },
+    "ForwarderConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "description": "Upstream URLs (same syntax as `upstream.servers`); bare `ip` or `ip:port` means UDP.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "zone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone",
+        "servers"
+      ],
+      "type": "object"
+    },
     "ForwarderInfo": {
       "properties": {
         "servers": {
@@ -1536,6 +1847,94 @@
     },
     "Group": {
       "description": "`blocking.groups[]` plus read-only `active_schedules` (ignored on write).",
+      "properties": {
+        "allow": {
+          "default": [],
+          "description": "Domains (suffix match) never blocked for this group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block": {
+          "default": [],
+          "description": "Domains (suffix match) always blocked for this group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block_encrypted_dns": {
+          "description": "Block the built-in list of DNS-over-HTTPS / DoT / DoQ provider hostnames\n(`builtin:encrypted-dns`: dns.google, cloudflare-dns.com, dns.quad9.net, ...), so clients\nin this group cannot bypass warren with their own encrypted resolver.",
+          "type": "boolean"
+        },
+        "block_ips": {
+          "default": [],
+          "description": "Block answers whose A/AAAA addresses fall in these CIDRs (plus `ips` format lists).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "blocked_ttl": {
+          "description": "Blocked-answer TTL for this group (default `blocking.nxdomain_ttl`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "clients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cname_inspection": {
+          "default": true,
+          "description": "Check every CNAME target in upstream answers against this group's rules (CNAME\nuncloaking). A blocked hop blocks the whole answer.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "lists": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schedules": {
+          "default": [],
+          "description": "Time windows that add blocking while active.",
+          "items": {
+            "$ref": "#/$defs/ScheduleConfig"
+          },
+          "type": "array"
+        },
+        "services": {
+          "default": [],
+          "description": "Built-in service bundles always blocked for this group (`youtube`, `tiktok`, ...;\nsee `src/blocking/services.jsonc`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "clients"
+      ],
+      "type": "object"
+    },
+    "GroupConfig": {
+      "additionalProperties": false,
       "properties": {
         "allow": {
           "default": [],
@@ -1706,6 +2105,27 @@
         "name",
         "block_encrypted_dns"
       ],
+      "type": "object"
+    },
+    "HealthConfig": {
+      "additionalProperties": false,
+      "description": "`GET /health` reports `status: degraded` (HTTP 503) with a `reason` when every configured\nupstream has failed `upstream_failures` times in a row AND has had no success for\n`upstream_down_secs`. Evaluated only when `/health` is requested, never on the query path.",
+      "properties": {
+        "upstream_down_secs": {
+          "default": 30,
+          "description": "Seconds since the start of each upstream's failure streak (0: no time requirement).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream_failures": {
+          "default": 3,
+          "description": "Minimum consecutive failures per upstream (values below 1 are treated as 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "HistoryQuery": {
@@ -2414,6 +2834,21 @@
         }
       ]
     },
+    "OneOrMany": {
+      "anyOf": [
+        {
+          "format": "ip",
+          "type": "string"
+        },
+        {
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ]
+    },
     "OverlapResp": {
       "additionalProperties": true,
       "properties": {
@@ -2850,6 +3285,252 @@
       ],
       "type": "object"
     },
+    "PortableBlocking": {
+      "additionalProperties": false,
+      "description": "File references are intentionally absent. Existing file-backed lists are preserved.",
+      "properties": {
+        "adaptive_ttl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdaptiveTtl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "firefox_canary": {
+          "type": "boolean"
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/GroupConfig"
+          },
+          "type": "array"
+        },
+        "lists": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PortableList"
+          },
+          "type": "object"
+        },
+        "nxdomain_ttl": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refresh_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "nxdomain_ttl",
+        "refresh_secs",
+        "lists",
+        "groups",
+        "firefox_canary"
+      ],
+      "type": "object"
+    },
+    "PortableConfig": {
+      "additionalProperties": false,
+      "description": "Explicit top-level allowlist. New config sections are excluded until reviewed.",
+      "properties": {
+        "acl": {
+          "$ref": "#/$defs/AclConfig"
+        },
+        "blocking": {
+          "$ref": "#/$defs/PortableBlocking"
+        },
+        "cache": {
+          "$ref": "#/$defs/CacheConfig"
+        },
+        "forwarders": {
+          "items": {
+            "$ref": "#/$defs/ForwarderConfig"
+          },
+          "type": "array"
+        },
+        "health": {
+          "$ref": "#/$defs/HealthConfig"
+        },
+        "ratelimit": {
+          "$ref": "#/$defs/RateLimitConfig"
+        },
+        "rebinding": {
+          "$ref": "#/$defs/RebindingConfig"
+        },
+        "rewrite": {
+          "$ref": "#/$defs/RewriteSettings"
+        },
+        "rewrites": {
+          "items": {
+            "$ref": "#/$defs/RewriteConfig"
+          },
+          "type": "array"
+        },
+        "search_leaks": {
+          "$ref": "#/$defs/SearchLeaks"
+        },
+        "stats": {
+          "$ref": "#/$defs/StatsConfig"
+        },
+        "upstream": {
+          "$ref": "#/$defs/UpstreamConfig"
+        },
+        "views": {
+          "items": {
+            "$ref": "#/$defs/ViewConfig"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "acl",
+        "upstream",
+        "cache",
+        "rebinding",
+        "views",
+        "rewrites",
+        "rewrite",
+        "forwarders",
+        "blocking",
+        "ratelimit",
+        "health",
+        "stats",
+        "search_leaks"
+      ],
+      "type": "object"
+    },
+    "PortableList": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ListFormat"
+        },
+        "max_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "format",
+        "max_bytes"
+      ],
+      "type": "object"
+    },
+    "PredictiveConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "interval_secs": {
+          "default": 60,
+          "description": "Seconds between prediction passes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lead_secs": {
+          "default": 300,
+          "description": "Refresh when the cached entry would expire within this many seconds (or is missing)\nand the name is expected in the current or next hour-of-week.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_names": {
+          "default": 5000,
+          "description": "Names tracked (top by query count; memory ~400 B per name, up to 2x while pruning).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_qps": {
+          "default": 20,
+          "description": "Maximum predictive upstream refreshes per second.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_count": {
+          "default": 3,
+          "description": "Minimum historical queries in the current/next hour-of-week slot to qualify.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PreviewReq": {
+      "additionalProperties": false,
+      "properties": {
+        "backup": {
+          "$ref": "#/$defs/Backup"
+        }
+      },
+      "required": [
+        "backup"
+      ],
+      "type": "object"
+    },
+    "PreviewResp": {
+      "properties": {
+        "candidate_hash": {
+          "type": "string"
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/SectionDiff"
+          },
+          "type": "array"
+        },
+        "excluded": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "included": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hash",
+        "candidate_hash",
+        "changes",
+        "included",
+        "excluded",
+        "warnings"
+      ],
+      "type": "object"
+    },
     "Principal": {
       "description": "Authenticated caller.",
       "properties": {
@@ -3035,6 +3716,74 @@
       ],
       "type": "object"
     },
+    "RateLimitAction": {
+      "description": "What to answer a client that is over its rate.",
+      "oneOf": [
+        {
+          "const": "drop",
+          "description": "Send nothing (cheapest, the client times out and retries).",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "Answer REFUSED.",
+          "type": "string"
+        },
+        {
+          "const": "truncate",
+          "description": "Answer an empty response with TC=1 so real resolvers retry over TCP (spoofed sources\ncannot). UDP only: stream transports (TCP/DoT/DoH/DoQ) get REFUSED.",
+          "type": "string"
+        }
+      ]
+    },
+    "RateLimitConfig": {
+      "additionalProperties": false,
+      "description": "Per-client token bucket. Off by default; when enabled: 200 qps, burst 400, LAN ranges not limited.\n\nOff by default because the zero-lookup-regression rule is measured in instructions\n(cachegrind, `benches/lookup.rs`, base 15,560 instr/lookup): disabled costs +13 (one atomic\nload), enabled costs +37 for LAN clients and +285 for limited (public/tailnet) clients.\nTurn it on for nodes whose listeners are reachable from the internet or a tailnet.\n\n200 qps sustained is ~10x what a busy household client produces (a browser cold start or\na smart TV boot is a burst of 50 to 150 names, absorbed by `burst`), so legitimate clients\nnever hit it, while a looping device, a compromised tailnet node or a reflection flood on an\nexposed listener is capped. Private ranges (RFC 1918, loopback, link-local, ULA) skip the\nlimiter unless `limit_private`; literal-IP `cluster.peers` are always exempt (sibling nodes\nlegitimately aggregate many clients).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RateLimitAction",
+          "default": "drop",
+          "description": "`drop` (default), `refused` or `truncate` (TC=1, UDP only)."
+        },
+        "burst": {
+          "default": 400.0,
+          "description": "Bucket size: queries a client may send at once after being idle.",
+          "format": "double",
+          "type": "number"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "exempt": {
+          "default": [],
+          "description": "Client CIDRs never limited (loopback and literal-IP `cluster.peers` are added automatically).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit_private": {
+          "default": false,
+          "description": "Also limit RFC 1918 / loopback / link-local / ULA clients (default false: the LAN is trusted).\n100.64.0.0/10 (CGNAT, tailnet) is always limited.",
+          "type": "boolean"
+        },
+        "max_clients": {
+          "default": 16384,
+          "description": "Tracked clients (fixed table, 48 bytes each, rounded up to a power of two).\nIdle clients are evicted first.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "qps": {
+          "default": 200.0,
+          "description": "Sustained queries per second per client IP.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "Reason": {
       "properties": {
         "count": {
@@ -3066,6 +3815,27 @@
         "kind",
         "detail"
       ],
+      "type": "object"
+    },
+    "RebindingConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "private_domains": {
+          "default": [
+            "home.arpa",
+            "lan"
+          ],
+          "description": "Domains (suffix match) allowed to resolve to private addresses.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "RecentClient": {
@@ -3154,6 +3924,45 @@
       ],
       "type": "object"
     },
+    "RestoreReq": {
+      "additionalProperties": false,
+      "properties": {
+        "backup": {
+          "$ref": "#/$defs/Backup"
+        },
+        "candidate_hash": {
+          "type": "string"
+        },
+        "confirmed": {
+          "type": "boolean"
+        },
+        "hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "backup",
+        "hash",
+        "candidate_hash",
+        "confirmed"
+      ],
+      "type": "object"
+    },
+    "RestoreResp": {
+      "properties": {
+        "config_hash": {
+          "type": "string"
+        },
+        "restored": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "restored",
+        "config_hash"
+      ],
+      "type": "object"
+    },
     "Rewrite": {
       "properties": {
         "action": {
@@ -3211,6 +4020,93 @@
       "required": [
         "name"
       ],
+      "type": "object"
+    },
+    "RewriteAction": {
+      "oneOf": [
+        {
+          "const": "answer",
+          "description": "Answer with the configured IPs.",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "Skip remaining rewrites and resolve normally (overrides a wildcard).",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RewriteAction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "answers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OneOrMany"
+          },
+          "description": "Per-view answers: `{\"lan\": \"192.168.0.229\", \"tailnet\": [\"100.64.0.5\"], \"default\": \"...\"}`.\n`default` answers clients whose view has no entry (and clients in no view). Without\n`default` (or `answer`), views lacking an entry fall through to less specific rules.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "`host.example.com` or `*.example.com`.",
+          "type": "string"
+        },
+        "ttl": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "views": {
+          "description": "Only apply this rewrite to clients in these views (empty = everyone).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "RewriteSettings": {
+      "additionalProperties": false,
+      "description": "Rewrite store behavior.",
+      "properties": {
+        "dedupe": {
+          "default": true,
+          "description": "Suppress exact rules (from config or any provider) whose name is already answered\nidentically (same IP set and TTL, in every view) by a less specific rule, e.g.\n`app.asdf.cafe -> 192.168.0.229` under `*.asdf.cafe -> 192.168.0.229`. Suppressed\nrules come back automatically when the covering rule changes.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "Rollback": {
@@ -3458,6 +4354,46 @@
         "everyone"
       ],
       "type": "string"
+    },
+    "SearchLeaks": {
+      "additionalProperties": false,
+      "description": "`search_leaks` config.",
+      "properties": {
+        "answer": {
+          "description": "Answer leaked names with NXDOMAIN locally (no forwarder / upstream round trip). Off by\ndefault: detection only.",
+          "type": "boolean"
+        },
+        "negative_ttl": {
+          "default": 3600,
+          "description": "Negative TTL (SOA minimum) of those NXDOMAIN answers.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "suffixes": {
+          "description": "Local search suffixes clients append (e.g. `lan`, `home.arpa`). Empty = detection off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SectionDiff": {
+      "properties": {
+        "after": true,
+        "before": true,
+        "section": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "section",
+        "before",
+        "after"
+      ],
+      "type": "object"
     },
     "SpoolStatus": {
       "description": "Spool state shown in `/status` (`log_spool.<plugin>`).",
@@ -3748,6 +4684,17 @@
         "query_latency",
         "top_names"
       ],
+      "type": "object"
+    },
+    "StatsConfig": {
+      "additionalProperties": false,
+      "description": "`stats`: statistics settings (never used for answers).",
+      "properties": {
+        "system": {
+          "$ref": "#/$defs/SystemTraffic",
+          "description": "Queries marked `system` (self / health-check noise). The dashboard, top lists and\nquery-log stats hide them by default (toggle `include_system`); the query log keeps them\nwith `system = true`."
+        }
+      },
       "type": "object"
     },
     "StatsQuery": {
@@ -4148,6 +5095,27 @@
         "peers",
         "conflicts"
       ],
+      "type": "object"
+    },
+    "SystemTraffic": {
+      "additionalProperties": false,
+      "description": "`stats.system`: a query is system traffic when its client is in `clients` OR its name is\nin `domains` (suffix match: `example.com` covers itself and every name below it).",
+      "properties": {
+        "clients": {
+          "description": "Client IPs / CIDRs, e.g. `127.0.0.1/32`, the reverse proxy, the monitoring host.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "domains": {
+          "description": "Domains (suffix match), e.g. `warren-health.example.com`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "TempRuleReq": {
@@ -4620,6 +5588,93 @@
       ],
       "type": "object"
     },
+    "UpstreamConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "consistency_sample": {
+          "default": 0.0,
+          "description": "Fraction of upstream queries (0..1) raced against every upstream to compare answers\n(rcode, answer present, record types, 0.0.0.0 sinkholes; IPs/TTLs ignored for CDNs).\nDivergence raises an alert. 0 (default) disables; ~0.01 is a good value.",
+          "format": "double",
+          "type": "number"
+        },
+        "dnssec_check": {
+          "$ref": "#/$defs/DnssecCheckConfig",
+          "default": {
+            "bad_names": [
+              "dnssec-failed.org."
+            ],
+            "enabled": true,
+            "initial_delay_secs": 30,
+            "interval_secs": 600,
+            "names": [
+              "isc.org.",
+              "ietf.org."
+            ],
+            "penalize": false,
+            "penalty": 3.0,
+            "timeout_ms": 3000
+          },
+          "description": "Background DNSSEC validation check of every upstream (never on the query path)."
+        },
+        "eject_after": {
+          "default": 0,
+          "description": "Eject (circuit open) an upstream after this many consecutive failures. 0 (default) disables.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "eject_secs": {
+          "default": 30,
+          "description": "Seconds an ejected upstream is skipped before a single half-open probe.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "explore": {
+          "default": 0.05,
+          "description": "`fastest_n`: probability of adding one random lower-ranked upstream (keeps scores fresh).",
+          "format": "double",
+          "type": "number"
+        },
+        "fastest_n": {
+          "default": 2,
+          "description": "Upstreams raced per query with `strategy: fastest_n`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "idle_timeout_ms": {
+          "default": 30000,
+          "description": "How long an idle pooled TCP/TLS upstream connection is kept for reuse (0 disables pooling).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "servers": {
+          "default": [
+            "tls://1.1.1.1:853#cloudflare-dns.com",
+            "tls://9.9.9.9:853#dns.quad9.net"
+          ],
+          "description": "Upstream URLs raced in parallel: `udp://1.1.1.1:53`, `tcp://...`, `tls://1.1.1.1:853#cloudflare-dns.com`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "strategy": {
+          "$ref": "#/$defs/UpstreamStrategy",
+          "default": "race_all",
+          "description": "`race_all`: query every upstream, first answer wins. `fastest_n`: query only the\n`fastest_n` best-scored upstreams (EWMA latency weighted by error/timeout/divergence)."
+        },
+        "timeout_ms": {
+          "default": 3000,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "UpstreamFailures": {
       "description": "`GET /upstreams/{label}/failures`.",
       "properties": {
@@ -4637,6 +5692,42 @@
       "required": [
         "upstream",
         "failures"
+      ],
+      "type": "object"
+    },
+    "UpstreamStrategy": {
+      "description": "Upstream routing strategy.",
+      "enum": [
+        "race_all",
+        "fastest_n"
+      ],
+      "type": "string"
+    },
+    "ViewConfig": {
+      "additionalProperties": false,
+      "description": "A split-horizon client view.",
+      "properties": {
+        "clients": {
+          "default": [],
+          "description": "Client networks in this view. Empty = every client (catch-all).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "providers": {
+          "description": "Rewrite providers whose rules apply in this view (`static`, `pangolin`, `docker`,\n`tailscale`, `plugin:<name>`). Empty = all.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },
@@ -4882,6 +5973,21 @@
     "UpstreamFailures": {
       "$ref": "#/$defs/UpstreamFailures"
     },
+    "backups::Backup": {
+      "$ref": "#/$defs/Backup"
+    },
+    "backups::PreviewReq": {
+      "$ref": "#/$defs/PreviewReq"
+    },
+    "backups::PreviewResp": {
+      "$ref": "#/$defs/PreviewResp"
+    },
+    "backups::RestoreReq": {
+      "$ref": "#/$defs/RestoreReq"
+    },
+    "backups::RestoreResp": {
+      "$ref": "#/$defs/RestoreResp"
+    },
     "cache::CachePurge": {
       "$ref": "#/$defs/CachePurge"
     },
@@ -4893,6 +5999,9 @@
     },
     "crate::metrics::PluginCallStats": {
       "$ref": "#/$defs/PluginCallStats"
+    },
+    "diagnostics::DnsQuery": {
+      "$ref": "#/$defs/DnsQuery"
     },
     "plugins::EnableReq": {
       "$ref": "#/$defs/EnableReq"
@@ -4914,6 +6023,9 @@
     },
     "plugins::PluginWrite": {
       "$ref": "#/$defs/PluginWrite"
+    },
+    "settings::DnsSettingsChange": {
+      "$ref": "#/$defs/DnsSettingsChange"
     },
     "stale::StaleQuery": {
       "$ref": "#/$defs/StaleQuery"

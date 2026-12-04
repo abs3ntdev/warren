@@ -65,7 +65,7 @@ accepted inline. Changing `api` takes effect on reload.
 - **Auth:** `Authorization: Bearer <token>`. A token is either a configured static token or a session token
   from `POST /auth/login` / the OIDC flow. Static token comparisons are constant time (SHA-256 digests).
   See [Authentication](#authentication) for sessions, users, OIDC and lockout.
-- **Roles:** `read` may call every `GET`, `POST /config/diff`, `POST /auth/logout` and allowlisted plugin
+- **Roles:** `read` may call every `GET`, `POST /config/diff`, `POST /settings/dns/preview`, `POST /auth/logout` and allowlisted plugin
   methods. Everything else needs `admin`.
 - **Errors:** non-2xx with `{"error": {"code", "message"}}`. Codes: `unauthorized` (401), `invalid_credentials`
   (401, login), `too_many_attempts` (429, login lockout, with `Retry-After`), `forbidden` (403, read token on an admin route), `not_found` (404, also: API disabled, plugin
@@ -435,6 +435,82 @@ that decided). Block rules match on the logged rule, so a list entry with the sa
 | GET | `/history/{rev}` | none | plugin `show`: `{rev, id, time_ms, source, hash, dir, files}` |
 
 Rolling back a history revision: `GET /history/{rev}`, then `POST /config/apply {files, source: "rollback to N"}`.
+
+### Structured DNS settings
+
+The Settings page retains the JSONC editor and adds forms for the supported upstream,
+conditional-forwarding and listener/TLS fields. These endpoints edit selected leaves through
+the comment-preserving config editor, rather than serializing the entire configuration.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/settings/dns` | none | Current editable values, raw-files `hash`, `sync_mode`, TLS state and restart-required field names |
+| POST | `/settings/dns/preview` | `{hash, changes: {"dotted.field": value}}` | Validated field changes and a `preview_hash`; no settings are applied |
+| PUT | `/settings/dns` (admin) | `{hash, changes, preview_hash}` | Updated settings after validation, write, reload and snapshot |
+
+The raw-files hash rejects stale edits with `409`; the preview hash also binds confirmation
+to the exact candidate. Unselected fields and unrelated comments are preserved. Ambiguous
+multi-fragment edits are refused instead of silently flattening configuration. Listener and
+TLS listener configuration is saved for the next service restart, not rebound by a reload.
+Shared configuration changes follow the existing cluster synchronization policy. Preview is
+structural only: it sends no DNS requests and reads no certificate files. A single-file config
+with a sibling `local.jsonc` overlay returns `409` for these forms; use the JSONC editor or
+switch to directory configuration rather than silently changing an overridden value.
+
+### DNS workbench
+
+The `/tools/dns` page performs explicit, on-demand diagnostics. It never installs a forwarder,
+changes upstream selection or purges a cache.
+
+| method | path | body | response |
+|---|---|---|---|
+| GET | `/diagnostics/dns` | none | Configured/local targets, supported record types, timeout/concurrency limits and access requirements |
+| POST | `/diagnostics/dns` (admin) | `{name, record_type, target, timeout_ms?}` | `{ok, name, record_type, target, elapsed_ms, timeout_ms, transport_note, error, rcode, flags, answer, authority, additional, edns?}` |
+
+Targets use `udp://IP[:53]`, `tcp://IP[:53]` or `tls://IP[:853]#certificate-name`.
+Custom endpoints use their transport's standard DNS port; an exact configured upstream or
+local listener may use its configured nonstandard port. Targets must be literal, nonzero,
+non-unspecified, non-multicast/non-broadcast addresses. DoT verifies its certificate identity.
+There is no arbitrary HTTP fetch, hostname-target resolution or insecure-TLS option.
+
+Direct upstream probes bypass Warren's resolver pipeline, cache and upstream health scoreboard.
+Selecting a local listener deliberately queries its normal pipeline, so normal blocking,
+caching and query logging can apply. UDP retains TCP fallback for truncated responses.
+Each request has a maximum ten-second deadline; concurrency, request size, record count and
+response size are bounded. A full set of diagnostic slots returns `429 diagnostics_busy`.
+Timeouts and transport failures are diagnostic results, not evidence that configuration changed.
+
+### Portable configuration backups
+
+The `/backups` wizard exports a versioned JSON archive and previews an uploaded archive before
+requiring explicit confirmation. All three endpoints require **admin**, including export.
+
+| method | path | body | response |
+|---|---|---|---|
+| POST | `/backups/export` | none | `Backup` `{format: "warren-portable-config", version: 1, config, excluded}` |
+| POST | `/backups/preview` | `{backup}` | `{hash, candidate_hash, changes, included, excluded, warnings}` |
+| POST | `/backups/restore` | `{backup, hash, candidate_hash, confirmed: true}` | `{restored: true, config_hash}` |
+
+Included: upstream/forwarding, cache, ACL, rebinding, rate-limit and health policy, rewrites and
+views, complete group definitions (clients, schedules and service/list references), and reviewed
+HTTP(S) list definitions. Portable lists merge by name. Other included arrays/settings replace
+the corresponding shared configuration, not merely existing group entries. Existing file-backed
+lists cannot silently become URL lists. Missing excluded dependencies fail normal validation.
+
+Preserved/excluded: node listeners, TLS identity, API credentials/users, cluster identity/settings,
+`local.jsonc`, provider/alert connections, opaque plugin configuration, modules/pins/secrets,
+local list/service/catalog files, databases, cache contents and history. List URLs with userinfo,
+query strings or fragments are excluded. Hostnames, addresses and URL paths can still be sensitive,
+so this is **not** a secret-free archive or a full disaster recovery image. Back up excluded data
+separately and inspect downloaded archives before sharing them.
+
+Previews perform structural validation without fetching list URLs or probing upstreams. Restore
+binds the exact candidate and effective config files (including local overrides) to the preview;
+stale or altered candidates return `409`. Writes use the existing serialized CST edit/reload and
+snapshot rollback path. Existing automatic cluster synchronization can propagate shared changes
+to peers; restore does not force a push or change sync mode. Configuration-only uploads are limited
+to 1 MiB, reject unknown fields/versions and have depth/entry limits. Demo-mode backup actions
+are explicitly disabled and cannot fall through to the real backend.
 
 ## Cluster config sync
 

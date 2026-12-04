@@ -7,7 +7,11 @@ const records = (page: import('@playwright/test').Page) => page.getByRole('regio
 test('cache inspection filters, paginates and explains negative TTLs', async ({ page, apiCalls }) => {
 	await page.goto('/upstreams');
 	const menu = page.getByRole('button', { name: 'Menu', exact: true });
-	if (await menu.isVisible()) await menu.click();
+	if ((page.viewportSize()?.width ?? 1024) < 768) {
+		await expect(menu).toBeVisible();
+		await menu.click();
+		await expect(menu).toHaveAttribute('aria-expanded', 'true');
+	}
 	await page.getByRole('navigation').getByRole('link', { name: 'Cache', exact: true }).click();
 	await expect(page.getByRole('heading', { name: 'Cache', exact: true })).toBeVisible();
 	await expect(records(page).locator('li')).toHaveCount(50);
