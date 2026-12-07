@@ -90,7 +90,7 @@ The host binary only validates and talks to the container over the mounted contr
 ## keepalived
 
 Copy `keepalived/keepalived.conf`, set `interface`, `priority`, `unicast_src_ip`/`unicast_peer` per node. `check_dns.sh`
-queries `warren-health.asdf.cafe` (any name works: NOERROR with answers or NXDOMAIN = healthy; SERVFAIL/timeout = unhealthy).
+queries `WARREN_CHECK_NAME` (default `example.com`; any name works: NOERROR with answers or NXDOMAIN = healthy; SERVFAIL/timeout = unhealthy).
 Every transition runs `notify.sh`, which records the state on `/metrics` (`warren_vrrp_state`) and sends an ntfy alert.
 
 ## Monitoring
@@ -134,3 +134,7 @@ git as the single source and set `cluster.sync.mode` to `off`: two sync mechanis
 
 Both nodes should use the same layout: one shared `config.jsonc` (or the same set of `*.jsonc` fragments) plus a
 per-node `local.jsonc`.
+
+On systemd with `DynamicUser=yes`, pass the peer token via `LoadCredential=peer.token:/etc/warren/peer.token`
+(e.g. in a `systemctl edit warren` drop-in) and set `peer_token_file: "/run/credentials/warren.service/peer.token"`
+in `local.jsonc` so the source token file can stay `0600 root:root`.

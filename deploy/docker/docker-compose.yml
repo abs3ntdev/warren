@@ -6,7 +6,18 @@ services:
     container_name: warren
     network_mode: host
     restart: unless-stopped
-    user: "0:0"   # bind :53 and read /var/run/docker.sock (Docker provider)
+    # Run as the distroless nonroot user; ensure the mounted config/state/run dirs
+    # are writable by 65532:65532 (or adjust user to your host UID:GID).
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       RUST_LOG: info
       WARREN_CONFIG: /etc/warren
@@ -15,9 +26,11 @@ services:
       - /mnt/user/appdata/warren/config:/etc/warren            # *.jsonc + local.jsonc; writable for API edits and peer sync
       - /mnt/user/appdata/warren/state:/var/lib/warren
       - /mnt/user/appdata/warren/run:/run/warren              # control socket for host CLI
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Prefer a read-only Docker socket proxy (e.g. tecnativa/docker-socket-proxy
+      # with CONTAINERS=1, POST=0) over mounting raw /var/run/docker.sock, which
+      # grants root-equivalent host access.
     healthcheck:
-      # distroless has no shell/dig: validate the config via the binary itself.
+      # distroless has no shell/dig: ping the live server via its control socket.
       # The real DNS check is deploy/keepalived/check_dns.sh on the host.
-      test: ["CMD", "/usr/local/bin/warren", "validate"]
+      test: ["CMD", "/usr/local/bin/warren", "ping"]
       interval: 60s

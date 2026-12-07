@@ -4,7 +4,7 @@
 # NOERROR with an answer (e.g. a rewrite) or NXDOMAIN (blocked) both prove the
 # pipeline answered. SERVFAIL, REFUSED and timeouts fail the check.
 set -eu
-NAME="${1:-${WARREN_CHECK_NAME:-warren-health.asdf.cafe}}"
+NAME="${1:-${WARREN_CHECK_NAME:-example.com}}"
 SERVER="${2:-127.0.0.1}"
 PORT="${3:-53}"
 HEALTH_URL="${WARREN_HEALTH_URL:-http://127.0.0.1:8053/health}"

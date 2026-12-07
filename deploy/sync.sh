@@ -7,8 +7,18 @@ REPO="${WARREN_CONFIG_REPO:-/etc/warren}"
 CONFIG="${WARREN_CONFIG:-$REPO}"
 WARREN="${WARREN_BIN:-/usr/local/bin/warren}"
 BRANCH="${WARREN_BRANCH:-main}"
+LOCK="${WARREN_SYNC_LOCK:-/tmp/warren-sync.lock}"
 
 log() { echo "warren-sync: $*"; logger -t warren-sync "$*" 2>/dev/null || true; }
+
+# Serialize concurrent timer/manual runs.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK"
+  if ! flock -n 9; then
+    log "another sync is already running, skipping"
+    exit 0
+  fi
+fi
 
 cd "$REPO"
 old="$(git rev-parse HEAD)"
@@ -31,5 +41,9 @@ rollback() {
 "$WARREN" -c "$CONFIG" validate || rollback "validate failed for $new"
 "$WARREN" -c "$CONFIG" reload || rollback "reload failed for $new"
 log "now at $new"
-# Keep the editor schema in the repo in step with the running binary (best effort).
-"$WARREN" schema -o "$CONFIG/warren.schema.json" >/dev/null 2>&1 || true
+# Keep the editor schema in step with the running binary (best effort), but
+# never overwrite a git-tracked schema file (that would break future ff-only merges).
+SCHEMA_OUT="$CONFIG/warren.schema.json"
+if ! git -C "$REPO" ls-files --error-unmatch -- "$SCHEMA_OUT" >/dev/null 2>&1; then
+  "$WARREN" schema -o "$SCHEMA_OUT" >/dev/null 2>&1 || true
+fi

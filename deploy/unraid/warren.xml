@@ -13,7 +13,7 @@
   <Category>Network:DNS</Category>
   <WebUI></WebUI>
   <Icon></Icon>
-  <ExtraParams>--restart unless-stopped --group-add 281</ExtraParams>
+  <ExtraParams>--restart unless-stopped --cap-add=NET_BIND_SERVICE --group-add 281</ExtraParams>
   <PostArgs>serve</PostArgs>
   <Config Name="DNS UDP" Target="53" Default="53" Mode="udp" Description="DNS over UDP" Type="Port" Display="always" Required="true" Mask="false">53</Config>
   <Config Name="DNS TCP" Target="53" Default="53" Mode="tcp" Description="DNS over TCP" Type="Port" Display="always" Required="true" Mask="false">53</Config>
