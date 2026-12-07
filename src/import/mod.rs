@@ -7,7 +7,11 @@
 //! never read.
 
 pub mod adguard;
+pub mod pihole;
 pub mod zone;
+
+pub use adguard::import_adguard_yaml;
+pub use pihole::import_pihole;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -19,8 +23,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{
-    AclConfig, BlockingConfig, Config, ForwarderConfig, GroupConfig, ListConfig, OneOrMany,
-    RebindingConfig, RewriteConfig,
+    AclConfig, BlockingConfig, Config, ForwarderConfig, GroupConfig, ListConfig, ListFormat,
+    OneOrMany, RebindingConfig, RewriteConfig,
 };
 use zone::ZoneRecord;
 
@@ -35,6 +39,9 @@ pub struct Import {
     /// Human-readable notes emitted as `# TODO:` comments.
     pub todos: Vec<String>,
 }
+
+/// Alias matching importer documentation and Stage 4.2 wiring.
+pub type ImportOutput = Import;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,7 +125,7 @@ fn yes() -> bool {
 }
 
 /// Parse `192.168.0.0/24`, `[::]/0`, or a bare IP (-> host prefix).
-fn parse_net(s: &str) -> Option<IpNet> {
+pub(crate) fn parse_net(s: &str) -> Option<IpNet> {
     let s = s.trim();
     let cleaned = s.replace(['[', ']'], "");
     if let Ok(n) = cleaned.parse::<IpNet>() {
@@ -137,7 +144,11 @@ fn url_of(v: &Value) -> Option<String> {
 }
 
 /// Stable list name from a URL: last path segment without extension, slugified.
-fn list_name(url: &str, taken: &BTreeMap<String, ListConfig>) -> String {
+pub(crate) fn list_name(url: &str, taken: &BTreeMap<String, ListConfig>) -> String {
+    list_name_for(url, ListFormat::Auto, taken)
+}
+
+fn list_name_for(url: &str, format: ListFormat, taken: &BTreeMap<String, ListConfig>) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let mut segs = path.trim_end_matches('/').rsplit('/');
     let last = segs.next().unwrap_or("list");
@@ -165,7 +176,7 @@ fn list_name(url: &str, taken: &BTreeMap<String, ListConfig>) -> String {
     let mut i = 2;
     while taken
         .get(&name)
-        .is_some_and(|l| l.url.as_deref() != Some(url))
+        .is_some_and(|l| l.url.as_deref() != Some(url) || l.format != format)
     {
         name = format!("{slug}-{i}");
         i += 1;
@@ -244,6 +255,22 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
                 }
             }
         }
+        for u in &g.regex_block_list_urls {
+            let Some(url) = url_of(u) else {
+                out.todos.push(format!(
+                    "group {}: unrecognized regexBlockListUrls entry {u}",
+                    g.name
+                ));
+                continue;
+            };
+            let name = list_name_for(&url, ListFormat::Regex, &b.lists);
+            let mut lc = ListConfig::url(url);
+            lc.format = ListFormat::Regex;
+            b.lists.entry(name.clone()).or_insert(lc);
+            if !lists.contains(&name) {
+                lists.push(name);
+            }
+        }
         let unsupported = [
             (
                 "allowListUrls",
@@ -255,10 +282,6 @@ fn import_blocking(a: AdvBlocking, out: &mut Import) {
             (
                 "regexAllowListUrls",
                 g.regex_allow_list_urls.iter().filter_map(url_of).collect(),
-            ),
-            (
-                "regexBlockListUrls",
-                g.regex_block_list_urls.iter().filter_map(url_of).collect(),
             ),
             ("allowedRegex", g.allowed_regex.clone()),
             ("blockedRegex", g.blocked_regex.clone()),
@@ -371,11 +394,17 @@ fn import_drop(d: DropRequests, out: &mut Import) {
                 ));
             }
         }
-        if !d.blocked_networks.is_empty() {
-            out.todos.push(format!(
-                "Drop Requests: blockedNetworks not supported: {:?}",
-                d.blocked_networks
-            ));
+        for n in &d.blocked_networks {
+            match parse_net(n) {
+                Some(n) => {
+                    if !acl.deny.contains(&n) {
+                        acl.deny.push(n);
+                    }
+                }
+                None => out.todos.push(format!(
+                    "Drop Requests: cannot parse blockedNetworks entry {n:?}"
+                )),
+            }
         }
         if !d.drop_malformed_requests {
             out.todos.push("Drop Requests: dropMalformedRequests=false, warren always drops malformed requests".into());
@@ -412,11 +441,25 @@ fn import_zones(dir: &Path, out: &mut Import) -> Result<()> {
             })
             .collect();
         if !fwd.is_empty() {
-            out.config.forwarders.push(ForwarderConfig {
-                adguard: None,
-                zone: zone.clone(),
-                servers: fwd.into_iter().collect(),
-            });
+            let mut valid = Vec::new();
+            for s in fwd {
+                match crate::upstream::Upstream::parse_with_bootstrap(
+                    &s,
+                    &out.config.upstream.bootstrap_servers,
+                ) {
+                    Ok(_) => valid.push(s),
+                    Err(e) => out.todos.push(format!(
+                        "zone {zone}: unsupported forwarder {s:?} not imported ({e:#})"
+                    )),
+                }
+            }
+            if !valid.is_empty() {
+                out.config.forwarders.push(ForwarderConfig {
+                    adguard: None,
+                    zone: zone.clone(),
+                    servers: valid,
+                });
+            }
             continue;
         }
         let mut answers: BTreeMap<String, (Vec<IpAddr>, u32)> = BTreeMap::new();
@@ -469,6 +512,7 @@ fn import_zones(dir: &Path, out: &mut Import) -> Result<()> {
                 ttl: Some(ttl),
                 answers: None,
                 views: vec![],
+                ..RewriteConfig::default()
             });
         }
     }
@@ -520,8 +564,12 @@ pub fn import(dir: &Path) -> Result<Import> {
 impl Import {
     /// Render JSONC with a header and `// TODO:` comments, `$schema` first.
     pub fn to_jsonc(&self) -> Result<String> {
-        let mut header =
-            vec!["Generated by `warren import-technitium`. Review the TODOs below.".to_string()];
+        self.to_jsonc_with_source("warren import-technitium")
+    }
+
+    /// Render JSONC with a custom generator command in the header comment.
+    pub fn to_jsonc_with_source(&self, cmd: &str) -> Result<String> {
+        let mut header = vec![format!("Generated by `{cmd}`. Review the TODOs below.")];
         for t in &self.todos {
             let clean: String = t
                 .chars()
@@ -560,5 +608,71 @@ mod tests {
             ),
             "smarttv"
         );
+    }
+
+    #[test]
+    fn imports_blocked_networks_regex_lists_and_warns_on_unsupported_fwd() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-import-extra-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("apps/Drop Requests")).unwrap();
+        std::fs::create_dir_all(dir.join("apps/Advanced Blocking")).unwrap();
+        std::fs::create_dir_all(dir.join("zones")).unwrap();
+        std::fs::write(
+            dir.join("apps/Drop Requests/dnsApp.config"),
+            r#"{
+              "enableBlocking": true,
+              "dropMalformedRequests": true,
+              "allowedNetworks": ["192.168.0.0/16"],
+              "blockedNetworks": ["192.168.99.5", "192.168.100.0/24"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("apps/Advanced Blocking/dnsApp.config"),
+            r#"{
+              "enableBlocking": true,
+              "networkGroupMap": { "192.168.0.0/16": "lan" },
+              "groups": [{
+                "name": "lan",
+                "regexBlockListUrls": ["https://example.com/ads-regex.txt"]
+              }]
+            }"#,
+        )
+        .unwrap();
+        // Synthetic zone file with an unsupported Technitium "this-server" FWD record.
+        let mut z = b"DZ\x01\x00\x0bexample.com".to_vec();
+        z.extend_from_slice(
+            b"\x07example\x03com\x00\xff\x01\x00\x01\x00\x00\x00\x00\x00\x0d\x00\x0bthis-server",
+        );
+        std::fs::write(dir.join("zones/example.com.zone"), z).unwrap();
+
+        let imp = import(&dir).unwrap();
+        assert_eq!(
+            imp.config.acl.deny,
+            vec![
+                "192.168.99.5/32".parse().unwrap(),
+                "192.168.100.0/24".parse().unwrap(),
+            ]
+        );
+        let rx = imp.config.blocking.lists.get("ads-regex").unwrap();
+        assert_eq!(rx.format, ListFormat::Regex);
+        assert_eq!(rx.url.as_deref(), Some("https://example.com/ads-regex.txt"));
+        assert_eq!(imp.config.blocking.groups[0].lists, vec!["ads-regex"]);
+        assert!(imp.config.forwarders.is_empty());
+        assert!(
+            imp.todos
+                .iter()
+                .any(|t| t.contains("unsupported forwarder") && t.contains("this-server")),
+            "{:?}",
+            imp.todos
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

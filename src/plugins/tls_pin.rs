@@ -6,10 +6,14 @@
 //! be satisfied by replaying the certificate without its key. Every other host keeps
 //! wasmtime's default sender (webpki roots).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, SizeHint};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -91,7 +95,74 @@ pub(crate) fn client_config(mode: TlsMode) -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
-type Io = Box<dyn std::future::Future<Output = Result<(), Error>> + Send>;
+type Io = Box<dyn Future<Output = Result<(), Error>> + Send>;
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Enforces `RequestOptions::between_bytes_timeout` across response body frames.
+struct TimeoutBody<B> {
+    inner: B,
+    timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<B> TimeoutBody<B> {
+    fn new(inner: B, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: None,
+        }
+    }
+}
+
+impl<B> Body for TimeoutBody<B>
+where
+    B: Body<Error = hyper::Error> + Unpin,
+{
+    type Data = B::Data;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(res) => {
+                this.sleep = None;
+                Poll::Ready(res.map(|r| r.map_err(Error::from)))
+            }
+            Poll::Pending => {
+                let sleep = this
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    this.sleep = None;
+                    Poll::Ready(Some(Err(Error::ConnectionReadTimeout)))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 /// Send one HTTPS request with `mode` verification (HTTP/1.1, same timeouts as wasmtime's sender).
 pub(crate) async fn send(
@@ -116,6 +187,9 @@ pub(crate) async fn send(
     let fb = options
         .and_then(|o| o.first_byte_timeout)
         .unwrap_or(Duration::from_secs(60));
+    let bb = options
+        .and_then(|o| o.between_bytes_timeout)
+        .unwrap_or(Duration::from_secs(60));
     let name = match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ServerName::from(ip),
         Err(_) => ServerName::try_from(host).map_err(|_| Error::HttpRequestUriInvalid)?,
@@ -135,7 +209,8 @@ pub(crate) async fn send(
     let (mut sender, conn) = tokio::time::timeout(ct, connect)
         .await
         .map_err(|_| Error::ConnectionTimeout)??;
-    let conn = tokio::spawn(conn);
+    // Aborted automatically if request setup/send fails, times out, or the caller drops early.
+    let mut conn = AbortOnDrop(Some(tokio::spawn(conn)));
     let pq = req
         .uri()
         .path_and_query()
@@ -154,9 +229,13 @@ pub(crate) async fn send(
         .await
         .map_err(|_| Error::ConnectionReadTimeout)?
         .map_err(Error::from)?;
-    let res = res.map(|b| b.map_err(Error::from).boxed_unsync());
+    let res = res.map(|b| TimeoutBody::new(b, bb).boxed_unsync());
     let io: Io = Box::new(async move {
-        match conn.await {
+        let Some(h) = conn.0.take() else {
+            return Ok(());
+        };
+        let r = h.await;
+        match r {
             Ok(r) => r.map_err(Error::from),
             Err(_) => Ok(()),
         }

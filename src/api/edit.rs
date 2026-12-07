@@ -6,7 +6,8 @@
 //! section is edited; a section defined in several fragments is refused (edit by hand).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
@@ -97,37 +98,93 @@ pub fn check_name(n: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write `files` to `path` atomically per file. Directory mode removes config files that are
-/// not in `files`.
+/// Stage `content` into a unique temp file next to `dest`, preserving `dest`'s permissions when
+/// it already exists, and `sync_all()` before returning the temp path.
+fn stage_file(dest: &Path, content: &str) -> Result<PathBuf> {
+    let existing_perms = std::fs::metadata(dest).ok().map(|m| m.permissions());
+    let mut tmp_os = dest.as_os_str().to_owned();
+    tmp_os.push(format!(".warren-tmp-{}", super::auth::random_hex(8)));
+    let tmp = PathBuf::from(tmp_os);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(perms) = &existing_perms {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(perms.mode());
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        if let Some(perms) = existing_perms {
+            f.set_permissions(perms)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    Ok(tmp)
+}
+
+/// Write `files` to `path` atomically per file, preserving existing file permissions.
+/// Directory mode stages all new files first, renames them into place, and deletes obsolete
+/// config files last.
 pub fn write_sources(path: &Path, dir: bool, files: &BTreeMap<String, String>) -> Result<()> {
     for n in files.keys() {
         check_name(n)?;
     }
-    let write = |p: &Path, s: &str| -> Result<()> {
-        let mut tmp = p.as_os_str().to_owned();
-        tmp.push(".warren-tmp");
-        std::fs::write(&tmp, s)
-            .with_context(|| format!("writing {}", Path::new(&tmp).display()))?;
-        std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))
-    };
     if dir {
         anyhow::ensure!(path.is_dir(), "{} is not a directory", path.display());
+        let mut obsolete = Vec::new();
         for e in std::fs::read_dir(path)? {
             let p = e?.path();
             if is_config_file(&p) && !files.contains_key(&*p.file_name().unwrap().to_string_lossy())
             {
-                std::fs::remove_file(&p)?;
+                obsolete.push(p);
             }
         }
+        // Stage all new files first so a staging failure leaves the live directory intact.
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
         for (n, s) in files {
-            write(&path.join(n), s)?;
+            let dest = path.join(n);
+            match stage_file(&dest, s) {
+                Ok(tmp) => staged.push((tmp, dest)),
+                Err(e) => {
+                    for (t, _) in staged {
+                        let _ = std::fs::remove_file(t);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        // Rename all staged files into place.
+        let mut idx = 0;
+        while idx < staged.len() {
+            let (tmp, dest) = &staged[idx];
+            if let Err(e) = std::fs::rename(tmp, dest) {
+                for (t, _) in &staged[idx..] {
+                    let _ = std::fs::remove_file(t);
+                }
+                return Err(e).with_context(|| format!("renaming to {}", dest.display()));
+            }
+            idx += 1;
+        }
+        // Delete obsolete config files last, after all new files are live.
+        for p in obsolete {
+            std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
         }
     } else {
         anyhow::ensure!(
             files.len() == 1,
             "single-file config takes exactly one file"
         );
-        write(path, files.values().next().unwrap())?;
+        let tmp = stage_file(path, files.values().next().unwrap())?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("renaming to {}", path.display()));
+        }
     }
     Ok(())
 }
@@ -530,6 +587,44 @@ mod tests {
                 && d.join("new.jsonc").exists()
                 && d.join("keep.txt").exists()
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("warren-api-edit-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("warren.jsonc");
+        std::fs::write(&f, "{}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_sources(
+            &f,
+            false,
+            &BTreeMap::from([("warren.jsonc".to_string(), "{\"rewrites\": []}".to_string())]),
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "single-file permissions must be preserved");
+
+        let sub = d.join("conf.d");
+        std::fs::create_dir_all(&sub).unwrap();
+        let frag = sub.join("10-main.jsonc");
+        std::fs::write(&frag, "{}").unwrap();
+        std::fs::set_permissions(&frag, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_sources(
+            &sub,
+            true,
+            &BTreeMap::from([(
+                "10-main.jsonc".to_string(),
+                "{\"rewrites\": []}".to_string(),
+            )]),
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&frag).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "directory-mode permissions must be preserved");
         std::fs::remove_dir_all(&d).ok();
     }
 }

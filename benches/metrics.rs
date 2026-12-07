@@ -27,6 +27,7 @@ fn traces() -> Vec<Trace> {
             detail: None,
         }],
         decided_by: Some(stage),
+        tags: 0,
     };
     vec![
         mk(Stage::Cache, "hit", Some("lan"), "A"),

@@ -82,6 +82,19 @@ pub struct HooksConfig {
     pub allow: Option<Vec<String>>,
 }
 
+/// Valid hook names for `hooks.allow`.
+pub const KNOWN_HOOKS: &[&str] = &[
+    super::hot::RULES,
+    super::hot::FILTER,
+    super::hot::RESOLVE,
+    super::hot::BLOCK,
+    super::hot::POST,
+    super::hot::LOG,
+    super::hot::BLOCKLIST,
+    super::hot::EVENTS,
+    super::hot::CONTROL,
+];
+
 impl HooksConfig {
     /// Whether hook `name` may run (see `allow`).
     pub fn allows(&self, name: &str) -> bool {
@@ -378,15 +391,96 @@ impl PluginConfig {
                 bail!("plugin {n}: capabilities.call_plugins.{t} must list methods (or \"*\")");
             }
         }
+        if let Some(allow) = &self.hooks.allow {
+            for h in allow {
+                if !KNOWN_HOOKS.contains(&h.as_str()) {
+                    bail!(
+                        "plugin {n}: unknown hook {h:?} in hooks.allow (expected one of: {})",
+                        KNOWN_HOOKS.join(", ")
+                    );
+                }
+            }
+        }
+        for (host, pin) in &self.capabilities.tls_pins {
+            if host.trim().is_empty() {
+                bail!("plugin {n}: capabilities.tls_pins host must not be empty");
+            }
+            let hex_pin: String = pin.chars().filter(|&c| c != ':').collect();
+            if hex_pin.len() != 64 || !hex_pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!(
+                    "plugin {n}: capabilities.tls_pins[{host:?}] must be a 64-char hex SHA-256 digest"
+                );
+            }
+        }
         for a in &self.capabilities.allow_net {
-            match a.rsplit_once(':') {
-                Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0) => {}
-                _ => bail!("plugin {n}: allow_net entry {a:?} must be host:port"),
+            if super::net::parse_entry(a).is_none() {
+                bail!("plugin {n}: allow_net entry {a:?} must be host:port");
             }
         }
         if !self.config.is_object() {
             bail!("plugin {n}: `config` must be an object");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cfg(v: serde_json::Value) -> PluginConfig {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn validates_tls_pins_hooks_allow_and_allow_net() {
+        let valid_pin = "a1".repeat(32);
+        let colon_pin = vec!["AA"; 32].join(":");
+        let ok = parse_cfg(serde_json::json!({
+            "name": "p",
+            "path": "p.wasm",
+            "hooks": { "allow": ["rules.refresh", "control.call"] },
+            "capabilities": {
+                "allow_net": ["db:5432", "[::1]:5432"],
+                "tls_pins": {
+                    "192.168.0.1": valid_pin,
+                    "192.168.0.2:443": colon_pin
+                }
+            }
+        }));
+        assert!(ok.validate().is_ok());
+
+        // Bad tls_pins rejected.
+        let bad_pin = parse_cfg(serde_json::json!({
+            "name": "p",
+            "path": "p.wasm",
+            "capabilities": { "tls_pins": { "192.168.0.1": "not-a-sha256" } }
+        }));
+        assert!(bad_pin.validate().is_err());
+
+        let short_pin = parse_cfg(serde_json::json!({
+            "name": "p",
+            "path": "p.wasm",
+            "capabilities": { "tls_pins": { "192.168.0.1": "deadbeef" } }
+        }));
+        assert!(short_pin.validate().is_err());
+
+        // Unknown hook in hooks.allow rejected.
+        let bad_hook = parse_cfg(serde_json::json!({
+            "name": "p",
+            "path": "p.wasm",
+            "hooks": { "allow": ["rules.refersh"] }
+        }));
+        assert!(bad_hook.validate().is_err());
+
+        // Whitespace / empty host before `:` in allow_net rejected.
+        for bad_net in ["  :5432", ":5432", "[]:5432", ".:5432", "db:0", "a b:5432"] {
+            let c = parse_cfg(serde_json::json!({
+                "name": "p",
+                "path": "p.wasm",
+                "capabilities": { "allow_net": [bad_net] }
+            }));
+            assert!(c.validate().is_err(), "should reject allow_net {bad_net:?}");
+        }
     }
 }

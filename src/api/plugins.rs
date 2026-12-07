@@ -244,17 +244,20 @@ fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn sandbox() -> PathBuf {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "warren-inspect-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+fn sandbox() -> ApiResult<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("warren-inspect-{}", super::auth::random_hex(16)));
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(&dir).map_err(|e| ApiError::internal(e.into()))?;
+    Ok(dir)
 }
 
 async fn inspect_bytes(bytes: Vec<u8>) -> ApiResult<Inspection> {
-    let dir = sandbox();
+    let dir = sandbox()?;
     let r = crate::plugins::runtime::inspect(bytes, &dir).await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     r.map_err(|e| ApiError::new(422, "invalid_plugin", format!("{e:#}")))
@@ -330,13 +333,19 @@ pub async fn upload(state: &AppState, body: &[u8]) -> ApiResult<ApiResponse> {
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| ApiError::internal(e.into()))?;
-        let tmp = dir.join(format!(".{}.upload", module.sha256));
-        tokio::fs::write(&tmp, body)
-            .await
-            .map_err(|e| ApiError::internal(e.into()))?;
-        tokio::fs::rename(&tmp, &dest)
-            .await
-            .map_err(|e| ApiError::internal(e.into()))?;
+        let tmp = dir.join(format!(
+            ".{}.{}.upload",
+            module.sha256,
+            super::auth::random_hex(8)
+        ));
+        if let Err(e) = tokio::fs::write(&tmp, body).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError::internal(e.into()));
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError::internal(e.into()));
+        }
     }
     created(Inspected {
         source: None,
@@ -374,6 +383,29 @@ async fn check_entry(state: &AppState, v: Value) -> ApiResult<(PluginConfig, Ins
         &crate::plugins::base_dir(state.server.config_path.as_deref()),
         &cfg.server.state_dir,
     );
+    // Confine API-submitted `path` strictly inside `state_dir/plugins/store/` so arbitrary
+    // host files cannot be probed for existence or SHA-256 digests.
+    let file = if p.path.is_some() {
+        let store = store_dir(&cfg);
+        let canon_store = tokio::fs::canonicalize(&store).await.map_err(|_| {
+            ApiError::bad_request(
+                "plugin path must reference a module in state_dir/plugins/store/ (upload it first)",
+            )
+        })?;
+        let canon_file = tokio::fs::canonicalize(&file).await.map_err(|_| {
+            ApiError::bad_request(
+                "plugin path must reference an existing module in state_dir/plugins/store/",
+            )
+        })?;
+        if !canon_file.starts_with(&canon_store) || !canon_file.is_file() {
+            return Err(ApiError::bad_request(
+                "plugin path must stay inside state_dir/plugins/store/",
+            ));
+        }
+        canon_file
+    } else {
+        file
+    };
     let bytes = tokio::fs::read(&file).await.map_err(|_| {
         ApiError::conflict(format!(
             "module {} is not in the store; inspect or upload it first",
@@ -457,7 +489,7 @@ pub async fn install(state: &AppState, r: PluginWrite) -> ApiResult<ApiResponse>
         },
     )
     .await?;
-    created(view_for(state, &cfg, &name).await)
+    created(view_for(state, &cfg, &name, true).await)
 }
 
 fn short(p: &PluginConfig) -> String {
@@ -530,7 +562,7 @@ pub async fn update(state: &AppState, name: &str, r: PluginWrite) -> ApiResult<A
         |_, files, _| replace_element(files, &el(name), &v),
     )
     .await?;
-    ok(view_for(state, &cfg, name).await)
+    ok(view_for(state, &cfg, name, true).await)
 }
 
 /// `POST /plugins/{name}/diff`: permission / module diff of a proposed entry (nothing written).
@@ -648,7 +680,7 @@ pub async fn set_enabled(state: &AppState, name: &str, r: EnableReq) -> ApiResul
         },
     )
     .await?;
-    ok(view_for(state, &cfg, name).await)
+    ok(view_for(state, &cfg, name, true).await)
 }
 
 /// `DELETE /plugins/{name}?hash=&delete_data=1`. The store module is kept; `delete_data`
@@ -714,15 +746,16 @@ pub async fn delete_data(state: &AppState, name: &str) -> ApiResult<ApiResponse>
 }
 
 /// `GET /plugins` row: `plugin info` plus management fields.
-pub async fn view_for(state: &AppState, cfg: &Config, name: &str) -> Value {
-    views(state, cfg)
+/// Non-admin callers have `config`, `secrets`, and `entry` omitted.
+pub async fn view_for(state: &AppState, cfg: &Config, name: &str, admin: bool) -> Value {
+    views(state, cfg, admin)
         .await
         .into_iter()
         .find(|v| v["name"] == name)
         .unwrap_or(Value::Null)
 }
 
-pub async fn views(state: &AppState, cfg: &Config) -> Vec<Value> {
+pub async fn views(state: &AppState, cfg: &Config, admin: bool) -> Vec<Value> {
     let infos = state.server.plugins.info().await;
     let peers: Vec<(String, Option<crate::build::BuildInfo>)> = cfg
         .cluster
@@ -779,30 +812,15 @@ pub async fn views(state: &AppState, cfg: &Config) -> Vec<Value> {
                 })
                 .unwrap_or_default();
             let read_methods: Vec<String> = {
-                let mut m: Vec<String> = [
-                    "list",
-                    "stats",
-                    "status",
-                    "search",
-                    "count",
-                    "client_summary",
-                    "history",
-                    "show",
-                    "diff",
-                    "name",
-                    "events",
-                    "trends",
-                    "upstreams",
-                    "new_domains",
-                    "search_leaks",
-                    "anomalies",
-                ]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+                let mut m: Vec<String> = super::READ_METHODS
+                    .iter()
+                    .filter(|(p, _)| *p == "*" || *p == i.name)
+                    .map(|(_, meth)| (*meth).to_string())
+                    .collect();
                 for e in &cfg.api.read_methods {
                     if let Some((p, meth)) = e.split_once(':')
                         && p == i.name
+                        && !m.iter().any(|x| x == meth)
                     {
                         m.push(meth.to_string());
                     }
@@ -845,11 +863,13 @@ pub async fn views(state: &AppState, cfg: &Config) -> Vec<Value> {
                     "hooks_allow".into(),
                     json!(c.and_then(|c| c.hooks.allow.clone())),
                 );
-                o.insert(
-                    "config".into(),
-                    c.map(|c| c.config.clone()).unwrap_or(json!({})),
-                );
-                o.insert("secrets".into(), json!(secrets));
+                if admin {
+                    o.insert(
+                        "config".into(),
+                        c.map(|c| c.config.clone()).unwrap_or(json!({})),
+                    );
+                    o.insert("secrets".into(), json!(secrets));
+                }
                 o.insert("permissions".into(), json!(perms));
                 o.insert(
                     "calls".into(),
@@ -871,7 +891,9 @@ pub async fn views(state: &AppState, cfg: &Config) -> Vec<Value> {
                         .map(|m| m.len())
                     ),
                 );
-                o.insert("entry".into(), c.map(entry_json).unwrap_or(Value::Null));
+                if admin {
+                    o.insert("entry".into(), c.map(entry_json).unwrap_or(Value::Null));
+                }
             }
             v
         })
@@ -894,7 +916,9 @@ pub fn store(state: &AppState) -> ApiResult<ApiResponse> {
 }
 
 /// Helper for http.rs: is this the (large-body) upload route?
-pub fn is_upload(path: &str) -> bool {
-    path.trim_end_matches('/')
-        .ends_with("/api/v1/plugins/upload")
+pub fn is_upload(method: &::http::Method, path: &str) -> bool {
+    *method == ::http::Method::POST
+        && path
+            .strip_prefix(super::PREFIX)
+            .is_some_and(|rest| rest.trim_matches('/') == "plugins/upload")
 }

@@ -26,13 +26,13 @@ async fn mock_docker(path: &Path) {
             };
             tokio::spawn(async move {
                 let req = read_request(&mut s).await;
-                assert!(req.starts_with("GET /containers/json?filters="), "{req}");
-                assert!(req.contains("shipyard"), "{req}");
+                assert!(req.starts_with("GET /containers/json"), "{req}");
+                let net = json!({ "Networks": { "shipyard": {} } });
                 let body = json!([
-                    { "Names": ["/Jellyfin"], "Labels": {} },
-                    { "Names": ["/grafana-1"], "Labels": { "warren.host": "grafana" } },
-                    { "Names": ["/app"], "Labels": {} },
-                    { "Names": ["/remote"], "Labels": {} }
+                    { "Names": ["/Jellyfin"], "Labels": {}, "NetworkSettings": net },
+                    { "Names": ["/grafana-1"], "Labels": { "warren.host": "grafana" }, "NetworkSettings": net },
+                    { "Names": ["/app"], "Labels": {}, "NetworkSettings": net },
+                    { "Names": ["/remote"], "Labels": {}, "NetworkSettings": net }
                 ])
                 .to_string();
                 let resp = format!(

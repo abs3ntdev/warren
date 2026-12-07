@@ -255,8 +255,16 @@ async fn ui_routing() {
             .unwrap()
             .starts_with("text/plain")
     );
+    // Generic plugin route requires auth when API auth is enabled, and only allows read methods.
     let r = c
-        .get(format!("{root}/plugins/nope/x"))
+        .get(format!("{root}/plugins/nope/top"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = c
+        .get(format!("{root}/plugins/nope/top"))
+        .bearer_auth("e2e-reader-secret")
         .send()
         .await
         .unwrap();

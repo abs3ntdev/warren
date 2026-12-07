@@ -12,15 +12,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
 use serde::Serialize;
 
-use crate::config::{BlockingConfig, GroupConfig, ListConfig};
+use crate::config::{
+    BlockingConfig, GroupConfig, GroupDefaultAction, ListConfig, SafeSearchConfig,
+    SafeSearchYoutube,
+};
 use crate::rewrite::normalize;
 
 pub mod adaptive;
@@ -58,6 +61,35 @@ pub enum BlockDecision {
     },
 }
 
+/// Consolidated result of Stage 5b blocking in a single snapshot load + group resolution.
+pub(crate) struct Stage5Result {
+    pub active_schedules: Vec<String>,
+    pub outcome: Stage5Outcome,
+}
+
+pub(crate) enum Stage5Outcome {
+    NotApplicable,
+    BlockQtype,
+    Blocked {
+        rule: String,
+        source: String,
+    },
+    Allowed {
+        rule: Option<String>,
+        safesearch: Option<&'static str>,
+    },
+    Pass {
+        audit: Option<(String, String)>,
+        safesearch: Option<&'static str>,
+    },
+}
+
+enum RawDecision {
+    Allowed { rule: Option<String> },
+    Blocked { rule: String, source: String },
+    Pass,
+}
+
 /// Why an upstream answer was blocked after resolution (CNAME uncloaking / answer IPs).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -82,44 +114,59 @@ pub enum AnswerBlock {
 /// the blocker that computed it is unchanged (unique across blockers, so sandboxes never match).
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Sorted, merged address ranges (IPv4 mapped into IPv6 space) for answer-IP blocking.
+/// Sorted, merged address ranges (separate IPv4 and IPv6 tables) for answer-IP blocking.
 #[derive(Debug, Default)]
 struct IpRanges {
-    /// Inclusive (start, end, original net) sorted by start, non-overlapping.
-    r: Vec<(u128, u128, IpNet)>,
+    /// Inclusive IPv4 `(start, end, original net)` sorted by start, non-overlapping.
+    v4: Vec<(u32, u32, IpNet)>,
+    /// Inclusive IPv6 `(start, end, original net)` sorted by start, non-overlapping.
+    v6: Vec<(u128, u128, IpNet)>,
 }
 
-fn ip_u128(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v) => u128::from(v.to_ipv6_mapped()),
-        IpAddr::V6(v) => u128::from(v),
+fn merge_ranges<T: Ord + Copy>(mut v: Vec<(T, T, IpNet)>) -> Vec<(T, T, IpNet)> {
+    v.sort_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
+    let mut r: Vec<(T, T, IpNet)> = Vec::with_capacity(v.len());
+    for x in v {
+        match r.last_mut() {
+            // CIDRs nest or are disjoint: a contained net adds nothing.
+            Some(l) if x.0 <= l.1 => l.1 = l.1.max(x.1),
+            _ => r.push(x),
+        }
     }
+    r
+}
+
+fn find_range<T: Ord + Copy>(ranges: &[(T, T, IpNet)], x: T) -> Option<IpNet> {
+    let i = ranges.partition_point(|e| e.0 <= x);
+    (i > 0 && ranges[i - 1].1 >= x).then(|| ranges[i - 1].2)
 }
 
 impl IpRanges {
     fn new(nets: impl IntoIterator<Item = IpNet>) -> Self {
-        let mut v: Vec<(u128, u128, IpNet)> = nets
-            .into_iter()
-            .map(|n| (ip_u128(n.network()), ip_u128(n.broadcast()), n))
-            .collect();
-        v.sort_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
-        let mut r: Vec<(u128, u128, IpNet)> = Vec::with_capacity(v.len());
-        for x in v {
-            match r.last_mut() {
-                // CIDRs nest or are disjoint: a contained net adds nothing.
-                Some(l) if x.0 <= l.1 => l.1 = l.1.max(x.1),
-                _ => r.push(x),
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for net in nets {
+            match net {
+                IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()), net)),
+                IpNet::V6(n) => v6.push((u128::from(n.network()), u128::from(n.broadcast()), net)),
             }
         }
-        Self { r }
+        Self {
+            v4: merge_ranges(v4),
+            v6: merge_ranges(v6),
+        }
     }
     fn is_empty(&self) -> bool {
-        self.r.is_empty()
+        self.v4.is_empty() && self.v6.is_empty()
     }
     fn find(&self, ip: IpAddr) -> Option<IpNet> {
-        let x = ip_u128(ip);
-        let i = self.r.partition_point(|e| e.0 <= x);
-        (i > 0 && self.r[i - 1].1 >= x).then(|| self.r[i - 1].2)
+        match ip {
+            IpAddr::V4(v4) => find_range(&self.v4, u32::from(v4)),
+            IpAddr::V6(v6) => find_range(&self.v6, u128::from(v6)).or_else(|| {
+                v6.to_ipv4_mapped()
+                    .and_then(|v4| find_range(&self.v4, u32::from(v4)))
+            }),
+        }
     }
 }
 
@@ -137,7 +184,8 @@ struct Source {
 
 struct Group {
     name: String,
-    clients: Vec<IpNet>,
+    /// Non-host CIDRs (`prefix_len < max_prefix_len`); `/32` and `/128` live in `Compiled::host_groups`.
+    cidrs: Vec<IpNet>,
     enabled: bool,
     /// (source index, `list:<name>`) of the group's lists in config order (for `source`).
     lists: Vec<(usize, String)>,
@@ -157,6 +205,18 @@ struct Group {
     /// Schedules (index = bit in the active mask). Each is a group view over the schedule's
     /// own rules and lists, consulted only while active and only if the base rules pass.
     schedules: Vec<Sched>,
+    /// SafeSearch & YouTube Restricted Mode settings for this group.
+    safesearch: SafeSearchConfig,
+    /// Query types answered with clean empty NODATA for this group.
+    block_qtypes: Vec<hickory_proto::rr::RecordType>,
+    /// Zero-trust default-deny mode: unmatched names are blocked with `default_deny:<group>`.
+    default_deny: bool,
+    /// Shadow/audit-mode lists: (source index, raw list name).
+    audit_lists: Vec<(usize, String)>,
+    /// Bitmask covering `audit_lists` sources (empty when unused).
+    audit_mask: Box<[u64]>,
+    /// Whether any `audit_lists` source contains regexes.
+    audit_regex: bool,
 }
 
 struct Sched {
@@ -243,12 +303,19 @@ type GroupRules = (String, Vec<String>, Vec<String>);
 #[derive(Default)]
 struct Compiled {
     groups: Vec<Group>,
+    /// O(1) lookup for `/32` and `/128` host routes (including dynamic members).
+    host_groups: HashMap<IpAddr, usize>,
+    /// O(1) lookup for client IDs (`groups[].client_ids`, lowercased).
+    client_id_groups: HashMap<String, usize>,
     set: Arc<CompiledSet>,
     sources: Arc<Vec<Source>>,
     regex: Option<Arc<Regexes>>,
     stats: Arc<BuildStats>,
     /// Normalized group rules the table was built with: (name, allow, block).
     group_rules: Arc<Vec<GroupRules>>,
+    /// Active schedule bitmask snapshot computed at rebuild time (prevents any fail-open
+    /// window between swapping `cur` and updating `active`).
+    initial_active: Box<[u64]>,
     /// Unique per rebuild (see [`GENERATION`]).
     generation: u64,
 }
@@ -259,6 +326,113 @@ pub const ENCRYPTED_DNS_LIST: &str = "builtin:encrypted-dns";
 pub const ENCRYPTED_DNS: &str = include_str!("blocking/encrypted_dns.txt");
 /// Firefox's DoH canary: NXDOMAIN here disables Firefox's default DoH.
 pub const FIREFOX_CANARY: &str = "use-application-dns.net";
+/// Apple iCloud Private Relay canary domains: NXDOMAIN disables Private Relay on this network.
+pub const ICLOUD_PRIVATE_RELAY_DOMAINS: [&str; 2] = ["mask.icloud.com", "mask-h2.icloud.com"];
+
+/// Return the SafeSearch / YouTube Restricted Mode CNAME target for `name` (normalized,
+/// lowercase, no trailing dot) under `cfg`, if applicable.
+pub fn safesearch_cname(cfg: &SafeSearchConfig, name: &str) -> Option<&'static str> {
+    if !cfg.enabled {
+        return None;
+    }
+    if cfg.google {
+        let rest = name.strip_prefix("www.").unwrap_or(name);
+        if let Some(tld) = rest.strip_prefix("google.")
+            && matches!(
+                tld,
+                "com"
+                    | "co.uk"
+                    | "ca"
+                    | "de"
+                    | "fr"
+                    | "es"
+                    | "it"
+                    | "nl"
+                    | "com.au"
+                    | "co.jp"
+                    | "com.br"
+                    | "co.in"
+                    | "com.mx"
+                    | "pl"
+                    | "se"
+                    | "ch"
+                    | "be"
+                    | "at"
+                    | "ie"
+                    | "co.nz"
+                    | "com.sg"
+                    | "co.za"
+                    | "dk"
+                    | "no"
+                    | "fi"
+                    | "pt"
+                    | "cz"
+                    | "gr"
+                    | "hu"
+                    | "ro"
+                    | "sk"
+                    | "bg"
+                    | "hr"
+                    | "lt"
+                    | "lv"
+                    | "ee"
+                    | "si"
+                    | "com.ar"
+                    | "cl"
+                    | "com.co"
+                    | "com.pe"
+                    | "com.tw"
+                    | "com.hk"
+                    | "co.kr"
+                    | "com.ph"
+                    | "com.th"
+                    | "com.vn"
+                    | "co.id"
+                    | "com.my"
+                    | "com.tr"
+                    | "com.sa"
+                    | "ae"
+                    | "co.il"
+                    | "ru"
+                    | "com.ua"
+                    | "com.eg"
+                    | "com.ng"
+                    | "co.ke"
+                    | "com.pk"
+            )
+        {
+            return Some("forcesafesearch.google.com");
+        }
+    }
+    if cfg.bing && matches!(name, "bing.com" | "www.bing.com") {
+        return Some("strict.bing.com");
+    }
+    if cfg.duckduckgo
+        && matches!(
+            name,
+            "duckduckgo.com" | "www.duckduckgo.com" | "start.duckduckgo.com"
+        )
+    {
+        return Some("safe.duckduckgo.com");
+    }
+    if cfg.youtube != SafeSearchYoutube::Off
+        && matches!(
+            name,
+            "www.youtube.com"
+                | "m.youtube.com"
+                | "youtubei.googleapis.com"
+                | "youtube.googleapis.com"
+                | "www.youtube-nocookie.com"
+        )
+    {
+        return Some(match cfg.youtube {
+            SafeSearchYoutube::Moderate => "restrictmoderate.youtube.com",
+            SafeSearchYoutube::Strict => "restrict.youtube.com",
+            SafeSearchYoutube::Off => unreachable!(),
+        });
+    }
+    None
+}
 
 /// Encrypted DNS provider hostnames from the built-in list.
 pub fn encrypted_dns_domains() -> impl Iterator<Item = &'static str> {
@@ -278,16 +452,25 @@ pub fn expand_builtins(cfg: &BlockingConfig) -> Vec<GroupConfig> {
         if cfg.firefox_canary && !g.block.iter().any(|d| d == FIREFOX_CANARY) {
             g.block.push(FIREFOX_CANARY.into());
         }
+        if cfg.icloud_private_relay {
+            for d in ICLOUD_PRIVATE_RELAY_DOMAINS {
+                if !g.block.iter().any(|x| x == d) {
+                    g.block.push(d.into());
+                }
+            }
+        }
     }
     gs
 }
 
 /// The built-in list, when a group references it and it is not loaded yet.
 fn builtin_updates(inp: &Inputs) -> Vec<ListUpdate> {
-    let need = inp
-        .groups
-        .iter()
-        .any(|g| g.lists.iter().any(|l| l == ENCRYPTED_DNS_LIST));
+    let need = inp.groups.iter().any(|g| {
+        g.lists
+            .iter()
+            .chain(&g.audit_lists)
+            .any(|l| l == ENCRYPTED_DNS_LIST)
+    });
     if need && !inp.meta.contains_key(ENCRYPTED_DNS_LIST) {
         vec![ListUpdate::from_parsed(
             ENCRYPTED_DNS_LIST,
@@ -537,19 +720,139 @@ impl Blocker {
         self.cur.load().stats.clone()
     }
 
+    /// Index of the group matching `client` (longest matching prefix wins; `/32`/`/128` O(1)).
+    pub fn group_idx(&self, client: IpAddr) -> Option<usize> {
+        self.cur.load().group_idx(client)
+    }
+
     /// Group for a client: longest matching prefix wins.
     pub fn group_for(&self, client: IpAddr) -> Option<String> {
         let c = self.cur.load();
-        c.groups
-            .iter()
-            .flat_map(|g| {
-                g.clients
-                    .iter()
-                    .filter(|n| n.contains(&client))
-                    .map(move |n| (n.prefix_len(), &g.name))
-            })
-            .max_by_key(|(p, _)| *p)
-            .map(|(_, n)| n.clone())
+        c.group_idx(client).map(|gi| c.groups[gi].name.clone())
+    }
+
+    /// Group `(generation, index, name)` matching `client_id` (if provided and configured on a
+    /// group), falling back to longest-prefix IP/CIDR match for `client`.
+    pub(crate) fn lookup_group_with_client_id(
+        &self,
+        client: IpAddr,
+        client_id: Option<&str>,
+    ) -> Option<(u64, usize, String)> {
+        let c = self.cur.load();
+        if let Some(cid) = client_id
+            && !c.client_id_groups.is_empty()
+            && let Some(&gi) = c.client_id_groups.get(&cid.to_ascii_lowercase())
+        {
+            return Some((c.generation, gi, c.groups[gi].name.clone()));
+        }
+        c.group_idx(client)
+            .map(|gi| (c.generation, gi, c.groups[gi].name.clone()))
+    }
+
+    /// Group for a client with optional client ID (client ID takes priority over IP/CIDR).
+    pub fn group_for_client_id(&self, client: IpAddr, client_id: Option<&str>) -> Option<String> {
+        self.lookup_group_with_client_id(client, client_id)
+            .map(|(_, _, name)| name)
+    }
+
+    /// Evaluate Stage 5b blocking in a single snapshot load and group resolution:
+    /// `block_qtypes`, active schedules (when `want_trace`), domain/schedule/default-deny
+    /// decision, shadow `audit_lists` (on pass), and SafeSearch CNAME (on allow/pass).
+    pub(crate) fn evaluate_stage5(
+        &self,
+        group_hint: Option<(u64, usize)>,
+        group_name: Option<&str>,
+        name: &str,
+        qtype: hickory_proto::rr::RecordType,
+        want_trace: bool,
+    ) -> Stage5Result {
+        let Some(g_name) = group_name else {
+            return Stage5Result {
+                active_schedules: Vec::new(),
+                outcome: Stage5Outcome::NotApplicable,
+            };
+        };
+        let c = self.cur.load();
+        let Some((gi, g)) = (match group_hint {
+            Some((generation, idx)) => c.resolve_group(generation, idx, g_name),
+            None => c.groups.iter().enumerate().find(|(_, g)| g.name == g_name),
+        }) else {
+            return Stage5Result {
+                active_schedules: Vec::new(),
+                outcome: Stage5Outcome::NotApplicable,
+            };
+        };
+        if g.enabled && !g.block_qtypes.is_empty() && g.block_qtypes.contains(&qtype) {
+            return Stage5Result {
+                active_schedules: Vec::new(),
+                outcome: Stage5Outcome::BlockQtype,
+            };
+        }
+        let active_schedules = if want_trace && !g.schedules.is_empty() {
+            self.active_schedules_group(&c, gi, g)
+        } else {
+            Vec::new()
+        };
+        if !g.enabled {
+            return Stage5Result {
+                active_schedules,
+                outcome: Stage5Outcome::NotApplicable,
+            };
+        }
+        let mut buf = [0u8; MAX_NAME];
+        let heap;
+        let key: &[u8] = match set::lower_into(name, &mut buf) {
+            Some(n) => &buf[..n],
+            None => {
+                heap = parse::normalize_name(name)
+                    .map(String::from)
+                    .unwrap_or_else(|| normalize(name));
+                heap.as_bytes()
+            }
+        };
+        let raw = if g.schedules.is_empty() {
+            c.decide_raw(g, key, want_trace)
+        } else {
+            c.decide_all_raw(g, key, self.active_mask(&c, gi), want_trace)
+        };
+        let outcome = match raw {
+            RawDecision::Blocked { rule, source } => Stage5Outcome::Blocked { rule, source },
+            RawDecision::Allowed { rule } => Stage5Outcome::Allowed {
+                rule,
+                safesearch: if g.safesearch.enabled {
+                    safesearch_cname(&g.safesearch, name)
+                } else {
+                    None
+                },
+            },
+            RawDecision::Pass if g.default_deny => Stage5Outcome::Blocked {
+                rule: format!("default_deny:{}", g.name),
+                source: "default_deny".into(),
+            },
+            RawDecision::Pass => Stage5Outcome::Pass {
+                audit: if !g.audit_mask.is_empty() || g.audit_regex {
+                    c.check_audit_cold(g, name)
+                } else {
+                    None
+                },
+                safesearch: if g.safesearch.enabled {
+                    safesearch_cname(&g.safesearch, name)
+                } else {
+                    None
+                },
+            },
+        };
+        Stage5Result {
+            active_schedules,
+            outcome,
+        }
+    }
+
+    /// Check `group`'s shadow/audit-mode lists (`audit_lists`). Returns `(rule, list_name)` on hit.
+    pub fn check_audit(&self, group: Option<&str>, name: &str) -> Option<(String, String)> {
+        let c = self.cur.load();
+        let (_, g) = group.and_then(|n| c.groups.iter().enumerate().find(|(_, g)| g.name == n))?;
+        c.check_audit_group(g, name)
     }
 
     pub fn check(&self, group: Option<&str>, name: &str) -> BlockDecision {
@@ -559,6 +862,10 @@ impl Blocker {
         else {
             return BlockDecision::NotApplicable;
         };
+        self.check_group(&c, gi, g, name)
+    }
+
+    fn check_group(&self, c: &Compiled, gi: usize, g: &Group, name: &str) -> BlockDecision {
         if !g.enabled {
             return BlockDecision::NotApplicable;
         }
@@ -573,11 +880,31 @@ impl Blocker {
                 heap.as_bytes()
             }
         };
-        if g.schedules.is_empty() {
+        let d = if g.schedules.is_empty() {
             // Hot path identical to the pre-schedule lookup.
-            return c.decide(g, key);
+            c.decide_raw(g, key, true)
+        } else {
+            c.decide_all_raw(g, key, self.active_mask(c, gi), true)
+        };
+        match d {
+            RawDecision::Allowed { rule } => BlockDecision::Allowed {
+                group: g.name.clone(),
+                rule: rule.unwrap_or_default(),
+            },
+            RawDecision::Blocked { rule, source } => BlockDecision::Blocked {
+                group: g.name.clone(),
+                rule,
+                source,
+            },
+            RawDecision::Pass if g.default_deny => BlockDecision::Blocked {
+                group: g.name.clone(),
+                rule: format!("default_deny:{}", g.name),
+                source: "default_deny".into(),
+            },
+            RawDecision::Pass => BlockDecision::Pass {
+                group: g.name.clone(),
+            },
         }
-        c.decide_all(g, key, self.active_mask(&c, gi))
     }
 
     fn active_mask(&self, c: &Compiled, gi: usize) -> u64 {
@@ -585,7 +912,7 @@ impl Blocker {
         if a.generation == c.generation {
             a.by_group.get(gi).copied().unwrap_or(0)
         } else {
-            0
+            c.initial_active.get(gi).copied().unwrap_or(0)
         }
     }
 
@@ -595,10 +922,14 @@ impl Blocker {
         let Some((gi, g)) = c.groups.iter().enumerate().find(|(_, g)| g.name == group) else {
             return vec![];
         };
+        self.active_schedules_group(&c, gi, g)
+    }
+
+    fn active_schedules_group(&self, c: &Compiled, gi: usize, g: &Group) -> Vec<String> {
         let m = if g.schedules.is_empty() {
             0
         } else {
-            self.active_mask(&c, gi)
+            self.active_mask(c, gi)
         };
         g.schedules
             .iter()
@@ -611,28 +942,28 @@ impl Blocker {
     /// Recompute which schedules are active at `t`. Cheap; a no-op swap is skipped.
     pub fn refresh_schedules_at(&self, t: jiff::Timestamp) {
         let c = self.cur.load_full();
-        let by_group: Box<[u64]> = c
-            .groups
-            .iter()
-            .map(|g| {
-                g.schedules
-                    .iter()
-                    .take(64)
-                    .enumerate()
-                    .filter(|(_, s)| s.window.active_at(t))
-                    .fold(0u64, |m, (i, _)| m | 1 << i)
-            })
-            .collect();
+        let by_group = compute_active(&c.groups, t);
         let cur = self.active.load();
-        if cur.generation == c.generation && cur.by_group == by_group {
+        if cur.generation > c.generation
+            || (cur.generation == c.generation && cur.by_group == by_group)
+        {
             return;
         }
-        let epoch = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.active.store(Arc::new(ActiveSet {
+        let next_epoch = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let next = Arc::new(ActiveSet {
             generation: c.generation,
-            epoch,
+            epoch: next_epoch,
             by_group,
-        }));
+        });
+        self.active.rcu(|cur| {
+            if cur.generation > c.generation
+                || (cur.generation == c.generation && cur.by_group == next.by_group)
+            {
+                Arc::clone(cur)
+            } else {
+                Arc::clone(&next)
+            }
+        });
     }
 
     pub fn refresh_schedules(&self) {
@@ -672,21 +1003,18 @@ impl Blocker {
     pub fn answer_verdict(&self, info: &crate::cache::AnswerInfo) -> (u64, u64) {
         let c = self.cur.load();
         let a = self.active.load();
-        let epoch = if a.generation == c.generation {
-            a.epoch
-        } else {
-            c.generation
-        };
+        let fresh = a.generation == c.generation;
+        let epoch = if fresh { a.epoch } else { c.generation };
         let mut mask = 0u64;
         for (i, g) in c.groups.iter().enumerate() {
             if i >= 64 {
                 mask |= !0u64 << 63;
                 break;
             }
-            let act = if a.generation == c.generation {
+            let act = if fresh {
                 a.by_group.get(i).copied().unwrap_or(0)
             } else {
-                0
+                c.initial_active.get(i).copied().unwrap_or(0)
             };
             if c.check_answer(g, info, act).is_some() {
                 mask |= 1 << i;
@@ -708,6 +1036,33 @@ impl Blocker {
         }
         let c = self.cur.load();
         let (i, g) = group.and_then(|n| c.groups.iter().enumerate().find(|(_, g)| g.name == n))?;
+        self.check_answer_group(&c, i, g, info, verdict)
+    }
+
+    pub(crate) fn check_answer_indexed(
+        &self,
+        generation: u64,
+        gi: usize,
+        group: &str,
+        info: &crate::cache::AnswerInfo,
+        verdict: Option<(u64, u64)>,
+    ) -> Option<AnswerBlock> {
+        if info.is_empty() {
+            return None;
+        }
+        let c = self.cur.load();
+        let (i, g) = c.resolve_group(generation, gi, group)?;
+        self.check_answer_group(&c, i, g, info, verdict)
+    }
+
+    fn check_answer_group(
+        &self,
+        c: &Compiled,
+        i: usize,
+        g: &Group,
+        info: &crate::cache::AnswerInfo,
+        verdict: Option<(u64, u64)>,
+    ) -> Option<AnswerBlock> {
         let a = self.active.load();
         let fresh = a.generation == c.generation;
         let epoch = if fresh { a.epoch } else { c.generation };
@@ -721,7 +1076,7 @@ impl Blocker {
         let act = if fresh {
             a.by_group.get(i).copied().unwrap_or(0)
         } else {
-            0
+            c.initial_active.get(i).copied().unwrap_or(0)
         };
         c.check_answer(g, info, act)
     }
@@ -817,7 +1172,7 @@ impl Blocker {
             (Arc::new(set), Arc::new(stats))
         };
 
-        // Regexes: one set over every list's patterns.
+        // Regexes: one set over every list's patterns, falling back per-pattern if needed.
         let regex = if table_same {
             base.regex.clone()
         } else {
@@ -829,21 +1184,7 @@ impl Blocker {
                     source.push(i);
                 }
             }
-            if patterns.is_empty() {
-                None
-            } else {
-                match regex::RegexSet::new(&patterns) {
-                    Ok(set) => Some(Arc::new(Regexes {
-                        set,
-                        source,
-                        patterns,
-                    })),
-                    Err(e) => {
-                        tracing::error!("blocklist regexes failed to compile: {e}");
-                        None
-                    }
-                }
-            }
+            compile_regexes(patterns, source, &sources)
         };
 
         let words = set
@@ -859,7 +1200,7 @@ impl Blocker {
                     lists: &[String],
                     own: usize,
                     allow: bool,
-                    clients: Vec<IpNet>,
+                    cidrs: Vec<IpNet>,
                     enabled: bool| {
             let mut list_mask = vec![0u64; words];
             let mut has_regex = false;
@@ -873,7 +1214,7 @@ impl Blocker {
             }
             Group {
                 name: name.into(),
-                clients,
+                cidrs,
                 enabled,
                 lists: lists
                     .iter()
@@ -886,20 +1227,70 @@ impl Blocker {
                 cname: false,
                 ips: IpRanges::default(),
                 schedules: Vec::new(),
+                safesearch: SafeSearchConfig::default(),
+                block_qtypes: Vec::new(),
+                default_deny: false,
+                audit_lists: Vec::new(),
+                audit_mask: Box::new([]),
+                audit_regex: false,
             }
         };
         let mut sched_src = nlists + inp.groups.len();
         let dynamic = effective_dynamic(inp);
-        let groups = inp
+        let mut host_groups: HashMap<IpAddr, usize> = HashMap::new();
+        let mut client_id_groups: HashMap<String, usize> = HashMap::new();
+        let groups: Vec<Group> = inp
             .groups
             .iter()
             .enumerate()
             .map(|(gi, g)| {
-                let mut clients = g.clients.clone();
-                clients.extend(dynamic.iter().filter(|(_, d)| d.group == g.name).map(|(ip, _)| IpNet::from(*ip)));
-                let mut out = view(&g.name, &g.lists, nlists + gi, !g.allow.is_empty(), clients, g.enabled);
+                let mut cidrs = Vec::new();
+                for &net in &g.clients {
+                    if net.prefix_len() == net.max_prefix_len() {
+                        host_groups.insert(net.addr(), gi);
+                    } else {
+                        cidrs.push(net);
+                    }
+                }
+                for (&ip, d) in &dynamic {
+                    if d.group == g.name {
+                        host_groups.insert(ip, gi);
+                    }
+                }
+                for cid in &g.client_ids {
+                    client_id_groups
+                        .entry(cid.to_ascii_lowercase())
+                        .or_insert(gi);
+                }
+                let mut out = view(&g.name, &g.lists, nlists + gi, !g.allow.is_empty(), cidrs, g.enabled);
                 out.cname = g.cname_inspection;
                 out.ips = IpRanges::new(g.block_ips.iter().copied().chain(g.lists.iter().filter_map(|l| inp.meta.get(l)).flat_map(|m| m.ips.iter().copied())));
+                out.safesearch = g.safesearch.clone();
+                out.block_qtypes = g
+                    .block_qtypes
+                    .iter()
+                    .filter_map(|qt| {
+                        qt.to_ascii_uppercase()
+                            .parse::<hickory_proto::rr::RecordType>()
+                            .ok()
+                    })
+                    .collect();
+                out.default_deny = g.default_action == GroupDefaultAction::Block;
+                if !g.audit_lists.is_empty() {
+                    let mut audit_mask = vec![0u64; words];
+                    let mut audit_regex = false;
+                    for l in &g.audit_lists {
+                        if let Some(&i) = list_idx.get(l.as_str()) {
+                            audit_mask[i * SRC_BITS / 64] |= 0xFFu64 << (i * SRC_BITS % 64);
+                            audit_regex |= regex.as_ref().is_some_and(|r| r.source.contains(&i));
+                            out.audit_lists.push((i, l.clone()));
+                        }
+                    }
+                    if !out.audit_lists.is_empty() {
+                        out.audit_mask = audit_mask.into();
+                        out.audit_regex = audit_regex;
+                    }
+                }
                 for s in &g.schedules {
                     let own = sched_src;
                     sched_src += 1;
@@ -916,20 +1307,109 @@ impl Blocker {
             })
             .collect();
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let has_sched = inp.groups.iter().any(|g| !g.schedules.is_empty());
+        let has_sched = groups.iter().any(|g| !g.schedules.is_empty());
+        let initial_active = if has_sched {
+            compute_active(&groups, jiff::Timestamp::now())
+        } else {
+            Box::new([])
+        };
         self.cur.store(Arc::new(Compiled {
             groups,
+            host_groups,
+            client_id_groups,
             set,
             sources,
             regex,
             stats,
             group_rules: Arc::new(group_rules),
+            initial_active: initial_active.clone(),
             generation,
         }));
         if has_sched {
-            self.refresh_schedules();
+            self.active.store(Arc::new(ActiveSet {
+                generation,
+                epoch: generation,
+                by_group: initial_active,
+            }));
         }
     }
+}
+
+fn compute_active(groups: &[Group], t: jiff::Timestamp) -> Box<[u64]> {
+    groups
+        .iter()
+        .map(|g| {
+            g.schedules
+                .iter()
+                .take(64)
+                .enumerate()
+                .filter(|(_, s)| s.window.active_at(t))
+                .fold(0u64, |m, (i, _)| m | 1 << i)
+        })
+        .collect()
+}
+
+fn compile_regexes(
+    patterns: Vec<String>,
+    source: Vec<usize>,
+    sources: &[Source],
+) -> Option<Arc<Regexes>> {
+    if patterns.is_empty() {
+        return None;
+    }
+    if let Ok(set) = regex::RegexSet::new(&patterns) {
+        return Some(Arc::new(Regexes {
+            set,
+            source,
+            patterns,
+        }));
+    }
+    tracing::warn!("combined blocklist regex compilation failed; validating patterns individually");
+    let mut valid_patterns = Vec::with_capacity(patterns.len());
+    let mut valid_source = Vec::with_capacity(source.len());
+    for (p, s) in patterns.into_iter().zip(source) {
+        match regex::Regex::new(&p) {
+            Ok(_) => {
+                valid_patterns.push(p);
+                valid_source.push(s);
+            }
+            Err(e) => {
+                let list = sources.get(s).map(|x| x.name.as_str()).unwrap_or("?");
+                tracing::warn!(list, pattern = %p, "skipping invalid blocklist regex: {e}");
+            }
+        }
+    }
+    if valid_patterns.is_empty() {
+        return None;
+    }
+    if let Ok(set) = regex::RegexSet::new(&valid_patterns) {
+        return Some(Arc::new(Regexes {
+            set,
+            source: valid_source,
+            patterns: valid_patterns,
+        }));
+    }
+    // Combined set still failed (e.g. compiled size limit): keep as many valid patterns as fit.
+    let mut kept_patterns = Vec::new();
+    let mut kept_source = Vec::new();
+    for (p, s) in valid_patterns.into_iter().zip(valid_source) {
+        kept_patterns.push(p);
+        if regex::RegexSet::new(&kept_patterns).is_ok() {
+            kept_source.push(s);
+        } else {
+            let dropped = kept_patterns.pop().unwrap();
+            let list = sources.get(s).map(|x| x.name.as_str()).unwrap_or("?");
+            tracing::warn!(list, pattern = %dropped, "skipping oversized blocklist regex");
+        }
+    }
+    (!kept_patterns.is_empty()).then(|| {
+        let set = regex::RegexSet::new(&kept_patterns).expect("validated subset");
+        Arc::new(Regexes {
+            set,
+            source: kept_source,
+            patterns: kept_patterns,
+        })
+    })
 }
 
 /// Merge `base`'s table (minus replaced lists and old group rules) with new list entries and
@@ -1061,26 +1541,55 @@ fn build_table(
 }
 
 impl Compiled {
+    #[inline]
+    fn group_idx(&self, client: IpAddr) -> Option<usize> {
+        if let Some(&gi) = self.host_groups.get(&client) {
+            return Some(gi);
+        }
+        self.groups
+            .iter()
+            .enumerate()
+            .flat_map(|(gi, g)| {
+                g.cidrs
+                    .iter()
+                    .filter(move |n| n.contains(&client))
+                    .map(move |n| (n.prefix_len(), gi))
+            })
+            .max_by_key(|(p, _)| *p)
+            .map(|(_, gi)| gi)
+    }
+
+    #[inline]
+    fn resolve_group(&self, generation: u64, gi: usize, name: &str) -> Option<(usize, &Group)> {
+        if self.generation == generation
+            && let Some(g) = self.groups.get(gi)
+        {
+            return Some((gi, g));
+        }
+        self.groups.iter().enumerate().find(|(_, g)| g.name == name)
+    }
+
     /// Base decision, then active schedules (bit `i` of `active`) if the base rules pass.
     /// The group's allow rules (and list allows) beat schedules, including `block_all`.
     #[inline(never)]
-    fn decide_all(&self, g: &Group, key: &[u8], active: u64) -> BlockDecision {
-        let d = self.decide(g, key);
-        if active == 0 || !matches!(d, BlockDecision::Pass { .. }) {
+    fn decide_all_raw(
+        &self,
+        g: &Group,
+        key: &[u8],
+        active: u64,
+        want_allow_rule: bool,
+    ) -> RawDecision {
+        let d = self.decide_raw(g, key, want_allow_rule);
+        if active == 0 || !matches!(d, RawDecision::Pass) {
             return d;
         }
         for (i, s) in g.schedules.iter().enumerate() {
             if active >> i & 1 == 0 {
                 continue;
             }
-            match self.decide(&s.view, key) {
-                BlockDecision::Blocked {
-                    group,
-                    rule,
-                    source,
-                } => {
-                    return BlockDecision::Blocked {
-                        group,
+            match self.decide_raw(&s.view, key, false) {
+                RawDecision::Blocked { rule, source } => {
+                    return RawDecision::Blocked {
                         rule,
                         source: format!(
                             "schedule:{} {}",
@@ -1093,10 +1602,9 @@ impl Compiled {
                         ),
                     };
                 }
-                BlockDecision::Allowed { .. } => continue,
+                RawDecision::Allowed { .. } => continue,
                 _ if s.block_all => {
-                    return BlockDecision::Blocked {
-                        group: g.name.clone(),
+                    return RawDecision::Blocked {
                         rule: "*".into(),
                         source: format!("schedule:{} block_all", s.name),
                     };
@@ -1119,8 +1627,8 @@ impl Compiled {
         if g.cname {
             for (hop, t) in info.targets.iter().enumerate() {
                 // `block_all` covers query names only: an allowed name's CDN targets stay reachable.
-                if let BlockDecision::Blocked { rule, source, .. } =
-                    self.decide_all(g, t.as_bytes(), active)
+                if let RawDecision::Blocked { rule, source } =
+                    self.decide_all_raw(g, t.as_bytes(), active, false)
                     && !source.ends_with(" block_all")
                 {
                     return Some(AnswerBlock::Cname {
@@ -1148,7 +1656,7 @@ impl Compiled {
     }
 
     #[inline]
-    fn decide(&self, g: &Group, key: &[u8]) -> BlockDecision {
+    fn decide_raw(&self, g: &Group, key: &[u8], want_allow_rule: bool) -> RawDecision {
         let own_w = g.own * SRC_BITS / 64;
         let own_sh = g.own * SRC_BITS % 64;
         let gallow_bit = 1u64 << (own_sh + 4);
@@ -1162,13 +1670,14 @@ impl Compiled {
             // rest without early exit.
             const INLINE: usize = 16;
             let mut hs = [0u64; INLINE];
-            let mut st = [0u8; INLINE];
+            let mut st = [0u16; INLINE];
             let mut n = 0;
             let mut overflow = false;
-            set::for_each_suffix(key, |start, h| {
-                if n < INLINE {
+            let seed = self.set.seed();
+            set::for_each_suffix_seeded(key, seed, |start, h| {
+                if n < INLINE && start <= u16::MAX as usize {
                     hs[n] = h;
-                    st[n] = start as u8;
+                    st[n] = start as u16;
                     n += 1;
                 } else {
                     overflow = true;
@@ -1177,7 +1686,7 @@ impl Compiled {
             if overflow {
                 // Deep names: one full pass, deepest match per class wins (same result).
                 let mut v: Vec<(usize, u64)> = Vec::with_capacity(64);
-                set::for_each_suffix(key, |start, h| v.push((start, h)));
+                set::for_each_suffix_seeded(key, seed, |start, h| v.push((start, h)));
                 n = 0;
                 for &(start, h) in v.iter().rev() {
                     let Some(mask) = self.set.get_hashed(h, &key[start..]) else {
@@ -1239,20 +1748,17 @@ impl Compiled {
         }
         let rule = |s: usize| String::from_utf8_lossy(&key[s..]).into_owned();
         if gallow != usize::MAX {
-            return BlockDecision::Allowed {
-                group: g.name.clone(),
-                rule: rule(gallow),
+            return RawDecision::Allowed {
+                rule: want_allow_rule.then(|| rule(gallow)),
             };
         }
         if lallow != usize::MAX {
-            return BlockDecision::Allowed {
-                group: g.name.clone(),
-                rule: rule(lallow),
+            return RawDecision::Allowed {
+                rule: want_allow_rule.then(|| rule(lallow)),
             };
         }
         if block != usize::MAX {
-            return BlockDecision::Blocked {
-                group: g.name.clone(),
+            return RawDecision::Blocked {
                 rule: rule(block),
                 source: Self::source_of(g, block_mask, block == 0),
             };
@@ -1276,8 +1782,7 @@ impl Compiled {
                     .map(|&i| self.sources[r.source[i]].name.as_str())
                     .collect();
                 names.dedup();
-                return BlockDecision::Blocked {
-                    group: g.name.clone(),
+                return RawDecision::Blocked {
                     rule: format!("regex:{}", r.patterns[i]),
                     source: names
                         .iter()
@@ -1287,9 +1792,7 @@ impl Compiled {
                 };
             }
         }
-        BlockDecision::Pass {
-            group: g.name.clone(),
-        }
+        RawDecision::Pass
     }
 
     /// `blocked` for the group's own rule, else every group list blocking at this suffix.
@@ -1310,6 +1813,83 @@ impl Compiled {
         }
         out
     }
+
+    /// Evaluate a group's shadow/audit-mode lists (`audit_lists`). Returns `(rule, list_name)`.
+    #[inline]
+    fn check_audit_group(&self, g: &Group, name: &str) -> Option<(String, String)> {
+        if !g.enabled || (g.audit_mask.is_empty() && !g.audit_regex) {
+            return None;
+        }
+        self.check_audit_cold(g, name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_audit_cold(&self, g: &Group, name: &str) -> Option<(String, String)> {
+        let mut buf = [0u8; MAX_NAME];
+        let heap;
+        let key: &[u8] = match set::lower_into(name, &mut buf) {
+            Some(n) => &buf[..n],
+            None => {
+                heap = parse::normalize_name(name)
+                    .map(String::from)
+                    .unwrap_or_else(|| normalize(name));
+                heap.as_bytes()
+            }
+        };
+        if !self.set.is_empty() && !g.audit_mask.is_empty() {
+            let mut v: Vec<(usize, u64)> = Vec::with_capacity(16);
+            set::for_each_suffix_seeded(key, self.set.seed(), |start, h| v.push((start, h)));
+            let mut lallow = usize::MAX;
+            let mut block = usize::MAX;
+            let mut block_mask: &[u64] = &[];
+            for &(start, h) in v.iter().rev() {
+                let Some(mask) = self.set.get_hashed(h, &key[start..]) else {
+                    continue;
+                };
+                let apply = if start == 0 { APPLY_FULL } else { APPLY_PROPER };
+                let mut hit_block = false;
+                for (&m, &am) in mask.iter().zip(g.audit_mask.iter()) {
+                    let l = m & apply & am;
+                    if l & ALLOW_BITS != 0 && lallow == usize::MAX {
+                        lallow = start;
+                    }
+                    hit_block |= l & BLOCK_BITS != 0;
+                }
+                if hit_block && block == usize::MAX {
+                    block = start;
+                    block_mask = mask;
+                }
+            }
+            if lallow != usize::MAX {
+                return None;
+            }
+            if block != usize::MAX {
+                let apply = if block == 0 { APPLY_FULL } else { APPLY_PROPER };
+                for (src_idx, list_name) in &g.audit_lists {
+                    let byte = (block_mask[*src_idx * SRC_BITS / 64] & apply)
+                        >> (*src_idx * SRC_BITS % 64)
+                        & 0x0F;
+                    if byte != 0 {
+                        let rule = String::from_utf8_lossy(&key[block..]).into_owned();
+                        return Some((rule, list_name.clone()));
+                    }
+                }
+            }
+        }
+        if g.audit_regex
+            && let Some(r) = &self.regex
+            && let Ok(name_str) = std::str::from_utf8(key)
+        {
+            for i in r.set.matches(name_str) {
+                let src = r.source[i];
+                if let Some((_, list_name)) = g.audit_lists.iter().find(|(s, _)| *s == src) {
+                    return Some((format!("regex:{}", r.patterns[i]), list_name.clone()));
+                }
+            }
+        }
+        None
+    }
 }
 
 fn cache_path(state_dir: &Path, name: &str) -> PathBuf {
@@ -1319,6 +1899,17 @@ fn cache_path(state_dir: &Path, name: &str) -> PathBuf {
 pub fn parse_bytes(cfg: &ListConfig, bytes: &[u8]) -> Result<Parsed> {
     let text = fetch::decode(bytes, cfg.max_bytes.try_into().unwrap_or(usize::MAX))?;
     Ok(parse::parse(&text, cfg.format.into()))
+}
+
+fn list_http_client() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .expect("blocklist HTTP client")
+    });
+    &CLIENT
 }
 
 /// Fetch and parse one list. URLs are cached on disk (raw body) so a failed refresh falls back
@@ -1332,9 +1923,32 @@ pub async fn fetch_list(name: &str, cfg: &ListConfig, state_dir: &Path) -> Resul
     }
     let url = cfg.url.as_deref().context("list without url/path")?;
     let cache = cache_path(state_dir, name);
+    let max_bytes = usize::try_from(cfg.max_bytes).unwrap_or(usize::MAX);
     let fetched = async {
-        let resp = reqwest::get(url).await?.error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let mut resp = list_http_client()
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?;
+        if let Some(cl) = resp.content_length()
+            && cl > cfg.max_bytes
+        {
+            anyhow::bail!(
+                "list body is {cl} bytes, exceeds limit of {}",
+                cfg.max_bytes
+            );
+        }
+        let mut bytes = Vec::with_capacity(
+            resp.content_length()
+                .map(|c| (c as usize).min(max_bytes).min(1024 * 1024))
+                .unwrap_or(0),
+        );
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                anyhow::bail!("list download exceeds limit of {max_bytes} bytes");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let parsed = parse_bytes(cfg, &bytes)?;
         anyhow::Ok((bytes, parsed))
     }
@@ -1681,17 +2295,62 @@ mod tests {
                 .iter()
                 .map(|s| s.parse().unwrap()),
         );
-        assert_eq!(r.r.len(), 1); // ::/0 covers v4-mapped space too
+        assert_eq!(r.v4.len(), 2);
+        assert_eq!(r.v6.len(), 1);
+        assert!(r.find("2001:db8::1".parse().unwrap()).is_some());
+        assert!(r.find("10.5.0.1".parse().unwrap()).is_some());
+        assert!(r.find("1.2.3.4".parse().unwrap()).is_none());
+
+        let v6_only = IpRanges::new(["::/0".parse().unwrap()]);
+        assert!(
+            v6_only.find("1.2.3.4".parse().unwrap()).is_none(),
+            "::/0 must not block IPv4 A records"
+        );
+        assert!(v6_only.find("2606:4700::1111".parse().unwrap()).is_some());
+
+        let v4_only = IpRanges::new(["0.0.0.0/0".parse().unwrap()]);
+        assert!(v4_only.find("1.2.3.4".parse().unwrap()).is_some());
+        assert!(v4_only.find("2606:4700::1111".parse().unwrap()).is_none());
+
         let r = IpRanges::new(
             ["10.0.0.0/8", "10.1.0.0/16", "192.168.1.0/24"]
                 .iter()
                 .map(|s| s.parse().unwrap()),
         );
-        assert_eq!(r.r.len(), 2);
+        assert_eq!(r.v4.len(), 2);
         assert!(r.find("10.255.255.255".parse().unwrap()).is_some());
         assert!(r.find("11.0.0.0".parse().unwrap()).is_none());
         assert!(r.find("192.168.1.0".parse().unwrap()).is_some());
         assert!(r.find("192.168.2.0".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn regex_compilation_skips_invalid_patterns_per_list() {
+        let b = Blocker::default();
+        groups(&b, &["bad", "good"]);
+        // Inject an invalid regex directly into ListUpdate to simulate an oversized/invalid pattern.
+        b.set_lists(vec![
+            ListUpdate {
+                name: "bad".into(),
+                entries: vec![],
+                regexes: vec!["[unclosed".into()],
+                meta: ListMeta::default(),
+            },
+            ListUpdate {
+                name: "good".into(),
+                entries: vec![],
+                regexes: vec!["^track[0-9]+\\.test$".into()],
+                meta: ListMeta::default(),
+            },
+        ]);
+        assert!(matches!(
+            b.check(Some("g"), "track42.test"),
+            BlockDecision::Blocked { ref source, .. } if source == "list:good"
+        ));
+        assert!(matches!(
+            b.check(Some("g"), "clean.test"),
+            BlockDecision::Pass { .. }
+        ));
     }
 
     #[test]
@@ -1824,5 +2483,78 @@ mod tests {
         );
         let a = b.active.load();
         assert_eq!(a.generation, b.cur.load().generation);
+    }
+
+    #[test]
+    fn safesearch_client_id_default_deny_and_audit_lists() {
+        let mut ss = SafeSearchConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            safesearch_cname(&ss, "www.google.com"),
+            Some("forcesafesearch.google.com")
+        );
+        assert_eq!(safesearch_cname(&ss, "mail.google.com"), None);
+        assert_eq!(
+            safesearch_cname(&ss, "www.bing.com"),
+            Some("strict.bing.com")
+        );
+        assert_eq!(
+            safesearch_cname(&ss, "duckduckgo.com"),
+            Some("safe.duckduckgo.com")
+        );
+        assert_eq!(
+            safesearch_cname(&ss, "www.youtube.com"),
+            Some("restrictmoderate.youtube.com")
+        );
+        ss.youtube = SafeSearchYoutube::Strict;
+        assert_eq!(
+            safesearch_cname(&ss, "www.youtube.com"),
+            Some("restrict.youtube.com")
+        );
+        ss.youtube = SafeSearchYoutube::Off;
+        assert_eq!(safesearch_cname(&ss, "www.youtube.com"), None);
+
+        let mut g1 = GroupConfig::new("lan");
+        g1.clients = vec!["192.168.0.0/16".parse().unwrap()];
+        g1.audit_lists = vec!["shadow".into()];
+        let mut g2 = GroupConfig::new("strict");
+        g2.client_ids = vec!["kids-ipad".into()];
+        g2.default_action = GroupDefaultAction::Block;
+        g2.allow = vec!["allowed.test".into()];
+
+        let b = Blocker::default();
+        b.set_groups(&[g1, g2]);
+        lists(&b, "shadow", "ads.example\n", parse::Format::Domains);
+
+        // ClientID takes priority over IP CIDR.
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        assert_eq!(b.group_for_client_id(ip, None).as_deref(), Some("lan"));
+        assert_eq!(
+            b.group_for_client_id(ip, Some("KIDS-IPAD")).as_deref(),
+            Some("strict")
+        );
+
+        // Default deny blocks unknown, allows allowlist.
+        assert!(matches!(
+            b.check(Some("strict"), "allowed.test"),
+            BlockDecision::Allowed { .. }
+        ));
+        assert!(matches!(
+            b.check(Some("strict"), "other.test"),
+            BlockDecision::Blocked { ref rule, ref source, .. }
+                if rule == "default_deny:strict" && source == "default_deny"
+        ));
+
+        // Audit list does not block in check(), reports hit in check_audit().
+        assert!(matches!(
+            b.check(Some("lan"), "sub.ads.example"),
+            BlockDecision::Pass { .. }
+        ));
+        assert_eq!(
+            b.check_audit(Some("lan"), "sub.ads.example"),
+            Some(("ads.example".into(), "shadow".into()))
+        );
     }
 }

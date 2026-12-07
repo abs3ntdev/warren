@@ -1,20 +1,54 @@
 //! Network listeners (UDP/TCP DNS, HTTP health), background jobs and lifecycle.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::watch;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::blocking;
 use crate::config::Config;
 use crate::control;
 use crate::pipeline::Resolver;
+
+const MAX_UDP_INFLIGHT: usize = 4096;
+const MAX_TCP_CONNS: usize = 1024;
+const MAX_HTTP_CONNS: usize = 512;
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Lightweight snapshot of `acl.allow` / `acl.deny` for zero-alloc pre-spawn UDP drops.
+struct AclSnapshot {
+    allow: Vec<IpNet>,
+    deny: Vec<IpNet>,
+}
+
+impl AclSnapshot {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            allow: cfg.acl.allow.clone(),
+            deny: cfg.acl.deny.clone(),
+        }
+    }
+
+    fn allows(&self, client: IpAddr) -> bool {
+        let client = match client {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(client),
+            c => c,
+        };
+        self.allow.iter().any(|n| n.contains(&client))
+            && (self.deny.is_empty() || !self.deny.iter().any(|n| n.contains(&client)))
+    }
+}
 
 pub struct Server {
     pub resolver: Resolver,
@@ -30,6 +64,10 @@ pub struct Server {
     pub plugins: crate::plugins::PluginManager,
     /// Peer config sync (`cluster.sync`).
     pub sync: crate::config_sync::ConfigSync,
+    /// Built-in local query log ring buffer (`querylog`).
+    pub querylog: Arc<crate::querylog::LocalQueryLog>,
+    acl: Arc<ArcSwap<AclSnapshot>>,
+    reload_gen: AtomicU64,
     shutdown: watch::Sender<bool>,
     /// Wake the persistence loop on reload so interval changes do not wait out the old timer.
     cache_reconfigured: tokio::sync::Notify,
@@ -46,9 +84,16 @@ impl Server {
         cfg.server.state_dir.join("vrrp_state.json")
     }
 
+    /// Monotonic counter incremented on every successful config reload.
+    pub fn reload_generation(&self) -> u64 {
+        self.reload_gen.load(Ordering::Acquire)
+    }
+
     /// Bind all listeners and start background jobs.
     pub async fn start(cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
+        cfg.apply_overrides()?;
         let resolver = Resolver::new(&cfg)?;
+        let acl = Arc::new(ArcSwap::from_pointee(AclSnapshot::from_config(&cfg)));
         if let Some(st) = crate::metrics::global().vrrp_state_restore(&Self::vrrp_file(&cfg)) {
             tracing::info!("restored last VRRP state {st}");
         }
@@ -61,6 +106,24 @@ impl Server {
             ),
         }
         crate::alerts::configure(&cfg.alerts);
+        let querylog = Arc::new(crate::querylog::LocalQueryLog::new(
+            &cfg.querylog,
+            &cfg.server.state_dir,
+        ));
+        if querylog.persist_enabled() {
+            match querylog.load() {
+                Ok(n) => tracing::info!("restored {n} local querylog entries"),
+                Err(e) => tracing::warn!("local querylog not restored: {e:#}"),
+            }
+        }
+        resolver
+            .plugin_hot_set()
+            .logs
+            .set_privacy(crate::querylog::PrivacyFilter::from_config(&cfg.querylog));
+        resolver
+            .plugin_hot_set()
+            .logs
+            .set_local(Some(querylog.clone()));
         if cfg.cache.persist {
             match resolver.cache().load(&Self::cache_file(&cfg)) {
                 Ok(n) => tracing::info!("restored {n} cache entries"),
@@ -80,7 +143,12 @@ impl Server {
             let local = udp.local_addr()?;
             tracing::info!("dns listening on {local} (udp+tcp)");
             dns_addrs.push(local);
-            tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), rx.clone()));
+            tasks.spawn(serve_udp(
+                Arc::new(udp),
+                resolver.clone(),
+                acl.clone(),
+                rx.clone(),
+            ));
             tasks.spawn(serve_tcp(tcp, resolver.clone(), rx.clone()));
         }
 
@@ -128,6 +196,9 @@ impl Server {
                 resolver.plugin_hot_set().clone(),
             ),
             sync: crate::config_sync::ConfigSync::new(config_path.clone()),
+            querylog,
+            acl,
+            reload_gen: AtomicU64::new(0),
             shutdown,
             cache_reconfigured: tokio::sync::Notify::new(),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
@@ -217,11 +288,19 @@ impl Server {
             cfg.cache.persist_interval_secs,
         );
         self.resolver.reload(&cfg)?;
+        self.acl.store(Arc::new(AclSnapshot::from_config(&cfg)));
+        self.reload_gen.fetch_add(1, Ordering::Release);
         if cache_schedule_changed {
             self.cache_reconfigured.notify_one();
         }
         // A plugin whose new version fails to load keeps its previous instance.
         self.plugins.apply(&cfg.plugins).await;
+        self.querylog.reconfigure(&cfg.querylog);
+        self.resolver
+            .plugin_hot_set()
+            .logs
+            .set_privacy(crate::querylog::PrivacyFilter::from_config(&cfg.querylog));
+        self.resolver.plugin_hot_set().logs.refresh_active();
         crate::alerts::configure(&cfg.alerts);
         tracing::info!("config reloaded");
         self.config_changed(&cfg, reason);
@@ -340,6 +419,13 @@ impl Server {
                 Err(e) => tracing::error!("cache persist failed: {e:#}"),
             }
         }
+        self.resolver.plugin_hot_set().logs.set_local(None);
+        if self.querylog.persist_enabled() {
+            match self.querylog.save() {
+                Ok(()) => tracing::info!(entries = self.querylog.len(), "persisted local querylog"),
+                Err(e) => tracing::error!("local querylog persist failed: {e:#}"),
+            }
+        }
         let _ = std::fs::remove_file(&cfg.server.control_socket);
     }
 }
@@ -362,7 +448,13 @@ async fn bind_pair(addr: SocketAddr) -> Result<(UdpSocket, TcpListener)> {
     anyhow::bail!("could not bind udp+tcp pair on {addr}")
 }
 
-async fn serve_udp(sock: Arc<UdpSocket>, resolver: Resolver, mut stop: watch::Receiver<bool>) {
+async fn serve_udp(
+    sock: Arc<UdpSocket>,
+    resolver: Resolver,
+    acl: Arc<ArcSwap<AclSnapshot>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_UDP_INFLIGHT));
     let mut buf = vec![0u8; 4096];
     loop {
         tokio::select! {
@@ -370,41 +462,41 @@ async fn serve_udp(sock: Arc<UdpSocket>, resolver: Resolver, mut stop: watch::Re
             r = sock.recv_from(&mut buf) => {
                 let Ok((n, peer)) = r else { continue };
                 crate::metrics::global().transport(crate::metrics::Transport::Udp);
+                // Drop ACL-rejected and rate-limited packets before allocating or spawning.
+                if !acl.load().allows(peer.ip()) {
+                    continue;
+                }
+                if resolver.ratelimit().enabled()
+                    && let Some(action) = resolver.ratelimit().check(peer.ip())
+                {
+                    if let Some(resp) = crate::ratelimit::respond(action, &buf[..n], false) {
+                        let _ = sock.send_to(&resp, peer).await;
+                    }
+                    continue;
+                }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let data = buf[..n].to_vec();
                 let sock = sock.clone();
                 let resolver = resolver.clone();
-                if resolver.ratelimit().enabled() {
-                    tokio::spawn(async move {
-                        if let Some(mut resp) = resolver.handle_bytes_limited(peer.ip(), &data, false).await {
-                            let max = udp_limit(&data);
-                            if resp.len() > max {
-                                resp = truncate(&resp);
-                            }
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(res) = resolver.handle_bytes_meta(&data, peer.ip()).await {
+                        let max = usize::from(res.client_udp_max).clamp(512, 1232);
+                        let resp = if res.bytes.len() > max {
+                            truncate(&res.bytes)
+                        } else {
+                            res.bytes
+                        };
+                        if !resp.is_empty() {
                             let _ = sock.send_to(&resp, peer).await;
                         }
-                    });
-                    continue;
-                }
-                tokio::spawn(async move {
-                    if let Some(mut resp) = resolver.handle_bytes(peer.ip(), &data).await {
-                        let max = udp_limit(&data);
-                        if resp.len() > max {
-                            resp = truncate(&resp);
-                        }
-                        let _ = sock.send_to(&resp, peer).await;
                     }
                 });
             }
         }
     }
-}
-
-fn udp_limit(req: &[u8]) -> usize {
-    hickory_proto::op::Message::from_vec(req)
-        .ok()
-        .and_then(|m| m.edns.map(|e| e.max_payload() as usize))
-        .unwrap_or(512)
-        .clamp(512, 1232)
 }
 
 fn truncate(resp: &[u8]) -> Vec<u8> {
@@ -414,26 +506,73 @@ fn truncate(resp: &[u8]) -> Vec<u8> {
     }
 }
 
+async fn write_all_vectored(s: &mut TcpStream, hdr: &[u8; 2], body: &[u8]) -> std::io::Result<()> {
+    let mut written = 0usize;
+    let total = hdr.len() + body.len();
+    while written < total {
+        let n = if written < hdr.len() {
+            let slices = [
+                std::io::IoSlice::new(&hdr[written..]),
+                std::io::IoSlice::new(body),
+            ];
+            s.write_vectored(&slices).await?
+        } else {
+            s.write(&body[written - hdr.len()..]).await?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write zero byte into writer",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
 async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver<bool>) {
+    let sem = Arc::new(Semaphore::new(MAX_TCP_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
                 let Ok((mut s, peer)) = r else { continue };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(s);
+                    continue;
+                };
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     loop {
-                        let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(10), s.read_u16()).await else { return };
+                        let Ok(Ok(len)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read_u16()).await else {
+                            return;
+                        };
+                        if len < 12 {
+                            return;
+                        }
                         let mut buf = vec![0u8; len as usize];
-                        if s.read_exact(&mut buf).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(TCP_IO_TIMEOUT, s.read_exact(&mut buf)).await,
+                            Ok(Ok(_))
+                        ) {
                             return;
                         }
                         crate::metrics::global().transport(crate::metrics::Transport::Tcp);
-                        let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer.ip(), &buf, true).await } else { resolver.handle_bytes(peer.ip(), &buf).await };
+                        let resp = if resolver.ratelimit().enabled() {
+                            resolver.handle_bytes_limited(peer.ip(), &buf, true).await
+                        } else {
+                            resolver.handle_bytes(peer.ip(), &buf).await
+                        };
                         let Some(resp) = resp else { return };
-                        let mut out = (resp.len() as u16).to_be_bytes().to_vec();
-                        out.extend_from_slice(&resp);
-                        if s.write_all(&out).await.is_err() {
+                        let Ok(resp_len) = u16::try_from(resp.len()) else {
+                            return;
+                        };
+                        let hdr = resp_len.to_be_bytes();
+                        if !matches!(
+                            tokio::time::timeout(TCP_IO_TIMEOUT, write_all_vectored(&mut s, &hdr, &resp)).await,
+                            Ok(Ok(()))
+                        ) {
                             return;
                         }
                     }
@@ -445,46 +584,66 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
 
 async fn serve_http(l: TcpListener, server: Arc<Server>, stop: watch::Receiver<bool>) {
     let api = crate::api::AppState::new(server.clone());
-    let handler: HttpHandler = Arc::new(move |path: &str, query: Option<&str>| {
-        if let Some(rest) = path.strip_prefix("/plugins/") {
-            let (server, rest, query) = (server.clone(), rest.to_string(), query.map(String::from));
-            return Box::pin(async move { plugin_route(&server, &rest, query.as_deref()).await });
-        }
-        let r = match path {
-            "/health" => {
-                let cfg = server.resolver.config();
-                let degraded = upstreams_down(&cfg);
-                let mut v = serde_json::json!({
-                    "status": if degraded.is_some() { "degraded" } else { "ok" },
-                    "uptime_secs": server.started.elapsed().as_secs(),
-                    "providers": server.providers.snapshot(),
-                    "config_hash": crate::cluster::config_hash(&cfg),
-                    "sync_hash": server.sync.hash(),
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "build": crate::build::local(),
+    let api_for_plugins = api.clone();
+    let handler: HttpHandler = Arc::new(
+        move |method: &http::Method, path: &str, query: Option<&str>, auth: Option<&str>| {
+            if let Some(rest) = path.strip_prefix("/plugins/") {
+                let (server, api, method, rest, query, auth) = (
+                    server.clone(),
+                    api_for_plugins.clone(),
+                    method.clone(),
+                    rest.to_string(),
+                    query.map(String::from),
+                    auth.map(String::from),
+                );
+                return Box::pin(async move {
+                    plugin_route(
+                        &server,
+                        Some(&api),
+                        &method,
+                        &rest,
+                        query.as_deref(),
+                        auth.as_deref(),
+                    )
+                    .await
                 });
-                let code = match degraded {
-                    Some(reason) => {
-                        v["reason"] = reason.into();
-                        http::StatusCode::SERVICE_UNAVAILABLE
-                    }
-                    None => http::StatusCode::OK,
-                };
-                (code, "application/json", v.to_string())
             }
-            "/metrics" => (
-                http::StatusCode::OK,
-                "text/plain; version=0.0.4",
-                server.render_metrics(),
-            ),
-            _ => (
-                http::StatusCode::NOT_FOUND,
-                "application/json",
-                "{\"error\":\"not found\"}".to_string(),
-            ),
-        };
-        Box::pin(std::future::ready(r))
-    });
+            let r = match path {
+                "/health" => {
+                    let cfg = server.resolver.config();
+                    let degraded = upstreams_down(&cfg);
+                    let mut v = serde_json::json!({
+                        "status": if degraded.is_some() { "degraded" } else { "ok" },
+                        "uptime_secs": server.started.elapsed().as_secs(),
+                        "providers": server.providers.snapshot(),
+                        "config_hash": crate::cluster::config_hash(&cfg),
+                        "sync_hash": server.sync.hash(),
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "build": crate::build::local(),
+                    });
+                    let code = match degraded {
+                        Some(reason) => {
+                            v["reason"] = reason.into();
+                            http::StatusCode::SERVICE_UNAVAILABLE
+                        }
+                        None => http::StatusCode::OK,
+                    };
+                    (code, "application/json", v.to_string())
+                }
+                "/metrics" => (
+                    http::StatusCode::OK,
+                    "text/plain; version=0.0.4",
+                    server.render_metrics(),
+                ),
+                _ => (
+                    http::StatusCode::NOT_FOUND,
+                    "application/json",
+                    "{\"error\":\"not found\"}".to_string(),
+                ),
+            };
+            Box::pin(std::future::ready(r))
+        },
+    );
     serve_http_with(l, handler, Some(api), stop).await
 }
 
@@ -507,10 +666,33 @@ fn upstreams_down(cfg: &crate::config::Config) -> Option<String> {
 }
 
 /// `GET /plugins/<name>/<method>?k=v&...` -> plugin `control.call(method, {"k": "v", ...})`.
-/// Query values arrive as JSON strings. For dashboards (e.g. Grafana JSON / Infinity datasource).
-async fn plugin_route(server: &Server, rest: &str, query: Option<&str>) -> HttpResponse {
+/// Restricted to `GET` and read-only methods (`crate::api::read_allowed`), and authenticated via
+/// `Authorization: Bearer <token>` whenever management API auth is configured.
+async fn plugin_route(
+    server: &Server,
+    api: Option<&crate::api::AppState>,
+    http_method: &http::Method,
+    rest: &str,
+    query: Option<&str>,
+    authorization: Option<&str>,
+) -> HttpResponse {
     let json = "application/json";
     let err = |status, m: String| (status, json, serde_json::json!({ "error": m }).to_string());
+    if *http_method != http::Method::GET {
+        return err(
+            http::StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed; use GET".into(),
+        );
+    }
+    if let Some(api) = api
+        && api.enabled()
+        && api.auth().authenticate(authorization).is_none()
+    {
+        return err(
+            http::StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token".into(),
+        );
+    }
     let Some((name, method)) = rest
         .split_once('/')
         .filter(|(n, m)| !n.is_empty() && !m.is_empty() && !m.contains('/'))
@@ -520,6 +702,12 @@ async fn plugin_route(server: &Server, rest: &str, query: Option<&str>) -> HttpR
             "use /plugins/<name>/<method>".into(),
         );
     };
+    if !crate::api::read_allowed(&server.resolver.config().api, name, method) {
+        return err(
+            http::StatusCode::FORBIDDEN,
+            format!("method {name}.{method} is not allowed on HTTP /plugins route"),
+        );
+    }
     let mut params = serde_json::Map::new();
     for kv in query.unwrap_or("").split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -566,17 +754,19 @@ fn pct_decode(s: &str) -> String {
 /// `(status, content-type, body)`.
 type HttpResponse = (http::StatusCode, &'static str, String);
 
-/// Maps a request path and query to a response.
+/// Maps a request method, path, query, and optional `Authorization` header to a response.
 type HttpHandler = Arc<
     dyn Fn(
+            &http::Method,
             &str,
+            Option<&str>,
             Option<&str>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + Send>>
         + Send
         + Sync,
 >;
 
-/// HTTP/1.1 server (hyper) for the health/metrics endpoints.
+/// HTTP/1.1 server (hyper) for the health/metrics/API/UI endpoints with keep-alive and bounded concurrency.
 async fn serve_http_with(
     l: TcpListener,
     handler: HttpHandler,
@@ -586,43 +776,116 @@ async fn serve_http_with(
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper_util::rt::{TokioIo, TokioTimer};
+
+    struct FlightGuard {
+        in_flight: Arc<AtomicUsize>,
+        activity: Arc<Notify>,
+    }
+    impl Drop for FlightGuard {
+        fn drop(&mut self) {
+            self.in_flight.fetch_sub(1, Ordering::Release);
+            self.activity.notify_one();
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
                 let Ok((s, peer)) = r else { continue };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(s);
+                    continue;
+                };
                 let handler = handler.clone();
                 let api = api.clone();
+                let mut conn_stop = stop.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
+                    let in_flight = Arc::new(AtomicUsize::new(0));
+                    let activity = Arc::new(Notify::new());
+                    let svc_in_flight = in_flight.clone();
+                    let svc_activity = activity.clone();
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        svc_in_flight.fetch_add(1, Ordering::Acquire);
+                        svc_activity.notify_one();
+                        let guard = FlightGuard {
+                            in_flight: svc_in_flight.clone(),
+                            activity: svc_activity.clone(),
+                        };
                         let path = req.uri().path();
                         // Web UI: any non-reserved path when the API state is present and `api.ui` is on.
                         let ui = api.as_ref().is_some_and(|a| !crate::ui::reserved(path) && a.ui_enabled());
                         let api = api.clone().filter(|_| path.starts_with(crate::api::PREFIX));
-                        let fixed = (api.is_none() && !ui).then(|| handler(path, req.uri().query()));
+                        let auth_hdr = req
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        let fixed = (api.is_none() && !ui)
+                            .then(|| handler(req.method(), path, req.uri().query(), auth_hdr));
                         async move {
+                            let _guard = guard;
                             if ui {
-                                return Ok::<_, std::convert::Infallible>(crate::ui::serve(req.method(), req.uri().path()));
+                                let inm = req
+                                    .headers()
+                                    .get(http::header::IF_NONE_MATCH)
+                                    .and_then(|v| v.to_str().ok());
+                                let ae = req
+                                    .headers()
+                                    .get(http::header::ACCEPT_ENCODING)
+                                    .and_then(|v| v.to_str().ok());
+                                return Ok::<_, std::convert::Infallible>(crate::ui::serve(
+                                    req.method(),
+                                    req.uri().path(),
+                                    inm,
+                                    ae,
+                                ));
                             }
                             if let Some(api) = api {
                                 return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req, Some(peer.ip())).await);
                             }
                             let (status, ctype, body) = fixed.expect("set when not api").await;
-                            Ok(hyper::Response::builder()
+                            let mut b = hyper::Response::builder()
                                 .status(status)
                                 .header(http::header::CONTENT_TYPE, ctype)
-                                .body(Full::new(Bytes::from(body)))
-                                .expect("valid response"))
+                                .header("x-content-type-options", "nosniff");
+                            if status == http::StatusCode::METHOD_NOT_ALLOWED {
+                                b = b.header(http::header::ALLOW, "GET");
+                            }
+                            Ok(b.body(Full::new(Bytes::from(body))).expect("valid response"))
                         }
                     });
                     let conn = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(5))
-                        // Match the previous wire format: `Content-Type` casing, one request per connection.
                         .title_case_headers(true)
-                        .keep_alive(false)
+                        .keep_alive(true)
                         .serve_connection(TokioIo::new(s), svc);
-                    let _ = tokio::time::timeout(Duration::from_secs(60), conn).await;
+                    tokio::pin!(conn);
+                    let idle = tokio::time::sleep(HTTP_IDLE_TIMEOUT);
+                    tokio::pin!(idle);
+                    loop {
+                        tokio::select! {
+                            _ = &mut conn => return,
+                            _ = conn_stop.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut conn).await;
+                                return;
+                            }
+                            _ = activity.notified() => {
+                                idle.as_mut().reset(tokio::time::Instant::now() + HTTP_IDLE_TIMEOUT);
+                            }
+                            _ = &mut idle => {
+                                if in_flight.load(Ordering::Acquire) == 0 {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut conn).await;
+                                    return;
+                                }
+                                idle.as_mut().reset(tokio::time::Instant::now() + HTTP_IDLE_TIMEOUT);
+                            }
+                        }
+                    }
                 });
             }
         }
@@ -757,20 +1020,22 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        let handler: HttpHandler = Arc::new(|p: &str, _q: Option<&str>| {
-            Box::pin(std::future::ready(match p {
-                "/health" => (
-                    http::StatusCode::OK,
-                    "application/json",
-                    "{\"status\":\"ok\"}".into(),
-                ),
-                _ => (
-                    http::StatusCode::NOT_FOUND,
-                    "application/json",
-                    "{\"error\":\"not found\"}".into(),
-                ),
-            }))
-        });
+        let handler: HttpHandler = Arc::new(
+            |_m: &http::Method, p: &str, _q: Option<&str>, _a: Option<&str>| {
+                Box::pin(std::future::ready(match p {
+                    "/health" => (
+                        http::StatusCode::OK,
+                        "application/json",
+                        "{\"status\":\"ok\"}".into(),
+                    ),
+                    _ => (
+                        http::StatusCode::NOT_FOUND,
+                        "application/json",
+                        "{\"error\":\"not found\"}".into(),
+                    ),
+                }))
+            },
+        );
         tokio::spawn(serve_http_with(l, handler, None, rx));
         (addr, tx)
     }
@@ -855,6 +1120,162 @@ mod tests {
         )
         .await;
         assert!(out.starts_with("HTTP/1.1 404 Not Found\r\n"), "{out}");
+        assert!(
+            out.to_ascii_lowercase()
+                .contains("x-content-type-options: nosniff"),
+            "{out}"
+        );
         assert!(out.ends_with("{\"error\":\"not found\"}"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn http_keep_alive_reuses_connection() {
+        let (addr, _tx) = start().await;
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /health HTTP/1.1\r\nHost: a\r\n\r\nGET /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2, "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plugin_route_enforces_method_auth_and_read_allowlist() {
+        let d = std::env::temp_dir().join(format!(
+            "warren-srv-plugroute-{}-{}",
+            std::process::id(),
+            crate::api::auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("tok"), "secret-tok-1\n").unwrap();
+        let cfg_path = d.join("warren.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/c.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://127.0.0.1:9"], "timeout_ms": 200 }},
+  "cache": {{ "enabled": false }},
+  "api": {{
+    "tokens": [{{ "name": "reader", "secret": {{ "file": "tok" }} }}]
+  }}
+}}"#,
+                d = d.display()
+            ),
+        )
+        .unwrap();
+        let server = Server::start(Config::load(&cfg_path).unwrap(), Some(cfg_path.clone()))
+            .await
+            .unwrap();
+        let api = crate::api::AppState::new(server.clone());
+
+        // Non-GET rejected with 405.
+        let (st, _, _) = plugin_route(
+            &server,
+            Some(&api),
+            &http::Method::POST,
+            "devices/list",
+            None,
+            Some("Bearer secret-tok-1"),
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::METHOD_NOT_ALLOWED);
+
+        // Missing or bad token rejected with 401 when API auth is enabled.
+        let (st, _, _) = plugin_route(
+            &server,
+            Some(&api),
+            &http::Method::GET,
+            "devices/list",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::UNAUTHORIZED);
+        let (st, _, _) = plugin_route(
+            &server,
+            Some(&api),
+            &http::Method::GET,
+            "devices/list",
+            None,
+            Some("Bearer wrong"),
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::UNAUTHORIZED);
+
+        // Mutating / non-allowlisted methods rejected with 403 even with a valid token.
+        for path in [
+            "devices/forget",
+            "devices/label",
+            "config-history/show",
+            "config-history/rollback",
+        ] {
+            let (st, _, _) = plugin_route(
+                &server,
+                Some(&api),
+                &http::Method::GET,
+                path,
+                None,
+                Some("Bearer secret-tok-1"),
+            )
+            .await;
+            assert_eq!(st, http::StatusCode::FORBIDDEN, "{path}");
+        }
+
+        // Allowlisted read method passes gate and reaches plugin dispatch (404 not running).
+        let (st, _, _) = plugin_route(
+            &server,
+            Some(&api),
+            &http::Method::GET,
+            "insights/summary",
+            Some("since=1h"),
+            Some("Bearer secret-tok-1"),
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::NOT_FOUND);
+
+        // Secret rotation on disk takes effect immediately after `server.reload()` even though
+        // `ApiConfig` itself is unchanged.
+        std::fs::write(d.join("tok"), "secret-tok-2\n").unwrap();
+        server.reload().await.unwrap();
+        assert!(
+            api.auth()
+                .authenticate(Some("Bearer secret-tok-1"))
+                .is_none()
+        );
+        assert!(
+            api.auth()
+                .authenticate(Some("Bearer secret-tok-2"))
+                .is_some()
+        );
+
+        // Without API auth configured, GET + read_allowed is still enforced.
+        let (st, _, _) = plugin_route(
+            &server,
+            None,
+            &http::Method::GET,
+            "devices/forget",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::FORBIDDEN);
+        let (st, _, _) = plugin_route(
+            &server,
+            None,
+            &http::Method::POST,
+            "insights/top",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::METHOD_NOT_ALLOWED);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -186,20 +186,22 @@ fn no_content() -> ApiResult<ApiResponse> {
 
 pub struct AppState {
     pub server: Arc<Server>,
-    /// Rebuilt when `api` config changes.
-    auth: Mutex<(ApiConfig, Arc<Auth>)>,
+    /// Rebuilt when `api` config changes or the server reloads (re-reading secret files).
+    auth: Mutex<(ApiConfig, u64, Arc<Auth>)>,
 }
 
 impl AppState {
     pub fn new(server: Arc<Server>) -> Arc<Self> {
-        let api = server.resolver.config().api;
-        let auth = Arc::new(Auth::new(
-            &api,
+        let cfg = server.resolver.config();
+        let rev = server.reload_generation();
+        let auth = Arc::new(Auth::with_state_dir(
+            &cfg.api,
             &crate::plugins::base_dir(server.config_path.as_deref()),
+            Some(&cfg.server.state_dir),
         ));
         Arc::new(Self {
             server,
-            auth: Mutex::new((api, auth)),
+            auth: Mutex::new((cfg.api, rev, auth)),
         })
     }
 
@@ -208,18 +210,21 @@ impl AppState {
     }
 
     pub fn auth(&self) -> Arc<Auth> {
-        let api = self.cfg().api;
+        let cfg = self.cfg();
+        let rev = self.server.reload_generation();
         let mut g = self.auth.lock().unwrap();
-        if g.0 != api {
+        if g.0 != cfg.api || g.1 != rev {
             *g = (
-                api.clone(),
-                Arc::new(Auth::new(
-                    &api,
+                cfg.api.clone(),
+                rev,
+                Arc::new(Auth::with_state_dir(
+                    &cfg.api,
                     &crate::plugins::base_dir(self.server.config_path.as_deref()),
+                    Some(&cfg.server.state_dir),
                 )),
             );
         }
-        g.1.clone()
+        g.2.clone()
     }
 
     /// `api.trusted_proxies` of the current config.
@@ -246,6 +251,7 @@ impl AppState {
 pub const RESPONSE_HEADERS: &[(&str, &str)] = &[
     ("cache-control", "no-store"),
     ("content-type", "application/json"),
+    ("x-content-type-options", "nosniff"),
 ];
 
 /// `OPTIONS` preflight: `204` with CORS headers (if the origin is allowed), no auth.
@@ -572,6 +578,19 @@ fn percent_decode(s: &str) -> String {
         .unwrap_or_default()
 }
 
+fn err_response(e: ApiError) -> ApiResponse {
+    let headers = match e.retry_after {
+        Some(s) => vec![("retry-after", s.to_string())],
+        None => vec![],
+    };
+    ApiResponse {
+        status: e.status,
+        body: Some(json!({"error": {"code": e.code, "message": e.message}})),
+        raw: None,
+        headers,
+    }
+}
+
 /// Dispatch one request. Never panics on bad input; errors become JSON error bodies.
 pub async fn handle(state: &AppState, req: ApiRequest) -> ApiResponse {
     // Keep the management dispatch future out of every caller's async state. Its
@@ -579,46 +598,94 @@ pub async fn handle(state: &AppState, req: ApiRequest) -> ApiResponse {
     // multiply debug stack usage through nested handler futures.
     match Box::pin(route(state, &req)).await {
         Ok(r) => r,
-        Err(e) => {
-            let headers = match e.retry_after {
-                Some(s) => vec![("retry-after", s.to_string())],
-                None => vec![],
-            };
-            ApiResponse {
-                status: e.status,
-                body: Some(json!({"error": {"code": e.code, "message": e.message}})),
-                raw: None,
-                headers,
-            }
-        }
+        Err(e) => err_response(e),
     }
 }
 
-async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
-    let Some(rest) = req.path.strip_prefix(PREFIX) else {
-        return Err(ApiError::not_found("not an API path"));
-    };
-    let parts: Vec<String> = rest
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(seg)
-        .collect();
-    let p: Vec<&str> = parts.iter().map(String::as_str).collect();
-    let m = req.method.to_ascii_uppercase();
-    let access = match (m.as_str(), p.as_slice()) {
+fn parse_path(path: &str) -> Option<Vec<String>> {
+    let rest = path.strip_prefix(PREFIX)?;
+    Some(
+        rest.trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(seg)
+            .collect(),
+    )
+}
+
+fn route_access(method: &str, p: &[&str]) -> Access {
+    match (method, p) {
         ("POST", ["auth", "login"])
         | ("GET", ["auth", "config"])
         | ("GET", ["auth", "oidc", "start" | "callback"])
         | ("POST", ["auth", "oidc", "session"]) => Access::Public,
         // The random, short-lived token is the credential (a phone scanning a QR code has no bearer token).
         ("GET", ["onboarding", "apple", "download", _]) => Access::Public,
-        ("GET", ["onboarding", "apple", "profile"]) => Access::Admin,
+        ("GET", ["onboarding", "apple", "profile"])
+        | ("GET", ["history", "diff"])
+        | ("GET", ["history", _])
+        | ("GET", ["cluster", "sync", "export"]) => Access::Admin,
         ("POST", ["settings", "dns", "preview"]) => Access::Read,
         ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
         ("GET", _) | ("POST", ["auth", "logout"]) | ("POST", ["config", "diff"]) => Access::Read,
         _ => Access::Admin,
+    }
+}
+
+/// Pre-body authentication and authorization check for the HTTP transport layer so
+/// unauthenticated or forbidden requests are rejected before buffering any request body.
+pub(crate) fn pre_auth(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+) -> Option<ApiResponse> {
+    let Some(parts) = parse_path(path) else {
+        return Some(err_response(ApiError::not_found("not an API path")));
     };
+    let p: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let m = method.to_ascii_uppercase();
+    let auth = state.auth();
+    if auth.is_empty() {
+        return Some(err_response(ApiError::new(
+            404,
+            "not_found",
+            "management API disabled (no api.tokens, api.users or api.oidc configured)",
+        )));
+    }
+    let access = route_access(&m, &p);
+    if access == Access::Public {
+        return None;
+    }
+    let Some(who) = auth.check(authorization) else {
+        return Some(err_response(ApiError::new(
+            401,
+            "unauthorized",
+            "missing or invalid bearer token",
+        )));
+    };
+    let need_admin = match access {
+        Access::Admin => true,
+        Access::PluginCall => !read_allowed(&state.cfg().api, p[1], p[3]),
+        _ => false,
+    };
+    if need_admin && who.role != ApiRole::Admin {
+        return Some(err_response(ApiError::new(
+            403,
+            "forbidden",
+            "admin token required",
+        )));
+    }
+    None
+}
+
+async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
+    let Some(parts) = parse_path(&req.path) else {
+        return Err(ApiError::not_found("not an API path"));
+    };
+    let p: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let m = req.method.to_ascii_uppercase();
+    let access = route_access(&m, &p);
     let auth = state.auth();
     if auth.is_empty() {
         return Err(ApiError::new(
@@ -641,6 +708,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
     if need_admin && who.as_ref().is_some_and(|w| w.role != ApiRole::Admin) {
         return Err(ApiError::new(403, "forbidden", "admin token required"));
     }
+    let is_admin = who.as_ref().is_some_and(|w| w.role == ApiRole::Admin);
     let b = &req.body;
     let q = &req.query;
     match (m.as_str(), p.as_slice()) {
@@ -671,17 +739,18 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             .map(|(ip, a)| (ip.to_string(), a.clone()))
             .collect::<BTreeMap<_, _>>()),
         ("GET", ["explain"]) => explain(state, from_query(q)?).await,
+        ("GET", ["triage"]) => triage(state, q).await,
         ("GET", ["upstreams"]) => ok(upstreams(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),
         ("GET", ["upstreams", label, "failures"]) => upstream_failures(state, label),
-        ("GET", ["onboarding"]) => ok(onboarding::endpoints(state)),
+        ("GET", ["onboarding"]) => ok(onboarding::endpoints(state).await?),
         ("GET", ["onboarding", "apple", "profile"]) => {
-            onboarding::profile_response(state, &from_query(q)?)
+            onboarding::profile_response(state, &from_query(q)?).await
         }
         ("POST", ["onboarding", "apple", "token"]) => {
-            onboarding::issue_token(state, from_body_or_default(b)?)
+            onboarding::issue_token(state, from_body_or_default(b)?).await
         }
-        ("GET", ["onboarding", "apple", "download", t]) => onboarding::download(state, t),
+        ("GET", ["onboarding", "apple", "download", t]) => onboarding::download(state, t).await,
         ("GET", ["onboarding", "check"]) => onboarding::check(state, from_query(q)?).await,
         ("GET", ["ratelimit"]) => ok(state
             .server
@@ -736,12 +805,12 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             rewrites::put(state, document).await
         }
         ("GET", ["views"]) => ok(rewrites::views(state)),
-        ("GET", ["config"]) => ok(config_doc(state)?),
+        ("GET", ["config"]) => ok(config_doc_for(state, is_admin)?),
         ("PUT", ["config"]) => config_put(state, from_body(b)?).await,
         ("POST", ["config", "apply"]) => config_apply(state, from_body(b)?).await,
         ("POST", ["config", "diff"]) => config_diff(state, from_body(b)?).await,
         ("GET", ["snapshots"]) => ok(state.server.snapshots().list()?),
-        ("GET", ["snapshots", id]) => snapshot_get(state, id),
+        ("GET", ["snapshots", id]) => snapshot_get_for(state, id, is_admin),
         ("POST", ["snapshots", id, "rollback"]) => snapshot_rollback(state, id).await,
         ("GET", ["history"]) => {
             let h: HistoryQuery = from_query(q)?;
@@ -771,11 +840,12 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("POST", ["cluster", "sync"]) => sync_push(state, from_body_or_default(b)?).await,
         ("POST", ["cluster", "sync", "pull"]) => sync_pull(state, from_body_or_default(b)?).await,
         ("POST", ["cluster", "sync", "receive"]) => sync_receive(state, from_body(b)?).await,
+        ("POST", ["cluster", "sync", "temp-rules"]) => sync_temp_rules(state, from_body(b)?),
         ("PUT", ["cluster", "sync", "mode"]) => sync_mode(state, from_body(b)?).await,
-        ("GET", ["plugins"]) => ok(plugins::views(state, &state.cfg()).await),
+        ("GET", ["plugins"]) => ok(plugins::views(state, &state.cfg(), is_admin).await),
         ("GET", ["plugins", "store"]) => plugins::store(state),
         ("GET", ["plugins", name]) => {
-            let v = plugins::view_for(state, &state.cfg(), name).await;
+            let v = plugins::view_for(state, &state.cfg(), name, is_admin).await;
             if v.is_null() {
                 Err(ApiError::not_found(format!("no plugin named {name}")))
             } else {
@@ -801,6 +871,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["querylog", "clients", ip]) => {
             querylog(state, "client_summary", q, Some(ip)).await
         }
+        ("GET", ["querylog", "client"]) => querylog(state, "client_summary", q, None).await,
         ("GET", ["querylog", "trends"]) => querylog(state, "trends", q, None).await,
         ("GET", ["querylog", "upstreams"]) => querylog(state, "upstreams", q, None).await,
         ("GET", ["querylog", "new-domains"]) => querylog(state, "new_domains", q, None).await,
@@ -870,6 +941,7 @@ fn known_path(p: &[&str]) -> bool {
                 | "overview"
                 | "stats"
                 | "explain"
+                | "triage"
                 | "upstreams"
                 | "cache"
                 | "groups"
@@ -899,8 +971,9 @@ fn known_path(p: &[&str]) -> bool {
     )
 }
 
-/// Plugin methods a `read` token may call (besides `api.read_methods`).
-const READ_METHODS: &[(&str, &str)] = &[
+/// Plugin methods a `read` token (and HTTP `/plugins/<name>/<method>`) may call
+/// (besides `api.read_methods`).
+pub(crate) const READ_METHODS: &[(&str, &str)] = &[
     ("*", "list"),
     ("*", "stats"),
     ("*", "status"),
@@ -908,8 +981,6 @@ const READ_METHODS: &[(&str, &str)] = &[
     ("*", "count"),
     ("*", "client_summary"),
     ("*", "history"),
-    ("*", "show"),
-    ("*", "diff"),
     ("*", "name"),
     ("*", "events"),
     ("*", "trends"),
@@ -917,6 +988,9 @@ const READ_METHODS: &[(&str, &str)] = &[
     ("*", "new_domains"),
     ("*", "search_leaks"),
     ("*", "anomalies"),
+    ("*", "top"),
+    ("insights", "summary"),
+    ("insights", "client"),
 ];
 
 pub fn read_allowed(api: &ApiConfig, plugin: &str, method: &str) -> bool {
@@ -952,8 +1026,9 @@ pub async fn login(state: &AppState, ip: Option<IpAddr>, r: LoginReq) -> ApiResu
     if r.username.len() > 256 || r.password.len() > 1024 {
         return Err(ApiError::bad_request("username or password too long"));
     }
-    lim.check(ip, &r.username, std::time::Instant::now())
-        .map_err(locked)?;
+    let now = std::time::Instant::now();
+    lim.check(ip, &r.username, now).map_err(locked)?;
+    lim.check_ip(ip, now).map_err(locked)?;
     // At most 4 argon2 verifications (19 MiB each) at a time, whatever the user names.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _slot = SLOTS
@@ -1101,8 +1176,8 @@ async fn oidc_callback(auth: &Auth, req: &ApiRequest) -> ApiResponse {
         return redirect(&ui_error("state_mismatch"), vec![clear]);
     };
     match o.finish(flow, code, st).await {
-        Ok((user, role)) => {
-            let (token, _) = auth.issue(&user, role, auth::AuthMethod::Oidc);
+        Ok((user, sub, role)) => {
+            let (token, _) = auth.issue_oidc(&user, &sub, role);
             let hand = auth.keys().seal(
                 true,
                 &serde_json::to_vec(
@@ -1131,9 +1206,9 @@ fn oidc_session(auth: &Auth, req: &ApiRequest) -> ApiResult<ApiResponse> {
         .oidc
         .clone()
         .ok_or_else(|| ApiError::not_found("oidc not configured"))?;
-    // CSRF: the cookie is SameSite=Lax (not sent on cross-site POSTs) and the Origin, when
-    // present, must be the UI's.
-    if let (Some(origin), Some(ui)) = (req.origin.as_deref(), o.ui_origin())
+    let ui = o.ui_origin();
+    // CSRF: reject cross-origin requests immediately.
+    if let (Some(origin), Some(ui)) = (req.origin.as_deref(), ui.as_deref())
         && origin != ui
     {
         return Err(ApiError::new(403, "forbidden", "cross-origin request"));
@@ -1151,6 +1226,12 @@ fn oidc_session(auth: &Auth, req: &ApiRequest) -> ApiResult<ApiResponse> {
     let (Some(token), Some(p)) = (tok, p) else {
         return Err(ApiError::new(401, "unauthorized", "no pending OIDC login"));
     };
+    // Require Origin to be present and equal to the UI origin before returning the session token.
+    if let Some(ui) = ui.as_deref()
+        && req.origin.as_deref() != Some(ui)
+    {
+        return Err(ApiError::new(403, "forbidden", "missing Origin header"));
+    }
     let mut r = ok(LoginResp {
         token,
         user: p.user,
@@ -1228,7 +1309,7 @@ pub async fn status(state: &AppState) -> Status {
         temp_rules: r.temp_rules().list().len(),
         providers: s.providers.snapshot(),
         plugins: cfg.plugins.len(),
-        querylog: querylog_plugin(&cfg).is_some(),
+        querylog: querylog_plugin(&cfg).is_some() || s.querylog.enabled(),
         devices: has_plugin(&cfg, &cfg.api.devices_plugin),
         history: has_plugin(&cfg, &cfg.api.history_plugin),
         cluster: topology::cluster_info(&cfg),
@@ -1472,7 +1553,7 @@ fn set_groups(
     .map_err(|e| ApiError::bad_request(format!("{e:#}")))
 }
 
-fn group_out(cfg: &Config, name: &str) -> ApiResult<Group> {
+fn group_out(state: &AppState, cfg: &Config, name: &str) -> ApiResult<Group> {
     let g = cfg
         .blocking
         .groups
@@ -1480,9 +1561,21 @@ fn group_out(cfg: &Config, name: &str) -> ApiResult<Group> {
         .find(|g| g.name == name)
         .cloned()
         .ok_or_else(|| ApiError::not_found(format!("no group {name}")))?;
+    let dynamic_clients = state
+        .server
+        .resolver
+        .blocker()
+        .dynamic_members()
+        .into_iter()
+        .filter(|(_, d)| d.group == g.name)
+        .map(|(ip, d)| DynamicClient {
+            ip: ip.to_string(),
+            source: d.source,
+        })
+        .collect();
     Ok(Group {
         active_schedules: active_schedules(&g),
-        dynamic_clients: vec![],
+        dynamic_clients,
         config: g,
     })
 }
@@ -1503,7 +1596,7 @@ pub async fn group_create(state: &AppState, g: Group) -> ApiResult<ApiResponse> 
         },
     )
     .await?;
-    created(group_out(&cfg, &name)?)
+    created(group_out(state, &cfg, &name)?)
 }
 
 pub async fn group_put(state: &AppState, name: &str, g: Group) -> ApiResult<ApiResponse> {
@@ -1526,7 +1619,7 @@ pub async fn group_put(state: &AppState, name: &str, g: Group) -> ApiResult<ApiR
         },
     )
     .await?;
-    ok(group_out(&cfg, &new_name)?)
+    ok(group_out(state, &cfg, &new_name)?)
 }
 
 pub async fn group_delete(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
@@ -1594,20 +1687,25 @@ pub fn temp_add(state: &AppState, r: TempRuleReq) -> ApiResult<ApiResponse> {
             "domain and ttl_secs > 0 are required",
         ));
     }
-    created(state.server.resolver.temp_rules().add_with_reason(
+    let temps = state.server.resolver.temp_rules();
+    let rule = temps.add_with_reason(
         &r.domain,
         r.action,
         r.group,
         Duration::from_secs(r.ttl_secs),
         r.reason,
-    ))
+    );
+    state.server.sync.push_temp_rules(temps.list());
+    created(rule)
 }
 
 pub fn temp_remove(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
     let id: u64 = id.parse().map_err(|_| ApiError::bad_request("bad id"))?;
-    if !state.server.resolver.temp_rules().remove(id) {
+    let temps = state.server.resolver.temp_rules();
+    if !temps.remove(id) {
         return Err(ApiError::not_found(format!("no temporary rule {id}")));
     }
+    state.server.sync.push_temp_rules(temps.list());
     ok(Removed { removed: true })
 }
 
@@ -1799,15 +1897,83 @@ pub async fn refresh(state: &AppState) -> Vec<RefreshResult> {
     .collect()
 }
 
+/// Redact inline password hashes and secret string literals in raw JSONC config files for
+/// non-admin (`read`) callers while keeping comments, structure, and `{file/env}` pointers intact.
+fn redact_sensitive_node(node: &jsonc_parser::cst::CstNode) {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "password_hash",
+        "password",
+        "secret",
+        "client_secret",
+        "api_key",
+        "private_key",
+        "token",
+        "access_token",
+        "refresh_token",
+    ];
+    if let Some(obj) = node.as_object() {
+        for prop in obj.properties() {
+            let key = prop
+                .name()
+                .and_then(|n| n.decoded_value().ok())
+                .unwrap_or_default();
+            if let Some(val) = prop.value() {
+                if SENSITIVE_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+                    && val.as_string_lit().is_some()
+                {
+                    prop.set_value(jsonc_parser::cst::CstInputValue::String(
+                        "<redacted>".into(),
+                    ));
+                } else {
+                    redact_sensitive_node(&val);
+                }
+            }
+        }
+    } else if let Some(arr) = node.as_array() {
+        for el in arr.elements() {
+            redact_sensitive_node(&el);
+        }
+    }
+}
+
+fn redact_config_files(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .map(|(name, text)| {
+            let redacted = match jsonc_parser::cst::CstRootNode::parse(text, &edit::parse_options())
+            {
+                Ok(root) => {
+                    if let Some(v) = root.value() {
+                        redact_sensitive_node(&v);
+                    }
+                    root.to_string()
+                }
+                Err(_) => "// redacted\n{}\n".to_string(),
+            };
+            (name.clone(), redacted)
+        })
+        .collect()
+}
+
 pub fn config_doc(state: &AppState) -> ApiResult<ConfigDoc> {
+    config_doc_for(state, true)
+}
+
+fn config_doc_for(state: &AppState, admin: bool) -> ApiResult<ConfigDoc> {
     let path = state
         .server
         .config_path
         .as_ref()
         .ok_or_else(|| ApiError::not_found("server started without a config path"))?;
-    let (dir, files) = edit::read_sources(path)?;
+    let (dir, raw_files) = edit::read_sources(path)?;
+    let hash = files_hash(&raw_files);
+    let files = if admin {
+        raw_files
+    } else {
+        redact_config_files(&raw_files)
+    };
     Ok(ConfigDoc {
-        hash: files_hash(&files),
+        hash,
         config_hash: crate::cluster::config_hash(&state.cfg()),
         dir,
         text: (!dir).then(|| files.values().next().cloned()).flatten(),
@@ -1877,20 +2043,33 @@ pub async fn config_diff(state: &AppState, r: ConfigDiffReq) -> ApiResult<ApiRes
         .filter(|k| cur.get(k.as_str()) != new.get(k.as_str()))
         .cloned()
         .collect();
-    let answers =
-        crate::snapshot::diff(&state.server.resolver, &cand, r.limit.unwrap_or(200)).await?;
+    let answers = crate::snapshot::diff(
+        &state.server.resolver,
+        &cand,
+        r.limit.unwrap_or(200).clamp(1, 1000),
+    )
+    .await?;
     ok(json!({"changed": !sections.is_empty(), "sections": sections, "answers": answers}))
 }
 
 pub fn snapshot_get(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
+    snapshot_get_for(state, id, true)
+}
+
+fn snapshot_get_for(state: &AppState, id: &str, admin: bool) -> ApiResult<ApiResponse> {
     let s = state
         .server
         .snapshots()
         .get(id)
         .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let files = if admin {
+        s.files
+    } else {
+        redact_config_files(&s.files)
+    };
     ok(
         json!({"id": s.meta.id, "created_at": s.meta.created_at, "hash": s.meta.hash, "reason": s.meta.reason, "dir": s.dir,
-              "text": (!s.dir).then(|| s.files.values().next().cloned()).flatten(), "files": s.files}),
+              "text": (!s.dir).then(|| files.values().next().cloned()).flatten(), "files": files}),
     )
 }
 
@@ -1972,9 +2151,46 @@ pub async fn plugin_proxy(
     ok(v)
 }
 
-const NUMERIC: &[&str] = &["limit", "qtype", "top", "since", "until", "burst"];
+const NUMERIC: &[&str] = &["limit", "qtype", "top", "since", "until", "burst", "offset"];
 /// Boolean query parameters (`true` / `false` / `1` / `0`) forwarded as JSON booleans.
-const BOOLEAN: &[&str] = &["include_system"];
+const BOOLEAN: &[&str] = &["include_system", "exclude_system"];
+
+/// Dispatch a query-log method to `pg-querylog` when running, else fall back transparently
+/// to the built-in [`LocalQueryLog`](crate::querylog::LocalQueryLog) when enabled.
+pub(crate) async fn querylog_call(
+    server: &Server,
+    method: &str,
+    params: &Value,
+) -> ApiResult<Value> {
+    let cfg = server.resolver.config();
+    if let Some(name) = querylog_plugin(&cfg) {
+        match server
+            .plugins
+            .call(&name, method, &params.to_string())
+            .await
+        {
+            Ok(out) => {
+                return serde_json::from_str(&out).map_err(|_| {
+                    ApiError::new(
+                        502,
+                        "plugin_error",
+                        format!("plugin {name} returned invalid JSON"),
+                    )
+                });
+            }
+            Err(e) if e.to_string().contains("is not running") && server.querylog.enabled() => {}
+            Err(e) => return Err(ApiError::new(502, "plugin_error", format!("{e:#}"))),
+        }
+    }
+    if server.querylog.enabled() {
+        return server.querylog.dispatch(method, params).ok_or_else(|| {
+            ApiError::not_found(format!("unsupported local querylog method {method}"))
+        });
+    }
+    Err(ApiError::not_found(
+        "no query-log plugin or local querylog configured",
+    ))
+}
 
 pub async fn querylog(
     state: &AppState,
@@ -1982,8 +2198,6 @@ pub async fn querylog(
     q: &str,
     client: Option<&str>,
 ) -> ApiResult<ApiResponse> {
-    let name = querylog_plugin(&state.cfg())
-        .ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;
     let mut params: serde_json::Map<String, Value> = query_map(q)
         .into_iter()
         .map(|(k, v)| {
@@ -2006,7 +2220,386 @@ pub async fn querylog(
     if let Some(c) = client {
         params.insert("client".into(), json!(c));
     }
-    plugin_proxy(state, &name, method, Value::Object(params)).await
+    ok(querylog_call(&state.server, method, &Value::Object(params)).await?)
+}
+
+// ---------------------------------------------------------------------------
+// "What Just Broke?" Triage (`GET /api/v1/triage` & control socket `"triage"`)
+
+#[derive(Debug, Clone)]
+struct BlockedHit {
+    domain: String,
+    ts_secs: u64,
+    rule: Option<String>,
+    group: Option<String>,
+}
+
+const TELEMETRY_ZONES: &[&str] = &[
+    "events.data.microsoft.com",
+    "pipe.aria.microsoft.com",
+    "mask.icloud.com",
+    "mask-h2.icloud.com",
+    "use-application-dns.net",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "app-measurement.com",
+    "crashlytics.com",
+    "scorecardresearch.com",
+    "branch.io",
+    "adjust.com",
+    "appsflyer.com",
+    "adsrvr.org",
+];
+
+const TELEMETRY_LABELS: &[&str] = &[
+    "telemetry",
+    "metrics",
+    "beacon",
+    "beacons",
+    "doubleclick",
+    "googlesyndication",
+    "app-measurement",
+    "crashlytics",
+    "analytics",
+    "pixel",
+    "pixels",
+    "adservice",
+    "ads",
+];
+
+const APP_CRITICAL_LABELS: &[&str] = &[
+    "api", "auth", "login", "checkout", "app", "cdn", "static", "assets", "media", "graph",
+    "gateway", "edge", "play", "store", "stream", "video", "images", "img", "sso", "oauth",
+    "accounts", "id", "cloud", "sync", "www",
+];
+
+/// True when `domain` is known background telemetry/ad noise rather than a likely app breakage.
+pub(crate) fn is_telemetry_noise(domain: &str) -> bool {
+    let norm = crate::rewrite::normalize(domain);
+    if norm.is_empty() {
+        return true;
+    }
+    if TELEMETRY_ZONES
+        .iter()
+        .any(|z| crate::rewrite::in_zone(&norm, z))
+    {
+        return true;
+    }
+    norm.split('.')
+        .any(|label| TELEMETRY_LABELS.contains(&label))
+}
+
+/// Score a non-telemetry blocked domain for likelihood of causing a recent app breakage.
+pub(crate) fn score_triage_candidate(
+    domain: &str,
+    count: u64,
+    last_seen: u64,
+    now_unix: u64,
+    since_secs: u64,
+    has_cname: bool,
+) -> u64 {
+    let mut score: u64 = 50;
+    let age = now_unix.saturating_sub(last_seen);
+    if let Some(recency) = since_secs
+        .saturating_sub(age)
+        .saturating_mul(40)
+        .checked_div(since_secs)
+    {
+        score += recency.min(40);
+    }
+    score += count.saturating_sub(1).saturating_mul(10).min(40);
+
+    let norm = crate::rewrite::normalize(domain);
+    let labels: Vec<&str> = norm.split('.').collect();
+    if labels
+        .first()
+        .is_some_and(|l| APP_CRITICAL_LABELS.contains(l))
+    {
+        score += 20;
+    } else if labels.len() <= 2 {
+        score += 15;
+    }
+    if has_cname {
+        score += 10;
+    }
+    score
+}
+
+fn extract_cname_chain(explain: &crate::pipeline::Explain) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut push_unique = |target: String| {
+        let norm = crate::rewrite::normalize(&target);
+        if !norm.is_empty() && !chain.iter().any(|x| x == &norm) {
+            chain.push(norm);
+        }
+    };
+    for ans in &explain.answers {
+        let parts: Vec<&str> = ans.split_whitespace().collect();
+        if let Some(pos) = parts.iter().position(|p| p.eq_ignore_ascii_case("CNAME"))
+            && let Some(target) = parts.get(pos + 1)
+        {
+            push_unique((*target).to_string());
+        }
+    }
+    for step in &explain.trace.steps {
+        if step.stage == crate::pipeline::Stage::Blocking
+            && step.decision == "cname"
+            && let Some(detail) = &step.detail
+            && let Some(rest) = detail.strip_prefix("cname hop ")
+        {
+            // Format from pipeline.rs: "cname hop {hop} {target}: {source} (group {group})"
+            let mut parts = rest.split_whitespace();
+            let _hop = parts.next();
+            if let Some(target) = parts.next() {
+                push_unique(target.trim_end_matches(':').to_string());
+            }
+        }
+    }
+    chain
+}
+
+async fn fetch_recent_blocked(
+    server: &Server,
+    client: IpAddr,
+    since_unix: u64,
+) -> anyhow::Result<Vec<BlockedHit>> {
+    let cfg = server.resolver.config();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(name) = querylog_plugin(&cfg) {
+        let params = json!({
+            "client": client.to_string(),
+            "result": "blocked",
+            "since": since_unix.saturating_mul(1000),
+            "limit": 500,
+        });
+        match server
+            .plugins
+            .call(&name, "search", &params.to_string())
+            .await
+        {
+            Ok(out) => {
+                let v: Value = serde_json::from_str(&out)
+                    .map_err(|_| anyhow::anyhow!("plugin {name} returned invalid JSON"))?;
+                let hits = v["rows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| {
+                        let domain = crate::rewrite::normalize(row["name"].as_str()?);
+                        if domain.is_empty() {
+                            return None;
+                        }
+                        let ts_secs = row["ts"]
+                            .as_str()
+                            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                            .map(|t| t.as_second().max(0) as u64)
+                            .unwrap_or(now_unix);
+                        Some(BlockedHit {
+                            domain,
+                            ts_secs,
+                            rule: row["rule"].as_str().map(String::from),
+                            group: row["group"].as_str().map(String::from),
+                        })
+                    })
+                    .collect();
+                return Ok(hits);
+            }
+            Err(e) if e.to_string().contains("is not running") && server.querylog.enabled() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if server.querylog.enabled() {
+        let events =
+            server
+                .querylog
+                .recent_blocked_for_client(&client.to_string(), since_unix, 500);
+        return Ok(events
+            .into_iter()
+            .map(|ev| BlockedHit {
+                domain: ev.qname,
+                ts_secs: ev.timestamp_ms / 1000,
+                rule: ev.rule,
+                group: ev.group,
+            })
+            .collect());
+    }
+    anyhow::bail!("no query-log plugin or local querylog enabled")
+}
+
+/// Rank recent blocked domains for `client` within `since_secs`, filtering common background
+/// telemetry noise and enriching top candidates via [`Resolver::explain`](crate::pipeline::Resolver::explain).
+pub async fn run_triage(
+    server: &Server,
+    client: IpAddr,
+    since_secs: u64,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let limit = limit.clamp(1, 100);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let since_unix = now_unix.saturating_sub(since_secs);
+    let hits = fetch_recent_blocked(server, client, since_unix).await?;
+
+    struct Agg {
+        count: u64,
+        last_seen: u64,
+        rule: Option<String>,
+        group: Option<String>,
+    }
+    let mut by_domain: std::collections::HashMap<String, Agg> = std::collections::HashMap::new();
+    for hit in hits {
+        if is_telemetry_noise(&hit.domain) {
+            continue;
+        }
+        by_domain
+            .entry(hit.domain)
+            .and_modify(|a| {
+                a.count += 1;
+                if hit.ts_secs >= a.last_seen {
+                    a.last_seen = hit.ts_secs;
+                    if hit.rule.is_some() {
+                        a.rule = hit.rule.clone();
+                    }
+                    if hit.group.is_some() {
+                        a.group = hit.group.clone();
+                    }
+                }
+            })
+            .or_insert(Agg {
+                count: 1,
+                last_seen: hit.ts_secs,
+                rule: hit.rule,
+                group: hit.group,
+            });
+    }
+
+    let mut ranked: Vec<(String, Agg, u64)> = by_domain
+        .into_iter()
+        .map(|(domain, agg)| {
+            let prelim = score_triage_candidate(
+                &domain,
+                agg.count,
+                agg.last_seen,
+                now_unix,
+                since_secs,
+                false,
+            );
+            (domain, agg, prelim)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then(b.1.last_seen.cmp(&a.1.last_seen))
+            .then(b.1.count.cmp(&a.1.count))
+            .then(a.0.cmp(&b.0))
+    });
+    ranked.truncate(limit.saturating_mul(2).clamp(10, 40));
+
+    let mut candidates: Vec<(u64, u64, u64, String, Value)> = Vec::with_capacity(ranked.len());
+    for (domain, agg, _) in ranked {
+        let mut rule = agg.rule;
+        let mut group = agg.group;
+        let mut cname_chain = Vec::new();
+        if let Ok(ex) = server
+            .resolver
+            .explain(&domain, RecordType::A, client)
+            .await
+        {
+            cname_chain = extract_cname_chain(&ex);
+            if ex.trace.group.is_some() {
+                group = ex.trace.group.clone();
+            }
+            if let Some(stage) = ex.trace.decided_by
+                && matches!(
+                    stage,
+                    crate::pipeline::Stage::Blocking | crate::pipeline::Stage::TempRules
+                )
+                && let Some(step) = ex.trace.steps.iter().rev().find(|s| s.stage == stage)
+                && step.rule.is_some()
+            {
+                rule = step.rule.clone();
+            }
+        }
+        let score = score_triage_candidate(
+            &domain,
+            agg.count,
+            agg.last_seen,
+            now_unix,
+            since_secs,
+            !cname_chain.is_empty(),
+        );
+        let suggestion = match &group {
+            Some(g) if !g.is_empty() => format!("warren allow {domain} --for 1h --group {g}"),
+            _ => format!("warren allow {domain} --for 1h"),
+        };
+        let entry = json!({
+            "domain": domain,
+            "count": agg.count,
+            "last_seen": agg.last_seen,
+            "rule": rule,
+            "group": group,
+            "cname_chain": cname_chain,
+            "score": score,
+            "suggestion": suggestion,
+        });
+        candidates.push((score, agg.last_seen, agg.count, domain, entry));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+    });
+    candidates.truncate(limit);
+
+    Ok(json!({
+        "client": client.to_string(),
+        "since_secs": since_secs,
+        "candidates": candidates.into_iter().map(|c| c.4).collect::<Vec<_>>(),
+    }))
+}
+
+async fn triage(state: &AppState, q: &str) -> ApiResult<ApiResponse> {
+    let m = query_map(q);
+    let client_str = m
+        .get("client")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("missing required query parameter `client`"))?;
+    let client: IpAddr = client_str
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("bad client ip {client_str:?}")))?;
+    let since_secs = match m.get("since").map(String::as_str).filter(|s| !s.is_empty()) {
+        Some(s) => crate::temp_rules::parse_duration(s)
+            .map_err(|e| ApiError::bad_request(format!("bad since: {e:#}")))?
+            .as_secs(),
+        None => 300,
+    };
+    let limit = match m.get("limit").map(String::as_str).filter(|s| !s.is_empty()) {
+        Some(s) => s
+            .parse::<usize>()
+            .map_err(|_| ApiError::bad_request(format!("bad limit {s:?}")))?
+            .clamp(1, 100),
+        None => 10,
+    };
+    let cfg = state.cfg();
+    if querylog_plugin(&cfg).is_none() && !state.server.querylog.enabled() {
+        return Err(ApiError::not_found(
+            "no query-log plugin or local querylog configured",
+        ));
+    }
+    let v = run_triage(&state.server, client, since_secs, limit)
+        .await
+        .map_err(|e| ApiError::new(502, "triage_error", format!("{e:#}")))?;
+    ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -2107,6 +2700,34 @@ async fn sync_receive(state: &AppState, p: crate::config_sync::Payload) -> ApiRe
         }),
         Err(e) => Err(sync_err(e)),
     }
+}
+
+fn sync_temp_rules(
+    state: &AppState,
+    p: crate::config_sync::TempRulesPayload,
+) -> ApiResult<ApiResponse> {
+    let cfg = state.cfg();
+    if cfg.cluster.sync.mode == crate::config_sync::SyncMode::Off
+        || !cfg.cluster.sync.sync_temp_rules
+    {
+        return Err(sync_err(crate::config_sync::SyncError::Disabled(
+            "temp rule sync is disabled on this node".into(),
+        )));
+    }
+    let (added, removed) =
+        crate::config_sync::apply_temp_rules(state.server.resolver.temp_rules(), p.rules);
+    tracing::info!(
+        peer = %p.node,
+        added,
+        removed,
+        "temp rules synced from peer"
+    );
+    ok(json!({
+        "applied": true,
+        "added": added,
+        "removed": removed,
+        "count": state.server.resolver.temp_rules().list().len(),
+    }))
 }
 
 async fn sync_mode(state: &AppState, r: SyncModeReq) -> ApiResult<ApiResponse> {
@@ -2244,3 +2865,274 @@ pub fn schema_json() -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+
+    async fn start_local_ql_server(
+        dir: &std::path::Path,
+        sync_temp_rules: bool,
+    ) -> (Arc<Server>, Arc<AppState>) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("admin.tok"), "adm-secret\n").unwrap();
+        let cfg_path = dir.join("warren.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{
+    "listen": ["127.0.0.1:0"],
+    "control_socket": "{d}/c.sock",
+    "state_dir": "{d}"
+  }},
+  "upstream": {{ "servers": ["udp://127.0.0.1:9"], "timeout_ms": 200 }},
+  "cache": {{ "enabled": false }},
+  "querylog": {{ "enabled": true, "max_entries": 1000 }},
+  "cluster": {{ "sync": {{ "sync_temp_rules": {sync_temp_rules} }} }},
+  "blocking": {{
+    "groups": [{{
+      "name": "lan",
+      "clients": ["192.168.0.0/24"],
+      "block": ["api.example.com", "old.example.com", "telemetry.example.com"]
+    }}]
+  }},
+  "api": {{
+    "tokens": [{{ "name": "admin", "role": "admin", "secret": {{ "file": "admin.tok" }} }}]
+  }}
+}}"#,
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let server = Server::start(cfg, Some(cfg_path)).await.unwrap();
+        let state = AppState::new(server.clone());
+        (server, state)
+    }
+
+    #[test]
+    fn triage_filters_telemetry_and_ranks_culprit_highest() {
+        for noise in [
+            "telemetry.example.com",
+            "metrics.apple.com",
+            "beacon.cdn.net",
+            "pubads.g.doubleclick.net",
+            "pagead2.googlesyndication.com",
+            "app-measurement.com",
+            "firebase-settings.crashlytics.com",
+            "events.data.microsoft.com",
+            "pipe.aria.microsoft.com",
+            "mask.icloud.com",
+            "use-application-dns.net",
+        ] {
+            assert!(is_telemetry_noise(noise), "expected telemetry: {noise}");
+        }
+        for app in [
+            "api.example.com",
+            "cdn.shopify.com",
+            "auth.myapp.io",
+            "example.org",
+        ] {
+            assert!(!is_telemetry_noise(app), "expected non-telemetry: {app}");
+        }
+
+        let now = 1_700_000_000;
+        let culprit = score_triage_candidate("api.example.com", 4, now - 5, now, 300, false);
+        let old_oneoff =
+            score_triage_candidate("sub.obscure.example.net", 1, now - 250, now, 300, false);
+        let cname_culprit = score_triage_candidate("api.example.com", 4, now - 5, now, 300, true);
+        assert!(culprit > old_oneoff, "{culprit} <= {old_oneoff}");
+        assert!(cname_culprit > culprit, "{cname_culprit} <= {culprit}");
+    }
+
+    #[test]
+    fn extract_cname_chain_reads_answers_and_blocking_steps() {
+        let ex = crate::pipeline::Explain {
+            trace: crate::pipeline::Trace {
+                name: "shop.example.com".into(),
+                qtype: "A".into(),
+                client: "192.168.0.5".parse().unwrap(),
+                group: Some("lan".into()),
+                steps: vec![crate::pipeline::TraceStep {
+                    stage: crate::pipeline::Stage::Blocking,
+                    decision: "cname".into(),
+                    rule: Some("list:hagezi".into()),
+                    detail: Some("cname hop 1 tracker.cdn.net: list:hagezi (group lan)".into()),
+                }],
+                decided_by: Some(crate::pipeline::Stage::Blocking),
+                tags: 0,
+            },
+            rcode: "NXDOMAIN".into(),
+            answers: vec!["shop.example.com. 300 IN CNAME alias.example.net.".into()],
+        };
+        assert_eq!(
+            extract_cname_chain(&ex),
+            vec!["alias.example.net", "tracker.cdn.net"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_querylog_fallback_and_triage_and_temp_rule_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-api-wave5-{}-{}",
+            std::process::id(),
+            auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (server, state) = start_local_ql_server(&dir, true).await;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Record telemetry noise, a repeated recent culprit, an older single-hit domain, and a search leak.
+        for i in 0..4 {
+            server.querylog.record(crate::querylog::LocalQueryEvent {
+                id: 0,
+                timestamp_ms: now_ms - i * 1_000,
+                client: "192.168.0.5".into(),
+                qname: "api.example.com".into(),
+                qtype: 1,
+                rcode: Some(3),
+                answers: vec![],
+                decision: "blocking:nxdomain".into(),
+                rule: Some("group:lan".into()),
+                group: Some("lan".into()),
+                latency_us: 15,
+                tags: 0,
+            });
+        }
+        server.querylog.record(crate::querylog::LocalQueryEvent {
+            id: 0,
+            timestamp_ms: now_ms - 200_000,
+            client: "192.168.0.5".into(),
+            qname: "old.example.com".into(),
+            qtype: 1,
+            rcode: Some(3),
+            answers: vec![],
+            decision: "blocking:nxdomain".into(),
+            rule: Some("group:lan".into()),
+            group: Some("lan".into()),
+            latency_us: 15,
+            tags: 0,
+        });
+        server.querylog.record(crate::querylog::LocalQueryEvent {
+            id: 0,
+            timestamp_ms: now_ms,
+            client: "192.168.0.5".into(),
+            qname: "telemetry.example.com".into(),
+            qtype: 1,
+            rcode: Some(3),
+            answers: vec![],
+            decision: "blocking:nxdomain".into(),
+            rule: Some("group:lan".into()),
+            group: Some("lan".into()),
+            latency_us: 15,
+            tags: crate::plugins::bg::TAG_SEARCH_LEAK,
+        });
+
+        // 1. Status reports querylog = true via built-in LocalQueryLog.
+        let st = handle(
+            &state,
+            ApiRequest::new("GET", "/api/v1/status").bearer("adm-secret"),
+        )
+        .await;
+        assert_eq!(st.status, 200);
+        assert_eq!(st.body.as_ref().unwrap()["querylog"], true);
+
+        // 2. All /querylog/* endpoints transparently fall back to LocalQueryLog.
+        for path in [
+            "/api/v1/querylog/search?limit=10",
+            "/api/v1/querylog/stats?since=1h",
+            "/api/v1/querylog/trends?range=1d",
+            "/api/v1/querylog/search-leaks?since=1h",
+            "/api/v1/querylog/upstreams?range=1h",
+            "/api/v1/querylog/new-domains?since=1h",
+            "/api/v1/querylog/clients/192.168.0.5",
+            "/api/v1/querylog/client?client=192.168.0.5",
+        ] {
+            let r = handle(&state, ApiRequest::new("GET", path).bearer("adm-secret")).await;
+            assert_eq!(r.status, 200, "{path}: {:?}", r.body);
+        }
+
+        // 3. GET /api/v1/triage filters telemetry and ranks api.example.com first.
+        let tr = handle(
+            &state,
+            ApiRequest::new("GET", "/api/v1/triage?client=192.168.0.5&since=5m&limit=5")
+                .bearer("adm-secret"),
+        )
+        .await;
+        assert_eq!(tr.status, 200, "{:?}", tr.body);
+        let body = tr.body.unwrap();
+        assert_eq!(body["client"], "192.168.0.5");
+        assert_eq!(body["since_secs"], 300);
+        let cands = body["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2, "{cands:?}");
+        assert_eq!(cands[0]["domain"], "api.example.com");
+        assert_eq!(cands[0]["count"], 4);
+        assert_eq!(cands[0]["group"], "lan");
+        assert_eq!(
+            cands[0]["suggestion"],
+            "warren allow api.example.com --for 1h --group lan"
+        );
+        assert_eq!(cands[1]["domain"], "old.example.com");
+
+        // 4. POST /api/v1/cluster/sync/temp-rules applies rules idempotently.
+        let exp = (now_ms / 1000) + 1800;
+        let payload = json!({
+            "node": "peer-1",
+            "rules": [{
+                "id": 99,
+                "domain": "api.example.com",
+                "action": "allow",
+                "group": "lan",
+                "expires_at": exp,
+                "reason": "from peer"
+            }]
+        });
+        let r1 = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/cluster/sync/temp-rules")
+                .bearer("adm-secret")
+                .json(payload.clone()),
+        )
+        .await;
+        assert_eq!(r1.status, 200, "{:?}", r1.body);
+        assert_eq!(r1.body.as_ref().unwrap()["added"], 1);
+        assert_eq!(r1.body.as_ref().unwrap()["removed"], 0);
+
+        let r2 = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/cluster/sync/temp-rules")
+                .bearer("adm-secret")
+                .json(payload.clone()),
+        )
+        .await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body.as_ref().unwrap()["added"], 0);
+        assert_eq!(r2.body.as_ref().unwrap()["removed"], 0);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 5. Disabled sync_temp_rules returns 409.
+        let dir2 = std::env::temp_dir().join(format!(
+            "warren-api-wave5-off-{}-{}",
+            std::process::id(),
+            auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let (server2, state2) = start_local_ql_server(&dir2, false).await;
+        let r3 = handle(
+            &state2,
+            ApiRequest::new("POST", "/api/v1/cluster/sync/temp-rules")
+                .bearer("adm-secret")
+                .json(payload),
+        )
+        .await;
+        assert_eq!(r3.status, 409);
+        server2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+}

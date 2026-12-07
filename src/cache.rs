@@ -4,21 +4,34 @@ pub mod management;
 pub mod predict;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::rr::rdata::svcb::SvcParamValue;
+use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
 use serde::Serialize;
 
 use crate::config::CacheConfig;
 
-fn now() -> u64 {
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static MONO_BASE: LazyLock<(Instant, u64)> = LazyLock::new(|| (Instant::now(), unix_now()));
+
+fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs()
+}
+
+/// Monotonic clock anchored to Unix seconds at process start (immune to NTP jumps,
+/// never panics on pre-1970 RTC).
+pub(super) fn now() -> u64 {
+    let (t0, base) = *MONO_BASE;
+    base.saturating_add(t0.elapsed().as_secs())
 }
 
 /// Names and addresses in an answer that group blocking re-checks (CNAME uncloaking,
@@ -37,8 +50,18 @@ impl AnswerInfo {
         let mut ips = Vec::new();
         for r in &m.answers {
             match &r.data {
-                hickory_proto::rr::RData::CNAME(n) => {
-                    targets.push(crate::rewrite::normalize(&n.0.to_ascii()).into_boxed_str())
+                RData::CNAME(n) => {
+                    targets.push(crate::rewrite::normalize(&n.0.to_ascii()).into_boxed_str());
+                }
+                RData::SVCB(s) => collect_svcb(s, &mut targets, &mut ips),
+                RData::HTTPS(h) => collect_svcb(&h.0, &mut targets, &mut ips),
+                RData::Unknown { code, rdata } if *code == RecordType::DNAME => {
+                    let mut dec = BinDecoder::new(&rdata.anything);
+                    if let Ok(name) = Name::read(&mut dec)
+                        && !name.is_root()
+                    {
+                        targets.push(crate::rewrite::normalize(&name.to_ascii()).into_boxed_str());
+                    }
                 }
                 d => ips.extend(d.ip_addr()),
             }
@@ -53,13 +76,47 @@ impl AnswerInfo {
     }
 }
 
+fn collect_svcb(
+    s: &hickory_proto::rr::rdata::SVCB,
+    targets: &mut Vec<Box<str>>,
+    ips: &mut Vec<std::net::IpAddr>,
+) {
+    if !s.target_name.is_root() {
+        let t = crate::rewrite::normalize(&s.target_name.to_ascii());
+        if !t.is_empty() {
+            targets.push(t.into_boxed_str());
+        }
+    }
+    for (_, val) in &s.svc_params {
+        match val {
+            SvcParamValue::Ipv4Hint(h) => {
+                ips.extend(h.0.iter().map(|a| std::net::IpAddr::V4(a.0)));
+            }
+            SvcParamValue::Ipv6Hint(h) => {
+                ips.extend(h.0.iter().map(|a| std::net::IpAddr::V6(a.0)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Normalize an upstream response before storing in cache: clear AA/CD, set RA, strip upstream
+/// EDNS0 (so cookies/padding/NSID/EDE/ECS never leak; clean OPT is synthesized per client).
+fn normalize_for_cache(m: &mut Message) {
+    m.metadata.authoritative = false;
+    m.metadata.recursion_available = true;
+    m.metadata.checking_disabled = false;
+    m.edns = None;
+}
+
 #[derive(Clone)]
 struct Entry {
-    /// Decoded response, shared (not cloned) with hits for logging/plugins/explain.
+    /// Decoded normalized response, shared (not cloned) with hits for logging/plugins/explain.
     message: Arc<Message>,
     /// Wire form plus byte offsets of every RR TTL field (OPT excluded), so the
     /// server path can answer by copying and patching instead of encoding.
     wire: Arc<Wire>,
+    /// Monotonic timestamp (in `now()` seconds).
     stored_at: u64,
     ttl: u32,
     info: Arc<AnswerInfo>,
@@ -130,8 +187,10 @@ pub enum Freshness {
 
 pub struct CacheHit {
     pub freshness: Freshness,
-    /// Every RR TTL is clamped to this on the way out.
+    /// Minimum remaining TTL of the served answer (or `stale_answer_ttl` when stale).
     pub remaining: u32,
+    /// Elapsed seconds since insertion (subtracted from stored RR TTLs when fresh/prefetch).
+    pub age: u32,
     stored: Arc<Message>,
     wire: Arc<Wire>,
     pub info: Arc<AnswerInfo>,
@@ -141,12 +200,12 @@ pub struct CacheHit {
 }
 
 impl CacheHit {
-    /// Stored response with original TTLs. Fine for rcode/rdata inspection.
+    /// Stored response with normalized/clamped insert-time TTLs. Fine for rcode/rdata inspection.
     pub fn stored(&self) -> &Message {
         &self.stored
     }
 
-    /// Owned response with TTLs clamped to `remaining`.
+    /// Owned response with TTLs decremented by `age` (or set to `stale_answer_ttl` when stale).
     pub fn message(&self) -> Message {
         let mut m = Message::clone(&self.stored);
         for r in m
@@ -155,20 +214,64 @@ impl CacheHit {
             .chain(m.authorities.iter_mut())
             .chain(m.additionals.iter_mut())
         {
-            r.ttl = r.ttl.min(self.remaining);
+            r.ttl = if self.freshness == Freshness::Stale {
+                self.remaining
+            } else {
+                r.ttl.saturating_sub(self.age)
+            };
         }
         m
     }
 
     /// Wire response for a request with `id`/`rd`: one copy, TTLs and header patched in place.
     pub fn to_wire(&self, id: u16, rd: bool) -> Vec<u8> {
-        let mut b = self.wire.bytes.to_vec();
+        self.to_wire_for(id, rd, false, true, false, false)
+    }
+
+    /// Wire response with per-client header flags (`id`, `rd`, `cd`, `allow_ad`) and optional
+    /// clean EDNS0 OPT record (no upstream options leaked).
+    pub fn to_wire_for(
+        &self,
+        id: u16,
+        rd: bool,
+        cd: bool,
+        allow_ad: bool,
+        edns: bool,
+        dnssec_ok: bool,
+    ) -> Vec<u8> {
+        let mut b = Vec::with_capacity(self.wire.bytes.len() + if edns { 11 } else { 0 });
+        b.extend_from_slice(&self.wire.bytes);
         b[0..2].copy_from_slice(&id.to_be_bytes());
-        b[2] = (b[2] & !1) | rd as u8;
+        // Clear AA (bit 2) and set RD (bit 0).
+        b[2] = (b[2] & !0x05) | rd as u8;
+        // Ensure RA (bit 7), set CD (bit 4), clear AD (bit 5) unless client requested DO or AD.
+        let mut f = (b[3] | 0x80) & !0x10;
+        if cd {
+            f |= 0x10;
+        }
+        if !allow_ad {
+            f &= !0x20;
+        }
+        b[3] = f;
         for &o in self.wire.ttl_offsets.iter() {
             let o = o as usize;
-            let t = u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
-            b[o..o + 4].copy_from_slice(&t.min(self.remaining).to_be_bytes());
+            let next = if self.freshness == Freshness::Stale {
+                self.remaining
+            } else {
+                let t = u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
+                t.saturating_sub(self.age)
+            };
+            b[o..o + 4].copy_from_slice(&next.to_be_bytes());
+        }
+        if edns {
+            let ar = u16::from_be_bytes([b[10], b[11]]).saturating_add(1);
+            b[10..12].copy_from_slice(&ar.to_be_bytes());
+            // Clean OPT RR (RFC 6891): root name (0), TYPE=41, CLASS=1232 (0x04d0),
+            // ext_rcode=0, version=0, DO bit, Z=0, RDLENGTH=0.
+            let do_byte = if dnssec_ok { 0x80 } else { 0x00 };
+            b.extend_from_slice(&[
+                0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, do_byte, 0x00, 0x00, 0x00,
+            ]);
         }
         b
     }
@@ -188,6 +291,7 @@ pub struct Cache {
     hits: AtomicU64,
     stale_hits: AtomicU64,
     misses: AtomicU64,
+    save_lock: Mutex<()>,
 }
 
 pub fn key(name: &str, qtype: impl std::fmt::Display) -> String {
@@ -202,6 +306,7 @@ impl Cache {
             hits: AtomicU64::new(0),
             stale_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -232,16 +337,33 @@ impl Cache {
 
     fn ttl_of(&self, m: &Message) -> u32 {
         let ttl = if m.answers.is_empty() {
-            // Negative answer: SOA minimum (RFC 2308), else configured default.
+            // Negative answer: SOA minimum (RFC 2308), else min authority/additional TTL,
+            // else configured default.
             m.authorities
                 .iter()
                 .find_map(|r| match &r.data {
-                    hickory_proto::rr::RData::SOA(soa) => Some(soa.minimum.min(r.ttl)),
+                    RData::SOA(soa) => Some(soa.minimum.min(r.ttl)),
                     _ => None,
+                })
+                .or_else(|| {
+                    m.authorities
+                        .iter()
+                        .chain(m.additionals.iter())
+                        .map(|r| r.ttl)
+                        .min()
                 })
                 .unwrap_or(self.cfg.negative_ttl)
         } else {
-            m.answers.iter().map(|r| r.ttl).min().unwrap_or(0)
+            m.answers
+                .iter()
+                .chain(m.authorities.iter())
+                .chain(m.additionals.iter())
+                .map(|r| match &r.data {
+                    RData::SOA(soa) => soa.minimum.min(r.ttl),
+                    _ => r.ttl,
+                })
+                .min()
+                .unwrap_or(0)
         };
         ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl)
     }
@@ -279,16 +401,36 @@ impl Cache {
         {
             return;
         }
-        let Some(wire) = m.to_vec().ok().and_then(Wire::new) else {
+        let mut norm = m.clone();
+        normalize_for_cache(&mut norm);
+        let entry_ttl = self.ttl_of(&norm);
+        let negative = norm.answers.is_empty();
+        for r in norm
+            .answers
+            .iter_mut()
+            .chain(norm.authorities.iter_mut())
+            .chain(norm.additionals.iter_mut())
+        {
+            let base = if negative {
+                match &r.data {
+                    RData::SOA(soa) => soa.minimum.min(r.ttl),
+                    _ => r.ttl,
+                }
+            } else {
+                r.ttl
+            };
+            r.ttl = base.clamp(entry_ttl, self.cfg.max_ttl);
+        }
+        let Some(wire) = norm.to_vec().ok().and_then(Wire::new) else {
             return;
         };
         self.inner.insert(
             key,
             Entry {
-                message: Arc::new(m.clone()),
+                message: Arc::new(norm),
                 wire: Arc::new(wire),
                 stored_at: now(),
-                ttl: self.ttl_of(m),
+                ttl: entry_ttl,
                 info,
                 verdict,
                 predicted,
@@ -310,6 +452,10 @@ impl Cache {
             return None;
         };
         let age = t.saturating_sub(e.stored_at);
+        self.eval_hit(key, e, age)
+    }
+
+    fn eval_hit(&self, key: &str, e: Entry, age: u64) -> Option<CacheHit> {
         let ttl = e.ttl as u64;
         let (freshness, remaining) = if age < ttl {
             let left = (ttl - age) as u32;
@@ -336,6 +482,7 @@ impl Cache {
         Some(CacheHit {
             freshness,
             remaining,
+            age: age.min(u32::MAX as u64) as u32,
             stored: e.message,
             wire: e.wire,
             info: e.info,
@@ -347,7 +494,7 @@ impl Cache {
     /// Seconds of TTL left for `key` (0 when expired), without touching hit/miss stats.
     pub fn ttl_left(&self, key: &str) -> Option<u64> {
         let e = self.inner.peek(key)?;
-        Some((e.stored_at + e.ttl as u64).saturating_sub(now()))
+        Some(u64::from(e.ttl).saturating_sub(now().saturating_sub(e.stored_at)))
     }
 
     /// A/AAAA addresses of every cached answer (bypass cross-check; walks the whole cache, API only).
@@ -374,13 +521,18 @@ impl Cache {
     /// Persist all entries. Format: magic, then repeated
     /// `u16 keylen | key | u64 stored_at | u32 ttl | u32 len | bytes`.
     pub fn save(&self, path: &Path) -> Result<usize> {
+        let _guard = self.save_lock.lock().unwrap();
+        let mono_now = now();
+        let wall_now = unix_now();
         let mut buf = b"SDNSC1".to_vec();
         let mut n = 0;
         for (k, e) in self.inner.iter() {
             let bytes = &e.wire.bytes;
+            let age = mono_now.saturating_sub(e.stored_at);
+            let wall_stored_at = wall_now.saturating_sub(age);
             buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
             buf.extend_from_slice(k.as_bytes());
-            buf.extend_from_slice(&e.stored_at.to_be_bytes());
+            buf.extend_from_slice(&wall_stored_at.to_be_bytes());
             buf.extend_from_slice(&e.ttl.to_be_bytes());
             buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             buf.extend_from_slice(bytes);
@@ -389,9 +541,12 @@ impl Cache {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &buf)?;
-        std::fs::rename(&tmp, path)?;
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(n)
     }
 
@@ -407,21 +562,37 @@ impl Cache {
             *r = b;
             Ok(a)
         }
-        let t = now();
+        let wall_now = unix_now();
+        let mono_now = now();
         let mut n = 0;
         while !rest.is_empty() {
             let kl = u16::from_be_bytes(take(&mut rest, 2)?.try_into()?) as usize;
             let k = std::str::from_utf8(take(&mut rest, kl)?)?.to_string();
-            let stored_at = u64::from_be_bytes(take(&mut rest, 8)?.try_into()?);
+            let wall_stored_at = u64::from_be_bytes(take(&mut rest, 8)?.try_into()?);
             let ttl = u32::from_be_bytes(take(&mut rest, 4)?.try_into()?);
             let bl = u32::from_be_bytes(take(&mut rest, 4)?.try_into()?) as usize;
             let bytes = take(&mut rest, bl)?;
-            if t.saturating_sub(stored_at) < ttl as u64 + self.cfg.serve_stale_secs {
+            let age = wall_now.saturating_sub(wall_stored_at);
+            if age < ttl as u64 + self.cfg.serve_stale_secs {
                 // A corrupt record is skipped rather than failing the whole load.
-                let (Ok(message), Some(wire)) =
-                    (Message::from_vec(bytes), Wire::new(bytes.to_vec()))
-                else {
+                let Ok(mut message) = Message::from_vec(bytes) else {
                     continue;
+                };
+                let wire = if message.edns.is_some()
+                    || message.metadata.authoritative
+                    || !message.metadata.recursion_available
+                    || message.metadata.checking_disabled
+                {
+                    normalize_for_cache(&mut message);
+                    let Some(w) = message.to_vec().ok().and_then(Wire::new) else {
+                        continue;
+                    };
+                    w
+                } else {
+                    let Some(w) = Wire::new(bytes.to_vec()) else {
+                        continue;
+                    };
+                    w
                 };
                 let info = Arc::new(AnswerInfo::from_message(&message));
                 self.inner.insert(
@@ -432,7 +603,7 @@ impl Cache {
                         predicted: false,
                         message: Arc::new(message),
                         wire: Arc::new(wire),
-                        stored_at,
+                        stored_at: mono_now.saturating_sub(age),
                         ttl,
                     },
                 );
@@ -625,5 +796,136 @@ mod tests {
         assert_eq!(c.load(&path).unwrap(), 2);
         assert!(c.get("a|A").is_some() && c.get("b|A|do").is_some() && c.get("bad|A").is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn normalizes_flags_strips_upstream_edns_and_obeys_ad_cd() {
+        use hickory_proto::op::Edns;
+        use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+        let c = Cache::new(&CacheConfig::default());
+        let mut m = msg(120);
+        m.metadata.authoritative = true;
+        m.metadata.recursion_available = false;
+        m.metadata.authentic_data = true;
+        let mut e = Edns::new();
+        e.set_max_payload(4096);
+        e.set_dnssec_ok(true);
+        e.options_mut().insert(EdnsOption::Unknown(
+            u16::from(EdnsCode::NSID),
+            b"up-ns1".to_vec(),
+        ));
+        m.set_edns(e);
+        c.insert("a|A".into(), &m);
+
+        let hit = c.get("a|A").unwrap();
+        // Client without EDNS, without AD/DO: no OPT, AA=0, RA=1, AD=0, CD=0.
+        let plain =
+            Message::from_vec(&hit.to_wire_for(11, true, false, false, false, false)).unwrap();
+        assert_eq!(plain.metadata.id, 11);
+        assert!(!plain.metadata.authoritative);
+        assert!(plain.metadata.recursion_available);
+        assert!(plain.metadata.recursion_desired);
+        assert!(!plain.metadata.authentic_data);
+        assert!(!plain.metadata.checking_disabled);
+        assert!(plain.edns.is_none());
+
+        // Client with EDNS+DO+CD: clean OPT (1232, DO=1, no upstream options), AD=1, CD=1.
+        let edns = Message::from_vec(&hit.to_wire_for(22, false, true, true, true, true)).unwrap();
+        assert_eq!(edns.metadata.id, 22);
+        assert!(!edns.metadata.authoritative);
+        assert!(edns.metadata.recursion_available);
+        assert!(!edns.metadata.recursion_desired);
+        assert!(edns.metadata.authentic_data);
+        assert!(edns.metadata.checking_disabled);
+        let opt = edns.edns.as_ref().expect("clean OPT synthesized");
+        assert_eq!(opt.max_payload(), 1232);
+        assert!(opt.flags().dnssec_ok);
+        assert!(
+            opt.options().options.is_empty(),
+            "upstream EDNS options stripped"
+        );
+    }
+
+    #[test]
+    fn min_ttl_floor_and_decrement_by_age() {
+        let cfg = CacheConfig {
+            min_ttl: 30,
+            max_ttl: 300,
+            serve_stale_secs: 0,
+            ..Default::default()
+        };
+        let c = Cache::new(&cfg);
+        let mut m = msg(0);
+        m.add_answer(Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            100,
+            RData::A(A("5.6.7.8".parse().unwrap())),
+        ));
+        c.insert("k".into(), &m);
+        let t = now();
+        let h0 = c.get_at("k", t).unwrap();
+        assert_eq!(h0.remaining, 30);
+        assert_eq!(h0.message().answers[0].ttl, 30);
+        assert_eq!(h0.message().answers[1].ttl, 100);
+        let h20 = c.get_at("k", t + 20).unwrap();
+        assert_eq!(h20.remaining, 10);
+        assert_eq!(h20.message().answers[0].ttl, 10);
+        assert_eq!(h20.message().answers[1].ttl, 80);
+        let w20 = Message::from_vec(&h20.to_wire(7, true)).unwrap();
+        assert_eq!((w20.answers[0].ttl, w20.answers[1].ttl), (10, 80));
+    }
+
+    #[test]
+    fn answer_info_extracts_svcb_https_and_dname() {
+        use hickory_proto::rr::rdata::{
+            HTTPS, NULL, SVCB,
+            svcb::{IpHint, SvcParamKey},
+        };
+        use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+        let mut m = Message::response(1, OpCode::Query);
+        let owner = Name::from_ascii("app.example.").unwrap();
+        let target = Name::from_ascii("tracker.cdn.example.").unwrap();
+        let svcb = SVCB::new(
+            1,
+            target.clone(),
+            vec![(
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(vec![A("203.0.113.5".parse().unwrap())])),
+            )],
+        );
+        m.add_answer(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::HTTPS(HTTPS(svcb)),
+        ));
+        // Root target "." must NOT be recorded as a target name.
+        let root_svcb = SVCB::new(1, Name::root(), vec![]);
+        m.add_answer(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::SVCB(root_svcb),
+        ));
+        // DNAME encoded as wire Name in Unknown rdata.
+        let mut wire = Vec::new();
+        let mut enc = BinEncoder::new(&mut wire);
+        Name::from_ascii("alias.evil.example.")
+            .unwrap()
+            .emit(&mut enc)
+            .unwrap();
+        m.add_answer(Record::from_rdata(
+            owner,
+            60,
+            RData::Unknown {
+                code: RecordType::DNAME,
+                rdata: NULL::with(wire),
+            },
+        ));
+        let info = AnswerInfo::from_message(&m);
+        let targets: Vec<&str> = info.targets.iter().map(|s| s.as_ref()).collect();
+        assert_eq!(targets, vec!["tracker.cdn.example", "alias.evil.example"]);
+        assert_eq!(
+            info.ips.as_ref(),
+            &["203.0.113.5".parse::<std::net::IpAddr>().unwrap()]
+        );
     }
 }

@@ -5,12 +5,12 @@
 //! Gauges derived from live state (cache, lists) are computed at scrape time
 //! from the [`Resolver`].
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::pipeline::{Resolver, Trace};
@@ -283,39 +283,288 @@ pub(crate) fn stage_name(s: crate::pipeline::Stage) -> &'static str {
     }
 }
 
-#[derive(Default)]
+/// Map arbitrary DNS RR type names to a bounded label set so QTYPE-spray attacks cannot explode
+/// Prometheus cardinality.
+fn normalize_qtype(raw: &str) -> &'static str {
+    if raw.is_empty() {
+        return "none";
+    }
+    match raw {
+        "A" => "A",
+        "AAAA" => "AAAA",
+        "CNAME" => "CNAME",
+        "HTTPS" => "HTTPS",
+        "SVCB" => "SVCB",
+        "TXT" => "TXT",
+        "MX" => "MX",
+        "NS" => "NS",
+        "PTR" => "PTR",
+        "SOA" => "SOA",
+        "SRV" => "SRV",
+        "CAA" => "CAA",
+        "DNSKEY" => "DNSKEY",
+        "DS" => "DS",
+        "RRSIG" => "RRSIG",
+        "NSEC" => "NSEC",
+        "NSEC3" => "NSEC3",
+        "NSEC3PARAM" => "NSEC3PARAM",
+        "NAPTR" => "NAPTR",
+        "TLSA" => "TLSA",
+        "SSHFP" => "SSHFP",
+        "ANY" => "ANY",
+        "OPT" => "OPT",
+        "SPF" => "SPF",
+        "LOC" => "LOC",
+        "HINFO" => "HINFO",
+        "RP" => "RP",
+        "AFSDB" => "AFSDB",
+        "DNAME" => "DNAME",
+        "SMIMEA" => "SMIMEA",
+        "OPENPGPKEY" => "OPENPGPKEY",
+        "CSYNC" => "CSYNC",
+        "ZONEMD" => "ZONEMD",
+        _ => "OTHER",
+    }
+}
+
+fn raw_to_histogram(raw: &RawHist) -> Histogram {
+    let mut h = Histogram {
+        sum: raw.sum,
+        ..Default::default()
+    };
+    let mut acc = 0;
+    for (i, n) in raw.buckets.iter().enumerate() {
+        acc += n;
+        if i < BUCKETS.len() {
+            h.counts[i] = acc;
+        }
+    }
+    h.count = acc;
+    h
+}
+
+/// Owned 2-string map key supporting zero-allocation borrowed `(&str, &str)` lookups.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PairKey(Box<str>, Box<str>);
+
+trait PairRef {
+    fn pair(&self) -> (&str, &str);
+}
+
+impl PairRef for PairKey {
+    fn pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl PairRef for (&str, &str) {
+    fn pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn PairRef + 'a> for PairKey {
+    fn borrow(&self) -> &(dyn PairRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PairRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.pair() == other.pair()
+    }
+}
+
+impl Eq for dyn PairRef + '_ {}
+
+impl PartialOrd for dyn PairRef + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn PairRef + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.pair().cmp(&other.pair())
+    }
+}
+
+/// Owned 3-string map key supporting zero-allocation borrowed `(&str, &str, &str)` lookups.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TripleKey(Box<str>, Box<str>, Box<str>);
+
+trait TripleRef {
+    fn triple(&self) -> (&str, &str, &str);
+}
+
+impl TripleRef for TripleKey {
+    fn triple(&self) -> (&str, &str, &str) {
+        (&self.0, &self.1, &self.2)
+    }
+}
+
+impl TripleRef for (&str, &str, &str) {
+    fn triple(&self) -> (&str, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn TripleRef + 'a> for TripleKey {
+    fn borrow(&self) -> &(dyn TripleRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn TripleRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.triple() == other.triple()
+    }
+}
+
+impl Eq for dyn TripleRef + '_ {}
+
+impl PartialOrd for dyn TripleRef + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn TripleRef + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.triple().cmp(&other.triple())
+    }
+}
+
+fn bump_str(map: &RwLock<BTreeMap<Box<str>, AtomicU64>>, key: &str, delta: u64) {
+    if let Some(c) = map.read().unwrap().get(key) {
+        c.fetch_add(delta, Ordering::Relaxed);
+        return;
+    }
+    let mut w = map.write().unwrap();
+    if let Some(c) = w.get(key) {
+        c.fetch_add(delta, Ordering::Relaxed);
+    } else {
+        w.insert(key.into(), AtomicU64::new(delta));
+    }
+}
+
+fn bump_pair(map: &RwLock<BTreeMap<PairKey, AtomicU64>>, a: &str, b: &str, delta: u64) {
+    let k: &dyn PairRef = &(a, b);
+    if let Some(c) = map.read().unwrap().get(k) {
+        c.fetch_add(delta, Ordering::Relaxed);
+        return;
+    }
+    let mut w = map.write().unwrap();
+    if let Some(c) = w.get(k) {
+        c.fetch_add(delta, Ordering::Relaxed);
+    } else {
+        w.insert(PairKey(a.into(), b.into()), AtomicU64::new(delta));
+    }
+}
+
+fn bump_triple(
+    map: &RwLock<BTreeMap<TripleKey, AtomicU64>>,
+    a: &str,
+    b: &str,
+    c: &str,
+    delta: u64,
+) {
+    let k: &dyn TripleRef = &(a, b, c);
+    if let Some(cnt) = map.read().unwrap().get(k) {
+        cnt.fetch_add(delta, Ordering::Relaxed);
+        return;
+    }
+    let mut w = map.write().unwrap();
+    if let Some(cnt) = w.get(k) {
+        cnt.fetch_add(delta, Ordering::Relaxed);
+    } else {
+        w.insert(
+            TripleKey(a.into(), b.into(), c.into()),
+            AtomicU64::new(delta),
+        );
+    }
+}
+
+fn observe_str(map: &RwLock<BTreeMap<Box<str>, Mutex<Histogram>>>, key: &str, secs: f64) {
+    if let Some(h) = map.read().unwrap().get(key) {
+        h.lock().unwrap().observe(secs);
+        return;
+    }
+    let mut w = map.write().unwrap();
+    if let Some(h) = w.get(key) {
+        h.lock().unwrap().observe(secs);
+    } else {
+        let mut h = Histogram::default();
+        h.observe(secs);
+        w.insert(key.into(), Mutex::new(h));
+    }
+}
+
+fn observe_pair(map: &RwLock<BTreeMap<PairKey, Mutex<Histogram>>>, a: &str, b: &str, secs: f64) {
+    let k: &dyn PairRef = &(a, b);
+    if let Some(h) = map.read().unwrap().get(k) {
+        h.lock().unwrap().observe(secs);
+        return;
+    }
+    let mut w = map.write().unwrap();
+    if let Some(h) = w.get(k) {
+        h.lock().unwrap().observe(secs);
+    } else {
+        let mut h = Histogram::default();
+        h.observe(secs);
+        w.insert(PairKey(a.into(), b.into()), Mutex::new(h));
+    }
+}
+
+fn snapshot_atomic_map<K: Clone>(map: &RwLock<BTreeMap<K, AtomicU64>>) -> Vec<(K, u64)> {
+    map.read()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed)))
+        .collect()
+}
+
+fn snapshot_hist_map<K: Clone>(map: &RwLock<BTreeMap<K, Mutex<Histogram>>>) -> Vec<(K, Histogram)> {
+    map.read()
+        .unwrap()
+        .iter()
+        .map(|(k, h)| (k.clone(), h.lock().unwrap().clone()))
+        .collect()
+}
+
+#[derive(Default, Clone)]
 struct State {
-    upstream_errors: BTreeMap<String, u64>,
-    upstream_latency: BTreeMap<String, Histogram>,
-    upstream_conns_opened: BTreeMap<String, u64>,
-    upstream_conns_reused: BTreeMap<String, u64>,
     lists: BTreeMap<String, ListMeta>,
     peers: BTreeMap<String, (bool, bool)>,
     vrrp_state: Option<String>,
-    alerts_sent: u64,
-    alerts_suppressed: u64,
-    /// (plugin, hook, result) -> count
-    plugin_calls: BTreeMap<(String, String, String), u64>,
-    /// (plugin, reason) -> events: queue_full, batch_failed, events_lagged.
-    plugin_dropped: BTreeMap<(String, &'static str), u64>,
-    plugin_xcalls: BTreeMap<(String, String, String), u64>,
+    /// (plugin, reason) -> events: queue_full, batch_failed, events_lagged, spool_full.
+    plugin_dropped: BTreeMap<PairKey, u64>,
     /// plugin -> query-log spool counters.
     plugin_spool: BTreeMap<String, SpoolMetric>,
-    /// (plugin, hook) -> latency
-    plugin_latency: BTreeMap<(String, String), Histogram>,
-    /// (plugin, hook) -> calls skipped by filters
-    plugin_skips: BTreeMap<(String, String), u64>,
     plugin_breaker_trips: BTreeMap<String, u64>,
 }
 
 pub struct Metrics {
+    /// Cold-path metadata (lists, peers, vrrp, spool, breaker trips).
     state: Mutex<State>,
     /// Per-query hot path: sharded by thread so `query()` never takes a global lock.
     query_shards: Box<[Padded]>,
+    /// Hot-path upstream & plugin counters: shared read-lock + atomic increment, zero steady-state allocations.
+    upstream_errors: RwLock<BTreeMap<Box<str>, AtomicU64>>,
+    upstream_latency: RwLock<BTreeMap<Box<str>, Mutex<Histogram>>>,
+    upstream_conns_opened: RwLock<BTreeMap<Box<str>, AtomicU64>>,
+    upstream_conns_reused: RwLock<BTreeMap<Box<str>, AtomicU64>>,
+    plugin_calls: RwLock<BTreeMap<TripleKey, AtomicU64>>,
+    plugin_xcalls: RwLock<BTreeMap<TripleKey, AtomicU64>>,
+    plugin_latency: RwLock<BTreeMap<PairKey, Mutex<Histogram>>>,
+    plugin_skips: RwLock<BTreeMap<PairKey, AtomicU64>>,
+    blocking_shadow_hits: RwLock<BTreeMap<PairKey, AtomicU64>>,
+    alerts_sent: AtomicU64,
+    alerts_suppressed: AtomicU64,
     /// Lock-free: bumped on the cache-miss path for every waiter that joined an in-flight fetch.
-    upstream_coalesced: std::sync::atomic::AtomicU64,
+    upstream_coalesced: AtomicU64,
     /// Client requests by transport protocol, indexed by [`Transport`].
-    transports: [std::sync::atomic::AtomicU64; Transport::ALL.len()],
+    transports: [AtomicU64; Transport::ALL.len()],
     /// (last cumulative total, sparkline points). Touched only by the sampler and scrapes.
     latency_series: Mutex<(RawHist, std::collections::VecDeque<LatencyPoint>)>,
 }
@@ -348,6 +597,17 @@ impl Default for Metrics {
         Self {
             state: Mutex::default(),
             query_shards: (0..SHARDS).map(|_| Padded::default()).collect(),
+            upstream_errors: RwLock::default(),
+            upstream_latency: RwLock::default(),
+            upstream_conns_opened: RwLock::default(),
+            upstream_conns_reused: RwLock::default(),
+            plugin_calls: RwLock::default(),
+            plugin_xcalls: RwLock::default(),
+            plugin_latency: RwLock::default(),
+            plugin_skips: RwLock::default(),
+            blocking_shadow_hits: RwLock::default(),
+            alerts_sent: AtomicU64::new(0),
+            alerts_suppressed: AtomicU64::new(0),
             upstream_coalesced: Default::default(),
             transports: Default::default(),
             latency_series: Mutex::default(),
@@ -385,11 +645,7 @@ impl Metrics {
             .map(|s| s.decision.as_str())
             .unwrap_or("none");
         let group = trace.group.as_deref().unwrap_or("none");
-        let qtype = if trace.qtype.is_empty() {
-            "none"
-        } else {
-            trace.qtype.as_str()
-        };
+        let qtype = normalize_qtype(&trace.qtype);
         let secs = elapsed.as_secs_f64();
         let bucket = BUCKETS.partition_point(|b| *b < secs);
         let src = Source::of(trace.decided_by) as usize;
@@ -413,11 +669,11 @@ impl Metrics {
         });
     }
 
-    /// Merge the query shards into sorted label counts and one cumulative histogram.
-    fn query_snapshot(&self) -> (QueryCounts, Histogram) {
+    /// Merge the query shards in a single pass into sorted label counts, one cumulative total
+    /// histogram, and per-source raw histograms.
+    fn query_snapshot(&self) -> (QueryCounts, Histogram, [RawHist; Source::ALL.len()]) {
         let mut queries = BTreeMap::new();
-        let mut raw = [0u64; BUCKETS.len() + 1];
-        let mut sum = 0.0;
+        let mut by_source = [RawHist::default(); Source::ALL.len()];
         for sh in self.query_shards.iter() {
             let sh = sh.0.lock().unwrap();
             for (k, n) in &sh.queries {
@@ -430,26 +686,18 @@ impl Metrics {
                 );
                 *queries.entry(key).or_default() += n;
             }
-            for per in sh.buckets.iter() {
-                for (a, b) in raw.iter_mut().zip(per.iter()) {
-                    *a += b;
-                }
-            }
-            sum += sh.sum.iter().sum::<f64>();
-        }
-        let mut h = Histogram {
-            sum,
-            ..Default::default()
-        };
-        let mut acc = 0;
-        for (i, n) in raw.iter().enumerate() {
-            acc += n;
-            if i < BUCKETS.len() {
-                h.counts[i] = acc;
+            for (i, o) in by_source.iter_mut().enumerate() {
+                o.add(&RawHist {
+                    buckets: sh.buckets[i],
+                    sum: sh.sum[i],
+                });
             }
         }
-        h.count = acc;
-        (queries, h)
+        let mut total_raw = RawHist::default();
+        for h in &by_source {
+            total_raw.add(h);
+        }
+        (queries, raw_to_histogram(&total_raw), by_source)
     }
 
     /// Cumulative raw histograms per [`Source`] (indexed like `Source::ALL`), merged across shards.
@@ -510,77 +758,57 @@ impl Metrics {
     }
 
     pub fn upstream_ok(&self, upstream: &str, elapsed: Duration) {
-        self.state
-            .lock()
-            .unwrap()
-            .upstream_latency
-            .entry(upstream.to_string())
-            .or_default()
-            .observe(elapsed.as_secs_f64());
+        observe_str(&self.upstream_latency, upstream, elapsed.as_secs_f64());
     }
 
     /// A cache miss or refresh joined an in-flight upstream fetch instead of sending its own.
     pub fn upstream_coalesced(&self) {
-        self.upstream_coalesced
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.upstream_coalesced.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn upstream_coalesced_total(&self) -> u64 {
-        self.upstream_coalesced
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.upstream_coalesced.load(Ordering::Relaxed)
     }
 
     /// One client request received over `p` (lock-free).
     pub fn transport(&self, p: Transport) {
-        self.transports[p as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.transports[p as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn transport_total(&self, p: Transport) -> u64 {
-        self.transports[p as usize].load(std::sync::atomic::Ordering::Relaxed)
+        self.transports[p as usize].load(Ordering::Relaxed)
     }
 
     /// A new TCP/TLS connection to an upstream was established.
     pub fn upstream_conn_opened(&self, upstream: &str) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .upstream_conns_opened
-            .entry(upstream.to_string())
-            .or_default() += 1;
+        bump_str(&self.upstream_conns_opened, upstream, 1);
     }
 
     /// A query was sent over a pooled (already open) upstream connection.
     pub fn upstream_conn_reused(&self, upstream: &str) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .upstream_conns_reused
-            .entry(upstream.to_string())
-            .or_default() += 1;
+        bump_str(&self.upstream_conns_reused, upstream, 1);
     }
 
     pub fn upstream_err(&self, upstream: &str) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .upstream_errors
-            .entry(upstream.to_string())
-            .or_default() += 1;
+        bump_str(&self.upstream_errors, upstream, 1);
     }
 
     pub fn list_updated(&self, list: &str) {
         let mut s = self.state.lock().unwrap();
-        let m = s.lists.entry(list.to_string()).or_default();
+        let m = match s.lists.get_mut(list) {
+            Some(m) => m,
+            None => s.lists.entry(list.to_string()).or_default(),
+        };
         m.last_success = Some(now());
         m.last_ok = true;
     }
 
     pub fn list_failed(&self, list: &str) {
         let mut s = self.state.lock().unwrap();
-        let m = s.lists.entry(list.to_string()).or_default();
+        let m = match s.lists.get_mut(list) {
+            Some(m) => m,
+            None => s.lists.entry(list.to_string()).or_default(),
+        };
         m.failures += 1;
         m.last_ok = false;
     }
@@ -596,11 +824,12 @@ impl Metrics {
     }
 
     pub fn peer_status(&self, peer: &str, reachable: bool, in_sync: bool) {
-        self.state
-            .lock()
-            .unwrap()
-            .peers
-            .insert(peer.to_string(), (reachable, in_sync));
+        let mut s = self.state.lock().unwrap();
+        if let Some(entry) = s.peers.get_mut(peer) {
+            *entry = (reachable, in_sync);
+        } else {
+            s.peers.insert(peer.to_string(), (reachable, in_sync));
+        }
     }
 
     /// Last drift-check result per peer: `(reachable, in_sync)`.
@@ -650,36 +879,48 @@ impl Metrics {
 
     /// Per-hook call counters of one plugin (for `GET /plugins`), read at request time.
     pub fn plugin_call_stats(&self, plugin: &str) -> Vec<PluginCallStats> {
-        let s = self.state.lock().unwrap();
         let mut out: BTreeMap<String, PluginCallStats> = BTreeMap::new();
-        for ((p, h, r), n) in &s.plugin_calls {
-            if p == plugin {
-                let e = out.entry(h.clone()).or_insert_with(|| PluginCallStats {
-                    hook: h.clone(),
-                    ..Default::default()
-                });
-                e.calls += n;
-                if r != "ok" {
-                    e.errors += n;
+        {
+            let calls = self.plugin_calls.read().unwrap();
+            for (TripleKey(p, h, r), n) in calls.iter() {
+                if p.as_ref() == plugin {
+                    let n = n.load(Ordering::Relaxed);
+                    let e = out.entry(h.to_string()).or_insert_with(|| PluginCallStats {
+                        hook: h.to_string(),
+                        ..Default::default()
+                    });
+                    e.calls += n;
+                    if r.as_ref() != "ok" {
+                        e.errors += n;
+                    }
                 }
             }
         }
-        for ((p, h), hist) in &s.plugin_latency {
-            if p == plugin
-                && let Some(e) = out.get_mut(h)
-                && hist.count > 0
-            {
-                e.avg_ms = hist.sum / hist.count as f64 * 1000.0;
+        {
+            let lat = self.plugin_latency.read().unwrap();
+            for (PairKey(p, h), hist) in lat.iter() {
+                if p.as_ref() == plugin
+                    && let Some(e) = out.get_mut(h.as_ref())
+                {
+                    let hist = hist.lock().unwrap();
+                    if hist.count > 0 {
+                        e.avg_ms = hist.sum / hist.count as f64 * 1000.0;
+                    }
+                }
             }
         }
-        for ((p, h), n) in &s.plugin_skips {
-            if p == plugin {
-                out.entry(h.clone())
-                    .or_insert_with(|| PluginCallStats {
-                        hook: h.clone(),
-                        ..Default::default()
-                    })
-                    .filtered += n;
+        {
+            let skips = self.plugin_skips.read().unwrap();
+            for (PairKey(p, h), n) in skips.iter() {
+                if p.as_ref() == plugin {
+                    let n = n.load(Ordering::Relaxed);
+                    out.entry(h.to_string())
+                        .or_insert_with(|| PluginCallStats {
+                            hook: h.to_string(),
+                            ..Default::default()
+                        })
+                        .filtered += n;
+                }
             }
         }
         out.into_values().collect()
@@ -687,77 +928,59 @@ impl Metrics {
 
     /// One plugin hook call. `result`: ok, error, timeout, fuel.
     pub fn plugin_call(&self, plugin: &str, hook: &str, result: &str, elapsed: Duration) {
+        bump_triple(&self.plugin_calls, plugin, hook, result, 1);
+        observe_pair(&self.plugin_latency, plugin, hook, elapsed.as_secs_f64());
+    }
+
+    fn bump_plugin_dropped(&self, plugin: &str, reason: &'static str, n: u64) {
         let mut s = self.state.lock().unwrap();
-        *s.plugin_calls
-            .entry((plugin.into(), hook.into(), result.into()))
-            .or_default() += 1;
-        s.plugin_latency
-            .entry((plugin.into(), hook.into()))
-            .or_default()
-            .observe(elapsed.as_secs_f64());
+        let k: &dyn PairRef = &(plugin, reason);
+        if let Some(c) = s.plugin_dropped.get_mut(k) {
+            *c += n;
+        } else {
+            s.plugin_dropped
+                .insert(PairKey(plugin.into(), reason.into()), n);
+        }
     }
 
     pub fn plugin_log_dropped(&self, plugin: &str) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .plugin_dropped
-            .entry((plugin.into(), "queue_full"))
-            .or_default() += 1;
+        self.bump_plugin_dropped(plugin, "queue_full", 1);
     }
     pub fn plugin_log_failed(&self, plugin: &str, n: u64) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .plugin_dropped
-            .entry((plugin.into(), "batch_failed"))
-            .or_default() += n;
+        self.bump_plugin_dropped(plugin, "batch_failed", n);
     }
     /// Oldest spooled query-log events dropped because the spool hit its size cap.
     pub fn plugin_log_spool_dropped(&self, plugin: &str, n: u64) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .plugin_dropped
-            .entry((plugin.into(), "spool_full"))
-            .or_default() += n;
+        self.bump_plugin_dropped(plugin, "spool_full", n);
     }
     pub fn plugin_log_spooled(&self, plugin: &str, n: u64) {
-        self.state
-            .lock()
-            .unwrap()
-            .plugin_spool
-            .entry(plugin.into())
-            .or_default()
-            .spooled += n;
+        let mut s = self.state.lock().unwrap();
+        if let Some(e) = s.plugin_spool.get_mut(plugin) {
+            e.spooled += n;
+        } else {
+            s.plugin_spool.entry(plugin.into()).or_default().spooled += n;
+        }
     }
     pub fn plugin_log_replayed(&self, plugin: &str, n: u64) {
-        self.state
-            .lock()
-            .unwrap()
-            .plugin_spool
-            .entry(plugin.into())
-            .or_default()
-            .replayed += n;
+        let mut s = self.state.lock().unwrap();
+        if let Some(e) = s.plugin_spool.get_mut(plugin) {
+            e.replayed += n;
+        } else {
+            s.plugin_spool.entry(plugin.into()).or_default().replayed += n;
+        }
     }
     /// Current spool depth (events, bytes).
     pub fn plugin_spool(&self, plugin: &str, events: u64, bytes: u64) {
         let mut s = self.state.lock().unwrap();
-        let e = s.plugin_spool.entry(plugin.into()).or_default();
+        let e = match s.plugin_spool.get_mut(plugin) {
+            Some(e) => e,
+            None => s.plugin_spool.entry(plugin.into()).or_default(),
+        };
         e.events = events;
         e.bytes = bytes;
     }
     pub fn plugin_events_dropped(&self, plugin: &str, n: u64) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .plugin_dropped
-            .entry((plugin.into(), "events_lagged"))
-            .or_default() += n;
+        self.bump_plugin_dropped(plugin, "events_lagged", n);
     }
 
     /// Hot hook call (`result`: ok, error, timeout, fuel, breaker_open).
@@ -769,45 +992,101 @@ impl Metrics {
     /// `host.call-plugin` from `from` to `to` (`result`: ok, error, busy, not_running,
     /// denied, hot, nested, too_large).
     pub fn plugin_xcall(&self, from: &str, to: &str, result: &str) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .plugin_xcalls
-            .entry((from.into(), to.into(), result.into()))
-            .or_default() += 1;
+        bump_triple(&self.plugin_xcalls, from, to, result, 1);
     }
 
     pub fn plugin_skip(&self, plugin: &str, hook: &str) {
-        let mut s = self.state.lock().unwrap();
-        match s
-            .plugin_skips
-            .get_mut(&(plugin.to_string(), hook.to_string()))
-        {
-            Some(n) => *n += 1,
-            None => {
-                s.plugin_skips.insert((plugin.into(), hook.into()), 1);
-            }
-        }
+        bump_pair(&self.plugin_skips, plugin, hook, 1);
+    }
+
+    /// Record a live shadow / audit-mode blocklist hit (not blocked).
+    pub fn blocking_shadow_hit(&self, group: &str, list: &str) {
+        bump_pair(&self.blocking_shadow_hits, group, list, 1);
     }
 
     pub fn plugin_breaker_trip(&self, plugin: &str) {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .plugin_breaker_trips
-            .entry(plugin.into())
-            .or_default() += 1;
+        let mut s = self.state.lock().unwrap();
+        if let Some(c) = s.plugin_breaker_trips.get_mut(plugin) {
+            *c += 1;
+        } else {
+            s.plugin_breaker_trips.insert(plugin.into(), 1);
+        }
     }
 
     pub fn alert(&self, sent: bool) {
-        let mut s = self.state.lock().unwrap();
         if sent {
-            s.alerts_sent += 1
+            self.alerts_sent.fetch_add(1, Ordering::Relaxed);
         } else {
-            s.alerts_suppressed += 1
+            self.alerts_suppressed.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Remove upstream metric series whose label is no longer in `active` (e.g. after config reload).
+    pub fn prune_upstreams<S: AsRef<str>>(&self, active: &[S]) {
+        let keep: HashSet<&str> = active.iter().map(AsRef::as_ref).collect();
+        self.upstream_errors
+            .write()
+            .unwrap()
+            .retain(|k, _| keep.contains(k.as_ref()));
+        self.upstream_latency
+            .write()
+            .unwrap()
+            .retain(|k, _| keep.contains(k.as_ref()));
+        self.upstream_conns_opened
+            .write()
+            .unwrap()
+            .retain(|k, _| keep.contains(k.as_ref()));
+        self.upstream_conns_reused
+            .write()
+            .unwrap()
+            .retain(|k, _| keep.contains(k.as_ref()));
+    }
+
+    /// Remove blocklist metadata series whose name is no longer in `active`.
+    pub fn prune_lists<S: AsRef<str>>(&self, active: &[S]) {
+        let keep: HashSet<&str> = active.iter().map(AsRef::as_ref).collect();
+        self.state
+            .lock()
+            .unwrap()
+            .lists
+            .retain(|k, _| keep.contains(k.as_str()));
+    }
+
+    /// Remove peer health series whose name is no longer in `active`.
+    pub fn prune_peers<S: AsRef<str>>(&self, active: &[S]) {
+        let keep: HashSet<&str> = active.iter().map(AsRef::as_ref).collect();
+        self.state
+            .lock()
+            .unwrap()
+            .peers
+            .retain(|k, _| keep.contains(k.as_str()));
+    }
+
+    /// Remove plugin metric series whose plugin name is no longer in `active`.
+    pub fn prune_plugins<S: AsRef<str>>(&self, active: &[S]) {
+        let keep: HashSet<&str> = active.iter().map(AsRef::as_ref).collect();
+        self.plugin_calls
+            .write()
+            .unwrap()
+            .retain(|TripleKey(p, _, _), _| keep.contains(p.as_ref()));
+        self.plugin_xcalls
+            .write()
+            .unwrap()
+            .retain(|TripleKey(f, t, _), _| keep.contains(f.as_ref()) && keep.contains(t.as_ref()));
+        self.plugin_latency
+            .write()
+            .unwrap()
+            .retain(|PairKey(p, _), _| keep.contains(p.as_ref()));
+        self.plugin_skips
+            .write()
+            .unwrap()
+            .retain(|PairKey(p, _), _| keep.contains(p.as_ref()));
+        let mut s = self.state.lock().unwrap();
+        s.plugin_dropped
+            .retain(|PairKey(p, _), _| keep.contains(p.as_ref()));
+        s.plugin_spool.retain(|k, _| keep.contains(k.as_str()));
+        s.plugin_breaker_trips
+            .retain(|k, _| keep.contains(k.as_str()));
     }
 
     /// Render all metrics. `resolver` supplies live cache/list gauges,
@@ -819,9 +1098,23 @@ impl Metrics {
         config_hash: &str,
         uptime_secs: u64,
     ) -> String {
+        // Snapshot every internal lock independently and drop all locks before formatting or
+        // acquiring external locks (resolver, upstream scoreboard/dnssec, ratelimit, plugins).
+        let (queries, query_latency, latency_by_source) = self.query_snapshot();
+        let s = self.state.lock().unwrap().clone();
+        let upstream_errors = snapshot_atomic_map(&self.upstream_errors);
+        let upstream_conns_opened = snapshot_atomic_map(&self.upstream_conns_opened);
+        let upstream_conns_reused = snapshot_atomic_map(&self.upstream_conns_reused);
+        let upstream_latency = snapshot_hist_map(&self.upstream_latency);
+        let plugin_calls = snapshot_atomic_map(&self.plugin_calls);
+        let plugin_xcalls = snapshot_atomic_map(&self.plugin_xcalls);
+        let plugin_latency = snapshot_hist_map(&self.plugin_latency);
+        let plugin_skips = snapshot_atomic_map(&self.plugin_skips);
+        let blocking_shadow_hits = snapshot_atomic_map(&self.blocking_shadow_hits);
+        let alerts_sent = self.alerts_sent.load(Ordering::Relaxed);
+        let alerts_suppressed = self.alerts_suppressed.load(Ordering::Relaxed);
+
         let mut o = String::with_capacity(8192);
-        let (queries, query_latency) = self.query_snapshot();
-        let s = self.state.lock().unwrap();
         let head = |o: &mut String, name: &str, kind: &str, help: &str| {
             let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
         };
@@ -876,20 +1169,8 @@ impl Metrics {
             "histogram",
             "End-to-end query latency by answer source (cache, local, blocked, upstream, other).",
         );
-        for (src, raw) in Source::ALL.iter().zip(self.latency_by_source().iter()) {
-            let mut h = Histogram {
-                sum: raw.sum,
-                ..Default::default()
-            };
-            let mut acc = 0;
-            for (i, n) in raw.buckets.iter().enumerate() {
-                acc += n;
-                if i < BUCKETS.len() {
-                    h.counts[i] = acc;
-                }
-            }
-            h.count = acc;
-            h.render(
+        for (src, raw) in Source::ALL.iter().zip(latency_by_source.iter()) {
+            raw_to_histogram(raw).render(
                 &mut o,
                 "warren_query_source_duration_seconds",
                 &format!("source=\"{}\"", src.as_str()),
@@ -1140,7 +1421,7 @@ impl Metrics {
             "counter",
             "Upstream query failures (error or timeout).",
         );
-        for (u, n) in &s.upstream_errors {
+        for (u, n) in &upstream_errors {
             let _ = writeln!(
                 o,
                 "warren_upstream_errors_total{{upstream=\"{}\"}} {n}",
@@ -1153,7 +1434,7 @@ impl Metrics {
             "counter",
             "New TCP/TLS connections opened to upstreams.",
         );
-        for (u, n) in &s.upstream_conns_opened {
+        for (u, n) in &upstream_conns_opened {
             let _ = writeln!(
                 o,
                 "warren_upstream_connections_opened_total{{upstream=\"{}\"}} {n}",
@@ -1166,7 +1447,7 @@ impl Metrics {
             "counter",
             "Upstream queries answered over a pooled, already-open TCP/TLS connection.",
         );
-        for (u, n) in &s.upstream_conns_reused {
+        for (u, n) in &upstream_conns_reused {
             let _ = writeln!(
                 o,
                 "warren_upstream_connections_reused_total{{upstream=\"{}\"}} {n}",
@@ -1204,7 +1485,7 @@ impl Metrics {
             "histogram",
             "Successful upstream query latency.",
         );
-        for (u, h) in &s.upstream_latency {
+        for (u, h) in &upstream_latency {
             h.render(
                 &mut o,
                 "warren_upstream_duration_seconds",
@@ -1302,7 +1583,7 @@ impl Metrics {
             "Last keepalived state reported via notify-state (1 = current).",
         );
         if let Some(st) = &s.vrrp_state {
-            for k in ["MASTER", "BACKUP", "FAULT"] {
+            for k in ["MASTER", "BACKUP", "FAULT", "STOP"] {
                 let _ = writeln!(
                     o,
                     "warren_vrrp_state{{state=\"{k}\"}} {}",
@@ -1317,15 +1598,10 @@ impl Metrics {
             "counter",
             "ntfy alerts by outcome.",
         );
+        let _ = writeln!(o, "warren_alerts_total{{result=\"sent\"}} {alerts_sent}");
         let _ = writeln!(
             o,
-            "warren_alerts_total{{result=\"sent\"}} {}",
-            s.alerts_sent
-        );
-        let _ = writeln!(
-            o,
-            "warren_alerts_total{{result=\"suppressed\"}} {}",
-            s.alerts_suppressed
+            "warren_alerts_total{{result=\"suppressed\"}} {alerts_suppressed}"
         );
 
         head(
@@ -1334,7 +1610,7 @@ impl Metrics {
             "counter",
             "Plugin hook calls by result (ok, error, timeout, fuel).",
         );
-        for ((p, h, r), n) in &s.plugin_calls {
+        for (TripleKey(p, h, r), n) in &plugin_calls {
             let _ = writeln!(
                 o,
                 "warren_plugin_calls_total{{plugin=\"{}\",hook=\"{}\",result=\"{}\"}} {n}",
@@ -1349,7 +1625,7 @@ impl Metrics {
             "counter",
             "host.call-plugin calls between plugins by result.",
         );
-        for ((f, t, r), n) in &s.plugin_xcalls {
+        for (TripleKey(f, t, r), n) in &plugin_xcalls {
             let _ = writeln!(
                 o,
                 "warren_plugin_xcalls_total{{from=\"{}\",to=\"{}\",result=\"{}\"}} {n}",
@@ -1364,7 +1640,7 @@ impl Metrics {
             "counter",
             "Query-log / event deliveries dropped (queue_full, batch_failed, events_lagged).",
         );
-        for ((p, r), n) in &s.plugin_dropped {
+        for (PairKey(p, r), n) in &s.plugin_dropped {
             let _ = writeln!(
                 o,
                 "warren_plugin_log_dropped_total{{plugin=\"{}\",reason=\"{r}\"}} {n}",
@@ -1433,7 +1709,7 @@ impl Metrics {
             "histogram",
             "Plugin hook call latency.",
         );
-        for ((p, h), hist) in &s.plugin_latency {
+        for (PairKey(p, h), hist) in &plugin_latency {
             hist.render(
                 &mut o,
                 "warren_plugin_call_duration_seconds",
@@ -1446,7 +1722,7 @@ impl Metrics {
             "counter",
             "Hot hook calls skipped because the plugin's filters did not match.",
         );
-        for ((p, h), n) in &s.plugin_skips {
+        for (PairKey(p, h), n) in &plugin_skips {
             let _ = writeln!(
                 o,
                 "warren_plugin_filtered_total{{plugin=\"{}\",hook=\"{}\"}} {n}",
@@ -1466,6 +1742,22 @@ impl Metrics {
                 "warren_plugin_breaker_trips_total{{plugin=\"{}\"}} {n}",
                 esc(p)
             );
+        }
+        if !blocking_shadow_hits.is_empty() {
+            head(
+                &mut o,
+                "warren_blocking_shadow_hits_total",
+                "counter",
+                "Queries matching an audit-mode blocklist (not blocked).",
+            );
+            for (PairKey(g, l), n) in &blocking_shadow_hits {
+                let _ = writeln!(
+                    o,
+                    "warren_blocking_shadow_hits_total{{group=\"{}\",list=\"{}\"}} {n}",
+                    esc(g),
+                    esc(l)
+                );
+            }
         }
         crate::plugins::runtime::render_metrics(&mut o);
         o
@@ -1596,6 +1888,7 @@ mod tests {
                 detail: None,
             }],
             decided_by: Some(stage),
+            tags: 0,
         }
     }
 
@@ -1719,5 +2012,159 @@ mod tests {
         let got = lines.join("\n");
         let expected = include_str!("metrics_snapshot.txt").trim_end();
         assert_eq!(got, expected, "rendered /metrics shape changed:\n{got}");
+    }
+
+    #[test]
+    fn qtype_cardinality_is_bounded() {
+        let m = Metrics::default();
+        m.query(
+            &trace(crate::pipeline::Stage::Cache, "hit", None, "A"),
+            Duration::from_millis(1),
+        );
+        m.query(
+            &trace(crate::pipeline::Stage::Cache, "hit", None, "HTTPS"),
+            Duration::from_millis(1),
+        );
+        m.query(
+            &trace(crate::pipeline::Stage::Cache, "hit", None, ""),
+            Duration::from_millis(1),
+        );
+        for code in 65000..65100 {
+            m.query(
+                &trace(
+                    crate::pipeline::Stage::Cache,
+                    "hit",
+                    None,
+                    &format!("Unknown({code})"),
+                ),
+                Duration::from_millis(1),
+            );
+        }
+        let out = m.render(None, &[], "h", 0);
+        assert!(out.contains(
+            "warren_queries_total{stage=\"cache\",action=\"hit\",group=\"none\",qtype=\"A\"} 1\n"
+        ));
+        assert!(out.contains(
+            "warren_queries_total{stage=\"cache\",action=\"hit\",group=\"none\",qtype=\"HTTPS\"} 1\n"
+        ));
+        assert!(out.contains(
+            "warren_queries_total{stage=\"cache\",action=\"hit\",group=\"none\",qtype=\"none\"} 1\n"
+        ));
+        assert!(out.contains(
+            "warren_queries_total{stage=\"cache\",action=\"hit\",group=\"none\",qtype=\"OTHER\"} 100\n"
+        ));
+        assert!(!out.contains("Unknown("));
+    }
+
+    #[test]
+    fn vrrp_state_renders_stop() {
+        let m = Metrics::default();
+        let vf = std::env::temp_dir().join(format!("warren-vrrp-stop-{}.json", std::process::id()));
+        m.vrrp_state_persist("stop", &vf);
+        let restored = Metrics::default();
+        assert_eq!(restored.vrrp_state_restore(&vf).as_deref(), Some("STOP"));
+        std::fs::remove_file(&vf).ok();
+
+        let out = restored.render(None, &[], "h", 0);
+        assert!(out.contains("warren_vrrp_state{state=\"MASTER\"} 0\n"));
+        assert!(out.contains("warren_vrrp_state{state=\"BACKUP\"} 0\n"));
+        assert!(out.contains("warren_vrrp_state{state=\"FAULT\"} 0\n"));
+        assert!(out.contains("warren_vrrp_state{state=\"STOP\"} 1\n"));
+    }
+
+    #[test]
+    fn hot_path_counters_and_plugin_call_stats() {
+        let m = Metrics::default();
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| {
+                    for _ in 0..50 {
+                        m.upstream_ok("udp://1.1.1.1:53", Duration::from_millis(2));
+                        m.upstream_err("udp://1.1.1.1:53");
+                        m.upstream_conn_opened("tls://1.1.1.1:853");
+                        m.upstream_conn_reused("tls://1.1.1.1:853");
+                        m.plugin_call("p1", "filter", "ok", Duration::from_millis(4));
+                        m.plugin_call("p1", "filter", "error", Duration::from_millis(6));
+                        m.plugin_skip("p1", "filter");
+                    }
+                });
+            }
+        });
+        let stats = m.plugin_call_stats("p1");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].hook, "filter");
+        assert_eq!(stats[0].calls, 400);
+        assert_eq!(stats[0].errors, 200);
+        assert_eq!(stats[0].filtered, 200);
+        assert!((stats[0].avg_ms - 5.0).abs() < 1e-6);
+
+        let out = m.render(None, &[], "h", 0);
+        assert!(out.contains("warren_upstream_errors_total{upstream=\"udp://1.1.1.1:53\"} 200\n"));
+        assert!(out.contains(
+            "warren_upstream_connections_opened_total{upstream=\"tls://1.1.1.1:853\"} 200\n"
+        ));
+        assert!(out.contains(
+            "warren_upstream_connections_reused_total{upstream=\"tls://1.1.1.1:853\"} 200\n"
+        ));
+        assert!(out.contains(
+            "warren_upstream_duration_seconds_count{upstream=\"udp://1.1.1.1:53\"} 200\n"
+        ));
+        assert!(out.contains("warren_plugin_filtered_total{plugin=\"p1\",hook=\"filter\"} 200\n"));
+    }
+
+    #[test]
+    fn prune_stale_reloaded_keys() {
+        let m = Metrics::default();
+        m.upstream_ok("old-up", Duration::from_millis(1));
+        m.upstream_err("old-up");
+        m.upstream_conn_opened("old-up");
+        m.upstream_conn_reused("old-up");
+        m.upstream_ok("keep-up", Duration::from_millis(1));
+
+        m.list_updated("old-list");
+        m.list_updated("keep-list");
+
+        m.peer_status("old-peer", true, true);
+        m.peer_status("keep-peer", true, true);
+
+        m.plugin_call("old-plug", "filter", "ok", Duration::from_millis(1));
+        m.plugin_skip("old-plug", "filter");
+        m.plugin_xcall("old-plug", "keep-plug", "ok");
+        m.plugin_log_dropped("old-plug");
+        m.plugin_spool("old-plug", 5, 10);
+        m.plugin_breaker_trip("old-plug");
+        m.plugin_call("keep-plug", "filter", "ok", Duration::from_millis(1));
+        m.plugin_xcall("keep-plug", "keep-plug", "ok");
+
+        m.prune_upstreams(&["keep-up"]);
+        m.prune_lists(&["keep-list"]);
+        m.prune_peers(&["keep-peer"]);
+        m.prune_plugins(&["keep-plug"]);
+
+        let out = m.render(None, &[], "h", 0);
+        for gone in ["old-up", "old-list", "old-peer", "old-plug"] {
+            assert!(!out.contains(gone), "stale key {gone} still rendered");
+        }
+        for kept in ["keep-up", "keep-list", "keep-peer", "keep-plug"] {
+            assert!(out.contains(kept), "active key {kept} missing");
+        }
+    }
+
+    #[test]
+    fn blocking_shadow_hits_renders_when_recorded() {
+        let m = Metrics::default();
+        assert!(
+            !m.render(None, &[], "h", 0)
+                .contains("warren_blocking_shadow_hits_total")
+        );
+        m.blocking_shadow_hit("lan", "trial-list");
+        m.blocking_shadow_hit("lan", "trial-list");
+        let out = m.render(None, &[], "h", 0);
+        assert!(
+            out.contains(
+                "warren_blocking_shadow_hits_total{group=\"lan\",list=\"trial-list\"} 2\n"
+            ),
+            "{out}"
+        );
     }
 }

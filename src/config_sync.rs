@@ -35,6 +35,63 @@ use crate::config::{Config, LOCAL_FILE};
 /// config files still compare equal.
 const SINGLE: &str = "config.jsonc";
 const HISTORY_MAX: usize = 256;
+const RETRY_MIN_SECS: u64 = 5;
+const RETRY_MAX_SECS: u64 = 60;
+
+/// Lightweight metadata fingerprint of shared config files: `(name, len, mtime, ino)`.
+type DiskMeta = Vec<(String, u64, Option<SystemTime>, u64)>;
+
+fn file_ino(md: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        0
+    }
+}
+
+fn read_disk_meta(path: &Path) -> Result<DiskMeta> {
+    let mut out = Vec::new();
+    if path.is_dir() {
+        for e in std::fs::read_dir(path)? {
+            let p = e?.path();
+            if crate::config::is_config_file(&p) {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                if name == LOCAL_FILE {
+                    continue;
+                }
+                let md = std::fs::metadata(&p)?;
+                out.push((name, md.len(), md.modified().ok(), file_ino(&md)));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        let name = path
+            .file_name()
+            .context("config path has no file name")?
+            .to_string_lossy()
+            .into_owned();
+        let md = std::fs::metadata(path)?;
+        out.push((name, md.len(), md.modified().ok(), file_ino(&md)));
+    }
+    Ok(out)
+}
+
+/// True when any file's `mtime` is within 1 second of now (guards against coarse-tick equal-size
+/// edits on filesystems with coarse timestamp granularity).
+fn disk_meta_is_recent(meta: &DiskMeta) -> bool {
+    let now = SystemTime::now();
+    meta.iter().any(|(_, _, mtime, _)| {
+        mtime.is_none_or(|t| match now.duration_since(t) {
+            Ok(d) => d < Duration::from_secs(1),
+            Err(_) => true,
+        })
+    })
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +105,10 @@ pub enum SyncMode {
     Off,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct SyncConfig {
@@ -57,6 +118,9 @@ pub struct SyncConfig {
     pub debounce_ms: u64,
     /// Auto mode: poll the config files for changes made outside warren and reload + push them.
     pub watch_files: bool,
+    /// Replicate temporary allow/block rules (`warren allow|block`, client pauses) to `cluster.peers`.
+    #[serde(default = "default_true")]
+    pub sync_temp_rules: bool,
 }
 
 impl Default for SyncConfig {
@@ -65,6 +129,7 @@ impl Default for SyncConfig {
             mode: SyncMode::Auto,
             debounce_ms: 2000,
             watch_files: true,
+            sync_temp_rules: true,
         }
     }
 }
@@ -143,6 +208,16 @@ pub struct Payload {
     pub force: bool,
 }
 
+/// Body of a peer temporary-rules sync push (`POST /api/v1/cluster/sync/temp-rules`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TempRulesPayload {
+    /// Sender node name.
+    pub node: String,
+    /// Active temporary rules on the sender.
+    #[schemars(with = "Vec<serde_json::Value>")]
+    pub rules: Vec<crate::temp_rules::TempRule>,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq)]
 pub struct Conflict {
     /// Peer URL (outgoing push) or peer node name (incoming push).
@@ -187,17 +262,79 @@ struct Persisted {
     history: VecDeque<String>,
 }
 
+#[derive(Default, Clone)]
+struct TempSyncTarget {
+    enabled: bool,
+    node: String,
+    peers: Vec<String>,
+    peer_token_file: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct SyncState {
     history: VecDeque<String>,
     loaded_from: Option<PathBuf>,
     dirty_since: Option<Instant>,
+    retry_at: Option<Instant>,
+    retry_backoff_secs: u64,
     last_push: Option<u64>,
     last_receive: Option<u64>,
     peers: BTreeMap<String, PeerSync>,
     conflicts: Vec<Conflict>,
     /// Last disk hash seen by the file poller.
     disk_hash: Option<String>,
+    /// Last stat-only metadata snapshot seen by the file poller.
+    disk_meta: Option<DiskMeta>,
+    /// Cached peer settings for best-effort `temp_rules` replication.
+    temp_target: TempSyncTarget,
+}
+
+impl SyncState {
+    /// Remove every conflict associated with `url` or `node` (matching across both peer URLs and
+    /// learned peer node hostnames so outgoing and incoming conflict keys stay consistent).
+    fn clear_conflicts_for(&mut self, url: Option<&str>, node: Option<&str>) {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(u) = url {
+            keys.push(u.to_string());
+            if let Some(n) = self.peers.get(u).and_then(|p| p.node.as_ref()) {
+                keys.push(n.clone());
+            }
+        }
+        if let Some(n) = node {
+            keys.push(n.to_string());
+            for (u, p) in &self.peers {
+                if p.node.as_deref() == Some(n) {
+                    keys.push(u.clone());
+                }
+            }
+        }
+        self.conflicts
+            .retain(|c| !keys.iter().any(|k| k == &c.peer));
+    }
+
+    /// Prefer the configured peer URL whose `node` matches `node`, falling back to `node`.
+    fn canonical_peer_for_node(&self, node: &str) -> String {
+        self.peers
+            .iter()
+            .find_map(|(u, p)| (p.node.as_deref() == Some(node)).then(|| u.clone()))
+            .unwrap_or_else(|| node.to_string())
+    }
+
+    fn schedule_retry(&mut self, now: Instant) -> u64 {
+        let next = if self.retry_backoff_secs == 0 {
+            RETRY_MIN_SECS
+        } else {
+            (self.retry_backoff_secs * 2).min(RETRY_MAX_SECS)
+        };
+        self.retry_backoff_secs = next;
+        self.retry_at = Some(now + Duration::from_secs(next));
+        next
+    }
+
+    fn clear_retry(&mut self) {
+        self.retry_at = None;
+        self.retry_backoff_secs = 0;
+    }
 }
 
 pub struct ConfigSync {
@@ -336,15 +473,26 @@ impl ConfigSync {
     /// Called after every successful (re)load. Records the hash and, in auto mode, schedules a
     /// push unless the change came from a peer.
     pub fn note_reload(&self, cfg: &Config, source: &str) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.temp_target = TempSyncTarget {
+                enabled: cfg.cluster.sync.mode != SyncMode::Off && cfg.cluster.sync.sync_temp_rules,
+                node: node_name(cfg),
+                peers: cfg.cluster.peers.clone(),
+                peer_token_file: cfg.cluster.peer_token_file.clone(),
+            };
+        }
         let Ok((_, _, h)) = self.current() else {
             return;
         };
+        let meta = self.path.as_deref().and_then(|p| read_disk_meta(p).ok());
         let mut st = self.state.lock().unwrap();
         // Only a change of the shared files triggers a push (a local.jsonc edit or a plain
         // reload does not).
         let known = st.disk_hash.as_deref() == Some(h.as_str());
         self.remember(&mut st, cfg, std::slice::from_ref(&h));
         st.disk_hash = Some(h);
+        st.disk_meta = meta;
         let from_peer = source.starts_with("peer");
         if cfg.cluster.sync.mode == SyncMode::Auto
             && !from_peer
@@ -353,6 +501,7 @@ impl ConfigSync {
             && !cfg.cluster.peers.is_empty()
         {
             st.dirty_since = Some(Instant::now());
+            st.clear_retry();
         }
     }
 
@@ -390,7 +539,7 @@ impl ConfigSync {
             mode: cfg.cluster.sync.mode,
             node: node_name(cfg),
             hash,
-            pending: st.dirty_since.is_some(),
+            pending: st.dirty_since.is_some() || st.retry_at.is_some(),
             token_configured: peer_token(cfg, self.path.as_deref()).is_some(),
             last_push: st.last_push,
             last_receive: st.last_receive,
@@ -413,8 +562,60 @@ impl ConfigSync {
             p.status = "in_sync".into();
             p.error = None;
             p.last_ok = Some(now());
-            st.conflicts.retain(|c| c.peer != url);
+            st.clear_conflicts_for(Some(url), None);
         }
+    }
+
+    /// Replicate the current active `temp_rules` snapshot to every peer in the background.
+    /// No-op when `cluster.sync.sync_temp_rules` is false, `cluster.sync.mode == off`,
+    /// `cluster.peers` is empty, or no peer token is available.
+    pub fn push_temp_rules(&self, rules: Vec<crate::temp_rules::TempRule>) {
+        let target = self.state.lock().unwrap().temp_target.clone();
+        if !target.enabled || target.peers.is_empty() {
+            return;
+        }
+        let Some(token) = read_token_file(target.peer_token_file.as_deref(), self.path.as_deref())
+        else {
+            tracing::debug!("temp_rules sync skipped: cluster.peer_token_file is not set or empty");
+            return;
+        };
+        let payload = TempRulesPayload {
+            node: target.node,
+            rules,
+        };
+        let client = self.client.clone();
+        let peers = target.peers;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                for (peer, res) in fan_out_temp_rules(&client, &peers, &token, &payload).await {
+                    if let Err(e) = res {
+                        tracing::warn!(peer, "temp_rules sync push failed: {e}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Push active `temp_rules` to every peer and await the per-peer results.
+    pub async fn push_temp_rules_now(
+        &self,
+        cfg: &Config,
+        rules: Vec<crate::temp_rules::TempRule>,
+    ) -> Vec<(String, std::result::Result<(), String>)> {
+        if cfg.cluster.sync.mode == SyncMode::Off
+            || !cfg.cluster.sync.sync_temp_rules
+            || cfg.cluster.peers.is_empty()
+        {
+            return vec![];
+        }
+        let Some(token) = peer_token(cfg, self.path.as_deref()) else {
+            return vec![];
+        };
+        let payload = TempRulesPayload {
+            node: node_name(cfg),
+            rules,
+        };
+        fan_out_temp_rules(&self.client, &cfg.cluster.peers, &token, &payload).await
     }
 
     /// Push the shared config to every peer now.
@@ -431,12 +632,18 @@ impl ConfigSync {
             SyncError::Disabled("cluster.peer_token_file is not set or empty".into())
         })?;
         let payload = self.payload(&cfg, force)?;
-        self.state.lock().unwrap().dirty_since = None;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.dirty_since = None;
+            st.retry_at = None;
+        }
         let mut out = vec![];
+        let mut had_transient_error = false;
         for peer in &cfg.cluster.peers {
             let r = self.push_one(peer, &token, &payload).await;
             let mut st = self.state.lock().unwrap();
             st.last_push = Some(now());
+            let old_node = st.peers.get(peer).and_then(|p| p.node.clone());
             let p = st.peers.entry(peer.clone()).or_insert_with(|| PeerSync {
                 url: peer.clone(),
                 status: "unknown".into(),
@@ -446,13 +653,16 @@ impl ConfigSync {
                 Ok((node, hash, applied)) => {
                     *p = PeerSync {
                         url: peer.clone(),
-                        node: Some(node),
+                        node: Some(node.clone()),
                         hash: Some(hash.clone()),
                         status: "in_sync".into(),
                         error: None,
                         last_ok: Some(now()),
                     };
-                    st.conflicts.retain(|c| &c.peer != peer);
+                    st.clear_conflicts_for(Some(peer), Some(&node));
+                    if let Some(old) = old_node.as_deref() {
+                        st.clear_conflicts_for(None, Some(old));
+                    }
                     PushResult {
                         peer: peer.clone(),
                         result: if applied { "applied" } else { "in_sync" }.into(),
@@ -470,7 +680,7 @@ impl ConfigSync {
                         theirs,
                         "config sync conflict: peer changed since the last common version, not overwritten"
                     );
-                    st.conflicts.retain(|c| &c.peer != peer);
+                    st.clear_conflicts_for(Some(peer), old_node.as_deref());
                     st.conflicts.push(Conflict {
                         peer: peer.clone(),
                         ours: payload.hash.clone(),
@@ -494,6 +704,9 @@ impl ConfigSync {
                     }
                 }
                 Err(e) => {
+                    if matches!(e, SyncError::Other(_)) {
+                        had_transient_error = true;
+                    }
                     let msg = match e {
                         SyncError::Disabled(m) | SyncError::Invalid(m) => m,
                         SyncError::Other(e) => format!("{e:#}"),
@@ -511,6 +724,18 @@ impl ConfigSync {
                 }
             };
             out.push(res);
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if had_transient_error && cfg.cluster.sync.mode == SyncMode::Auto {
+                let wait = st.schedule_retry(Instant::now());
+                tracing::debug!(
+                    retry_secs = wait,
+                    "config sync: transient peer error, scheduling retry"
+                );
+            } else if !had_transient_error {
+                st.clear_retry();
+            }
         }
         Ok(out)
     }
@@ -582,14 +807,15 @@ impl ConfigSync {
             Decision::Noop => {
                 let mut st = self.state.lock().unwrap();
                 self.remember(&mut st, &cfg, std::slice::from_ref(&cur));
-                st.conflicts.retain(|c| c.peer != p.node);
+                st.clear_conflicts_for(None, Some(&p.node));
                 return Ok((false, cur));
             }
             Decision::Conflict => {
                 let mut st = self.state.lock().unwrap();
-                st.conflicts.retain(|c| c.peer != p.node);
+                let peer_key = st.canonical_peer_for_node(&p.node);
+                st.clear_conflicts_for(Some(&peer_key), Some(&p.node));
                 st.conflicts.push(Conflict {
-                    peer: p.node.clone(),
+                    peer: peer_key,
                     ours: cur.clone(),
                     theirs: p.hash.clone(),
                     direction: "receive".into(),
@@ -653,8 +879,9 @@ impl ConfigSync {
         let cfg = server.resolver.config();
         self.remember(&mut st, &cfg, &p.history);
         st.last_receive = Some(now());
-        st.conflicts.retain(|c| c.peer != p.node);
+        st.clear_conflicts_for(None, Some(&p.node));
         st.dirty_since = None;
+        st.clear_retry();
         tracing::info!(peer = p.node, hash = p.hash, "config synced from peer");
         Ok((true, p.hash))
     }
@@ -708,18 +935,18 @@ impl ConfigSync {
             .await?;
         {
             let mut st = self.state.lock().unwrap();
-            st.conflicts.retain(|c| c.peer != peer);
             st.peers.insert(
                 peer.clone(),
                 PeerSync {
                     url: peer.clone(),
-                    node: Some(node),
+                    node: Some(node.clone()),
                     hash: Some(hash.clone()),
                     status: "in_sync".into(),
                     error: None,
                     last_ok: Some(now()),
                 },
             );
+            st.clear_conflicts_for(Some(&peer), Some(&node));
         }
         Ok((applied, hash, peer))
     }
@@ -782,46 +1009,86 @@ impl ConfigSync {
     async fn tick(&self, server: &crate::server::Server) {
         let cfg = server.resolver.config();
         if cfg.cluster.sync.mode != SyncMode::Auto {
-            self.state.lock().unwrap().dirty_since = None;
+            let mut st = self.state.lock().unwrap();
+            st.dirty_since = None;
+            st.clear_retry();
             return;
         }
         let debounce = Duration::from_millis(cfg.cluster.sync.debounce_ms);
         if cfg.cluster.sync.watch_files
-            && let Ok((_, _, h)) = self.current()
+            && let Some(path) = self.path.clone()
         {
-            let seen = self.state.lock().unwrap().disk_hash.clone();
-            if seen.as_deref() != Some(h.as_str()) {
-                // Let editors finish writing, then reload (which schedules the push).
-                tokio::time::sleep(debounce).await;
-                if self.current().map(|c| c.2).ok().as_deref() == Some(h.as_str()) {
-                    let _g = self.write_lock.lock().await;
-                    // A writer (API edit, peer push) may have reloaded it meanwhile.
-                    if self.state.lock().unwrap().disk_hash.as_deref() == Some(h.as_str()) {
-                        return;
+            let prev_meta = self.state.lock().unwrap().disk_meta.clone();
+            let check =
+                tokio::task::spawn_blocking(move || -> Result<Option<(DiskMeta, String)>> {
+                    let meta = read_disk_meta(&path)?;
+                    if prev_meta.as_ref() == Some(&meta) && !disk_meta_is_recent(&meta) {
+                        return Ok(None);
                     }
-                    match server.reload_with_reason("file change").await {
-                        Ok(()) => tracing::info!("config files changed on disk, reloaded"),
-                        Err(e) => {
-                            tracing::warn!(
-                                "config files changed on disk but do not load, not syncing: {e:#}"
-                            );
-                            self.state.lock().unwrap().disk_hash = Some(h);
+                    let (_, files) = shared_files(&path)?;
+                    let h = shared_hash(&files);
+                    Ok(Some((meta, h)))
+                })
+                .await;
+            if let Ok(Ok(Some((meta, h)))) = check {
+                let seen = self.state.lock().unwrap().disk_hash.clone();
+                if seen.as_deref() == Some(h.as_str()) {
+                    self.state.lock().unwrap().disk_meta = Some(meta);
+                } else {
+                    // Let editors finish writing, then reload (which schedules the push).
+                    tokio::time::sleep(debounce).await;
+                    let path2 = self.path.clone().unwrap();
+                    let recheck = tokio::task::spawn_blocking(move || {
+                        let meta = read_disk_meta(&path2).ok();
+                        let h = shared_files(&path2).map(|(_, f)| shared_hash(&f)).ok();
+                        (meta, h)
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    if recheck.1.as_deref() == Some(h.as_str()) {
+                        let _g = self.write_lock.lock().await;
+                        // A writer (API edit, peer push) may have reloaded it meanwhile.
+                        if self.state.lock().unwrap().disk_hash.as_deref() == Some(h.as_str()) {
+                            return;
+                        }
+                        match server.reload_with_reason("file change").await {
+                            Ok(()) => tracing::info!("config files changed on disk, reloaded"),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "config files changed on disk but do not load, not syncing: {e:#}"
+                                );
+                                let mut st = self.state.lock().unwrap();
+                                st.disk_hash = Some(h);
+                                st.disk_meta = recheck.0;
+                            }
                         }
                     }
+                    return;
                 }
-                return;
             }
         }
-        let due = self
-            .state
-            .lock()
-            .unwrap()
-            .dirty_since
-            .is_some_and(|t| t.elapsed() >= debounce);
+        if cfg.cluster.peers.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            st.dirty_since = None;
+            st.clear_retry();
+            return;
+        }
+        let due = {
+            let st = self.state.lock().unwrap();
+            let now = Instant::now();
+            st.dirty_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= debounce)
+                || st.retry_at.is_some_and(|t| now >= t)
+        };
         if due {
             match self.push_all(server, false).await {
                 Ok(r) => tracing::info!(peers = r.len(), "config pushed to peers"),
-                Err(SyncError::Disabled(m)) => tracing::warn!("config sync: {m}"),
+                Err(SyncError::Disabled(m)) => {
+                    let mut st = self.state.lock().unwrap();
+                    st.dirty_since = None;
+                    st.clear_retry();
+                    tracing::warn!("config sync: {m}");
+                }
                 Err(e) => tracing::warn!("config sync push failed: {e:?}"),
             }
         }
@@ -834,9 +1101,14 @@ pub async fn run(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
+        let interval = if server.resolver.config().cluster.peers.is_empty() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        };
         tokio::select! {
             _ = stop.changed() => return,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            _ = tokio::time::sleep(interval) => {}
         }
         server.sync.tick(&server).await;
     }
@@ -850,6 +1122,121 @@ pub fn parse_mode(s: &str) -> Result<SyncMode> {
         "off" => Ok(SyncMode::Off),
         _ => bail!("mode must be auto, manual or off"),
     }
+}
+
+fn read_token_file(file: Option<&Path>, config_path: Option<&Path>) -> Option<String> {
+    let f = file?;
+    let p = if f.is_absolute() {
+        f.to_path_buf()
+    } else {
+        crate::plugins::base_dir(config_path).join(f)
+    };
+    std::fs::read_to_string(&p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn fan_out_temp_rules(
+    client: &reqwest::Client,
+    peers: &[String],
+    token: &str,
+    payload: &TempRulesPayload,
+) -> Vec<(String, std::result::Result<(), String>)> {
+    let body = match serde_json::to_vec(payload) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = e.to_string();
+            return peers
+                .iter()
+                .map(|p| (p.clone(), Err(msg.clone())))
+                .collect();
+        }
+    };
+    let futs = peers.iter().map(|peer| {
+        let url = format!(
+            "{}/api/v1/cluster/sync/temp-rules",
+            peer.trim_end_matches('/')
+        );
+        let body = body.clone();
+        let peer = peer.clone();
+        async move {
+            let res = match client
+                .post(&url)
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => Ok(()),
+                Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+                Err(e) => Err(e.to_string()),
+            };
+            (peer, res)
+        }
+    });
+    futures::future::join_all(futs).await
+}
+
+fn temp_rule_matches(a: &crate::temp_rules::TempRule, b: &crate::temp_rules::TempRule) -> bool {
+    crate::rewrite::normalize(&a.domain) == crate::rewrite::normalize(&b.domain)
+        && a.action == b.action
+        && a.group == b.group
+        && a.client == b.client
+        && a.reason == b.reason
+        && a.expires_at.abs_diff(b.expires_at) <= 2
+}
+
+/// Reconcile a local [`TempRules`](crate::temp_rules::TempRules) store against a peer snapshot.
+/// Idempotent: matching live rules (same scope, action, reason and expiry within 2 s) stay untouched.
+/// Returns `(added, removed)`.
+pub fn apply_temp_rules(
+    store: &crate::temp_rules::TempRules,
+    incoming: Vec<crate::temp_rules::TempRule>,
+) -> (usize, usize) {
+    let now_s = now();
+    let incoming: Vec<crate::temp_rules::TempRule> = incoming
+        .into_iter()
+        .filter(|r| r.expires_at > now_s)
+        .collect();
+    let existing = store.list();
+    let mut matched_incoming = vec![false; incoming.len()];
+    let mut removed = 0usize;
+
+    for cur in &existing {
+        if let Some((idx, _)) = incoming
+            .iter()
+            .enumerate()
+            .find(|(i, inc)| !matched_incoming[*i] && temp_rule_matches(cur, inc))
+        {
+            matched_incoming[idx] = true;
+        } else if store.remove(cur.id) {
+            removed += 1;
+        }
+    }
+
+    let mut added = 0usize;
+    for (i, inc) in incoming.into_iter().enumerate() {
+        if matched_incoming[i] {
+            continue;
+        }
+        let ttl_secs = inc.expires_at.saturating_sub(now_s);
+        if ttl_secs == 0 {
+            continue;
+        }
+        store.add_for_client(
+            &inc.domain,
+            inc.action,
+            inc.group,
+            inc.client,
+            Duration::from_secs(ttl_secs),
+            inc.reason,
+        );
+        added += 1;
+    }
+
+    (added, removed)
 }
 
 #[cfg(test)]
@@ -910,5 +1297,205 @@ mod tests {
             shared_hash(&shared_files(&d.join("dietpi.jsonc")).unwrap().1)
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn conflict_clears_across_node_name_and_peer_url() {
+        let d =
+            std::env::temp_dir().join(format!("warren-sync-conflict-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cfg_file = d.join("config.jsonc");
+        std::fs::write(&cfg_file, "{}\n").unwrap();
+
+        let sync = ConfigSync::new(Some(cfg_file));
+        let ours = sync.hash();
+        let url = "http://192.168.0.2:8053";
+
+        // Peer URL learned node name "alpha", while an incoming receive recorded a conflict
+        // keyed by node name "alpha".
+        {
+            let mut st = sync.state.lock().unwrap();
+            st.peers.insert(
+                url.into(),
+                PeerSync {
+                    url: url.into(),
+                    node: Some("alpha".into()),
+                    status: "conflict".into(),
+                    ..Default::default()
+                },
+            );
+            st.conflicts.push(Conflict {
+                peer: "alpha".into(),
+                ours: ours.clone(),
+                theirs: "deadbeef".into(),
+                direction: "receive".into(),
+                at: 1,
+            });
+            assert_eq!(st.canonical_peer_for_node("alpha"), url);
+        }
+
+        // observe_peer(url, ours) must clear the conflict stored under node name "alpha".
+        sync.observe_peer(url, &ours);
+        assert!(sync.state.lock().unwrap().conflicts.is_empty());
+
+        // Reverse: conflict stored under URL, cleared by node name via clear_conflicts_for.
+        {
+            let mut st = sync.state.lock().unwrap();
+            st.conflicts.push(Conflict {
+                peer: url.into(),
+                ours: ours.clone(),
+                theirs: "cafebabe".into(),
+                direction: "push".into(),
+                at: 2,
+            });
+            st.clear_conflicts_for(None, Some("alpha"));
+            assert!(st.conflicts.is_empty());
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn retry_backoff_doubles_caps_and_resets() {
+        let mut st = SyncState::default();
+        let t0 = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            waits.push(st.schedule_retry(t0));
+        }
+        assert_eq!(waits, vec![5, 10, 20, 40, 60, 60]);
+        assert!(st.retry_at.is_some());
+        st.clear_retry();
+        assert!(st.retry_at.is_none());
+        assert_eq!(st.schedule_retry(t0), 5);
+    }
+
+    #[test]
+    fn sync_config_sync_temp_rules_defaults_true() {
+        let def = SyncConfig::default();
+        assert!(def.sync_temp_rules);
+        let parsed: SyncConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.sync_temp_rules);
+        let off: SyncConfig = serde_json::from_str(r#"{"sync_temp_rules": false}"#).unwrap();
+        assert!(!off.sync_temp_rules);
+    }
+
+    #[test]
+    fn apply_temp_rules_is_idempotent_and_syncs_adds_and_removes() {
+        use crate::temp_rules::{TempAction, TempRule, TempRules};
+
+        let store = TempRules::default();
+        let exp = now() + 3600;
+        let snapshot = vec![
+            TempRule {
+                id: 10,
+                domain: "api.example.com".into(),
+                action: TempAction::Allow,
+                group: Some("lan".into()),
+                client: None,
+                expires_at: exp,
+                reason: Some("triage".into()),
+            },
+            TempRule {
+                id: 11,
+                domain: "expired.example.com".into(),
+                action: TempAction::Block,
+                group: None,
+                client: None,
+                expires_at: now().saturating_sub(10),
+                reason: None,
+            },
+        ];
+
+        assert_eq!(apply_temp_rules(&store, snapshot.clone()), (1, 0));
+        assert_eq!(store.list().len(), 1);
+        // Second identical snapshot is a no-op (idempotent).
+        assert_eq!(apply_temp_rules(&store, snapshot), (0, 0));
+        // Empty snapshot removes the rule.
+        assert_eq!(apply_temp_rules(&store, vec![]), (0, 1));
+        assert!(store.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn push_temp_rules_now_posts_snapshot_and_skips_when_disabled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let d = std::env::temp_dir().join(format!("warren-sync-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let tok_file = d.join("peer.tok");
+        std::fs::write(&tok_file, "peer-secret-42\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = s.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                    let cl: usize = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).into_owned();
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+            req
+        });
+
+        let mut cfg = Config::default();
+        cfg.cluster.node_name = Some("node-a".into());
+        cfg.cluster.peers = vec![format!("http://{addr}")];
+        cfg.cluster.peer_token_file = Some(tok_file);
+        cfg.cluster.sync.mode = SyncMode::Auto;
+        cfg.cluster.sync.sync_temp_rules = true;
+
+        let sync = ConfigSync::new(None);
+        let rules = vec![crate::temp_rules::TempRule {
+            id: 1,
+            domain: "ads.example.com".into(),
+            action: crate::temp_rules::TempAction::Allow,
+            group: Some("lan".into()),
+            client: None,
+            expires_at: now() + 600,
+            reason: None,
+        }];
+        let res = sync.push_temp_rules_now(&cfg, rules.clone()).await;
+        assert_eq!(res.len(), 1);
+        assert!(res[0].1.is_ok(), "{res:?}");
+
+        let raw_req = srv.await.unwrap();
+        assert!(raw_req.starts_with("POST /api/v1/cluster/sync/temp-rules "));
+        assert!(
+            raw_req.contains("authorization: Bearer peer-secret-42")
+                || raw_req.contains("Authorization: Bearer peer-secret-42")
+        );
+        assert!(raw_req.contains("ads.example.com"));
+        assert!(raw_req.contains("node-a"));
+
+        // Disabled -> no-op.
+        cfg.cluster.sync.sync_temp_rules = false;
+        assert!(sync.push_temp_rules_now(&cfg, rules).await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

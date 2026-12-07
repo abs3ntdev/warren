@@ -308,12 +308,15 @@ pub fn client_pause(state: &AppState, ip: &str, r: PauseReq) -> ApiResult<ApiRes
         ttl(r.ttl_secs)?,
         Some("pause".into()),
     );
+    state.server.sync.push_temp_rules(t.list());
     ok(client_info(state, ip)?)
 }
 
 pub fn client_resume(state: &AppState, ip: &str) -> ApiResult<ApiResponse> {
     let addr = parse_ip(ip)?;
-    state.server.resolver.temp_rules().resume(None, Some(addr));
+    let t = state.server.resolver.temp_rules();
+    t.resume(None, Some(addr));
+    state.server.sync.push_temp_rules(t.list());
     ok(client_info(state, ip)?)
 }
 
@@ -360,40 +363,55 @@ pub async fn pause_set(
     })
 }
 
+fn peer_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .expect("peer HTTP client")
+    });
+    &CLIENT
+}
+
 async fn sync_peers(state: &AppState, body: Option<Value>, auth: Option<&str>) -> Vec<PeerSync> {
-    let peers = state.cfg().cluster.peers;
+    let cfg = state.cfg();
+    let peers = cfg.cluster.peers.clone();
     if peers.is_empty() {
         return vec![];
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_default();
-    let mut out = Vec::with_capacity(peers.len());
-    for peer in peers {
-        let url = format!(
-            "{}{}/pause?from_peer=1",
-            peer.trim_end_matches('/'),
-            super::PREFIX
-        );
-        let mut rb = match &body {
-            Some(b) => client
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(b.to_string()),
-            None => client.delete(&url),
-        };
-        if let Some(a) = auth {
-            rb = rb.header("authorization", a);
+    let auth_header: Option<String> =
+        crate::config_sync::peer_token(&cfg, state.server.config_path.as_deref())
+            .map(|t| format!("Bearer {t}"))
+            .or_else(|| auth.map(String::from));
+    let client = peer_http_client();
+    let futs = peers.into_iter().map(|peer| {
+        let body = body.clone();
+        let auth_header = auth_header.clone();
+        async move {
+            let url = format!(
+                "{}{}/pause?from_peer=1",
+                peer.trim_end_matches('/'),
+                super::PREFIX
+            );
+            let mut rb = match &body {
+                Some(b) => client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body(b.to_string()),
+                None => client.delete(&url),
+            };
+            if let Some(a) = &auth_header {
+                rb = rb.header("authorization", a);
+            }
+            let (ok, error) = match rb.send().await {
+                Ok(r) if r.status().is_success() => (true, None),
+                Ok(r) => (false, Some(format!("HTTP {}", r.status().as_u16()))),
+                Err(e) => (false, Some(e.to_string())),
+            };
+            PeerSync { peer, ok, error }
         }
-        let (ok, error) = match rb.send().await {
-            Ok(r) if r.status().is_success() => (true, None),
-            Ok(r) => (false, Some(format!("HTTP {}", r.status().as_u16()))),
-            Err(e) => (false, Some(e.to_string())),
-        };
-        out.push(PeerSync { peer, ok, error });
-    }
-    out
+    });
+    futures::future::join_all(futs).await
 }
 
 fn target_groups(state: &AppState, r: &RuleReq) -> ApiResult<Option<String>> {
@@ -446,7 +464,8 @@ pub async fn rule_add(state: &AppState, r: RuleReq) -> ApiResult<ApiResponse> {
         _ => None,
     };
     if let Some(s) = r.ttl_secs {
-        let rule = state.server.resolver.temp_rules().add_for_client(
+        let temps = state.server.resolver.temp_rules();
+        let rule = temps.add_for_client(
             &domain,
             r.action,
             group.clone(),
@@ -454,6 +473,7 @@ pub async fn rule_add(state: &AppState, r: RuleReq) -> ApiResult<ApiResponse> {
             ttl(Some(s))?,
             r.reason.clone(),
         );
+        state.server.sync.push_temp_rules(temps.list());
         return created(RuleResult {
             kind: "temp".into(),
             rule: Some(rule),

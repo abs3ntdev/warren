@@ -10,12 +10,24 @@
 //! allocating.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// Longest name handled on the fast path (DNS limit is 253 without the trailing dot).
 pub const MAX_NAME: usize = 255;
 
 const K: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEED: u64 = 0x243F_6A88_85A3_08D3;
+
+fn random_seed() -> u64 {
+    let mut b = [0u8; 8];
+    if getrandom::fill(&mut b).is_ok() {
+        u64::from_ne_bytes(b)
+    } else {
+        SEED
+    }
+}
+
+static PROCESS_SEED: LazyLock<u64> = LazyLock::new(random_seed);
 
 #[inline(always)]
 fn read_tail(b: &[u8]) -> u64 {
@@ -49,10 +61,11 @@ pub fn finish(mut h: u64) -> u64 {
 }
 
 /// Call `f(start, hash)` for every suffix of `name` (already lowercase, no trailing dot),
-/// shallowest (TLD) first, ending with the full name (`start == 0`).
+/// shallowest (TLD) first, ending with the full name (`start == 0`), using `seed` directly as
+/// the initial hash state.
 #[inline(always)]
-pub fn for_each_suffix(name: &[u8], mut f: impl FnMut(usize, u64)) {
-    let mut h = SEED;
+pub fn for_each_suffix_seeded(name: &[u8], seed: u64, mut f: impl FnMut(usize, u64)) {
+    let mut h = seed;
     let mut end = name.len();
     let mut i = end;
     while i > 0 {
@@ -67,15 +80,28 @@ pub fn for_each_suffix(name: &[u8], mut f: impl FnMut(usize, u64)) {
     f(0, finish(h));
 }
 
-/// Hash of a whole domain (same value [`for_each_suffix`] yields at `start == 0`).
-pub fn hash_domain(d: &[u8]) -> u64 {
+/// Hash of a whole domain with `seed` (same value [`for_each_suffix_seeded`] yields at `start == 0`).
+#[inline(always)]
+pub fn hash_domain_seeded(d: &[u8], seed: u64) -> u64 {
     let mut out = 0;
-    for_each_suffix(d, |s, h| {
+    for_each_suffix_seeded(d, seed, |s, h| {
         if s == 0 {
             out = h
         }
     });
     out
+}
+
+/// Call `f(start, hash)` for every suffix of `name` (already lowercase, no trailing dot),
+/// shallowest (TLD) first, ending with the full name (`start == 0`).
+#[inline(always)]
+pub fn for_each_suffix(name: &[u8], f: impl FnMut(usize, u64)) {
+    for_each_suffix_seeded(name, *PROCESS_SEED, f);
+}
+
+/// Hash of a whole domain (same value [`for_each_suffix`] yields at `start == 0`).
+pub fn hash_domain(d: &[u8]) -> u64 {
+    hash_domain_seeded(d, *PROCESS_SEED)
 }
 
 /// Copy `name` ASCII-lowercased into `buf`, dropping trailing dots (same as
@@ -142,6 +168,7 @@ pub struct CompiledSet {
     words: usize,
     wide: bool,
     len: usize,
+    seed: u64,
 }
 
 /// Byte sizes of a [`CompiledSet`].
@@ -158,6 +185,10 @@ impl CompiledSet {
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+    /// Per-build randomized hash seed.
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
     /// Mask width in `u64` words.
     pub fn words(&self) -> usize {
@@ -196,7 +227,8 @@ impl CompiledSet {
         (&self.arena[off + hdr..off + hdr + len], id)
     }
 
-    /// Mask of `key` (lowercase, no trailing dot) given its suffix `hash`.
+    /// Mask of `key` (lowercase, no trailing dot) given its suffix `hash` computed with
+    /// [`Self::seed`] (via [`for_each_suffix_seeded`] or [`hash_domain_seeded`]).
     #[inline(always)]
     pub fn get_hashed(&self, hash: u64, key: &[u8]) -> Option<&[u64]> {
         let n = self.slots.len();
@@ -228,7 +260,10 @@ impl CompiledSet {
     }
 
     pub fn get(&self, key: &str) -> Option<&[u64]> {
-        self.get_hashed(hash_domain(key.as_bytes()), key.as_bytes())
+        self.get_hashed(
+            hash_domain_seeded(key.as_bytes(), self.seed),
+            key.as_bytes(),
+        )
     }
 
     /// Every stored `(domain, mask)` in arena order.
@@ -388,6 +423,7 @@ impl SetBuilder {
         let hdr = if wide { 5 } else { 3 };
         let n = keep.len();
         let nslots = if n == 0 { 0 } else { (n * 5 / 4 + 1).max(8) };
+        let seed = random_seed();
         let mut slots = vec![0u64; nslots];
         let mut arena = Vec::with_capacity(keep.iter().map(|(d, _)| d.len() + hdr).sum());
         for (&(d, _), &id) in keep.iter().zip(&ids) {
@@ -400,7 +436,7 @@ impl SetBuilder {
                 arena.extend_from_slice(&(id as u16).to_le_bytes());
             }
             arena.extend_from_slice(d.as_bytes());
-            let h = hash_domain(d.as_bytes());
+            let h = hash_domain_seeded(d.as_bytes(), seed);
             let mut i = ((h as u128 * nslots as u128) >> 64) as usize;
             while slots[i] != 0 {
                 i += 1;
@@ -417,6 +453,7 @@ impl SetBuilder {
             words: w,
             wide,
             len: n,
+            seed,
         };
         (set, out)
     }
@@ -464,5 +501,18 @@ mod tests {
         assert!(s.get("ads.co").is_none());
         assert_eq!(s.iter().count(), 4);
         assert_eq!(s.mask_count(), 4);
+    }
+
+    #[test]
+    fn builds_use_distinct_random_seeds() {
+        let mut a = SetBuilder::new(8);
+        a.add("ads.example", 0);
+        let (sa, _) = a.finish(true);
+        let mut b = SetBuilder::new(8);
+        b.add("ads.example", 0);
+        let (sb, _) = b.finish(true);
+        assert_ne!(sa.seed(), sb.seed());
+        assert_eq!(sa.get("ads.example").unwrap(), &[1]);
+        assert_eq!(sb.get("ads.example").unwrap(), &[1]);
     }
 }

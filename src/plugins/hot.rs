@@ -495,8 +495,12 @@ pub struct HotPlugin {
     caller: Option<Arc<dyn PluginCaller>>,
     call_plugins: Arc<std::collections::BTreeMap<String, Vec<String>>>,
     idle: Mutex<Vec<Live>>,
+    /// Bounds total concurrent hot WASM instances (`limits.instances * 2`) so a query burst
+    /// cannot spawn unbounded instances and OOM the host.
+    hot_slots: tokio::sync::Semaphore,
     /// Instance for background hooks (log, events, control), created on first use and
-    /// discarded after a trap. Calls are serialized.
+    /// discarded after a trap. Calls are serialized because stateful plugins (`insights`,
+    /// `devices`, `pg-querylog`) share in-memory WASM state between `query-log` and `control`.
     bg: tokio::sync::Mutex<Option<Live>>,
     // Breaker: consecutive failures per hook (a healthy hook must not mask a failing one);
     // any hook reaching the threshold opens the breaker for the whole plugin.
@@ -717,37 +721,45 @@ impl HotPlugin {
             return;
         }
         let n = slot.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= self.cfg.limits.breaker_failures
-            && self.open_until_ms.load(Ordering::Relaxed) <= self.now_ms()
-        {
-            self.open_until_ms.store(
-                self.now_ms() + self.cfg.limits.breaker_secs * 1000,
-                Ordering::Relaxed,
-            );
-            for f in &self.failures {
-                f.store(0, Ordering::Relaxed);
+        if n >= self.cfg.limits.breaker_failures {
+            let now = self.now_ms();
+            let cur = self.open_until_ms.load(Ordering::Acquire);
+            let until = now.saturating_add(self.cfg.limits.breaker_secs.saturating_mul(1000));
+            if cur <= now
+                && self
+                    .open_until_ms
+                    .compare_exchange(cur, until, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                for f in &self.failures {
+                    f.store(0, Ordering::Relaxed);
+                }
+                self.trips.fetch_add(1, Ordering::Relaxed);
+                let name = &self.cfg.name;
+                tracing::error!(target: "warren::plugin", plugin = %name, hook, "circuit breaker open for {}s after {n} failures: {}", self.cfg.limits.breaker_secs, err.unwrap_or(""));
+                crate::metrics::global().plugin_breaker_trip(name);
+                super::bg::emit(
+                    ex::events::EventKind::PluginBreakerOpen,
+                    name.clone(),
+                    format!("{hook}: {n} failures: {}", err.unwrap_or("")),
+                );
+                crate::alerts::fire(
+                    format!("plugin-breaker:{name}"),
+                    format!("Plugin {name} disabled"),
+                    format!(
+                        "{n} consecutive {hook} failures, skipping for {}s ({:?}): {}",
+                        self.cfg.limits.breaker_secs,
+                        self.cfg.failure,
+                        err.unwrap_or("")
+                    ),
+                    crate::alerts::Priority::High,
+                );
             }
-            self.trips.fetch_add(1, Ordering::Relaxed);
-            let name = &self.cfg.name;
-            tracing::error!(target: "warren::plugin", plugin = %name, hook, "circuit breaker open for {}s after {n} failures: {}", self.cfg.limits.breaker_secs, err.unwrap_or(""));
-            crate::metrics::global().plugin_breaker_trip(name);
-            super::bg::emit(
-                ex::events::EventKind::PluginBreakerOpen,
-                name.clone(),
-                format!("{hook}: {n} failures: {}", err.unwrap_or("")),
-            );
-            crate::alerts::fire(
-                format!("plugin-breaker:{name}"),
-                format!("Plugin {name} disabled"),
-                format!(
-                    "{n} consecutive {hook} failures, skipping for {}s ({:?}): {}",
-                    self.cfg.limits.breaker_secs,
-                    self.cfg.failure,
-                    err.unwrap_or("")
-                ),
-                crate::alerts::Priority::High,
-            );
         }
+    }
+
+    fn max_hot_instances(&self) -> usize {
+        self.cfg.limits.instances.max(1).saturating_mul(2)
     }
 
     /// Run `f` on a pooled instance with the hot deadline. Never panics; returns
@@ -772,7 +784,7 @@ impl HotPlugin {
             return Hot::Skipped;
         }
         let policy = self.cfg.failure;
-        if self.open_until_ms.load(Ordering::Relaxed) > self.now_ms() {
+        if self.open_until_ms.load(Ordering::Acquire) > self.now_ms() {
             crate::metrics::global().plugin_hot(
                 &self.cfg.name,
                 hook,
@@ -785,6 +797,20 @@ impl HotPlugin {
             };
         }
         let t0 = Instant::now();
+        let hot_timeout = Duration::from_micros(self.cfg.limits.hot_timeout_us);
+        let _permit = match tokio::time::timeout(hot_timeout, self.hot_slots.acquire()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                let msg = format!(
+                    "hot instance pool saturated ({} max concurrent) for {} us",
+                    self.max_hot_instances(),
+                    self.cfg.limits.hot_timeout_us
+                );
+                self.record(hook, false, Some(&msg));
+                crate::metrics::global().plugin_hot(&self.cfg.name, hook, "timeout", t0.elapsed());
+                return Hot::Failed { error: msg, policy };
+            }
+        };
         let pooled = self.idle.lock().unwrap().pop();
         let mut live = match pooled {
             Some(l) => l,
@@ -809,7 +835,6 @@ impl HotPlugin {
                 .store
                 .set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX));
         }
-        let hot_timeout = Duration::from_micros(self.cfg.limits.hot_timeout_us);
         // The tokio timeout covers awaited host I/O (dns.resolve); the epoch covers CPU.
         let r = {
             let Live { store, g } = &mut live;
@@ -944,6 +969,7 @@ impl HotPlugin {
     }
 
     /// Run a background hook on the shared bg instance (bounded by `bg_timeout_ms`).
+    /// Returns the guest result along with any `allow_http` denials captured during the call.
     async fn bg_call<'q, T: Send>(
         &self,
         hook: &'static str,
@@ -955,7 +981,7 @@ impl HotPlugin {
         ) -> futures::future::BoxFuture<'a, wasmtime::Result<T>>
         + Send
         + 'q,
-    ) -> Result<T> {
+    ) -> Result<(T, Vec<String>)> {
         let t0 = Instant::now();
         let limit_ms = self.hook_timeout_ms(hook);
         let mut slot = if xcall {
@@ -988,6 +1014,8 @@ impl HotPlugin {
             *slot = Some(self.spawn_live().await?.0);
         }
         let live = slot.as_mut().expect("bg instance");
+        live.store.data().hooks.denied.lock().unwrap().clear();
+        let denied_arc = live.store.data().hooks.denied.clone();
         live.store.data_mut().bg = true;
         live.store.data_mut().nested = xcall;
         live.store
@@ -1003,16 +1031,23 @@ impl HotPlugin {
             )
             .await
         };
+        let denied = std::mem::take(&mut *denied_arc.lock().unwrap());
         let (out, result) = match r {
-            Ok(Ok(v)) => (Ok(v), "ok"),
+            Ok(Ok(v)) => (Ok((v, denied)), "ok"),
             Ok(Err(e)) => {
                 *slot = None;
                 let k = trap_kind(&e);
-                (Err(explain_trap(e, &self.cfg)), k)
+                (Err(with_denied(explain_trap(e, &self.cfg), &denied)), k)
             }
             Err(_) => {
                 *slot = None;
-                (Err(anyhow!("timed out after {limit_ms} ms")), "timeout")
+                (
+                    Err(with_denied(
+                        anyhow!("timed out after {limit_ms} ms"),
+                        &denied,
+                    )),
+                    "timeout",
+                )
             }
         };
         crate::metrics::global().plugin_call(&self.cfg.name, hook, result, t0.elapsed());
@@ -1020,39 +1055,66 @@ impl HotPlugin {
     }
 
     /// `query-log-ext.batch` (events + tags) when exported, else `query-log.batch`.
-    pub async fn log_batch(&self, events: Vec<(ex::query_log::QueryEvent, u32)>) -> Result<()> {
+    pub async fn log_batch(&self, events: &[(ex::query_log::QueryEvent, u32)]) -> Result<()> {
         if self.exports.log_ext {
             let tagged: Vec<_> = events
-                .into_iter()
-                .map(|(event, tags)| ex::query_log_ext::TaggedEvent { event, tags })
+                .iter()
+                .map(|(event, tags)| ex::query_log_ext::TaggedEvent {
+                    event: event.clone(),
+                    tags: *tags,
+                })
                 .collect();
-            let tagged = &tagged;
-            return self
+            return self.log_batch_tagged(&tagged).await;
+        }
+        let plain: Vec<_> = events.iter().map(|(e, _)| e.clone()).collect();
+        let plain = &plain;
+        let (res, denied) = self
+            .bg_call(LOG, false, |g, s, _| {
+                Box::pin(async move {
+                    g.log
+                        .as_ref()
+                        .expect("export checked")
+                        .call_batch(s, plain)
+                        .await
+                })
+            })
+            .await?;
+        res.map_err(|e| with_denied(anyhow!("{e}"), &denied))
+    }
+
+    /// Zero-clone hot flush path for `query-log-ext` (falls back to `query-log` for legacy plugins).
+    pub(crate) async fn log_batch_tagged(
+        &self,
+        events: &[ex::query_log_ext::TaggedEvent],
+    ) -> Result<()> {
+        if self.exports.log_ext {
+            let (res, denied) = self
                 .bg_call(LOG, false, |g, s, _| {
                     Box::pin(async move {
                         g.log_ext
                             .as_ref()
                             .expect("export checked")
-                            .call_batch(s, tagged)
+                            .call_batch(s, events)
                             .await
                     })
                 })
-                .await?
-                .map_err(|e| anyhow!("{e}"));
+                .await?;
+            return res.map_err(|e| with_denied(anyhow!("{e}"), &denied));
         }
-        let plain: Vec<_> = events.into_iter().map(|(e, _)| e).collect();
+        let plain: Vec<_> = events.iter().map(|e| e.event.clone()).collect();
         let plain = &plain;
-        self.bg_call(LOG, false, |g, s, _| {
-            Box::pin(async move {
-                g.log
-                    .as_ref()
-                    .expect("export checked")
-                    .call_batch(s, plain)
-                    .await
+        let (res, denied) = self
+            .bg_call(LOG, false, |g, s, _| {
+                Box::pin(async move {
+                    g.log
+                        .as_ref()
+                        .expect("export checked")
+                        .call_batch(s, plain)
+                        .await
+                })
             })
-        })
-        .await?
-        .map_err(|e| anyhow!("{e}"))
+            .await?;
+        res.map_err(|e| with_denied(anyhow!("{e}"), &denied))
     }
 
     pub async fn on_event(&self, e: &ex::events::Event) -> Result<()> {
@@ -1066,6 +1128,7 @@ impl HotPlugin {
             })
         })
         .await
+        .map(|((), _)| ())
     }
 
     pub async fn control(&self, method: &str, params: &str) -> Result<String> {
@@ -1078,17 +1141,18 @@ impl HotPlugin {
         if !self.exports.control {
             bail!("plugin {} does not export control", self.cfg.name);
         }
-        self.bg_call(CONTROL, xcall, |g, s, _| {
-            Box::pin(async move {
-                g.control
-                    .as_ref()
-                    .expect("export checked")
-                    .call_call(s, method, params)
-                    .await
+        let (res, denied) = self
+            .bg_call(CONTROL, xcall, |g, s, _| {
+                Box::pin(async move {
+                    g.control
+                        .as_ref()
+                        .expect("export checked")
+                        .call_call(s, method, params)
+                        .await
+                })
             })
-        })
-        .await?
-        .map_err(|e| anyhow!("{e}"))
+            .await?;
+        res.map_err(|e| with_denied(anyhow!("{e}"), &denied))
     }
 
     /// Background `blocklist-source.fetch` in a fresh instance (bounded by `bg_timeout_ms`).
@@ -1200,6 +1264,17 @@ pub(crate) fn convert_view_rules(raw: Vec<ex::view_rules::ViewRule>) -> Result<V
         out.push(rule);
     }
     Ok(out)
+}
+
+fn with_denied(err: anyhow::Error, denied: &[String]) -> anyhow::Error {
+    if denied.is_empty() {
+        err
+    } else {
+        err.context(format!(
+            "http request denied (not in allow_http): {}",
+            denied.join(", ")
+        ))
+    }
 }
 
 fn trap_kind(e: &wasmtime::Error) -> &'static str {
@@ -1318,20 +1393,28 @@ async fn probe_exports(
     // Components may declare which exported hooks are real (SDK `full` world exports all).
     let declared: Option<Vec<String>> = if exported("manifest") {
         let idx = ex::manifest::GuestIndices::new(&pre)?;
+        let limit_ms = cfg.limits.bg_timeout_ms;
+        let ticks = limit_ms.div_ceil(TICK.as_millis() as u64).max(1);
         let mut store = Store::new(engine(), placeholder_state(cfg, base_dir, state_dir));
-        store.set_epoch_deadline(1000);
+        store.set_epoch_deadline(ticks);
         store.epoch_deadline_trap();
         store.set_fuel(u64::MAX)?;
-        let inst = pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|e| anyhow!("{e:#}"))?;
-        Some(
-            idx.load(&mut store, &inst)?
+        let fut = async {
+            let inst = pre
+                .instantiate_async(&mut store)
+                .await
+                .map_err(|e| anyhow!("{e:#}"))?;
+            idx.load(&mut store, &inst)
+                .map_err(|e| anyhow!("{e:#}"))?
                 .call_hooks(&mut store)
                 .await
-                .map_err(|e| anyhow!("manifest: {e:#}"))?,
-        )
+                .map_err(|e| anyhow!("manifest: {e:#}"))
+        };
+        let hooks = match tokio::time::timeout(Duration::from_millis(limit_ms), fut).await {
+            Ok(r) => r?,
+            Err(_) => bail!("manifest.hooks timed out after {limit_ms} ms"),
+        };
+        Some(hooks)
     } else {
         None
     };
@@ -1376,23 +1459,34 @@ pub(crate) async fn inspect(
     component: &wasmtime::component::Component,
     sandbox: &Path,
 ) -> Result<(Exports, serde_json::Value)> {
-    let cfg: PluginConfig =
+    let mut cfg: PluginConfig =
         serde_json::from_value(serde_json::json!({"name": "inspect", "path": "inspect.wasm"}))?;
+    cfg.limits.bg_timeout_ms = 2_000;
     let (pre, exports) = probe_exports(&cfg, component, sandbox, sandbox).await?;
     let idx = ex::lifecycle::GuestIndices::new(&pre)?;
     let mut store = Store::new(engine(), placeholder_state(&cfg, sandbox, sandbox));
     store.set_epoch_deadline(2000);
     store.epoch_deadline_trap();
     store.set_fuel(10_000_000_000)?;
-    let inst = pre
-        .instantiate_async(&mut store)
-        .await
-        .map_err(|e| anyhow!("{e:#}"))?;
-    let text = idx
-        .load(&mut store, &inst)?
-        .call_config_schema(&mut store)
-        .await
-        .map_err(|e| anyhow!("config-schema: {e:#}"))?;
+    let fut = async {
+        let inst = pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| anyhow!("{e:#}"))?;
+        idx.load(&mut store, &inst)
+            .map_err(|e| anyhow!("{e:#}"))?
+            .call_config_schema(&mut store)
+            .await
+            .map_err(|e| anyhow!("config-schema: {e:#}"))
+    };
+    let text =
+        match tokio::time::timeout(Duration::from_millis(cfg.limits.bg_timeout_ms), fut).await {
+            Ok(r) => r?,
+            Err(_) => bail!(
+                "config-schema timed out after {} ms",
+                cfg.limits.bg_timeout_ms
+            ),
+        };
     Ok((
         exports,
         serde_json::from_str(&text).context("plugin config-schema is not JSON")?,
@@ -1490,23 +1584,35 @@ pub async fn load(
         caller,
         call_plugins: Arc::new(cfg.capabilities.call_plugins.clone()),
         idle: Mutex::new(vec![]),
+        hot_slots: tokio::sync::Semaphore::new(cfg.limits.instances.max(1).saturating_mul(2)),
         bg: tokio::sync::Mutex::new(None),
         failures: Default::default(),
         open_until_ms: AtomicU64::new(0),
         trips: AtomicU64::new(0),
         epoch0: Instant::now(),
     };
-    // Schema from a throwaway instance (init not called yet).
+    // Schema from a throwaway instance (init not called yet), bounded by bg_timeout_ms.
     let mut store = p.new_store(p.bg_ticks())?;
-    let g = p
-        .instantiate(&mut store)
-        .await
-        .map_err(|e| anyhow!("{e:#}"))?;
-    let schema_text = g
-        .lifecycle
-        .call_config_schema(&mut store)
-        .await
-        .map_err(|e| anyhow!("config-schema: {e:#}"))?;
+    let schema_fut = async {
+        let g = p
+            .instantiate(&mut store)
+            .await
+            .map_err(|e| anyhow!("{e:#}"))?;
+        g.lifecycle
+            .call_config_schema(&mut store)
+            .await
+            .map_err(|e| anyhow!("config-schema: {e:#}"))
+    };
+    let schema_text =
+        match tokio::time::timeout(Duration::from_millis(cfg.limits.bg_timeout_ms), schema_fut)
+            .await
+        {
+            Ok(r) => r?,
+            Err(_) => bail!(
+                "config-schema timed out after {} ms",
+                cfg.limits.bg_timeout_ms
+            ),
+        };
     drop(store);
     let schema: serde_json::Value =
         serde_json::from_str(&schema_text).context("plugin config-schema is not JSON")?;

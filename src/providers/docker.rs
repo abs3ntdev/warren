@@ -78,6 +78,8 @@ pub struct NetworkSettings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Endpoint {
+    #[serde(rename = "NetworkID", default)]
+    pub network_id: String,
     #[serde(rename = "IPAddress", default)]
     pub ip_address: String,
     #[serde(rename = "GlobalIPv6Address", default)]
@@ -173,6 +175,12 @@ impl Container {
     /// Container name without the leading slash (Caddy upstream host on the network).
     pub fn name(&self) -> Option<&str> {
         self.names.first().map(|n| n.trim_start_matches('/'))
+    }
+    /// Whether this container is attached to `network` (matched by network name or ID).
+    pub fn on_network(&self, network: &str) -> bool {
+        self.network_settings.networks.iter().any(|(name, ep)| {
+            name == network || (!ep.network_id.is_empty() && ep.network_id == network)
+        })
     }
 }
 
@@ -383,6 +391,9 @@ impl DockerProvider {
         let Ok(ev) = serde_json::from_str::<Event>(line) else {
             return false;
         };
+        if ev.typ == "network" {
+            return matches!(ev.action.as_str(), "connect" | "disconnect");
+        }
         if ev.typ != "container" {
             return false;
         }
@@ -532,9 +543,13 @@ impl DockerProvider {
         sink: &RewriteSink,
         last_map: &mut Option<String>,
     ) -> Result<usize> {
-        let res = self.fetch().await;
-        match res {
-            Ok(cs) => {
+        match self.fetch_all().await {
+            Ok(all) => {
+                ATTRIBUTION.store(Arc::new(attribution(&all)));
+                let cs: Vec<Container> = all
+                    .into_iter()
+                    .filter(|c| c.on_network(&self.cfg.network))
+                    .collect();
                 let hosts = self.hosts(&cs);
                 let by_name: BTreeMap<String, String> =
                     hosts.iter().map(|(h, c)| (c.clone(), h.clone())).collect();
@@ -556,15 +571,18 @@ impl DockerProvider {
                 }
                 sink.publish(rules);
                 self.statuses.ok(NAME, n);
-                match self.fetch_all().await {
-                    Ok(all) => ATTRIBUTION.store(Arc::new(attribution(&all))),
-                    Err(e) => tracing::debug!("docker attribution refresh failed: {e:#}"),
-                }
                 if let Some(out) = &self.cfg.caddy_map_out {
                     let snippet = caddy_map(&hosts);
                     if last_map.as_deref() != Some(snippet.as_str()) {
-                        write_atomic(out, &snippet)
-                            .with_context(|| format!("writing {}", out.display()))?;
+                        if let Err(e) = write_atomic(out, &snippet)
+                            .with_context(|| format!("writing {}", out.display()))
+                        {
+                            tracing::warn!(
+                                "docker: writing caddy_map_out {} failed: {e:#}",
+                                out.display()
+                            );
+                            return Err(e);
+                        }
                         *last_map = Some(snippet);
                     }
                 }
@@ -641,7 +659,9 @@ impl RewriteProvider for DockerProvider {
                     }
                     continue;
                 }
-                let _ = self.refresh(&sink, &mut last_map).await;
+                if let Err(e) = self.refresh(&sink, &mut last_map).await {
+                    tracing::debug!("docker refresh cycle error: {e:#}");
+                }
                 let poll = tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1)));
                 tokio::select! {
                     _ = poll => {}
@@ -806,7 +826,7 @@ mod tests {
     async fn events_refresh_alert_cooldown_and_reconnect() {
         use std::sync::atomic::Ordering;
         let d = fake_daemon().await;
-        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]},{"Names":["/sonarr"]}]"#.into();
+        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"],"NetworkSettings":{"Networks":{"shipyard":{}}}},{"Names":["/sonarr"],"NetworkSettings":{"Networks":{"shipyard":{}}}}]"#.into();
         let alerts: Arc<Mutex<Vec<String>>> = Default::default();
         let a2 = alerts.clone();
         let cfg = DockerConfig {
@@ -824,7 +844,8 @@ mod tests {
         until(|| store.lookup("sonarr.asdf.cafe").is_some()).await;
 
         // sonarr dies and disappears; jellyfin goes unhealthy twice (cooldown) and dies twice.
-        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]}]"#.into();
+        *d.containers.lock().unwrap() =
+            r#"[{"Names":["/jellyfin"],"NetworkSettings":{"Networks":{"shipyard":{}}}}]"#.into();
         d.streams
             .send(vec![
                 ev("health_status: unhealthy", "jellyfin"),
@@ -853,7 +874,7 @@ mod tests {
         // Stream closed -> reconnect with backoff; new stream still drives refreshes.
         until(|| d.events_conns.load(Ordering::SeqCst) >= 2).await;
         tokio::time::sleep(Duration::from_millis(400)).await; // let the catch-up refresh settle
-        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"]},{"Names":["/radarr"],"NetworkSettings":{"Networks":{"shipyard":{"IPAddress":"172.29.0.9","Gateway":"172.29.0.1"}}}}]"#.into();
+        *d.containers.lock().unwrap() = r#"[{"Names":["/jellyfin"],"NetworkSettings":{"Networks":{"shipyard":{}}}},{"Names":["/radarr"],"NetworkSettings":{"Networks":{"shipyard":{"IPAddress":"172.29.0.9","Gateway":"172.29.0.1"}}}}]"#.into();
         d.streams.send(vec![ev("start", "radarr")]).unwrap();
         until(|| store.lookup("radarr.asdf.cafe").is_some()).await;
         // Refresh also publishes client attribution (from the unfiltered container list).
@@ -958,7 +979,8 @@ mod tests {
 
         // Daemon appears at the configured path; the next retry (1s) resumes normal refresh.
         let d = fake_daemon_at(path.clone()).await;
-        *d.containers.lock().unwrap() = r#"[{"Names":["/web"]}]"#.into();
+        *d.containers.lock().unwrap() =
+            r#"[{"Names":["/web"],"NetworkSettings":{"Networks":{"shipyard":{}}}}]"#.into();
         until(|| store.lookup("web.asdf.cafe").is_some()).await;
         assert!(
             prov.missing.lock().unwrap().next.is_none(),
@@ -990,5 +1012,52 @@ mod tests {
             .to_string();
         assert!(e.contains("404") && e.contains("nope"), "{e}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn on_event_handles_network_connect_and_disconnect() {
+        let p = DockerProvider::new(DockerConfig::default(), ProviderStatuses::default());
+        assert!(p.on_event(
+            r#"{"Type":"network","Action":"connect","Actor":{"Attributes":{"name":"shipyard"}}}"#
+        ));
+        assert!(p.on_event(
+            r#"{"Type":"network","Action":"disconnect","Actor":{"Attributes":{"name":"shipyard"}}}"#
+        ));
+        assert!(!p.on_event(
+            r#"{"Type":"network","Action":"create","Actor":{"Attributes":{"name":"shipyard"}}}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_filters_network_in_memory_and_keeps_all_attributions() {
+        let d = fake_daemon().await;
+        *d.containers.lock().unwrap() = r#"[
+            {"Names":["/web"],"NetworkSettings":{"Networks":{"shipyard":{"IPAddress":"172.30.0.2","Gateway":"172.30.0.1"}}}},
+            {"Names":["/other"],"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.31.0.2","Gateway":"172.31.0.1"}}}}
+        ]"#
+        .into();
+        let cfg = DockerConfig {
+            socket: d.path.clone(),
+            network: "shipyard".into(),
+            events: false,
+            ..Default::default()
+        };
+        let prov = DockerProvider::new(cfg, ProviderStatuses::default());
+        let all = prov.fetch_all().await.unwrap();
+        let attrs = attribution(&all);
+        assert_eq!(
+            attrs
+                .get(&"172.31.0.2".parse().unwrap())
+                .map(|a| a.name.as_str()),
+            Some("other")
+        );
+        let store = crate::rewrite::RewriteStore::default();
+        let sink = store.sink(NAME);
+        let mut last_map = None;
+        let n = prov.refresh(&sink, &mut last_map).await.unwrap();
+        assert_eq!(n, 1);
+        assert!(store.lookup("web.asdf.cafe").is_some());
+        assert!(store.lookup("other.asdf.cafe").is_none());
+        let _ = std::fs::remove_file(&d.path);
     }
 }

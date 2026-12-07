@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::{Message, MessageType, ResponseCode};
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,9 +32,13 @@ use serde::{Deserialize, Serialize};
 const WARN_QUIET_MS: u64 = 60_000;
 /// Considered "currently limiting" if limited within this window (API `limiting`).
 const LIMITING_MS: u64 = 2_000;
-/// Token fixed point: 1 token = 1000 units, so the refill is exactly `qps` units per ms.
-const UNIT: u64 = 1000;
+/// Token fixed point: 1 token = 10,000 units (preserves sub-integer QPS down to 0.0001).
+const UNIT: u64 = 10_000;
 const PROBES: usize = 4;
+/// Sentinel key while a slot is being initialized or evicted (real keys are always odd).
+const KEY_INIT: u64 = 2;
+/// Mask for aggregating IPv6 clients to their `/64` prefix.
+const V6_PREFIX_MASK: u128 = 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
 
 /// What to answer a client that is over its rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -148,7 +152,8 @@ struct Slot {
 }
 
 struct Params {
-    rate_per_ms: u64,
+    /// Refill rate in token fixed-point units per second (`qps * UNIT`).
+    rate_per_s: u64,
     burst: u64,
     exempt: Vec<IpNet>,
     action: RateLimitAction,
@@ -184,7 +189,7 @@ impl Default for RateLimiter {
             enabled: AtomicBool::new(false),
             limit_private: AtomicBool::new(false),
             params: ArcSwap::from_pointee(Params {
-                rate_per_ms: 0,
+                rate_per_s: 0,
                 burst: UNIT,
                 exempt: vec![],
                 action: RateLimitAction::Drop,
@@ -219,8 +224,19 @@ pub fn peer_ips(peers: &[String]) -> Vec<IpAddr> {
         .collect()
 }
 
+/// Canonicalize IPv4-mapped IPv6 addresses to IPv4, and aggregate IPv6 clients to `/64`
+/// so a single `/64` host cannot bypass rate limits by rotating interface IDs.
+#[inline]
+fn bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & V6_PREFIX_MASK)),
+    }
+}
+
+#[inline]
 fn ip_bits(ip: IpAddr) -> u128 {
-    match ip {
+    match bucket_ip(ip) {
         IpAddr::V4(v) => u128::from(v.to_ipv6_mapped()),
         IpAddr::V6(v) => u128::from(v),
     }
@@ -232,14 +248,38 @@ fn pack(tokens: u64, tick: u64) -> u64 {
 }
 
 impl RateLimiter {
+    #[inline]
+    fn hash_ip(&self, hi: u64, lo: u64) -> u64 {
+        // Mix `hi` and `lo` independently with keyed splitmix64-style bijections and
+        // distinct odd multipliers so no (hi, lo) pair can cancel out independent of seed.
+        let mut a = hi.wrapping_add(self.seed);
+        a = (a ^ (a >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        a = (a ^ (a >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        a ^= a >> 31;
+
+        let mut b = lo.wrapping_add(self.seed.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15);
+        b = (b ^ (b >> 30)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        b = (b ^ (b >> 27)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        b ^= b >> 31;
+
+        let mut h = a.wrapping_add(b.rotate_left(17));
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^ (h >> 27)
+    }
+
     /// Install settings (start and reload). Buckets survive reloads unless the table size changes.
     pub fn configure(&self, cfg: &RateLimitConfig, peers: &[String]) {
         let mut exempt = cfg.exempt.clone();
         exempt.extend(peer_ips(peers).into_iter().map(IpNet::from));
         let on = cfg.enabled && cfg.qps > 0.0;
+        if !on {
+            // Clear `enabled` before shrinking `slots` so concurrent callers stop entering `take`.
+            self.enabled.store(false, Ordering::Release);
+        }
         let burst = ((cfg.burst.max(1.0) * UNIT as f64) as u64).min(u32::MAX as u64);
+        let rate_per_s = ((cfg.qps * UNIT as f64).round() as u64).max(1);
         self.params.store(Arc::new(Params {
-            rate_per_ms: ((cfg.qps * UNIT as f64 / 1000.0).round() as u64).max(1),
+            rate_per_s,
             burst,
             exempt,
             action: cfg.action,
@@ -275,62 +315,111 @@ impl RateLimiter {
 
     #[inline(never)]
     fn check_slow(&self, client: IpAddr) -> Option<RateLimitAction> {
+        let canonical = client.to_canonical();
         let p = self.params.load();
-        if p.exempt.iter().any(|n| n.contains(&client)) {
+        if p.exempt
+            .iter()
+            .any(|n| n.contains(&canonical) || (canonical != client && n.contains(&client)))
+        {
             return None;
         }
-        self.take(&p, client, now_ms())
+        self.take(&p, canonical, now_ms())
     }
 
     fn take(&self, p: &Params, client: IpAddr, now: u64) -> Option<RateLimitAction> {
         let slots = self.slots.load();
+        if slots.is_empty() {
+            return None;
+        }
         let mask = slots.len() - 1;
         let bits = ip_bits(client);
-        let h =
-            ((bits as u64) ^ ((bits >> 64) as u64) ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let ip_hi = (bits >> 64) as u64;
+        let ip_lo = bits as u64;
+        let h = self.hash_ip(ip_hi, ip_lo);
         let key = (h ^ (h >> 29)) | 1;
-        let base = (h >> 40) as usize;
+        let base = (h >> 32) as usize;
         let mut slot = None;
-        let mut oldest: Option<(&Slot, u32)> = None;
-        for i in 0..PROBES {
+        let mut oldest: Option<(&Slot, u64, u32)> = None;
+        'probe: for i in 0..PROBES {
             let s = &slots[(base + i) & mask];
-            let k = s.key.load(Ordering::Acquire);
-            if k == key {
-                slot = Some(s);
+            let mut k = s.key.load(Ordering::Acquire);
+            loop {
+                while k == KEY_INIT {
+                    std::hint::spin_loop();
+                    k = s.key.load(Ordering::Acquire);
+                }
+                if k == key {
+                    let h0 = s.ip[0].load(Ordering::Acquire);
+                    let h1 = s.ip[1].load(Ordering::Acquire);
+                    if h0 == ip_hi && h1 == ip_lo && s.key.load(Ordering::Acquire) == key {
+                        slot = Some(s);
+                        break 'probe;
+                    }
+                    // Hash collision with a different client (or concurrent eviction): keep probing.
+                    let age = (now as u32).wrapping_sub(s.state.load(Ordering::Relaxed) as u32);
+                    if oldest.is_none_or(|(_, _, a)| age > a) {
+                        oldest = Some((s, k, age));
+                    }
+                    break;
+                }
+                if k == 0 {
+                    match s
+                        .key
+                        .compare_exchange(0, KEY_INIT, Ordering::Acquire, Ordering::Acquire)
+                    {
+                        Ok(_) => {
+                            self.init(s, ip_hi, ip_lo, p, now);
+                            s.key.store(key, Ordering::Release);
+                            slot = Some(s);
+                            break 'probe;
+                        }
+                        Err(actual) => {
+                            k = actual;
+                            continue;
+                        }
+                    }
+                }
+                let age = (now as u32).wrapping_sub(s.state.load(Ordering::Relaxed) as u32);
+                if oldest.is_none_or(|(_, _, a)| age > a) {
+                    oldest = Some((s, k, age));
+                }
                 break;
-            }
-            if k == 0
-                && s.key
-                    .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                self.init(s, client, p, now);
-                slot = Some(s);
-                break;
-            }
-            let age = (now as u32).wrapping_sub(s.state.load(Ordering::Relaxed) as u32);
-            if oldest.is_none_or(|(_, a)| age > a) {
-                oldest = Some((s, age));
             }
         }
         let s = match slot {
             Some(s) => s,
             None => {
-                // Evict the longest-idle probe slot (racy by design: worst case two new
-                // clients share a fresh bucket for a moment).
-                let (s, _) = oldest.expect("PROBES > 0");
-                s.key.store(key, Ordering::Release);
-                self.init(s, client, p, now);
-                self.evicted_total.fetch_add(1, Ordering::Relaxed);
-                s
+                // Evict the longest-idle probe slot while guarding `s.ip` with KEY_INIT.
+                let (s, old_key, _) = oldest?;
+                if s.key
+                    .compare_exchange(old_key, KEY_INIT, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.init(s, ip_hi, ip_lo, p, now);
+                    s.key.store(key, Ordering::Release);
+                    self.evicted_total.fetch_add(1, Ordering::Relaxed);
+                    s
+                } else {
+                    return None;
+                }
             }
         };
         let mut cur = s.state.load(Ordering::Relaxed);
         loop {
             let elapsed = (now as u32).wrapping_sub(cur as u32) as u64;
-            let tokens = ((cur >> 32) + elapsed * p.rate_per_ms).min(p.burst);
-            // Only advance the tick when time passed, so sub-ms refill is not lost.
-            let tick = if elapsed > 0 { now } else { cur };
+            let add = elapsed.saturating_mul(p.rate_per_s) / 1000;
+            let raw = (cur >> 32).saturating_add(add);
+            let tokens = raw.min(p.burst);
+            // Advance tick only for elapsed ms that produced refill units (or when full),
+            // so sub-ms / sub-1-qps refill progress is never lost.
+            let tick = if raw >= p.burst {
+                if elapsed > 0 { now } else { cur }
+            } else if add > 0 {
+                let consumed = add.saturating_mul(1000).div_ceil(p.rate_per_s).min(elapsed);
+                (cur as u32).wrapping_add(consumed as u32) as u64
+            } else {
+                cur
+            };
             let (next, ok) = if tokens >= UNIT {
                 (pack(tokens - UNIT, tick), true)
             } else {
@@ -354,10 +443,9 @@ impl RateLimiter {
         Some(p.action)
     }
 
-    fn init(&self, s: &Slot, client: IpAddr, p: &Params, now: u64) {
-        let bits = ip_bits(client);
-        s.ip[0].store((bits >> 64) as u64, Ordering::Relaxed);
-        s.ip[1].store(bits as u64, Ordering::Relaxed);
+    fn init(&self, s: &Slot, ip_hi: u64, ip_lo: u64, p: &Params, now: u64) {
+        s.ip[0].store(ip_hi, Ordering::Relaxed);
+        s.ip[1].store(ip_lo, Ordering::Relaxed);
         s.limited.store(0, Ordering::Relaxed);
         s.last_limited.store(0, Ordering::Relaxed);
         s.state.store(pack(p.burst, now), Ordering::Release);
@@ -371,7 +459,7 @@ impl RateLimiter {
         self.slots
             .load()
             .iter()
-            .filter(|s| s.key.load(Ordering::Relaxed) != 0)
+            .filter(|s| s.key.load(Ordering::Relaxed) & 1 == 1)
             .count()
     }
 
@@ -386,7 +474,9 @@ impl RateLimiter {
             .slots
             .load()
             .iter()
-            .filter(|s| s.key.load(Ordering::Relaxed) != 0 && s.limited.load(Ordering::Relaxed) > 0)
+            .filter(|s| {
+                s.key.load(Ordering::Acquire) & 1 == 1 && s.limited.load(Ordering::Relaxed) > 0
+            })
             .map(|s| {
                 let bits = ((s.ip[0].load(Ordering::Relaxed) as u128) << 64)
                     | s.ip[1].load(Ordering::Relaxed) as u128;
@@ -397,7 +487,8 @@ impl RateLimiter {
                     .unwrap_or(IpAddr::V6(v6));
                 let st = s.state.load(Ordering::Relaxed);
                 let elapsed = (now as u32).wrapping_sub(st as u32) as u64;
-                let tokens = ((st >> 32) + elapsed * p.rate_per_ms).min(p.burst);
+                let add = elapsed.saturating_mul(p.rate_per_s) / 1000;
+                let tokens = (st >> 32).saturating_add(add).min(p.burst);
                 LimitedClient {
                     client,
                     limited: s.limited.load(Ordering::Relaxed),
@@ -468,6 +559,9 @@ pub fn respond(action: RateLimitAction, req: &[u8], stream: bool) -> Option<Vec<
         _ => Some(ResponseCode::Refused),
     };
     let q = Message::from_vec(req).ok()?;
+    if q.metadata.message_type != MessageType::Query || q.queries.len() != 1 {
+        return None;
+    }
     let mut m = Message::response(q.metadata.id, q.metadata.op_code);
     m.metadata.recursion_desired = q.metadata.recursion_desired;
     m.metadata.recursion_available = true;
@@ -731,5 +825,116 @@ mod tests {
         assert!(t.metadata.truncation && t.answers.is_empty() && t.queries.len() == 1);
         let s = Message::from_vec(&respond(RateLimitAction::Truncate, &w, true).unwrap()).unwrap();
         assert!(!s.metadata.truncation && s.metadata.response_code == ResponseCode::Refused);
+    }
+
+    #[test]
+    fn respond_drops_responses_and_non_single_question_packets() {
+        let mut resp = Message::response(42, hickory_proto::op::OpCode::Query);
+        resp.add_query(hickory_proto::op::Query::query(
+            "a.test.".parse().unwrap(),
+            hickory_proto::rr::RecordType::A,
+        ));
+        let resp_wire = resp.to_vec().unwrap();
+        assert!(respond(RateLimitAction::Refused, &resp_wire, false).is_none());
+        assert!(respond(RateLimitAction::Truncate, &resp_wire, false).is_none());
+
+        let zero_q = Message::query().to_vec().unwrap();
+        assert!(respond(RateLimitAction::Refused, &zero_q, false).is_none());
+
+        let mut two_q = Message::query();
+        two_q.add_query(hickory_proto::op::Query::query(
+            "a.test.".parse().unwrap(),
+            hickory_proto::rr::RecordType::A,
+        ));
+        two_q.add_query(hickory_proto::op::Query::query(
+            "b.test.".parse().unwrap(),
+            hickory_proto::rr::RecordType::A,
+        ));
+        assert!(respond(RateLimitAction::Refused, &two_q.to_vec().unwrap(), false).is_none());
+    }
+
+    #[test]
+    fn live_disable_does_not_panic_in_take() {
+        let r = lim(10.0, 2.0, 64);
+        assert_eq!(at(&r, "203.0.113.1", S), None);
+        // Simulate a thread entering `take` concurrently as `configure` disables the table.
+        r.configure(&RateLimitConfig::default(), &[]);
+        assert_eq!(r.slots.load().len(), 0);
+        assert_eq!(at(&r, "203.0.113.1", S), None);
+    }
+
+    #[test]
+    fn ipv6_aggregates_to_slash64_and_v4_mapped_unwraps() {
+        let r = RateLimiter::default();
+        r.configure(
+            &RateLimitConfig {
+                enabled: true,
+                qps: 1.0,
+                burst: 2.0,
+                exempt: vec!["198.51.100.0/24".parse().unwrap()],
+                ..Default::default()
+            },
+            &[],
+        );
+        // Two different hosts in the same /64 share one bucket.
+        assert_eq!(at(&r, "2001:db8:abcd:1::1", S), None);
+        assert_eq!(at(&r, "2001:db8:abcd:1:dead:beef:cafe:1234", S), None);
+        assert!(at(&r, "2001:db8:abcd:1::ffff", S).is_some());
+        // Different /64 gets its own bucket.
+        assert_eq!(at(&r, "2001:db8:abcd:2::1", S), None);
+
+        // IPv4-mapped IPv6 shares the IPv4 bucket and respects IPv4 exemptions.
+        assert_eq!(at(&r, "203.0.113.5", S), None);
+        assert_eq!(at(&r, "::ffff:203.0.113.5", S), None);
+        assert!(at(&r, "203.0.113.5", S).is_some());
+        for _ in 0..10 {
+            assert_eq!(r.check(ip("::ffff:198.51.100.42")), None);
+        }
+    }
+
+    #[test]
+    fn hash_avoids_symmetric_ipv6_collisions_and_slot_verifies_ip() {
+        let r = lim(1.0, 1.0, 64);
+        // Symmetric halves (hi == lo) previously all XORed to 0 regardless of seed.
+        assert_ne!(
+            r.hash_ip(0x2001_0db8_0001_0000, 0x2001_0db8_0001_0000),
+            r.hash_ip(0x2001_0db8_0002_0000, 0x2001_0db8_0002_0000)
+        );
+        // Force an artificial 64-bit key collision in the table with a different stored IP:
+        // the real client must not inherit the exhausted slot.
+        let victim = ip("203.0.113.50");
+        let bits = ip_bits(victim);
+        let h = r.hash_ip((bits >> 64) as u64, bits as u64);
+        let key = (h ^ (h >> 29)) | 1;
+        let slots = r.slots.load();
+        let idx = ((h >> 32) as usize) & (slots.len() - 1);
+        let other_bits = ip_bits(ip("203.0.113.51"));
+        slots[idx].ip[0].store((other_bits >> 64) as u64, Ordering::Relaxed);
+        slots[idx].ip[1].store(other_bits as u64, Ordering::Relaxed);
+        slots[idx].state.store(pack(0, S), Ordering::Relaxed);
+        slots[idx].key.store(key, Ordering::Release);
+
+        assert_eq!(
+            at(&r, "203.0.113.50", S),
+            None,
+            "hash collision must not share another client's exhausted bucket"
+        );
+    }
+
+    #[test]
+    fn sub_integer_qps_and_large_elapsed_refill_accurately() {
+        let r = lim(0.5, 1.0, 64);
+        let c = "203.0.113.88";
+        assert_eq!(at(&r, c, S), None);
+        assert!(at(&r, c, S).is_some());
+        // After 1s at 0.5 qps only 0.5 tokens refilled: still limited (previously rounded to 1 qps).
+        assert!(at(&r, c, S + 1000).is_some());
+        // After 2s at 0.5 qps exactly 1.0 token refilled.
+        assert_eq!(at(&r, c, S + 2000), None);
+        assert!(at(&r, c, S + 2000).is_some());
+        // Huge elapsed time saturates cleanly without overflow.
+        let r_fast = lim(1_000_000.0, 5.0, 64);
+        assert_eq!(at(&r_fast, c, S), None);
+        assert_eq!(at(&r_fast, c, S + (u32::MAX as u64 - 10)), None);
     }
 }

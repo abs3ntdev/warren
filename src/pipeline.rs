@@ -1,25 +1,36 @@
 //! The resolution pipeline. Each request flows through ordered stages; every
 //! stage appends a [`TraceStep`] so `explain` can show exactly who decided.
 
-use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA, SOA};
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption, NSIDPayload};
+use hickory_proto::rr::rdata::svcb::{Alpn, IpHint, SvcParamKey, SvcParamValue, Unknown};
+use hickory_proto::rr::rdata::{A, AAAA, CAA, CNAME, MX, PTR, SOA, SRV, SVCB, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use ipnet::IpNet;
 use serde::Serialize;
 
-use crate::blocking::{BlockDecision, Blocker};
+use crate::blocking::{Blocker, Stage5Outcome};
 use crate::cache::{self, Cache, Freshness};
-use crate::config::Config;
+use crate::config::{BlockResponseMode, Config, EcsConfig, UpstreamStrategy};
 use crate::rewrite::{
-    RewriteRule, RewriteStore, RewriteTarget, STATIC_PROVIDER, in_zone, normalize,
+    RewriteRule, RewriteStore, RewriteTarget, RichRecords, STATIC_PROVIDER, in_zone, normalize,
 };
 use crate::temp_rules::{TempAction, TempRules};
 use crate::upstream::{self, Upstream};
+
+/// Query-log tag bit 3: query matched a shadow / audit-mode blocklist (would have been blocked).
+pub const TAG_WOULD_BLOCK: u32 = 1 << 2;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +75,9 @@ pub struct Trace {
     pub steps: Vec<TraceStep>,
     /// Stage that produced the final answer.
     pub decided_by: Option<Stage>,
+    /// Bitmask of query-log tags emitted during pipeline evaluation (e.g. [`TAG_WOULD_BLOCK`]).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tags: u32,
 }
 
 impl Trace {
@@ -85,6 +99,36 @@ impl Trace {
         self.step(stage, decision, rule, detail);
         self.decided_by = Some(stage);
     }
+    #[inline(always)]
+    fn step_if<const TRACE: bool>(
+        &mut self,
+        stage: Stage,
+        decision: &str,
+        rule: impl FnOnce() -> Option<String>,
+        detail: impl FnOnce() -> Option<String>,
+    ) {
+        if TRACE {
+            self.step(stage, decision, rule(), detail());
+        }
+    }
+    #[inline(always)]
+    fn decide_if<const TRACE: bool>(
+        &mut self,
+        stage: Stage,
+        decision: &str,
+        rule: impl FnOnce() -> Option<String>,
+        detail: impl FnOnce() -> Option<String>,
+    ) {
+        let detail = if TRACE { detail() } else { None };
+        self.decide(stage, decision, rule(), detail);
+    }
+}
+
+/// Wire response plus metadata extracted without re-parsing wire bytes.
+pub struct WireResponse {
+    pub bytes: Vec<u8>,
+    pub min_ttl: u32,
+    pub client_udp_max: u16,
 }
 
 /// Shared result of one coalesced upstream fetch: the post-rebinding upstream
@@ -117,6 +161,10 @@ pub struct CachedAnswer {
     pub hit: crate::cache::CacheHit,
     pub id: u16,
     pub rd: bool,
+    pub cd: bool,
+    pub allow_ad: bool,
+    pub edns: bool,
+    pub dnssec_ok: bool,
 }
 
 impl CachedAnswer {
@@ -124,7 +172,36 @@ impl CachedAnswer {
         let mut m = self.hit.message();
         m.metadata.id = self.id;
         m.metadata.recursion_desired = self.rd;
+        m.metadata.checking_disabled = self.cd;
+        m.metadata.authoritative = false;
+        m.metadata.recursion_available = true;
+        if !self.allow_ad {
+            m.metadata.authentic_data = false;
+        }
+        if self.edns {
+            let mut e = Edns::new();
+            e.set_max_payload(1232);
+            e.set_dnssec_ok(self.dnssec_ok);
+            m.set_edns(e);
+        } else {
+            m.edns = None;
+        }
         m
+    }
+}
+
+fn message_min_ttl(m: &Message) -> u32 {
+    if !m.answers.is_empty() {
+        m.answers.iter().map(|r| r.ttl).min().unwrap_or(0)
+    } else {
+        m.authorities
+            .iter()
+            .map(|r| match &r.data {
+                RData::SOA(soa) => soa.minimum.min(r.ttl),
+                _ => r.ttl,
+            })
+            .min()
+            .unwrap_or(0)
     }
 }
 
@@ -152,7 +229,21 @@ impl Outcome {
         match self {
             Outcome::Drop => None,
             Outcome::Respond(m) => m.to_vec().ok(),
-            Outcome::Cached(c) => Some(c.hit.to_wire(c.id, c.rd)),
+            Outcome::Cached(c) => {
+                Some(
+                    c.hit
+                        .to_wire_for(c.id, c.rd, c.cd, c.allow_ad, c.edns, c.dnssec_ok),
+                )
+            }
+        }
+    }
+
+    /// Effective minimum TTL without re-parsing wire bytes (`0` on errors/empty).
+    pub fn min_ttl(&self) -> u32 {
+        match self {
+            Outcome::Drop => 0,
+            Outcome::Respond(m) => message_min_ttl(m),
+            Outcome::Cached(c) => c.hit.remaining,
         }
     }
 }
@@ -180,7 +271,24 @@ impl Forwarder {
     }
 }
 
+struct UpstreamPool {
+    servers: Vec<Upstream>,
+    fallback_servers: Vec<Upstream>,
+    strategy: Option<UpstreamStrategy>,
+    timeout: Duration,
+}
+
+#[derive(Clone)]
+struct FetchOpts {
+    strategy: Option<UpstreamStrategy>,
+    timeout: Duration,
+    fallbacks: Vec<Upstream>,
+    ecs: Option<IpNet>,
+}
+
 /// Config-derived parts swapped atomically on reload.
+type GroupResponseOverride = (String, Option<BlockResponseMode>, Vec<IpAddr>);
+
 struct Runtime {
     cfg: Config,
     /// The cache generation travels with this runtime snapshot, so lookups need no
@@ -191,6 +299,12 @@ struct Runtime {
     deny: Vec<IpNet>,
     upstreams: Vec<Upstream>,
     fallback_upstreams: Vec<Upstream>,
+    /// Named upstream pools (`upstream.pools`).
+    pools: BTreeMap<String, UpstreamPool>,
+    /// Group name -> upstream pool name (empty unless configured).
+    group_pools: Box<[(String, String)]>,
+    /// Per-group block response overrides `(group, mode, ips)`.
+    group_responses: Box<[GroupResponseOverride]>,
     forwarders: Vec<Forwarder>,
     private_domains: Vec<String>,
     /// Split-horizon views in config order (first match wins).
@@ -203,6 +317,8 @@ struct Runtime {
     fixed_blocked_ttl: Option<u32>,
     /// `search_leaks.answer`: normalized suffixes (None = off: one field check per query).
     leak_answer: Option<Box<[String]>>,
+    /// RFC 9462 DDR (`_dns.resolver.arpa` SVCB synthesis) active.
+    ddr_enabled: bool,
 }
 
 impl Runtime {
@@ -243,6 +359,18 @@ impl Runtime {
                 f.adguard == Some(crate::config::AdguardMatch::Subdomains),
             ))
         });
+        let mut pools = BTreeMap::new();
+        for (name, p) in &cfg.upstream.pools {
+            pools.insert(
+                name.clone(),
+                UpstreamPool {
+                    servers: parse(&p.servers)?,
+                    fallback_servers: parse(&p.fallback_servers)?,
+                    strategy: p.strategy,
+                    timeout: Duration::from_millis(p.timeout_ms.unwrap_or(cfg.upstream.timeout_ms)),
+                },
+            );
+        }
         Ok(Self {
             cfg: cfg.clone(),
             cache,
@@ -250,6 +378,20 @@ impl Runtime {
             deny: cfg.acl.deny.clone(),
             upstreams: parse(&cfg.upstream.servers)?,
             fallback_upstreams: parse(&cfg.upstream.fallback_servers)?,
+            pools,
+            group_pools: cfg
+                .blocking
+                .groups
+                .iter()
+                .filter_map(|g| Some((g.name.clone(), g.upstream.clone()?)))
+                .collect(),
+            group_responses: cfg
+                .blocking
+                .groups
+                .iter()
+                .filter(|g| g.response_mode.is_some() || !g.response_ip.is_empty())
+                .map(|g| (g.name.clone(), g.response_mode, g.response_ip.clone()))
+                .collect(),
             forwarders,
             private_domains: cfg
                 .rebinding
@@ -277,12 +419,13 @@ impl Runtime {
                         .into_boxed_slice()
                 },
             ),
+            ddr_enabled: cfg.server.tls.as_ref().is_some_and(|t| t.ddr.enabled),
         })
     }
 }
 
 struct Inner {
-    rt: RwLock<Arc<Runtime>>,
+    rt: ArcSwap<Runtime>,
     rewrites: RewriteStore,
     blocker: Blocker,
     temp: TempRules,
@@ -318,19 +461,44 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
+                // 0.0.0.0/8 ("this" network, RFC 1122)
+                || o[0] == 0
                 // 100.64.0.0/10 (CGNAT / Tailscale)
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                // 192.0.0.0/24 (IETF Protocol Assignments)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 198.18.0.0/15 (Benchmarking)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                // 240.0.0.0/4 (Reserved)
+                || o[0] >= 240
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // ULA fc00::/7
+                || (s[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfe80
+                // Site-local fec0::/10 (deprecated RFC 3879)
+                || (s[0] & 0xffc0) == 0xfec0
+                // IPv4-compatible ::/96 (deprecated RFC 4291)
+                || s[..6] == [0, 0, 0, 0, 0, 0]
+                // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+                || (s[0] == 0x0064
+                    && s[1] == 0xff9b
+                    && (s[2..6] == [0, 0, 0, 0] || s[2] == 0x0001))
+                // 6to4 2002::/16
+                || s[0] == 0x2002
+                // Teredo 2001::/32
+                || (s[0] == 0x2001 && s[1] == 0x0000)
+                // IPv4-mapped ::ffff:0:0/96
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4| is_private(IpAddr::V4(v4)))
@@ -338,7 +506,7 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-/// Answer for a PTR rewrite: the PTR record for PTR/ANY questions, NODATA otherwise.
+/// Answer for a PTR rewrite: the PTR record for PTR questions, NODATA otherwise.
 #[cold]
 #[inline(never)]
 fn synth_ptr(req: &Message, q: &Query, target: &str, ttl: u32) -> Message {
@@ -391,10 +559,7 @@ impl Resolver {
         let rewrites = RewriteStore::default();
         let me = Self {
             inner: Arc::new(Inner {
-                rt: RwLock::new(Arc::new(Runtime::new(
-                    cfg,
-                    Arc::new(Cache::new(&cfg.cache)),
-                )?)),
+                rt: ArcSwap::from_pointee(Runtime::new(cfg, Arc::new(Cache::new(&cfg.cache)))?),
                 blocker: {
                     let b = Blocker::new(&cfg.blocking);
                     b.spawn_schedule_ticker();
@@ -428,13 +593,21 @@ impl Resolver {
     fn publish_static(&self, cfg: &Config) {
         // Static rules are published synchronously so they are live before the first query.
         let rules: Vec<RewriteRule> = cfg.rewrites.iter().map(RewriteRule::from_config).collect();
+        let rich: Vec<(String, RichRecords)> = cfg
+            .rewrites
+            .iter()
+            .filter_map(|c| Some((normalize(&c.name), RichRecords::from_config(c)?)))
+            .collect();
         let views: Vec<(&str, &[String])> = cfg
             .views
             .iter()
             .map(|v| (v.name.as_str(), v.providers.as_slice()))
             .collect();
         self.inner.rewrites.configure(cfg.rewrite.dedupe, &views);
-        self.inner.rewrites.sink(STATIC_PROVIDER).publish(rules);
+        self.inner
+            .rewrites
+            .sink(STATIC_PROVIDER)
+            .publish_with_rich(rules, rich);
     }
 
     /// Apply a new config (does not rebind listeners).
@@ -444,7 +617,12 @@ impl Resolver {
     /// populate the new generation.
     pub fn reload(&self, cfg: &Config) -> Result<()> {
         let current = self.rt();
-        let cache = if current.cache.matches_policy(&cfg.cache) {
+        let cache = if current.cache.matches_policy(&cfg.cache)
+            && same_forwarders(&current.cfg.forwarders, &cfg.forwarders)
+            && same_rebinding(&current.cfg.rebinding, &cfg.rebinding)
+            && current.cfg.upstream.pools == cfg.upstream.pools
+            && current.cfg.upstream.ecs == cfg.upstream.ecs
+        {
             current.cache.clone()
         } else {
             Arc::new(Cache::new(&cfg.cache))
@@ -466,7 +644,7 @@ impl Resolver {
                 crate::plugins::bg::Tagger::new(cfg).with_adaptive(&self.inner.adaptive, cfg),
             );
         }
-        *self.inner.rt.write().unwrap() = Arc::new(rt);
+        self.inner.rt.store(Arc::new(rt));
         Ok(())
     }
 
@@ -475,7 +653,7 @@ impl Resolver {
     }
 
     fn rt(&self) -> Arc<Runtime> {
-        self.inner.rt.read().unwrap().clone()
+        self.inner.rt.load_full()
     }
 
     pub fn rewrites(&self) -> &RewriteStore {
@@ -512,7 +690,7 @@ impl Resolver {
             Name::from_ascii(format!("{}.", normalize(name)))?,
             qtype,
         ));
-        self.handle_with(IpAddr::from([127, 0, 0, 1]), &req, false)
+        self.handle_with::<false>(IpAddr::from([127, 0, 0, 1]), &req, false, None)
             .await
             .0
             .into_message()
@@ -530,7 +708,7 @@ impl Resolver {
         let me = Self {
             inner: Arc::new(Inner {
                 // Read-only view of the live cache so both sides of a diff see the same upstream answers.
-                rt: RwLock::new(Arc::new(Runtime::new(cfg, self.cache())?)),
+                rt: ArcSwap::from_pointee(Runtime::new(cfg, self.cache())?),
                 blocker,
                 temp: self.inner.temp.detached_copy(),
                 flights: Default::default(),
@@ -564,19 +742,103 @@ impl Resolver {
         bytes: &[u8],
         stream: bool,
     ) -> Option<Vec<u8>> {
-        if let Some(action) = self.inner.ratelimit.check(client) {
-            return crate::ratelimit::respond(action, bytes, stream);
-        }
-        self.handle_bytes(client, bytes).await
+        self.handle_bytes_limited_with_client_id(client, bytes, stream, None)
+            .await
+    }
+
+    /// Rate-limited wire entry with an optional ClientID (DoH path / DoT+DoQ wildcard SNI).
+    pub async fn handle_bytes_limited_with_client_id(
+        &self,
+        client: IpAddr,
+        bytes: &[u8],
+        stream: bool,
+        client_id: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        self.handle_bytes_meta_limited_with_client_id(bytes, client, !stream, client_id)
+            .await
+            .map(|r| r.bytes)
     }
 
     /// Handle a raw wire request (the unlimited query path).
     pub async fn handle_bytes(&self, client: IpAddr, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.handle_bytes_with_client_id(client, bytes, None).await
+    }
+
+    /// Unlimited wire entry with an optional ClientID.
+    pub async fn handle_bytes_with_client_id(
+        &self,
+        client: IpAddr,
+        bytes: &[u8],
+        client_id: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        self.handle_bytes_meta_with_client_id(bytes, client, client_id)
+            .await
+            .map(|r| r.bytes)
+    }
+
+    /// Rate-limited entry returning wire bytes plus response metadata (`min_ttl`, `client_udp_max`).
+    /// `is_udp` = true for UDP datagrams (`truncate` sets TC=1), false for stream transports.
+    pub async fn handle_bytes_meta_limited(
+        &self,
+        bytes: &[u8],
+        client: IpAddr,
+        is_udp: bool,
+    ) -> Option<WireResponse> {
+        self.handle_bytes_meta_limited_with_client_id(bytes, client, is_udp, None)
+            .await
+    }
+
+    /// Rate-limited metadata entry with an optional ClientID.
+    pub async fn handle_bytes_meta_limited_with_client_id(
+        &self,
+        bytes: &[u8],
+        client: IpAddr,
+        is_udp: bool,
+        client_id: Option<&str>,
+    ) -> Option<WireResponse> {
+        if let Some(action) = self.inner.ratelimit.check(client) {
+            let resp = crate::ratelimit::respond(action, bytes, !is_udp)?;
+            let client_udp_max = Message::from_vec(bytes)
+                .ok()
+                .and_then(|m| m.edns.map(|e| e.max_payload().max(512)))
+                .unwrap_or(512);
+            return Some(WireResponse {
+                bytes: resp,
+                min_ttl: 0,
+                client_udp_max,
+            });
+        }
+        self.handle_bytes_meta_with_client_id(bytes, client, client_id)
+            .await
+    }
+
+    /// Handle a raw wire request, returning wire bytes plus `min_ttl` and `client_udp_max`
+    /// without re-parsing wire bytes.
+    pub async fn handle_bytes_meta(&self, bytes: &[u8], client: IpAddr) -> Option<WireResponse> {
+        self.handle_bytes_meta_with_client_id(bytes, client, None)
+            .await
+    }
+
+    /// Handle a raw wire request with an optional ClientID (DoH path / DoT+DoQ wildcard SNI).
+    pub async fn handle_bytes_meta_with_client_id(
+        &self,
+        bytes: &[u8],
+        client: IpAddr,
+        client_id: Option<&str>,
+    ) -> Option<WireResponse> {
         let req = Message::from_vec(bytes).ok()?;
+        let client_udp_max = req
+            .edns
+            .as_ref()
+            .map(|e| e.max_payload().max(512))
+            .unwrap_or(512);
         let t0 = std::time::Instant::now();
-        let (out, trace) = self.handle(client, &req).await;
+        let (out, trace) = self
+            .handle_with::<false>(client, &req, true, client_id)
+            .await;
         let elapsed = t0.elapsed();
         crate::metrics::global().query(&trace, elapsed);
+        let min_ttl = out.min_ttl();
         let wire = out.to_wire();
         // Fixed-size copy, no allocation; formatting happens on the drain thread.
         self.inner.hot.logs.send(|| {
@@ -592,39 +854,81 @@ impl Resolver {
                 elapsed.as_micros().min(u32::MAX as u128) as u32,
             )
         });
-        wire
+        wire.map(|bytes| WireResponse {
+            bytes,
+            min_ttl,
+            client_udp_max,
+        })
     }
 
-    /// Run the full pipeline for one request.
+    /// Run the full pipeline for one request (with full trace steps recorded).
     pub async fn handle(&self, client: IpAddr, req: &Message) -> (Outcome, Trace) {
-        self.handle_with(client, req, true).await
+        self.handle_with::<true>(client, req, true, None).await
+    }
+
+    /// Run the full pipeline for one request with an optional ClientID.
+    pub async fn handle_with_client_id(
+        &self,
+        client: IpAddr,
+        req: &Message,
+        client_id: Option<&str>,
+    ) -> (Outcome, Trace) {
+        self.handle_with::<true>(client, req, true, client_id).await
     }
 
     /// Pipeline with plugins on or off (off for plugin `dns.resolve` lookups).
-    async fn handle_with(&self, client: IpAddr, req: &Message, plugins: bool) -> (Outcome, Trace) {
+    async fn handle_with<const TRACE: bool>(
+        &self,
+        client: IpAddr,
+        req: &Message,
+        plugins: bool,
+        client_id: Option<&str>,
+    ) -> (Outcome, Trace) {
+        let rt = self.rt();
         let hot = if plugins {
             self.inner.hot.get()
         } else {
             Arc::new(vec![])
         };
-        let (out, mut trace, pq) = self.handle_core(client, req, &hot).await;
-        match (out, pq) {
+        let (out, mut trace, pq) = self
+            .handle_core::<TRACE>(&rt, client, req, &hot, client_id)
+            .await;
+        let out = match (out, pq) {
             (out @ (Outcome::Respond(_) | Outcome::Cached(_)), Some(pq)) if !hot.is_empty() => {
                 let m = out.into_message().expect("not drop");
-                let m = plugin_post(&hot, &pq, m, req, &mut trace).await;
-                (Outcome::Respond(m), trace)
+                let m = plugin_post::<TRACE>(&hot, &pq, m, req, &mut trace).await;
+                Outcome::Respond(m)
             }
-            (out, _) => (out, trace),
+            (out, _) => out,
+        };
+        // RFC 5001 NSID: only when configured and client requested EDNS0 option 3.
+        if let Some(nsid) = rt.cfg.server.nsid.as_deref()
+            && req_wants_nsid(req)
+        {
+            match out {
+                Outcome::Respond(mut m) => {
+                    attach_nsid(&mut m, nsid);
+                    return (Outcome::Respond(m), trace);
+                }
+                Outcome::Cached(c) => {
+                    let mut m = c.message();
+                    attach_nsid(&mut m, nsid);
+                    return (Outcome::Respond(m), trace);
+                }
+                Outcome::Drop => return (Outcome::Drop, trace),
+            }
         }
+        (out, trace)
     }
 
-    async fn handle_core(
+    async fn handle_core<const TRACE: bool>(
         &self,
+        rt: &Arc<Runtime>,
         client: IpAddr,
         req: &Message,
         hot: &[Arc<crate::plugins::runtime::Loaded>],
+        client_id: Option<&str>,
     ) -> (Outcome, Trace, Option<PQuery>) {
-        let rt = self.rt();
         let q = req.queries.first().cloned();
         let mut trace = Trace {
             name: q
@@ -639,6 +943,7 @@ impl Resolver {
             group: None,
             steps: vec![],
             decided_by: None,
+            tags: 0,
         };
 
         // 1. ACL / ANY / malformed.
@@ -647,47 +952,55 @@ impl Resolver {
             c => c,
         };
         if !rt.acl.iter().any(|n| n.contains(&client)) {
-            trace.decide(
+            trace.decide_if::<TRACE>(
                 Stage::Acl,
                 "drop",
-                None,
-                Some("client not in acl.allow".into()),
+                || None,
+                || Some("client not in acl.allow".into()),
             );
             return (Outcome::Drop, trace, None);
         }
         if !rt.deny.is_empty() && rt.deny.iter().any(|n| n.contains(&client)) {
-            trace.decide(Stage::Acl, "drop", None, Some("client in acl.deny".into()));
+            trace.decide_if::<TRACE>(
+                Stage::Acl,
+                "drop",
+                || None,
+                || Some("client in acl.deny".into()),
+            );
             return (Outcome::Drop, trace, None);
         }
         let Some(q) = q else {
-            trace.decide(Stage::Acl, "drop", None, Some("no question".into()));
+            trace.decide_if::<TRACE>(Stage::Acl, "drop", || None, || Some("no question".into()));
             return (Outcome::Drop, trace, None);
         };
         if req.metadata.message_type != MessageType::Query
             || req.metadata.op_code != OpCode::Query
             || req.queries.len() != 1
         {
-            trace.decide(
+            trace.decide_if::<TRACE>(
                 Stage::Acl,
                 "drop",
-                None,
-                Some("malformed or unsupported opcode".into()),
+                || None,
+                || Some("malformed or unsupported opcode".into()),
             );
             return (Outcome::Drop, trace, None);
         }
         if rt.cfg.acl.drop_any && q.query_type == RecordType::ANY {
-            trace.decide(Stage::Acl, "drop", None, Some("ANY query".into()));
+            trace.decide_if::<TRACE>(Stage::Acl, "drop", || None, || Some("ANY query".into()));
             return (Outcome::Drop, trace, None);
         }
-        trace.step(Stage::Acl, "pass", None, None);
-        let group_early = self.inner.blocker.group_for(client);
+        trace.step_if::<TRACE>(Stage::Acl, "pass", || None, || None);
+        let group_info = self
+            .inner
+            .blocker
+            .lookup_group_with_client_id(client, client_id);
         // Query view for plugins (built only when hot plugins exist).
         let pq = (!hot.is_empty()).then(|| {
             PQuery(crate::plugins::hot::Query {
                 name: trace.name.clone(),
                 qtype: u16::from(q.query_type),
                 client: client.to_string(),
-                group: group_early.clone(),
+                group: group_info.as_ref().map(|(_, _, n)| n.clone()),
             })
         });
 
@@ -697,27 +1010,27 @@ impl Resolver {
                 use crate::plugins::hot::{Hot, ex::request_filter::FilterAction as F};
                 match p.filter(&pq.0).await {
                     Hot::Skipped => {}
-                    Hot::Ok(F::Allow) => trace.step(
+                    Hot::Ok(F::Allow) => trace.step_if::<TRACE>(
                         Stage::Plugin,
                         "allow",
-                        Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
-                        None,
+                        || Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
+                        || None,
                     ),
                     Hot::Ok(F::Drop) => {
-                        trace.decide(
+                        trace.decide_if::<TRACE>(
                             Stage::Plugin,
                             "drop",
-                            Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
-                            None,
+                            || Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
+                            || None,
                         );
                         return (Outcome::Drop, trace, None);
                     }
                     Hot::Ok(F::Refuse) => {
-                        trace.decide(
+                        trace.decide_if::<TRACE>(
                             Stage::Plugin,
                             "refused",
-                            Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
-                            None,
+                            || Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
+                            || None,
                         );
                         return (
                             Outcome::Respond(response_for(req, ResponseCode::Refused)),
@@ -727,16 +1040,16 @@ impl Resolver {
                     }
                     Hot::Ok(F::Rcode(c)) => {
                         let rc = <ResponseCode as From<u16>>::from(c);
-                        trace.decide(
+                        trace.decide_if::<TRACE>(
                             Stage::Plugin,
                             &rc.to_string().to_lowercase(),
-                            Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
-                            None,
+                            || Some(plugin_rule(p.name(), crate::plugins::hot::FILTER)),
+                            || None,
                         );
                         return (Outcome::Respond(response_for(req, rc)), trace, None);
                     }
                     Hot::Failed { error, policy } => {
-                        if let Some(r) = plugin_failed(
+                        if let Some(r) = plugin_failed::<TRACE>(
                             &mut trace,
                             p.name(),
                             crate::plugins::hot::FILTER,
@@ -755,37 +1068,66 @@ impl Resolver {
         if !self.inner.sandbox {
             self.inner.top.record(&name, q.query_type, client);
         }
-        let group = group_early;
-        trace.group = group.clone();
+        let (group_hint, group_name) = match group_info {
+            Some((g_gen, g_idx, g_name)) => (Some((g_gen, g_idx)), Some(g_name)),
+            None => (None, None),
+        };
+        trace.group = group_name;
+
+        // 1c. RFC 9462 DDR (`_dns.resolver.arpa` SVCB synthesis).
+        if rt.ddr_enabled
+            && name == "_dns.resolver.arpa"
+            && let Some(tls) = rt.cfg.server.tls.as_ref()
+        {
+            let resp = synth_ddr(req, &q, tls);
+            trace.decide_if::<TRACE>(
+                Stage::Rewrite,
+                "ddr",
+                || Some("ddr:_dns.resolver.arpa".into()),
+                || tls.ddr.hostname.clone(),
+            );
+            return (Outcome::Respond(resp), trace, pq);
+        }
 
         // 2. Temporary rules.
         let mut temp_allow = false;
         if let Some(r) = self
             .inner
             .temp
-            .lookup_client(&name, group.as_deref(), Some(client))
+            .lookup_client(&name, trace.group.as_deref(), Some(client))
         {
             match r.action {
                 TempAction::Block => {
-                    trace.decide(
+                    let rule_str = format!("#{} block {}", r.id, r.domain);
+                    let ede_msg = (rt.cfg.blocking.ede && req.edns.is_some())
+                        .then(|| format!("blocked by temp rule {}", r.domain));
+                    trace.decide_if::<TRACE>(
                         Stage::TempRules,
                         "nxdomain",
-                        Some(format!("#{} block {}", r.id, r.domain)),
-                        None,
+                        || Some(rule_str),
+                        || None,
                     );
                     return (
-                        Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)),
+                        Outcome::Respond(self.blocked_response(
+                            req,
+                            &q,
+                            rt,
+                            &trace,
+                            false,
+                            15,
+                            ede_msg.as_deref(),
+                        )),
                         trace,
                         pq,
                     );
                 }
                 TempAction::Allow => {
                     temp_allow = true;
-                    trace.step(
+                    trace.step_if::<TRACE>(
                         Stage::TempRules,
                         "allow",
-                        Some(format!("#{} allow {}", r.id, r.domain)),
-                        Some("blocking skipped".into()),
+                        || Some(format!("#{} allow {}", r.id, r.domain)),
+                        || Some("blocking skipped".into()),
                     );
                 }
             }
@@ -799,25 +1141,30 @@ impl Resolver {
             providers: (!v.providers.is_empty()).then_some(v.providers.as_slice()),
         });
         if let Some(v) = view {
-            trace.step(Stage::Rewrite, "view", Some(v.name.to_string()), None);
+            trace.step_if::<TRACE>(Stage::Rewrite, "view", || Some(v.name.to_string()), || None);
         }
         match self.inner.rewrites.lookup_view(&name, view) {
             Some(m) => match &m.target {
                 RewriteTarget::Answer { ips, ttl } => {
-                    let resp = self.synth(req, &q, ips, *ttl);
-                    let mut detail = ips
-                        .iter()
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    if let Some(v) = &m.view {
-                        detail.push_str(&format!(" (view {v})"));
-                    }
-                    trace.decide(
+                    let resp = match self.inner.rewrites.rich_for(&m.provider, &m.rule.pattern) {
+                        Some(rich) => self.synth_rich(req, &q, ips, *ttl, &rich),
+                        None => self.synth(req, &q, ips, *ttl),
+                    };
+                    trace.decide_if::<TRACE>(
                         Stage::Rewrite,
                         "answer",
-                        Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                        Some(detail),
+                        || Some(format!("{}:{}", m.provider, m.rule.pattern)),
+                        || {
+                            let mut detail = ips
+                                .iter()
+                                .map(|i| i.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            if let Some(v) = &m.view {
+                                detail.push_str(&format!(" (view {v})"));
+                            }
+                            Some(detail)
+                        },
                     );
                     return (Outcome::Respond(resp), trace, pq);
                 }
@@ -825,23 +1172,23 @@ impl Resolver {
                     // PTR rules sit in the index as upstream placeholders (cold side table).
                     if let Some(p) = self.inner.rewrites.ptr_for(&m.provider, &m.rule.pattern) {
                         let resp = synth_ptr(req, &q, &p.name, p.ttl);
-                        trace.decide(
+                        trace.decide_if::<TRACE>(
                             Stage::Rewrite,
                             "answer",
-                            Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                            Some(format!("PTR {}", p.name)),
+                            || Some(format!("{}:{}", m.provider, m.rule.pattern)),
+                            || Some(format!("PTR {}", p.name)),
                         );
                         return (Outcome::Respond(resp), trace, pq);
                     }
-                    trace.step(
+                    trace.step_if::<TRACE>(
                         Stage::Rewrite,
                         "upstream",
-                        Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                        None,
+                        || Some(format!("{}:{}", m.provider, m.rule.pattern)),
+                        || None,
                     );
                 }
             },
-            None => trace.step(Stage::Rewrite, "pass", None, None),
+            None => trace.step_if::<TRACE>(Stage::Rewrite, "pass", || None, || None),
         }
 
         // 3b. request.resolve.
@@ -850,41 +1197,45 @@ impl Resolver {
                 use crate::plugins::hot::{Hot, ex::request_resolve::ResolveAction as R};
                 match p.resolve(&pq.0).await {
                     Hot::Skipped => {}
-                    Hot::Ok(R::Pass) => trace.step(
+                    Hot::Ok(R::Pass) => trace.step_if::<TRACE>(
                         Stage::Plugin,
                         "pass",
-                        Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
-                        None,
+                        || Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
+                        || None,
                     ),
-                    Hot::Ok(R::Answer(r)) => {
-                        let rule = plugin_rule(p.name(), crate::plugins::hot::RESOLVE);
-                        match from_plugin_response(req, &q, &r, &[]) {
-                            Ok(m) => {
-                                let detail = m
-                                    .answers
-                                    .iter()
-                                    .map(|a| a.data.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",");
-                                trace.decide(Stage::Plugin, "answer", Some(rule), Some(detail));
-                                return (Outcome::Respond(m), trace, Some(pq.clone()));
-                            }
-                            Err(e) => {
-                                if let Some(r) = plugin_failed(
-                                    &mut trace,
-                                    p.name(),
-                                    crate::plugins::hot::RESOLVE,
-                                    format!("bad answer: {e:#}"),
-                                    p.cfg.failure,
-                                    req,
-                                ) {
-                                    return (r, trace, None);
-                                }
+                    Hot::Ok(R::Answer(r)) => match from_plugin_response(req, &q, &r, &[]) {
+                        Ok(m) => {
+                            trace.decide_if::<TRACE>(
+                                Stage::Plugin,
+                                "answer",
+                                || Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
+                                || {
+                                    Some(
+                                        m.answers
+                                            .iter()
+                                            .map(|a| a.data.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(","),
+                                    )
+                                },
+                            );
+                            return (Outcome::Respond(m), trace, Some(pq.clone()));
+                        }
+                        Err(e) => {
+                            if let Some(r) = plugin_failed::<TRACE>(
+                                &mut trace,
+                                p.name(),
+                                crate::plugins::hot::RESOLVE,
+                                format!("bad answer: {e:#}"),
+                                p.cfg.failure,
+                                req,
+                            ) {
+                                return (r, trace, None);
                             }
                         }
-                    }
+                    },
                     Hot::Failed { error, policy } => {
-                        if let Some(r) = plugin_failed(
+                        if let Some(r) = plugin_failed::<TRACE>(
                             &mut trace,
                             p.name(),
                             crate::plugins::hot::RESOLVE,
@@ -901,7 +1252,7 @@ impl Resolver {
 
         // 3c. Search-domain leaks (`search_leaks.answer`, opt-in).
         if let Some(sfx) = &rt.leak_answer
-            && let Some(m) = self.leak_answer(
+            && let Some(m) = self.leak_answer::<TRACE>(
                 req,
                 &q,
                 &name,
@@ -925,20 +1276,22 @@ impl Resolver {
             servers = &f.servers;
             route = &f.route;
             local = true;
-            trace.step(
+            trace.step_if::<TRACE>(
                 Stage::Forwarder,
                 "forward",
-                Some(f.zone.clone()),
-                Some(
-                    f.servers
-                        .iter()
-                        .map(|s| s.label())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
+                || Some(f.zone.clone()),
+                || {
+                    Some(
+                        f.servers
+                            .iter()
+                            .map(|s| s.label())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                },
             );
         } else {
-            trace.step(Stage::Forwarder, "pass", None, None);
+            trace.step_if::<TRACE>(Stage::Forwarder, "pass", || None, || None);
         }
 
         // 5a. request.block (local zones and temp-allowed names are never blocked).
@@ -952,32 +1305,45 @@ impl Resolver {
                 let rule = || plugin_rule(p.name(), crate::plugins::hot::BLOCK);
                 match p.block(&pq.0).await {
                     Hot::Skipped => {}
-                    Hot::Ok(B::Pass) => trace.step(Stage::Plugin, "pass", Some(rule()), None),
+                    Hot::Ok(B::Pass) => {
+                        trace.step_if::<TRACE>(Stage::Plugin, "pass", || Some(rule()), || None)
+                    }
                     Hot::Ok(B::Allow) => {
-                        trace.step(
+                        trace.step_if::<TRACE>(
                             Stage::Plugin,
                             "allow",
-                            Some(rule()),
-                            Some("built-in blocking skipped".into()),
+                            || Some(rule()),
+                            || Some("built-in blocking skipped".into()),
                         );
                         plugin_allow = true;
                         break;
                     }
                     Hot::Ok(B::Block) => {
-                        trace.decide(
-                            Stage::Plugin,
-                            "nxdomain",
-                            Some(rule()),
-                            group.as_ref().map(|g| format!("group {g}")),
-                        );
+                        let r = rule();
+                        let ede_msg = (rt.cfg.blocking.ede && req.edns.is_some())
+                            .then(|| format!("blocked by {r}"));
+                        let detail = if TRACE {
+                            trace.group.as_deref().map(|g| format!("group {g}"))
+                        } else {
+                            None
+                        };
+                        trace.decide_if::<TRACE>(Stage::Plugin, "nxdomain", || Some(r), || detail);
                         return (
-                            Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)),
+                            Outcome::Respond(self.blocked_response(
+                                req,
+                                &q,
+                                rt,
+                                &trace,
+                                false,
+                                15,
+                                ede_msg.as_deref(),
+                            )),
                             trace,
                             Some(pq.clone()),
                         );
                     }
                     Hot::Failed { error, policy } => {
-                        if let Some(r) = plugin_failed(
+                        if let Some(r) = plugin_failed::<TRACE>(
                             &mut trace,
                             p.name(),
                             crate::plugins::hot::BLOCK,
@@ -995,57 +1361,195 @@ impl Resolver {
         // 5b. Built-in blocking (local zones are never blocked).
         let filter = rt.cfg.blocking.enabled && !temp_allow && !local && !plugin_allow;
         if filter {
-            if let Some(g) = group.as_deref() {
-                let active = self.inner.blocker.active_schedules(g);
-                if !active.is_empty() {
-                    trace.step(
-                        Stage::Blocking,
-                        "schedule",
-                        Some(active.join(",")),
-                        Some(format!("active schedules (group {g})")),
-                    );
-                }
+            let stage5 = self.inner.blocker.evaluate_stage5(
+                group_hint,
+                trace.group.as_deref(),
+                &name,
+                q.query_type,
+                TRACE,
+            );
+            if TRACE && !stage5.active_schedules.is_empty() {
+                let detail = trace
+                    .group
+                    .as_deref()
+                    .map(|g| format!("active schedules (group {g})"));
+                trace.step(
+                    Stage::Blocking,
+                    "schedule",
+                    Some(stage5.active_schedules.join(",")),
+                    detail,
+                );
             }
-            match self.inner.blocker.check(group.as_deref(), &name) {
-                BlockDecision::Blocked {
-                    rule,
-                    source,
-                    group,
-                } => {
-                    trace.decide(
+            match stage5.outcome {
+                Stage5Outcome::BlockQtype => {
+                    let qt = q.query_type.to_string();
+                    let ede_msg = (rt.cfg.blocking.ede && req.edns.is_some())
+                        .then(|| format!("blocked qtype {qt}"));
+                    let detail = if TRACE {
+                        trace.group.as_deref().map(|g| format!("group {g}"))
+                    } else {
+                        None
+                    };
+                    trace.decide_if::<TRACE>(
                         Stage::Blocking,
-                        "nxdomain",
-                        Some(rule),
-                        Some(format!("{source} (group {group})")),
+                        "block_qtype",
+                        || Some(format!("qtype:{qt}")),
+                        || detail,
                     );
+                    let ttl = self.blocked_ttl(rt, &trace);
+                    let mut m = response_for(req, ResponseCode::NoError);
+                    m.add_authority(soa_record(&q.name, ttl));
+                    if let Some(msg) = ede_msg.as_deref() {
+                        attach_ede(req, &mut m, 17, Some(msg));
+                    }
+                    return (Outcome::Respond(m), trace, pq);
+                }
+                Stage5Outcome::Blocked { rule, source } => {
+                    let force_nx = is_forced_nxdomain_canary(rt, &name);
+                    let ede_code = if source == "blocked"
+                        || source.starts_with("schedule:")
+                        || source == "default_deny"
+                    {
+                        17
+                    } else {
+                        15
+                    };
+                    let ede_msg = (rt.cfg.blocking.ede && req.edns.is_some())
+                        .then(|| format!("blocked by {rule}"));
+                    let detail = if TRACE {
+                        trace
+                            .group
+                            .as_deref()
+                            .map(|g| format!("{source} (group {g})"))
+                    } else {
+                        None
+                    };
+                    trace.decide_if::<TRACE>(Stage::Blocking, "nxdomain", || Some(rule), || detail);
                     return (
-                        Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)),
+                        Outcome::Respond(self.blocked_response(
+                            req,
+                            &q,
+                            rt,
+                            &trace,
+                            force_nx,
+                            ede_code,
+                            ede_msg.as_deref(),
+                        )),
                         trace,
                         pq,
                     );
                 }
-                BlockDecision::Allowed { rule, group } => trace.step(
-                    Stage::Blocking,
-                    "allow",
-                    Some(rule),
-                    Some(format!("group {group}")),
-                ),
-                BlockDecision::Pass { group } => trace.step(
+                Stage5Outcome::Allowed { rule, safesearch } => {
+                    if TRACE {
+                        let detail = trace.group.as_deref().map(|g| format!("group {g}"));
+                        trace.step(Stage::Blocking, "allow", rule, detail);
+                    }
+                    if let Some(target) = safesearch {
+                        let resp = synth_cname(req, &q, target, 300);
+                        let detail = if TRACE {
+                            trace.group.as_deref().map(|g| format!("group {g}"))
+                        } else {
+                            None
+                        };
+                        trace.decide_if::<TRACE>(
+                            Stage::Blocking,
+                            "safesearch",
+                            || Some(format!("safesearch:{target}")),
+                            || detail,
+                        );
+                        return (Outcome::Respond(resp), trace, pq);
+                    }
+                }
+                Stage5Outcome::Pass { audit, safesearch } => {
+                    if let Some((rule, list)) = audit {
+                        if !self.inner.sandbox
+                            && let Some(g_name) = trace.group.as_deref()
+                        {
+                            crate::metrics::global().blocking_shadow_hit(g_name, &list);
+                        }
+                        trace.tags |= TAG_WOULD_BLOCK;
+                        if TRACE {
+                            let detail = trace
+                                .group
+                                .as_deref()
+                                .map(|g| format!("audit list:{list} (group {g})"));
+                            trace.step(Stage::Blocking, "would_block", Some(rule), detail);
+                        }
+                    } else if TRACE {
+                        let detail = trace.group.as_deref().map(|g| format!("group {g}"));
+                        trace.step(Stage::Blocking, "pass", None, detail);
+                    }
+                    if let Some(target) = safesearch {
+                        let resp = synth_cname(req, &q, target, 300);
+                        let detail = if TRACE {
+                            trace.group.as_deref().map(|g| format!("group {g}"))
+                        } else {
+                            None
+                        };
+                        trace.decide_if::<TRACE>(
+                            Stage::Blocking,
+                            "safesearch",
+                            || Some(format!("safesearch:{target}")),
+                            || detail,
+                        );
+                        return (Outcome::Respond(resp), trace, pq);
+                    }
+                }
+                Stage5Outcome::NotApplicable => trace.step_if::<TRACE>(
                     Stage::Blocking,
                     "pass",
-                    None,
-                    Some(format!("group {group}")),
+                    || None,
+                    || Some("no group".into()),
                 ),
-                BlockDecision::NotApplicable => {
-                    trace.step(Stage::Blocking, "pass", None, Some("no group".into()))
-                }
             }
         }
 
-        // 6. Cache, then upstream. DO and non-DO answers are cached separately.
+        // Per-group upstream pool (non-forwarded queries only).
+        let mut pool_name: Option<&str> = None;
+        let mut fetch_opts = FetchOpts {
+            strategy: None,
+            timeout: Duration::from_millis(rt.cfg.upstream.timeout_ms),
+            fallbacks: if !local && route.is_empty() {
+                rt.fallback_upstreams.clone()
+            } else {
+                Vec::new()
+            },
+            ecs: None,
+        };
+        if !local
+            && !rt.group_pools.is_empty()
+            && let Some(g_name) = trace.group.as_deref()
+            && let Some((_, pname)) = rt.group_pools.iter().find(|(g, _)| g == g_name)
+            && let Some(pool) = rt.pools.get(pname)
+        {
+            servers = &pool.servers;
+            route = pname;
+            pool_name = Some(pname.as_str());
+            fetch_opts.strategy = pool.strategy;
+            fetch_opts.timeout = pool.timeout;
+            fetch_opts.fallbacks = pool.fallback_servers.clone();
+        }
+        let ecs = ecs_subnet(rt.cfg.upstream.ecs.as_ref(), client);
+        fetch_opts.ecs = ecs.map(|(net, _)| net);
+
+        // 6. Cache, then upstream. DO, CD, pool and client-derived ECS are cached separately.
         let dnssec = dnssec_ok(req);
-        let key = cache_key(&name, &q, dnssec);
-        if rt.cfg.cache.predictive.enabled && !self.inner.sandbox {
+        let cd = req.metadata.checking_disabled;
+        let allow_ad = dnssec || req.metadata.authentic_data;
+        let key = cache_key(
+            &name,
+            &q,
+            dnssec,
+            cd,
+            pool_name,
+            ecs.and_then(|(net, derived)| derived.then_some(net)),
+        );
+        if rt.cfg.cache.predictive.enabled
+            && !self.inner.sandbox
+            && !cd
+            && pool_name.is_none()
+            && ecs.is_none()
+        {
             self.predict_record(&key, route, &q, dnssec, local);
         }
         if let Some(hit) = rt.cache.get(&key) {
@@ -1063,34 +1567,55 @@ impl Resolver {
                     route,
                     q.clone(),
                     dnssec,
+                    cd,
                     servers.clone(),
                     local,
+                    fetch_opts.clone(),
                     rt.clone(),
                 );
             }
             if filter
-                && let Some(b) =
-                    self.inner
-                        .blocker
-                        .check_answer(group.as_deref(), &hit.info, hit.verdict)
+                && let Some((g_gen, g_idx)) = group_hint
+                && let Some(g_name) = trace.group.as_deref()
+                && let Some(b) = self.inner.blocker.check_answer_indexed(
+                    g_gen,
+                    g_idx,
+                    g_name,
+                    &hit.info,
+                    hit.verdict,
+                )
             {
-                trace.step(Stage::Cache, label, None, None);
-                answer_blocked(&mut trace, b);
+                let ede_msg =
+                    (rt.cfg.blocking.ede && req.edns.is_some()).then(|| answer_block_detail(&b));
+                trace.step_if::<TRACE>(Stage::Cache, label, || None, || None);
+                answer_blocked::<TRACE>(&mut trace, b);
                 return (
-                    Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)),
+                    Outcome::Respond(self.blocked_response(
+                        req,
+                        &q,
+                        rt,
+                        &trace,
+                        false,
+                        15,
+                        ede_msg.as_deref(),
+                    )),
                     trace,
                     pq,
                 );
             }
-            trace.decide(Stage::Cache, label, None, None);
+            trace.decide_if::<TRACE>(Stage::Cache, label, || None, || None);
             let ans = CachedAnswer {
                 hit,
                 id: req.metadata.id,
                 rd: req.metadata.recursion_desired,
+                cd,
+                allow_ad,
+                edns: req.edns.is_some(),
+                dnssec_ok: dnssec,
             };
             return (Outcome::Cached(Box::new(ans)), trace, pq);
         }
-        trace.step(Stage::Cache, "miss", None, None);
+        trace.step_if::<TRACE>(Stage::Cache, "miss", || None, || None);
 
         let (res, joined) = self
             .fetch_coalesced(
@@ -1098,47 +1623,68 @@ impl Resolver {
                 route,
                 q.clone(),
                 dnssec,
+                cd,
                 servers.clone(),
                 local,
+                fetch_opts,
                 rt.clone(),
             )
             .await;
         match res {
             Ok(f) => {
                 let f = Arc::unwrap_or_clone(f);
-                trace.decide(
+                trace.decide_if::<TRACE>(
                     Stage::Upstream,
                     &f.msg.metadata.response_code.to_string().to_lowercase(),
-                    Some(f.label),
-                    joined.then(|| "coalesced".into()),
+                    || Some(f.label),
+                    || joined.then(|| "coalesced".into()),
                 );
                 // Rebinding runs after the upstream decision so `decided_by` stays Upstream.
-                let decided = trace.decided_by;
-                trace.steps.extend(f.steps);
-                trace.decided_by = decided;
+                if TRACE {
+                    let decided = trace.decided_by;
+                    trace.steps.extend(f.steps);
+                    trace.decided_by = decided;
+                }
                 if filter
-                    && let Some(b) =
-                        self.inner
-                            .blocker
-                            .check_answer(group.as_deref(), &f.info, f.verdict)
+                    && let Some((g_gen, g_idx)) = group_hint
+                    && let Some(g_name) = trace.group.as_deref()
+                    && let Some(b) = self
+                        .inner
+                        .blocker
+                        .check_answer_indexed(g_gen, g_idx, g_name, &f.info, f.verdict)
                 {
-                    answer_blocked(&mut trace, b);
+                    let ede_msg = (rt.cfg.blocking.ede && req.edns.is_some())
+                        .then(|| answer_block_detail(&b));
+                    answer_blocked::<TRACE>(&mut trace, b);
                     return (
-                        Outcome::Respond(self.nxdomain_blocked(req, &q, &rt, &trace)),
+                        Outcome::Respond(self.blocked_response(
+                            req,
+                            &q,
+                            rt,
+                            &trace,
+                            false,
+                            15,
+                            ede_msg.as_deref(),
+                        )),
                         trace,
                         pq,
                     );
                 }
                 let up = f.msg;
                 let mut resp = response_for(req, up.metadata.response_code);
-                resp.metadata.authentic_data = up.metadata.authentic_data;
+                resp.metadata.authentic_data = allow_ad && up.metadata.authentic_data;
                 resp.answers = up.answers;
                 resp.authorities = up.authorities;
                 resp.additionals = up.additionals;
                 (Outcome::Respond(resp), trace, pq)
             }
             Err(e) => {
-                trace.decide(Stage::Upstream, "servfail", None, Some(e.to_string()));
+                trace.decide_if::<TRACE>(
+                    Stage::Upstream,
+                    "servfail",
+                    || None,
+                    || Some(e.to_string()),
+                );
                 (
                     Outcome::Respond(response_for(req, ResponseCode::ServFail)),
                     trace,
@@ -1152,21 +1698,32 @@ impl Resolver {
         &self,
         q: &Query,
         dnssec: bool,
+        cd: bool,
         servers: &[Upstream],
-        default_route: bool,
-        rt: &Runtime,
+        opts: &FetchOpts,
     ) -> Result<(Message, String)> {
         let mut up_req = Message::query();
         up_req.metadata.recursion_desired = true;
+        up_req.metadata.checking_disabled = cd;
+        // Request AD from validating upstreams so cached responses can report AD to clients
+        // that ask with AD=1/DO=1 (RFC 6840 §5.7 strips AD for clients that set neither).
+        up_req.metadata.authentic_data = true;
         up_req.add_query(q.clone());
         let mut e = Edns::new();
         e.set_max_payload(1232);
         e.set_dnssec_ok(dnssec);
+        if let Some(net) = opts.ecs {
+            e.options_mut().insert(EdnsOption::Subnet(ClientSubnet::new(
+                net.network(),
+                net.prefix_len(),
+                0,
+            )));
+        }
         up_req.set_edns(e);
-        let timeout = Duration::from_millis(rt.cfg.upstream.timeout_ms);
-        match upstream::race(servers, &up_req, timeout).await {
-            Err(_) if default_route && !rt.fallback_upstreams.is_empty() => {
-                upstream::race(&rt.fallback_upstreams, &up_req, timeout).await
+        match upstream::race_with_strategy(servers, &up_req, opts.timeout, opts.strategy).await {
+            Err(_) if !opts.fallbacks.is_empty() => {
+                upstream::race_with_strategy(&opts.fallbacks, &up_req, opts.timeout, opts.strategy)
+                    .await
             }
             result => result,
         }
@@ -1181,11 +1738,13 @@ impl Resolver {
         route: &str,
         q: Query,
         dnssec: bool,
+        cd: bool,
         servers: Vec<Upstream>,
         local: bool,
+        opts: FetchOpts,
         rt: Arc<Runtime>,
     ) -> (Flight, bool) {
-        self.fetch_coalesced_origin(key, route, q, dnssec, servers, local, rt, false)
+        self.fetch_coalesced_origin(key, route, q, dnssec, cd, servers, local, opts, rt, false)
             .await
     }
 
@@ -1196,20 +1755,21 @@ impl Resolver {
         route: &str,
         q: Query,
         dnssec: bool,
+        cd: bool,
         servers: Vec<Upstream>,
         local: bool,
+        opts: FetchOpts,
         rt: Arc<Runtime>,
         predicted: bool,
     ) -> (Flight, bool) {
         let me = self.clone();
         let fkey = format!("{key}@{route}");
-        let default_route = !local && route.is_empty();
         let (res, joined) = self
             .inner
             .flights
             .run(fkey, move || async move {
                 let (mut up, label) = me
-                    .fetch(&q, dnssec, &servers, default_route, &rt)
+                    .fetch(&q, dnssec, cd, &servers, &opts)
                     .await
                     .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                 let name = normalize(&q.name.to_ascii());
@@ -1220,6 +1780,7 @@ impl Resolver {
                     group: None,
                     steps: vec![],
                     decided_by: None,
+                    tags: 0,
                 };
                 me.rebinding(&mut up, &name, local, &rt, &mut scratch);
                 let info = Arc::new(crate::cache::AnswerInfo::from_message(&up));
@@ -1251,8 +1812,10 @@ impl Resolver {
         route: &str,
         q: Query,
         dnssec: bool,
+        cd: bool,
         servers: Vec<Upstream>,
         local: bool,
+        opts: FetchOpts,
         rt: Arc<Runtime>,
     ) {
         // Cheap pre-check; `run` dedups anyway if two refreshes race here.
@@ -1263,7 +1826,7 @@ impl Resolver {
         let me = self.clone();
         tokio::spawn(async move {
             let _ = me
-                .fetch_coalesced(key, &route, q, dnssec, servers, local, rt)
+                .fetch_coalesced(key, &route, q, dnssec, cd, servers, local, opts, rt)
                 .await;
         });
     }
@@ -1289,24 +1852,31 @@ impl Resolver {
         }
     }
 
-    /// Background loop: every `interval_secs`, refresh names expected in the current or next
-    /// hour-of-week whose cache entry is missing or expires within `lead_secs`. Rate limited.
+    /// Background loop: drains queued observations every 250 ms and, every `interval_secs`,
+    /// refreshes names expected in the current or next hour-of-week whose cache entry is
+    /// missing or expires within `lead_secs`. Rate limited.
     /// Holds only a weak handle so a dropped resolver ends the loop.
     async fn predict_loop(self) {
         let weak = Arc::downgrade(&self.inner);
         drop(self);
+        let mut next_pass = std::time::Instant::now();
         loop {
-            let interval = {
+            let now = std::time::Instant::now();
+            {
                 let Some(inner) = weak.upgrade() else { return };
                 let me = Resolver { inner };
-                let rt = me.rt();
-                let pc = rt.cfg.cache.predictive.clone();
-                if pc.enabled {
-                    me.predict_pass(&rt, &pc).await;
+                me.inner.predictor.drain();
+                if now >= next_pass {
+                    let rt = me.rt();
+                    let pc = rt.cfg.cache.predictive.clone();
+                    if pc.enabled {
+                        me.predict_pass(&rt, &pc).await;
+                    }
+                    next_pass =
+                        std::time::Instant::now() + Duration::from_secs(pc.interval_secs.max(1));
                 }
-                Duration::from_secs(pc.interval_secs.max(1))
-            };
-            tokio::time::sleep(interval).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -1331,12 +1901,23 @@ impl Resolver {
             }
             crate::cache::predict::PREFETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             n += 1;
+            let opts = FetchOpts {
+                strategy: None,
+                timeout: Duration::from_millis(rt.cfg.upstream.timeout_ms),
+                fallbacks: if !ctx.local && ctx.route.is_empty() {
+                    rt.fallback_upstreams.clone()
+                } else {
+                    Vec::new()
+                },
+                ecs: None,
+            };
             let me = self.clone();
             let rt = rt.clone();
             tokio::spawn(async move {
                 let _ = me
                     .fetch_coalesced_origin(
-                        key, &ctx.route, ctx.q, ctx.dnssec, servers, ctx.local, rt, true,
+                        key, &ctx.route, ctx.q, ctx.dnssec, false, servers, ctx.local, opts, rt,
+                        true,
                     )
                     .await;
             });
@@ -1344,7 +1925,8 @@ impl Resolver {
         n
     }
 
-    /// 7. Strip private addresses from public answers.
+    /// Stage 7: strip private addresses (A/AAAA and SVCB/HTTPS hints) from public answers and
+    /// additionals, and drop dangling CNAME chains left without a final target record.
     fn rebinding(&self, m: &mut Message, name: &str, local: bool, rt: &Runtime, trace: &mut Trace) {
         if !rt.cfg.rebinding.enabled || local {
             return;
@@ -1353,16 +1935,24 @@ impl Resolver {
             trace.step(Stage::Rebinding, "exempt", Some(d.clone()), None);
             return;
         }
-        let before = m.answers.len();
         let mut stripped = vec![];
-        m.answers.retain(|r| match r.data.ip_addr() {
-            Some(ip) if is_private(ip) => {
-                stripped.push(ip.to_string());
-                false
-            }
-            _ => true,
-        });
-        if m.answers.len() != before {
+        let ans_before = stripped.len();
+        m.answers
+            .retain_mut(|r| strip_private_record(r, &mut stripped));
+        let ans_stripped = stripped.len() > ans_before;
+        m.additionals
+            .retain_mut(|r| strip_private_record(r, &mut stripped));
+        if ans_stripped
+            && !m.answers.is_empty()
+            && m.queries.first().map(|q| q.query_type) != Some(RecordType::CNAME)
+            && m.answers
+                .iter()
+                .all(|r| matches!(r.record_type(), RecordType::CNAME | RecordType::RRSIG))
+        {
+            m.answers.clear();
+        }
+        if !stripped.is_empty() {
+            m.metadata.authentic_data = false;
             trace.step(Stage::Rebinding, "stripped", None, Some(stripped.join(",")));
         }
     }
@@ -1384,12 +1974,124 @@ impl Resolver {
         m
     }
 
-    /// NXDOMAIN for a blocked name. TTL: `blocking.nxdomain_ttl`, a group's `blocked_ttl`, raised
-    /// by `adaptive_ttl` for retry storms (group and client from the trace). Out of line so the
-    /// lookup path's code is unchanged; without those options the TTL is one field read.
+    /// Synthesize answers for static rewrites that include non-A/AAAA records
+    /// (`cname`, `txt`, `mx`, `srv`, `ptr`, `caa`).
+    #[cold]
     #[inline(never)]
-    fn nxdomain_blocked(&self, req: &Message, q: &Query, rt: &Runtime, trace: &Trace) -> Message {
-        let ttl = match rt.fixed_blocked_ttl {
+    fn synth_rich(
+        &self,
+        req: &Message,
+        q: &Query,
+        ips: &[IpAddr],
+        ttl: u32,
+        rich: &RichRecords,
+    ) -> Message {
+        let mut m = response_for(req, ResponseCode::NoError);
+        m.metadata.authoritative = true;
+        let rttl = rich.ttl;
+        match q.query_type {
+            RecordType::A => {
+                for ip in ips {
+                    if let IpAddr::V4(v4) = ip {
+                        m.add_answer(Record::from_rdata(q.name.clone(), ttl, RData::A(A(*v4))));
+                    }
+                }
+            }
+            RecordType::AAAA => {
+                for ip in ips {
+                    if let IpAddr::V6(v6) = ip {
+                        m.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            ttl,
+                            RData::AAAA(AAAA(*v6)),
+                        ));
+                    }
+                }
+            }
+            RecordType::CNAME => {
+                if let Some(target) = &rich.cname
+                    && let Ok(n) = to_fqdn(target)
+                {
+                    m.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        rttl,
+                        RData::CNAME(CNAME(n)),
+                    ));
+                }
+            }
+            RecordType::TXT => {
+                for s in &rich.txt {
+                    let chunks: Vec<Vec<u8>> = if s.is_empty() {
+                        vec![Vec::new()]
+                    } else {
+                        s.as_bytes().chunks(255).map(|c| c.to_vec()).collect()
+                    };
+                    if let Ok(t) = TXT::try_new(chunks.into_iter()) {
+                        m.add_answer(Record::from_rdata(q.name.clone(), rttl, RData::TXT(t)));
+                    }
+                }
+            }
+            RecordType::MX => {
+                for mx in &rich.mx {
+                    if let Ok(ex) = to_fqdn(&mx.exchange) {
+                        m.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            rttl,
+                            RData::MX(MX::new(mx.preference, ex)),
+                        ));
+                    }
+                }
+            }
+            RecordType::SRV => {
+                for srv in &rich.srv {
+                    if let Ok(target) = to_fqdn(&srv.target) {
+                        m.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            rttl,
+                            RData::SRV(SRV::new(srv.priority, srv.weight, srv.port, target)),
+                        ));
+                    }
+                }
+            }
+            RecordType::PTR => {
+                if let Some(target) = &rich.ptr
+                    && let Ok(n) = to_fqdn(target)
+                {
+                    m.add_answer(Record::from_rdata(q.name.clone(), rttl, RData::PTR(PTR(n))));
+                }
+            }
+            RecordType::CAA => {
+                for c in &rich.caa {
+                    let mut caa = CAA::new_issue(c.flags & 0x80 != 0, None, vec![]);
+                    caa.reserved_flags = c.flags & 0x7f;
+                    caa.tag = c.tag.clone();
+                    caa.value = c.value.as_bytes().to_vec();
+                    m.add_answer(Record::from_rdata(q.name.clone(), rttl, RData::CAA(caa)));
+                }
+            }
+            _ => {}
+        }
+        // RFC 1034 §3.6.2: a CNAME-only rewrite returns its CNAME for A/AAAA/any query.
+        if m.answers.is_empty()
+            && ips.is_empty()
+            && q.query_type != RecordType::CNAME
+            && let Some(target) = &rich.cname
+            && let Ok(n) = to_fqdn(target)
+        {
+            m.add_answer(Record::from_rdata(
+                q.name.clone(),
+                rttl,
+                RData::CNAME(CNAME(n)),
+            ));
+        }
+        if m.answers.is_empty() {
+            m.add_authority(soa_record(&q.name, rttl));
+        }
+        m
+    }
+
+    fn blocked_ttl(&self, rt: &Runtime, trace: &Trace) -> u32 {
+        match rt.fixed_blocked_ttl {
             Some(t) => t,
             None => {
                 let c = match trace.client {
@@ -1398,8 +2100,100 @@ impl Resolver {
                 };
                 self.blocked_ttl_slow(rt, trace.group.as_deref(), c, &trace.name)
             }
+        }
+    }
+
+    /// Build a blocked response honoring `blocking.response_mode`, per-group overrides,
+    /// `blocking.nxdomain_ttl` / `groups[].blocked_ttl` / `adaptive_ttl`, and optional RFC 8914 EDE.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn blocked_response(
+        &self,
+        req: &Message,
+        q: &Query,
+        rt: &Runtime,
+        trace: &Trace,
+        force_nxdomain: bool,
+        ede_code: u16,
+        ede_text: Option<&str>,
+    ) -> Message {
+        let ttl = self.blocked_ttl(rt, trace);
+        let (mode, custom_ips): (BlockResponseMode, &[IpAddr]) = if force_nxdomain {
+            (BlockResponseMode::Nxdomain, &[])
+        } else if let Some(g) = trace.group.as_deref()
+            && let Some((_, gm, gips)) = rt.group_responses.iter().find(|(n, _, _)| n == g)
+        {
+            let mode = gm.unwrap_or(rt.cfg.blocking.response_mode);
+            let ips = if gips.is_empty() {
+                rt.cfg.blocking.response_ip.as_slice()
+            } else {
+                gips.as_slice()
+            };
+            (mode, ips)
+        } else {
+            (
+                rt.cfg.blocking.response_mode,
+                rt.cfg.blocking.response_ip.as_slice(),
+            )
         };
-        self.nxdomain(req, q, ttl)
+        let mut m = match mode {
+            BlockResponseMode::Nxdomain => self.nxdomain(req, q, ttl),
+            BlockResponseMode::ZeroIp => {
+                let mut m = response_for(req, ResponseCode::NoError);
+                match q.query_type {
+                    RecordType::A => {
+                        m.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            ttl,
+                            RData::A(A(Ipv4Addr::UNSPECIFIED)),
+                        ));
+                    }
+                    RecordType::AAAA => {
+                        m.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            ttl,
+                            RData::AAAA(AAAA(Ipv6Addr::UNSPECIFIED)),
+                        ));
+                    }
+                    _ => {
+                        m.add_authority(soa_record(&q.name, ttl));
+                    }
+                }
+                m
+            }
+            BlockResponseMode::Nodata => {
+                let mut m = response_for(req, ResponseCode::NoError);
+                m.add_authority(soa_record(&q.name, ttl));
+                m
+            }
+            BlockResponseMode::Refused => response_for(req, ResponseCode::Refused),
+            BlockResponseMode::CustomIp => {
+                let mut m = response_for(req, ResponseCode::NoError);
+                for ip in custom_ips {
+                    match (ip, q.query_type) {
+                        (IpAddr::V4(v4), RecordType::A) => {
+                            m.add_answer(Record::from_rdata(q.name.clone(), ttl, RData::A(A(*v4))));
+                        }
+                        (IpAddr::V6(v6), RecordType::AAAA) => {
+                            m.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                ttl,
+                                RData::AAAA(AAAA(*v6)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if m.answers.is_empty() {
+                    m.add_authority(soa_record(&q.name, ttl));
+                }
+                m
+            }
+        };
+        if rt.cfg.blocking.ede {
+            attach_ede(req, &mut m, ede_code, ede_text);
+        }
+        m
     }
 
     #[cold]
@@ -1435,7 +2229,7 @@ impl Resolver {
     /// NXDOMAIN for `<public fqdn>.<search suffix>` without asking a forwarder / upstream.
     #[cold]
     #[inline(never)]
-    fn leak_answer(
+    fn leak_answer<const TRACE: bool>(
         &self,
         req: &Message,
         q: &Query,
@@ -1445,11 +2239,11 @@ impl Resolver {
         trace: &mut Trace,
     ) -> Option<Message> {
         let (fqdn, suffix) = crate::search_leak::leaked(name, sfx)?;
-        trace.decide(
+        trace.decide_if::<TRACE>(
             Stage::Rewrite,
             "nxdomain",
-            Some(format!("search_leak:{suffix}")),
-            Some(format!("{fqdn} + search suffix .{suffix}")),
+            || Some(format!("search_leak:{suffix}")),
+            || Some(format!("{fqdn} + search suffix .{suffix}")),
         );
         Some(self.nxdomain(req, q, ttl))
     }
@@ -1510,8 +2304,74 @@ impl Resolver {
     }
 }
 
+fn same_forwarders(
+    a: &[crate::config::ForwarderConfig],
+    b: &[crate::config::ForwarderConfig],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            normalize(&x.zone) == normalize(&y.zone)
+                && x.adguard == y.adguard
+                && x.servers == y.servers
+        })
+}
+
+fn same_rebinding(a: &crate::config::RebindingConfig, b: &crate::config::RebindingConfig) -> bool {
+    a.enabled == b.enabled
+        && a.private_domains.len() == b.private_domains.len()
+        && a.private_domains
+            .iter()
+            .zip(&b.private_domains)
+            .all(|(x, y)| normalize(x) == normalize(y))
+}
+
+fn strip_private_record(r: &mut Record, stripped: &mut Vec<String>) -> bool {
+    if let Some(ip) = r.data.ip_addr() {
+        if is_private(ip) {
+            stripped.push(ip.to_string());
+            return false;
+        }
+        return true;
+    }
+    let svcb = match &mut r.data {
+        RData::SVCB(s) => Some(s),
+        RData::HTTPS(h) => Some(&mut h.0),
+        _ => None,
+    };
+    if let Some(s) = svcb {
+        s.svc_params.retain_mut(|(_, val)| match val {
+            SvcParamValue::Ipv4Hint(h) => {
+                h.0.retain(|a| {
+                    let ip = IpAddr::V4(a.0);
+                    if is_private(ip) {
+                        stripped.push(ip.to_string());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                !h.0.is_empty()
+            }
+            SvcParamValue::Ipv6Hint(h) => {
+                h.0.retain(|a| {
+                    let ip = IpAddr::V6(a.0);
+                    if is_private(ip) {
+                        stripped.push(ip.to_string());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                !h.0.is_empty()
+            }
+            _ => true,
+        });
+    }
+    true
+}
+
 /// Record a post-resolution block (decision `cname` / `ip` feeds the metric action label).
-fn answer_blocked(trace: &mut Trace, b: crate::blocking::AnswerBlock) {
+fn answer_blocked<const TRACE: bool>(trace: &mut Trace, b: crate::blocking::AnswerBlock) {
     use crate::blocking::AnswerBlock;
     match b {
         AnswerBlock::Cname {
@@ -1521,21 +2381,23 @@ fn answer_blocked(trace: &mut Trace, b: crate::blocking::AnswerBlock) {
             rule,
             source,
         } => {
-            trace.decide(
+            trace.decide_if::<TRACE>(
                 Stage::Blocking,
                 "cname",
-                Some(rule),
-                Some(format!(
-                    "cname hop {hop} {target}: {source} (group {group})"
-                )),
+                || Some(rule),
+                || {
+                    Some(format!(
+                        "cname hop {hop} {target}: {source} (group {group})"
+                    ))
+                },
             );
         }
         AnswerBlock::Ip { group, ip, net } => {
-            trace.decide(
+            trace.decide_if::<TRACE>(
                 Stage::Blocking,
                 "ip",
-                Some(net),
-                Some(format!("answer {ip} (group {group})")),
+                || Some(net),
+                || Some(format!("answer {ip} (group {group})")),
             );
         }
     }
@@ -1550,8 +2412,16 @@ struct PredictCtx {
     local: bool,
 }
 
-/// Cache key: `name|qtype`, plus `|CLASS` for non-IN and `|do` for DNSSEC OK queries.
-fn cache_key(name: &str, q: &Query, dnssec: bool) -> String {
+/// Cache key: `name|qtype`, plus `|CLASS` for non-IN, `|do` for DNSSEC OK, `|cd` for CD=1,
+/// `|<pool>` for per-group upstream pools, and `|ecs=<net>` for client-derived ECS.
+fn cache_key(
+    name: &str,
+    q: &Query,
+    dnssec: bool,
+    cd: bool,
+    pool: Option<&str>,
+    ecs: Option<IpNet>,
+) -> String {
     let mut k = cache::key(name, q.query_type);
     if q.query_class != hickory_proto::rr::DNSClass::IN {
         k.push('|');
@@ -1560,7 +2430,207 @@ fn cache_key(name: &str, q: &Query, dnssec: bool) -> String {
     if dnssec {
         k.push_str("|do");
     }
+    if cd {
+        k.push_str("|cd");
+    }
+    if let Some(p) = pool {
+        k.push('|');
+        k.push_str(p);
+    }
+    if let Some(net) = ecs {
+        k.push_str("|ecs=");
+        k.push_str(&net.to_string());
+    }
     k
+}
+
+fn to_fqdn(s: &str) -> Result<Name> {
+    if s == "." {
+        return Ok(Name::root());
+    }
+    Ok(Name::from_ascii(format!("{}.", normalize(s)))?)
+}
+
+fn synth_cname(req: &Message, q: &Query, target: &str, ttl: u32) -> Message {
+    let mut m = response_for(req, ResponseCode::NoError);
+    m.metadata.authoritative = true;
+    if let Ok(n) = to_fqdn(target) {
+        m.add_answer(Record::from_rdata(
+            q.name.clone(),
+            ttl,
+            RData::CNAME(CNAME(n)),
+        ));
+    } else {
+        m.add_authority(soa_record(&q.name, ttl));
+    }
+    m
+}
+
+fn is_forced_nxdomain_canary(rt: &Runtime, name: &str) -> bool {
+    (rt.cfg.blocking.firefox_canary && name == crate::blocking::FIREFOX_CANARY)
+        || (rt.cfg.blocking.icloud_private_relay
+            && crate::blocking::ICLOUD_PRIVATE_RELAY_DOMAINS.contains(&name))
+}
+
+fn answer_block_detail(b: &crate::blocking::AnswerBlock) -> String {
+    match b {
+        crate::blocking::AnswerBlock::Cname { target, rule, .. } => {
+            format!("blocked cname {target} by {rule}")
+        }
+        crate::blocking::AnswerBlock::Ip { ip, net, .. } => {
+            format!("blocked ip {ip} in {net}")
+        }
+    }
+}
+
+/// Attach RFC 8914 Extended DNS Error (EDNS0 option 15) when the client sent EDNS0.
+fn attach_ede(req: &Message, resp: &mut Message, info_code: u16, extra: Option<&str>) {
+    if req.edns.is_none() {
+        return;
+    }
+    let Some(edns) = resp.edns.as_mut() else {
+        return;
+    };
+    let mut data = Vec::with_capacity(2 + extra.map_or(0, str::len));
+    data.extend_from_slice(&info_code.to_be_bytes());
+    if let Some(txt) = extra {
+        data.extend_from_slice(txt.as_bytes());
+    }
+    edns.options_mut().insert(EdnsOption::Unknown(15, data));
+}
+
+fn req_wants_nsid(req: &Message) -> bool {
+    req.edns
+        .as_ref()
+        .is_some_and(|e| e.options().get(EdnsCode::NSID).is_some())
+}
+
+fn attach_nsid(resp: &mut Message, nsid: &str) {
+    if let Some(edns) = resp.edns.as_mut()
+        && let Ok(payload) = NSIDPayload::new(nsid.as_bytes().to_vec())
+    {
+        edns.options_mut().insert(EdnsOption::NSID(payload));
+    }
+}
+
+/// Compute the RFC 7871 Client Subnet `(truncated_net, is_client_derived)` for upstream queries.
+fn ecs_subnet(cfg: Option<&EcsConfig>, client: IpAddr) -> Option<(IpNet, bool)> {
+    let cfg = cfg.filter(|c| c.enabled)?;
+    let (ip, derived) = match cfg.custom_ip {
+        Some(custom) => (custom, false),
+        None if !is_private(client) => (client, true),
+        None => return None,
+    };
+    let prefix = match ip {
+        IpAddr::V4(_) => cfg.ipv4_prefix.min(32),
+        IpAddr::V6(_) => cfg.ipv6_prefix.min(128),
+    };
+    let net = IpNet::new(ip, prefix).ok()?.trunc();
+    Some((net, derived))
+}
+
+/// Synthesize RFC 9462 DDR (`_dns.resolver.arpa`) SVCB records for configured encrypted transports.
+#[cold]
+#[inline(never)]
+fn synth_ddr(req: &Message, q: &Query, tls: &crate::tls_listen::TlsConfig) -> Message {
+    let ddr = &tls.ddr;
+    let ttl = ddr.ttl;
+    let mut m = response_for(req, ResponseCode::NoError);
+    m.metadata.authoritative = true;
+    if !matches!(q.query_type, RecordType::SVCB | RecordType::ANY) {
+        m.add_authority(soa_record(&q.name, ttl));
+        return m;
+    }
+    let Some(target) = ddr.hostname.as_deref().and_then(|h| to_fqdn(h).ok()) else {
+        m.add_authority(soa_record(&q.name, ttl));
+        return m;
+    };
+    let mut prio: u16 = 1;
+    let push_hints = |params: &mut Vec<(SvcParamKey, SvcParamValue)>| {
+        if !ddr.ipv4.is_empty() {
+            params.push((
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(ddr.ipv4.iter().copied().map(A).collect())),
+            ));
+        }
+        if !ddr.ipv6.is_empty() {
+            params.push((
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(ddr.ipv6.iter().copied().map(AAAA).collect())),
+            ));
+        }
+    };
+    // DoT (alpn="dot")
+    if ddr.dot_port.is_some() || !tls.dot_listen.is_empty() {
+        let port = ddr
+            .dot_port
+            .or_else(|| tls.dot_listen.first().map(|a| a.port()))
+            .unwrap_or(853);
+        let mut params = vec![(
+            SvcParamKey::Alpn,
+            SvcParamValue::Alpn(Alpn(vec!["dot".into()])),
+        )];
+        params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
+        push_hints(&mut params);
+        m.add_answer(Record::from_rdata(
+            q.name.clone(),
+            ttl,
+            RData::SVCB(SVCB::new(prio, target.clone(), params)),
+        ));
+        prio += 1;
+    }
+    // DoH (alpn="h2", dohpath)
+    if ddr.doh_port.is_some() || !tls.doh_listen.is_empty() {
+        let port = ddr
+            .doh_port
+            .or_else(|| tls.doh_listen.first().map(|a| a.port()))
+            .unwrap_or(443);
+        let raw_path = ddr.doh_path.as_deref().unwrap_or(&tls.doh_path);
+        let dohpath = if raw_path.contains("{?dns}") {
+            raw_path.to_string()
+        } else {
+            format!("{raw_path}{{?dns}}")
+        };
+        let mut params = vec![(
+            SvcParamKey::Alpn,
+            SvcParamValue::Alpn(Alpn(vec!["h2".into()])),
+        )];
+        params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
+        push_hints(&mut params);
+        // RFC 9461 SvcParamKey 7 = dohpath
+        params.push((
+            SvcParamKey::Unknown(7),
+            SvcParamValue::Unknown(Unknown(dohpath.into_bytes())),
+        ));
+        m.add_answer(Record::from_rdata(
+            q.name.clone(),
+            ttl,
+            RData::SVCB(SVCB::new(prio, target.clone(), params)),
+        ));
+        prio += 1;
+    }
+    // DoQ (alpn="doq")
+    if ddr.doq_port.is_some() || !tls.doq_listen.is_empty() {
+        let port = ddr
+            .doq_port
+            .or_else(|| tls.doq_listen.first().map(|a| a.port()))
+            .unwrap_or(853);
+        let mut params = vec![(
+            SvcParamKey::Alpn,
+            SvcParamValue::Alpn(Alpn(vec!["doq".into()])),
+        )];
+        params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
+        push_hints(&mut params);
+        m.add_answer(Record::from_rdata(
+            q.name.clone(),
+            ttl,
+            RData::SVCB(SVCB::new(prio, target, params)),
+        ));
+    }
+    if m.answers.is_empty() {
+        m.add_authority(soa_record(&q.name, ttl));
+    }
+    m
 }
 
 /// Plugin view of the query (cheap to clone into hooks).
@@ -1582,7 +2652,7 @@ fn plugin_rule(name: &str, hook: &str) -> String {
 }
 
 /// Record a failed hot call; returns the response to send for `fail_closed`.
-fn plugin_failed(
+fn plugin_failed<const TRACE: bool>(
     trace: &mut Trace,
     name: &str,
     hook: &str,
@@ -1593,20 +2663,20 @@ fn plugin_failed(
     use crate::plugins::config::FailurePolicy;
     match policy {
         FailurePolicy::FailOpen => {
-            trace.step(
+            trace.step_if::<TRACE>(
                 Stage::Plugin,
                 "error_fail_open",
-                Some(plugin_rule(name, hook)),
-                Some(error),
+                || Some(plugin_rule(name, hook)),
+                || Some(error),
             );
             None
         }
         FailurePolicy::FailClosed => {
-            trace.decide(
+            trace.decide_if::<TRACE>(
                 Stage::Plugin,
                 "servfail",
-                Some(plugin_rule(name, hook)),
-                Some(format!("fail_closed: {error}")),
+                || Some(plugin_rule(name, hook)),
+                || Some(format!("fail_closed: {error}")),
             );
             Some(Outcome::Respond(response_for(req, ResponseCode::ServFail)))
         }
@@ -1614,7 +2684,7 @@ fn plugin_failed(
 }
 
 /// Final stage: `response.post` for every plugin in order.
-async fn plugin_post(
+async fn plugin_post<const TRACE: bool>(
     hot: &[Arc<crate::plugins::runtime::Loaded>],
     pq: &PQuery,
     mut m: Message,
@@ -1633,33 +2703,35 @@ async fn plugin_post(
         let view = to_plugin_response(&m);
         match p.post(&pq.0, &view).await {
             Hot::Skipped => {}
-            Hot::Ok(None) => trace.step(
+            Hot::Ok(None) => trace.step_if::<TRACE>(
                 Stage::Plugin,
                 "unchanged",
-                Some(plugin_rule(p.name(), POST)),
-                None,
+                || Some(plugin_rule(p.name(), POST)),
+                || None,
             ),
             Hot::Ok(Some(r)) => match from_plugin_response(&m, &q, &r, &m.answers) {
                 Ok(mut new) => {
                     new.authorities = std::mem::take(&mut m.authorities);
                     new.additionals = std::mem::take(&mut m.additionals);
                     new.metadata.authoritative = m.metadata.authoritative;
-                    let detail = format!(
-                        "rcode {}, {} -> {} answers",
-                        new.metadata.response_code,
-                        m.answers.len(),
-                        new.answers.len()
-                    );
-                    trace.step(
+                    let old_len = m.answers.len();
+                    trace.step_if::<TRACE>(
                         Stage::Plugin,
                         "modified",
-                        Some(plugin_rule(p.name(), POST)),
-                        Some(detail),
+                        || Some(plugin_rule(p.name(), POST)),
+                        || {
+                            Some(format!(
+                                "rcode {}, {} -> {} answers",
+                                new.metadata.response_code,
+                                old_len,
+                                new.answers.len()
+                            ))
+                        },
                     );
                     m = new;
                 }
                 Err(e) => {
-                    if let Some(Outcome::Respond(r)) = plugin_failed(
+                    if let Some(Outcome::Respond(r)) = plugin_failed::<TRACE>(
                         trace,
                         p.name(),
                         POST,
@@ -1673,7 +2745,7 @@ async fn plugin_post(
             },
             Hot::Failed { error, policy } => {
                 if let Some(Outcome::Respond(r)) =
-                    plugin_failed(trace, p.name(), POST, error, policy, req)
+                    plugin_failed::<TRACE>(trace, p.name(), POST, error, policy, req)
                 {
                     return r;
                 }
@@ -1781,16 +2853,117 @@ mod tests {
             "192.168.0.1",
             "172.16.0.1",
             "127.0.0.1",
+            "0.1.2.3",
             "100.64.1.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.255",
             "fd00::1",
             "fe80::1",
+            "fec0::1",
+            "::10.0.0.1",
             "::ffff:10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:c0a8:101::1",
+            "2001::1",
         ] {
             assert!(is_private(p.parse().unwrap()), "{p}");
         }
-        for p in ["1.1.1.1", "2606:4700::1111", "100.128.0.1"] {
+        for p in [
+            "1.1.1.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "2001:db8::1",
+            "100.128.0.1",
+        ] {
             assert!(!is_private(p.parse().unwrap()), "{p}");
         }
+    }
+
+    #[test]
+    fn rebinding_strips_additionals_svcb_hints_and_dangling_cnames() {
+        use hickory_proto::rr::rdata::{
+            CNAME, HTTPS, SVCB,
+            svcb::{IpHint, SvcParamKey},
+        };
+        let cfg = Config::default();
+        let r = Resolver::new(&cfg).unwrap();
+        let rt = r.rt();
+
+        // 1. Dangling CNAME left when all target A records are private -> cleared.
+        let mut m = Message::response(1, OpCode::Query);
+        let qn = Name::from_ascii("evil.example.").unwrap();
+        let tn = Name::from_ascii("router.internal.").unwrap();
+        m.add_query(Query::query(qn.clone(), RecordType::A));
+        m.add_answer(Record::from_rdata(
+            qn.clone(),
+            60,
+            RData::CNAME(CNAME(tn.clone())),
+        ));
+        m.add_answer(Record::from_rdata(
+            tn.clone(),
+            60,
+            RData::A(A("192.168.1.1".parse().unwrap())),
+        ));
+        m.add_additional(Record::from_rdata(
+            tn.clone(),
+            60,
+            RData::AAAA(AAAA("64:ff9b::10.0.0.1".parse().unwrap())),
+        ));
+        m.metadata.authentic_data = true;
+        let mut tr = Trace {
+            name: "evil.example".into(),
+            qtype: "A".into(),
+            client: IpAddr::from([127, 0, 0, 1]),
+            group: None,
+            steps: vec![],
+            decided_by: None,
+            tags: 0,
+        };
+        r.rebinding(&mut m, "evil.example", false, &rt, &mut tr);
+        assert!(m.answers.is_empty(), "dangling CNAME must be cleared");
+        assert!(
+            m.additionals.is_empty(),
+            "private additional must be stripped"
+        );
+        assert!(!m.metadata.authentic_data);
+
+        // 2. CNAME kept when at least one public A survives; SVCB/HTTPS private hints stripped.
+        let mut m2 = Message::response(2, OpCode::Query);
+        m2.add_query(Query::query(qn.clone(), RecordType::HTTPS));
+        let svcb = SVCB::new(
+            1,
+            Name::root(),
+            vec![
+                (
+                    SvcParamKey::Ipv4Hint,
+                    SvcParamValue::Ipv4Hint(IpHint(vec![
+                        A("10.0.0.1".parse().unwrap()),
+                        A("203.0.113.5".parse().unwrap()),
+                    ])),
+                ),
+                (
+                    SvcParamKey::Ipv6Hint,
+                    SvcParamValue::Ipv6Hint(IpHint(vec![AAAA("64:ff9b::1".parse().unwrap())])),
+                ),
+            ],
+        );
+        m2.add_answer(Record::from_rdata(qn, 60, RData::HTTPS(HTTPS(svcb))));
+        r.rebinding(&mut m2, "evil.example", false, &rt, &mut tr);
+        assert_eq!(m2.answers.len(), 1);
+        let RData::HTTPS(h) = &m2.answers[0].data else {
+            panic!("expected HTTPS");
+        };
+        assert_eq!(h.0.svc_params.len(), 1, "empty ipv6hint param removed");
+        let SvcParamValue::Ipv4Hint(v4) = &h.0.svc_params[0].1 else {
+            panic!("expected ipv4hint");
+        };
+        assert_eq!(v4.0, vec![A("203.0.113.5".parse().unwrap())]);
     }
     /// UDP upstream answering A 203.0.113.9 (TTL 60), counting queries.
     async fn counting_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -1904,5 +3077,722 @@ mod tests {
                 .predictor_started
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+
+    #[tokio::test]
+    async fn cache_hit_strips_opt_enforces_ad_and_partitions_cd() {
+        use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let saw_cd = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let saw_cd2 = saw_cd.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                saw_cd2.lock().unwrap().push(req.metadata.checking_disabled);
+                let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                resp.metadata.authoritative = true;
+                resp.metadata.authentic_data = !req.metadata.checking_disabled;
+                let q = req.queries[0].clone();
+                resp.add_query(q.clone());
+                let ip = if req.metadata.checking_disabled {
+                    "203.0.113.2"
+                } else {
+                    "203.0.113.1"
+                };
+                resp.add_answer(Record::from_rdata(
+                    q.name.clone(),
+                    90,
+                    RData::A(A(ip.parse().unwrap())),
+                ));
+                let mut e = Edns::new();
+                e.set_max_payload(4096);
+                e.options_mut().insert(EdnsOption::Unknown(
+                    u16::from(EdnsCode::NSID),
+                    b"leak".to_vec(),
+                ));
+                resp.set_edns(e);
+                sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![format!("udp://{addr}")];
+        cfg.blocking.enabled = false;
+        cfg.cache.min_ttl = 0;
+        let r = Resolver::new(&cfg).unwrap();
+        let client: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // 1. Plain non-EDNS query (AD=0, DO=0, CD=0): miss then cache hit.
+        let q_plain = a_query("secure.test.", 1);
+        let w1 = r
+            .handle_bytes_meta(&q_plain.to_vec().unwrap(), client)
+            .await
+            .unwrap();
+        assert_eq!(w1.client_udp_max, 512);
+        assert_eq!(w1.min_ttl, 90);
+        let m1 = Message::from_vec(&w1.bytes).unwrap();
+        assert!(m1.edns.is_none(), "miss: no OPT for non-EDNS client");
+        assert!(
+            !m1.metadata.authentic_data,
+            "miss: AD cleared when AD=0 & DO=0"
+        );
+        assert!(!m1.metadata.authoritative);
+
+        let w2 = r
+            .handle_bytes_meta(&q_plain.to_vec().unwrap(), client)
+            .await
+            .unwrap();
+        assert!(w2.min_ttl <= 90 && w2.min_ttl > 0);
+        let m2 = Message::from_vec(&w2.bytes).unwrap();
+        assert!(m2.edns.is_none(), "hit: no OPT for non-EDNS client");
+        assert!(
+            !m2.metadata.authentic_data,
+            "hit: AD cleared when AD=0 & DO=0"
+        );
+        assert!(!m2.metadata.authoritative);
+
+        // 2. EDNS client with AD=1 hits same cache entry: gets clean OPT (no NSID) + AD=1.
+        let mut q_ad = a_query("secure.test.", 2);
+        q_ad.metadata.authentic_data = true;
+        let mut e = Edns::new();
+        e.set_max_payload(1400);
+        q_ad.set_edns(e);
+        let w3 = r
+            .handle_bytes_meta(&q_ad.to_vec().unwrap(), client)
+            .await
+            .unwrap();
+        assert_eq!(w3.client_udp_max, 1400);
+        let m3 = Message::from_vec(&w3.bytes).unwrap();
+        assert!(
+            m3.metadata.authentic_data,
+            "hit: AD preserved for AD=1 client"
+        );
+        let opt = m3.edns.as_ref().expect("clean OPT for EDNS client");
+        assert!(
+            opt.options().options.is_empty(),
+            "upstream NSID must not leak"
+        );
+
+        // 3. CD=1 client misses CD=0 cache, forwards CD=1 upstream, gets separate cached answer.
+        let mut q_cd = a_query("secure.test.", 3);
+        q_cd.metadata.checking_disabled = true;
+        let w4 = r
+            .handle_bytes_meta(&q_cd.to_vec().unwrap(), client)
+            .await
+            .unwrap();
+        let m4 = Message::from_vec(&w4.bytes).unwrap();
+        assert!(m4.metadata.checking_disabled);
+        assert_eq!(
+            m4.answers[0].data.ip_addr(),
+            Some("203.0.113.2".parse().unwrap())
+        );
+        assert_eq!(*saw_cd.lock().unwrap(), vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn reload_invalidates_cache_on_forwarder_or_rebinding_change() {
+        let (up, count) = counting_upstream().await;
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![up.clone()];
+        cfg.blocking.enabled = false;
+        let r = Resolver::new(&cfg).unwrap();
+        let client: IpAddr = "127.0.0.1".parse().unwrap();
+
+        r.handle(client, &a_query("a.test.", 1)).await;
+        r.handle(client, &a_query("a.test.", 2)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Changing rebinding.private_domains invalidates cache.
+        cfg.rebinding.private_domains.push("corp.example".into());
+        r.reload(&cfg).unwrap();
+        r.handle(client, &a_query("a.test.", 3)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Changing forwarders invalidates cache.
+        cfg.forwarders.push(crate::config::ForwarderConfig {
+            zone: "corp.example".into(),
+            adguard: None,
+            servers: vec![up],
+        });
+        r.reload(&cfg).unwrap();
+        r.handle(client, &a_query("a.test.", 4)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    fn query_of(name: &str, qtype: RecordType, id: u16) -> Message {
+        let mut m = Message::query();
+        m.metadata.id = id;
+        m.metadata.recursion_desired = true;
+        m.add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
+        m
+    }
+
+    #[tokio::test]
+    async fn rich_static_rewrites_synthesize_all_record_types() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "blocking": { "enabled": false },
+              "rewrites": [
+                { "name": "alias.lan", "cname": "target.lan", "ttl": 120 },
+                { "name": "mail.lan", "answer": "192.168.1.10", "txt": ["v=spf1 -all", "extra"], "mx": [{"preference": 10, "exchange": "mx1.lan"}], "caa": [{"flags": 0, "tag": "issue", "value": "letsencrypt.org"}], "ttl": 60 },
+                { "name": "_sip._tcp.lan", "srv": [{"priority": 5, "weight": 10, "port": 5060, "target": "sip.lan"}], "ttl": 90 },
+                { "name": "10.1.168.192.in-addr.arpa", "ptr": "mail.lan", "ttl": 45 }
+              ]
+            }"#,
+            "t.jsonc",
+        )
+        .unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+        let client: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // CNAME-only returns CNAME for A, AAAA, and CNAME queries.
+        for qt in [RecordType::A, RecordType::AAAA, RecordType::CNAME] {
+            let (out, _) = r.handle(client, &query_of("alias.lan.", qt, 1)).await;
+            let m = out.into_message().unwrap();
+            assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(m.answers.len(), 1);
+            assert_eq!(m.answers[0].ttl, 120);
+            assert_eq!(m.answers[0].record_type(), RecordType::CNAME);
+            assert_eq!(m.answers[0].data.to_string(), "target.lan.");
+        }
+
+        // Combined A + TXT + MX + CAA
+        let m = r
+            .handle(client, &query_of("mail.lan.", RecordType::A, 2))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(
+            m.answers[0].data.ip_addr(),
+            Some("192.168.1.10".parse().unwrap())
+        );
+        let m = r
+            .handle(client, &query_of("mail.lan.", RecordType::TXT, 3))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.answers.len(), 2);
+        assert_eq!(m.answers[0].record_type(), RecordType::TXT);
+        let m = r
+            .handle(client, &query_of("mail.lan.", RecordType::MX, 4))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(m.answers[0].record_type(), RecordType::MX);
+        let m = r
+            .handle(client, &query_of("mail.lan.", RecordType::CAA, 5))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(m.answers[0].record_type(), RecordType::CAA);
+        // Mismatched qtype -> NODATA with SOA
+        let m = r
+            .handle(client, &query_of("mail.lan.", RecordType::AAAA, 6))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+        assert!(m.answers.is_empty());
+        assert_eq!(m.authorities.len(), 1);
+
+        // SRV
+        let m = r
+            .handle(client, &query_of("_sip._tcp.lan.", RecordType::SRV, 7))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(m.answers[0].record_type(), RecordType::SRV);
+        assert_eq!(m.answers[0].ttl, 90);
+
+        // PTR
+        let m = r
+            .handle(
+                client,
+                &query_of("10.1.168.192.in-addr.arpa.", RecordType::PTR, 8),
+            )
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(m.answers[0].record_type(), RecordType::PTR);
+        assert_eq!(m.answers[0].data.to_string(), "mail.lan.");
+    }
+
+    #[tokio::test]
+    async fn block_response_modes_ede_and_icloud_private_relay() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "acl": { "allow": ["10.0.0.0/8"] },
+              "blocking": {
+                "enabled": true,
+                "nxdomain_ttl": 45,
+                "response_mode": "zero_ip",
+                "ede": true,
+                "icloud_private_relay": true,
+                "groups": [
+                  { "name": "default_zero", "clients": ["10.0.1.0/24"], "block": ["ads.test"] },
+                  { "name": "nodata_g", "clients": ["10.0.2.0/24"], "block": ["ads.test"], "response_mode": "nodata" },
+                  { "name": "refused_g", "clients": ["10.0.3.0/24"], "block": ["ads.test"], "response_mode": "refused" },
+                  { "name": "custom_g", "clients": ["10.0.4.0/24"], "block": ["ads.test"], "response_mode": "custom_ip", "response_ip": ["192.0.2.55"] }
+                ]
+              }
+            }"#,
+            "t.jsonc",
+        )
+        .unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+
+        // ZeroIp + EDNS0 -> 0.0.0.0 (A), :: (AAAA), NODATA (TXT), plus EDE code 17 (Filtered for group block)
+        let mut req_edns = query_of("ads.test.", RecordType::A, 1);
+        req_edns.set_edns(Edns::new());
+        let m = r
+            .handle("10.0.1.5".parse().unwrap(), &req_edns)
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            m.answers[0].data.ip_addr(),
+            Some("0.0.0.0".parse().unwrap())
+        );
+        assert_eq!(m.answers[0].ttl, 45);
+        let ede = m
+            .edns
+            .as_ref()
+            .unwrap()
+            .options()
+            .get(EdnsCode::Unknown(15))
+            .expect("EDE option present");
+        let EdnsOption::Unknown(15, data) = ede else {
+            panic!("expected Unknown(15)");
+        };
+        assert_eq!(u16::from_be_bytes([data[0], data[1]]), 17);
+
+        let m6 = r
+            .handle(
+                "10.0.1.5".parse().unwrap(),
+                &query_of("ads.test.", RecordType::AAAA, 2),
+            )
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m6.answers[0].data.ip_addr(), Some("::".parse().unwrap()));
+        assert!(m6.edns.is_none(), "no EDE without client EDNS0");
+
+        // iCloud Private Relay ALWAYS answers NXDOMAIN even under zero_ip!
+        for canary in ["mask.icloud.com.", "mask-h2.icloud.com."] {
+            let m = r
+                .handle(
+                    "10.0.1.5".parse().unwrap(),
+                    &query_of(canary, RecordType::A, 3),
+                )
+                .await
+                .0
+                .into_message()
+                .unwrap();
+            assert_eq!(
+                m.metadata.response_code,
+                ResponseCode::NXDomain,
+                "{canary} must be NXDOMAIN"
+            );
+        }
+
+        // Per-group overrides: nodata, refused, custom_ip
+        let m = r
+            .handle(
+                "10.0.2.5".parse().unwrap(),
+                &query_of("ads.test.", RecordType::A, 4),
+            )
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+        assert!(m.answers.is_empty() && m.authorities.len() == 1);
+
+        let m = r
+            .handle(
+                "10.0.3.5".parse().unwrap(),
+                &query_of("ads.test.", RecordType::A, 5),
+            )
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::Refused);
+
+        let m = r
+            .handle(
+                "10.0.4.5".parse().unwrap(),
+                &query_of("ads.test.", RecordType::A, 6),
+            )
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            m.answers[0].data.ip_addr(),
+            Some("192.0.2.55".parse().unwrap())
+        );
+        // CustomIp IPv6 fallback to NODATA when only IPv4 configured
+        let m6 = r
+            .handle(
+                "10.0.4.5".parse().unwrap(),
+                &query_of("ads.test.", RecordType::AAAA, 7),
+            )
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(m6.metadata.response_code, ResponseCode::NoError);
+        assert!(m6.answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn safesearch_and_block_qtypes() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "acl": { "allow": ["10.0.0.0/8"] },
+              "blocking": {
+                "enabled": true,
+                "groups": [
+                  {
+                    "name": "kids",
+                    "clients": ["10.0.1.0/24"],
+                    "safesearch": { "enabled": true, "youtube": "strict" },
+                    "block_qtypes": ["AAAA", "HTTPS"]
+                  },
+                  {
+                    "name": "teens",
+                    "clients": ["10.0.2.0/24"],
+                    "safesearch": { "enabled": true, "youtube": "moderate" }
+                  }
+                ]
+              }
+            }"#,
+            "t.jsonc",
+        )
+        .unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+        let kids: IpAddr = "10.0.1.9".parse().unwrap();
+        let teens: IpAddr = "10.0.2.9".parse().unwrap();
+
+        // block_qtypes returns clean NODATA
+        let (out, tr) = r
+            .handle(kids, &query_of("example.com.", RecordType::AAAA, 1))
+            .await;
+        let m = out.into_message().unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+        assert!(m.answers.is_empty());
+        assert_eq!(tr.decided_by, Some(Stage::Blocking));
+        assert_eq!(tr.steps.last().unwrap().decision, "block_qtype");
+
+        // SafeSearch CNAMEs
+        for (domain, expected) in [
+            ("www.google.com.", "forcesafesearch.google.com."),
+            ("google.co.uk.", "forcesafesearch.google.com."),
+            ("www.bing.com.", "strict.bing.com."),
+            ("duckduckgo.com.", "safe.duckduckgo.com."),
+            ("www.youtube.com.", "restrict.youtube.com."),
+            ("youtubei.googleapis.com.", "restrict.youtube.com."),
+        ] {
+            let (out, tr) = r.handle(kids, &query_of(domain, RecordType::A, 2)).await;
+            let m = out.into_message().unwrap();
+            assert_eq!(m.answers.len(), 1, "{domain}");
+            assert_eq!(m.answers[0].record_type(), RecordType::CNAME);
+            assert_eq!(m.answers[0].data.to_string(), expected, "{domain}");
+            assert_eq!(tr.steps.last().unwrap().decision, "safesearch");
+        }
+        // Moderate YouTube
+        let m = r
+            .handle(teens, &query_of("www.youtube.com.", RecordType::A, 3))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(
+            m.answers[0].data.to_string(),
+            "restrictmoderate.youtube.com."
+        );
+    }
+
+    /// Fake UDP upstream answering a fixed IP and recording received ECS subnets.
+    async fn fixed_ip_upstream(
+        ip: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Option<ClientSubnet>>>>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let ecs = req
+                    .edns
+                    .as_ref()
+                    .and_then(|e| e.options().get(EdnsCode::Subnet))
+                    .and_then(|o| match o {
+                        EdnsOption::Subnet(s) => Some(*s),
+                        _ => None,
+                    });
+                seen2.lock().unwrap().push(ecs);
+                let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                let q = req.queries[0].clone();
+                resp.add_query(q.clone());
+                resp.add_answer(Record::from_rdata(
+                    q.name.clone(),
+                    120,
+                    RData::A(A(ip.parse().unwrap())),
+                ));
+                sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+            }
+        });
+        (format!("udp://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn upstream_pools_ecs_nsid_client_id_and_ddr() {
+        let (default_up, default_ecs) = fixed_ip_upstream("203.0.113.10").await;
+        let (family_up, family_ecs) = fixed_ip_upstream("203.0.113.20").await;
+        let json = format!(
+            r#"{{
+              "server": {{
+                "nsid": "warren-node-1",
+                "tls": {{
+                  "cert_file": "c.pem",
+                  "key_file": "k.pem",
+                  "dot_listen": ["0.0.0.0:853"],
+                  "doh_listen": ["0.0.0.0:443"],
+                  "doq_listen": ["0.0.0.0:853"],
+                  "ddr": {{
+                    "enabled": true,
+                    "hostname": "dns.example.test",
+                    "ipv4": ["192.0.2.1"],
+                    "ipv6": ["2001:db8::1"],
+                    "ttl": 1800
+                  }}
+                }}
+              }},
+              "acl": {{ "allow": ["0.0.0.0/0"] }},
+              "upstream": {{
+                "servers": ["{default_up}"],
+                "pools": {{
+                  "family": {{ "servers": ["{family_up}"], "strategy": "strict_order" }}
+                }},
+                "ecs": {{ "enabled": true, "ipv4_prefix": 24 }}
+              }},
+              "blocking": {{
+                "enabled": true,
+                "groups": [
+                  {{ "name": "lan", "clients": ["192.168.0.0/16"] }},
+                  {{ "name": "kids", "clients": ["10.0.0.0/8"], "client_ids": ["kids-ipad"], "upstream": "family" }}
+                ]
+              }}
+            }}"#
+        );
+        let cfg = Config::from_jsonc(&json, "t.jsonc").unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+
+        // 1. Per-group pool routing + cache isolation + ClientID priority over IP CIDR!
+        let m_lan = r
+            .handle("192.168.1.5".parse().unwrap(), &a_query("shared.test.", 1))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(
+            m_lan.answers[0].data.ip_addr(),
+            Some("203.0.113.10".parse().unwrap())
+        );
+        // Same LAN IP, but with client_id="kids-ipad" -> routed to kids group -> family pool!
+        let (out_cid, tr_cid) = r
+            .handle_with_client_id(
+                "192.168.1.5".parse().unwrap(),
+                &a_query("shared.test.", 2),
+                Some("kids-ipad"),
+            )
+            .await;
+        assert_eq!(tr_cid.group.as_deref(), Some("kids"));
+        let m_cid = out_cid.into_message().unwrap();
+        assert_eq!(
+            m_cid.answers[0].data.ip_addr(),
+            Some("203.0.113.20".parse().unwrap()),
+            "pool answer must not be polluted by default cache"
+        );
+        // Private IP sent no ECS upstream.
+        assert_eq!(*default_ecs.lock().unwrap(), vec![None]);
+        assert_eq!(*family_ecs.lock().unwrap(), vec![None]);
+
+        // 2. Public client IP sends truncated /24 ECS and partitions cache per subnet.
+        let pub1: IpAddr = "198.51.100.42".parse().unwrap();
+        let pub2: IpAddr = "198.51.101.7".parse().unwrap();
+        r.handle(pub1, &a_query("geo.test.", 3)).await;
+        r.handle(pub2, &a_query("geo.test.", 4)).await;
+        let seen = default_ecs.lock().unwrap().clone();
+        assert_eq!(
+            seen[1],
+            Some(ClientSubnet::new("198.51.100.0".parse().unwrap(), 24, 0))
+        );
+        assert_eq!(
+            seen[2],
+            Some(ClientSubnet::new("198.51.101.0".parse().unwrap(), 24, 0))
+        );
+
+        // 3. NSID returned on cache hit ONLY when client requests EDNS0 NSID option.
+        let mut q_nsid = a_query("shared.test.", 5);
+        let mut e = Edns::new();
+        e.options_mut()
+            .insert(EdnsOption::NSID(NSIDPayload::new(vec![]).unwrap()));
+        q_nsid.set_edns(e);
+        let m_nsid = r
+            .handle("192.168.1.5".parse().unwrap(), &q_nsid)
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        let Some(EdnsOption::NSID(payload)) = m_nsid
+            .edns
+            .as_ref()
+            .and_then(|e| e.options().get(EdnsCode::NSID))
+        else {
+            panic!("expected NSID option on cached response");
+        };
+        assert_eq!(payload.as_ref(), b"warren-node-1");
+
+        // 4. DDR `_dns.resolver.arpa` SVCB synthesis (DoT, DoH, DoQ) + wire round-trip.
+        let (out_ddr, tr_ddr) = r
+            .handle(
+                "192.168.1.5".parse().unwrap(),
+                &query_of("_dns.resolver.arpa.", RecordType::SVCB, 6),
+            )
+            .await;
+        assert_eq!(tr_ddr.steps.last().unwrap().decision, "ddr");
+        let wire = out_ddr.to_wire().expect("DDR SVCB must encode cleanly");
+        let m_ddr = Message::from_vec(&wire).expect("DDR SVCB must decode cleanly");
+        assert_eq!(m_ddr.answers.len(), 3);
+        assert!(m_ddr.answers.iter().all(|a| a.ttl == 1800));
+        let alpns: Vec<String> = m_ddr
+            .answers
+            .iter()
+            .filter_map(|a| match &a.data {
+                RData::SVCB(s) => s.svc_params.iter().find_map(|(_, v)| match v {
+                    SvcParamValue::Alpn(alpn) => alpn.0.first().cloned(),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alpns, vec!["dot", "h2", "doq"]);
+    }
+
+    #[tokio::test]
+    async fn default_deny_and_audit_lists_shadow_mode() {
+        let (up, _) = counting_upstream().await;
+        let dir = std::env::temp_dir().join(format!(
+            "warren-w5-hooks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit_file = dir.join("audit.txt");
+        std::fs::write(&audit_file, "shadow.example\n").unwrap();
+
+        let json = format!(
+            r#"{{
+              "acl": {{ "allow": ["10.0.0.0/8"] }},
+              "upstream": {{ "servers": ["{up}"] }},
+              "rewrites": [{{ "name": "local.lan", "answer": "10.0.0.5" }}],
+              "blocking": {{
+                "enabled": true,
+                "lists": {{ "trial": {{ "path": "{}" }} }},
+                "groups": [
+                  {{ "name": "strict", "clients": ["10.0.1.0/24"], "default_action": "block", "allow": ["good.example"] }},
+                  {{ "name": "audit", "clients": ["10.0.2.0/24"], "audit_lists": ["trial"] }}
+                ]
+              }}
+            }}"#,
+            audit_file.display()
+        );
+        let cfg = Config::from_jsonc(&json, "t.jsonc").unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+        let parsed = crate::blocking::parse::parse(
+            "shadow.example\n",
+            crate::blocking::parse::Format::Domains,
+        );
+        r.blocker().set_list("trial", parsed);
+
+        // Zero-trust default_action: block
+        let strict: IpAddr = "10.0.1.5".parse().unwrap();
+        let (out_bad, tr_bad) = r.handle(strict, &a_query("unknown.example.", 1)).await;
+        assert_eq!(
+            out_bad.into_message().unwrap().metadata.response_code,
+            ResponseCode::NXDomain
+        );
+        assert_eq!(
+            tr_bad.steps.last().unwrap().rule.as_deref(),
+            Some("default_deny:strict")
+        );
+        // Group allow passes
+        let (out_good, _) = r.handle(strict, &a_query("good.example.", 2)).await;
+        assert_eq!(
+            out_good.into_message().unwrap().metadata.response_code,
+            ResponseCode::NoError
+        );
+        // Rewrite passes
+        let (out_rw, _) = r.handle(strict, &a_query("local.lan.", 3)).await;
+        assert_eq!(
+            out_rw.into_message().unwrap().answers[0].data.ip_addr(),
+            Some("10.0.0.5".parse().unwrap())
+        );
+
+        // Audit-mode blocklist does NOT block, tags TAG_WOULD_BLOCK, records trace step + metric
+        let audit: IpAddr = "10.0.2.5".parse().unwrap();
+        let (out_sh, tr_sh) = r.handle(audit, &a_query("sub.shadow.example.", 4)).await;
+        assert_eq!(
+            out_sh.into_message().unwrap().metadata.response_code,
+            ResponseCode::NoError
+        );
+        assert_ne!(tr_sh.tags & TAG_WOULD_BLOCK, 0);
+        assert!(
+            tr_sh
+                .steps
+                .iter()
+                .any(|s| s.stage == Stage::Blocking && s.decision == "would_block"),
+            "{:?}",
+            tr_sh.steps
+        );
+        let metrics_text = crate::metrics::global().render(None, &[], "", 0);
+        assert!(
+            metrics_text
+                .contains("warren_blocking_shadow_hits_total{group=\"audit\",list=\"trial\"} 1\n"),
+            "{metrics_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

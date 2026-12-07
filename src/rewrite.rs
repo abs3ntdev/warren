@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +44,43 @@ pub fn in_zone(name: &str, zone: &str) -> bool {
 pub enum RewriteTarget {
     Answer { ips: Vec<IpAddr>, ttl: u32 },
     Upstream,
+}
+
+/// Non-A/AAAA static record data (`cname`, `txt`, `mx`, `srv`, `ptr`, `caa`) for a rewrite rule.
+/// Stored in the cold side table (like [`PtrRule`]) so [`RewriteRule`] and [`Index`] keep their
+/// exact hot-path layout and zero overhead when unused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RichRecords {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cname: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub txt: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mx: Vec<crate::config::MxRecordConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub srv: Vec<crate::config::SrvRecordConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptr: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caa: Vec<crate::config::CaaRecordConfig>,
+    pub ttl: u32,
+}
+
+impl RichRecords {
+    pub fn from_config(c: &RewriteConfig) -> Option<Self> {
+        if !c.has_rich_records() {
+            return None;
+        }
+        Some(Self {
+            cname: c.cname.as_deref().map(normalize),
+            txt: c.txt.clone(),
+            mx: c.mx.clone(),
+            srv: c.srv.clone(),
+            ptr: c.ptr.as_deref().map(normalize),
+            caa: c.caa.clone(),
+            ttl: c.ttl.unwrap_or(300),
+        })
+    }
 }
 
 /// A PTR answer for a reverse name (`in-addr.arpa` / `ip6.arpa`), published by plugins with
@@ -137,7 +176,11 @@ impl RewriteRule {
                 ttl: *ttl,
             }),
             // No answer for this view and no default: let less specific rules / upstream decide.
-            (RewriteTarget::Answer { ips, .. }, None) if ips.is_empty() => None,
+            (RewriteTarget::Answer { ips, .. }, None)
+                if ips.is_empty() && !self.view.answers.is_empty() =>
+            {
+                None
+            }
             (t, _) => Some(t.clone()),
         }
     }
@@ -164,12 +207,18 @@ pub struct RewriteSink {
 impl RewriteSink {
     /// Replace this provider's rules atomically.
     pub fn publish(&self, rules: Vec<RewriteRule>) {
-        self.store.set(&self.provider, rules, Vec::new());
+        self.store
+            .set(&self.provider, rules, Vec::new(), Vec::new());
     }
 
     /// Replace this provider's rules and PTR rules atomically.
     pub fn publish_with_ptr(&self, rules: Vec<RewriteRule>, ptr: Vec<PtrRule>) {
-        self.store.set(&self.provider, rules, ptr);
+        self.store.set(&self.provider, rules, ptr, Vec::new());
+    }
+
+    /// Replace this provider's rules and static rich record rules atomically.
+    pub fn publish_with_rich(&self, rules: Vec<RewriteRule>, rich: Vec<(String, RichRecords)>) {
+        self.store.set(&self.provider, rules, Vec::new(), rich);
     }
 }
 
@@ -244,6 +293,8 @@ struct Side {
     aliases: usize,
     /// PTR rules per provider: reverse name -> rule (the index holds an `Upstream` placeholder).
     ptr: HashMap<String, HashMap<String, PtrRule>>,
+    /// Rich static record rules per provider: normalized pattern -> records.
+    rich: HashMap<String, HashMap<String, RichRecords>>,
 }
 
 impl Default for Side {
@@ -254,6 +305,7 @@ impl Default for Side {
             suppressed: HashMap::new(),
             aliases: 0,
             ptr: HashMap::new(),
+            rich: HashMap::new(),
         }
     }
 }
@@ -280,7 +332,11 @@ fn cold_target(r: &RewriteRule, view: Option<&str>) -> Option<(Vec<IpAddr>, u32)
             .filter(|_| !r.view.is_empty()),
     ) {
         (RewriteTarget::Answer { ttl, .. }, Some(ips)) => answer(ips, *ttl),
-        (RewriteTarget::Answer { ips, .. }, None) if ips.is_empty() && !r.view.is_empty() => None,
+        (RewriteTarget::Answer { ips, .. }, None)
+            if ips.is_empty() && !r.view.answers.is_empty() =>
+        {
+            None
+        }
         (RewriteTarget::Answer { ips, ttl }, _) => answer(ips, *ttl),
         // Upstream: an empty sentinel distinct from any answer (answers always carry a TTL key).
         (RewriteTarget::Upstream, _) => Some((vec![], u32::MAX)),
@@ -378,6 +434,7 @@ impl Index {
         self.wildcard.clear();
         side.suppressed.clear();
         side.aliases = 0;
+        let has_provider_filtered_views = side.contexts.iter().any(|(_, ps)| ps.is_some());
         for (pi, p) in self.order.iter().enumerate() {
             for r in self.rules.get(p).into_iter().flatten() {
                 let (map, key) = match r.pattern.strip_prefix("*.") {
@@ -385,8 +442,15 @@ impl Index {
                     None => (&mut self.exact, r.pattern.clone()),
                 };
                 let e = map.entry(key).or_default();
-                // An unscoped rule shadows everything after it.
-                if e.last().is_none_or(|(_, l)| !l.view.is_empty()) {
+                // An unscoped rule shadows later rules; when provider-filtered views are
+                // configured, lower-priority providers must stay so those views still see them.
+                let keep = if has_provider_filtered_views {
+                    e.last()
+                        .is_none_or(|(prev_pi, l)| *prev_pi != pi || !l.view.is_empty())
+                } else {
+                    e.last().is_none_or(|(_, l)| !l.view.is_empty())
+                };
+                if keep {
                     e.push((pi, r.clone()));
                 }
             }
@@ -423,7 +487,10 @@ impl Index {
         let mut names: Vec<String> = self
             .exact
             .keys()
-            .filter(|n| !side.ptr.values().any(|m| m.contains_key(*n)))
+            .filter(|n| {
+                !side.ptr.values().any(|m| m.contains_key(*n))
+                    && !side.rich.values().any(|m| m.contains_key(*n))
+            })
             .cloned()
             .collect();
         names.sort();
@@ -473,15 +540,27 @@ impl Index {
 
 #[derive(Clone, Default)]
 pub struct RewriteStore {
-    inner: Arc<RwLock<Index>>,
+    inner: Arc<ArcSwap<Index>>,
+    /// Serializes writers (`sink`, `set`, `configure`) and stores cold dedupe/PTR/rich metadata.
     side: Arc<RwLock<Side>>,
+    /// True when any provider published rich static records (avoids locking `side` on the hot path).
+    has_rich: Arc<AtomicBool>,
 }
 
 impl RewriteStore {
     pub fn sink(&self, provider: &str) -> RewriteSink {
-        let mut idx = self.inner.write().unwrap();
-        if !idx.order.iter().any(|p| p == provider) {
-            idx.order.push(provider.to_string());
+        let _side = self.side.write().unwrap();
+        let old = self.inner.load();
+        if !old.order.iter().any(|p| p == provider) {
+            let mut order = old.order.clone();
+            order.push(provider.to_string());
+            let next = Index {
+                order,
+                rules: old.rules.clone(),
+                exact: old.exact.clone(),
+                wildcard: old.wildcard.clone(),
+            };
+            self.inner.store(Arc::new(next));
         }
         RewriteSink {
             store: self.clone(),
@@ -489,12 +568,19 @@ impl RewriteStore {
         }
     }
 
-    fn set(&self, provider: &str, mut rules: Vec<RewriteRule>, ptr: Vec<PtrRule>) {
-        let mut idx = self.inner.write().unwrap();
-        if !idx.order.iter().any(|p| p == provider) {
-            idx.order.push(provider.to_string());
-        }
+    fn set(
+        &self,
+        provider: &str,
+        mut rules: Vec<RewriteRule>,
+        ptr: Vec<PtrRule>,
+        rich: Vec<(String, RichRecords)>,
+    ) {
         let mut side = self.side.write().unwrap();
+        let old = self.inner.load();
+        let mut order = old.order.clone();
+        if !order.iter().any(|p| p == provider) {
+            order.push(provider.to_string());
+        }
         if ptr.is_empty() {
             side.ptr.remove(provider);
         } else {
@@ -513,8 +599,47 @@ impl RewriteStore {
             }
             side.ptr.insert(provider.to_string(), m);
         }
-        idx.rules.insert(provider.to_string(), rules);
-        idx.rebuild(&mut side);
+        if rich.is_empty() {
+            side.rich.remove(provider);
+        } else {
+            let mut m = HashMap::with_capacity(rich.len());
+            for (pattern, rec) in rich {
+                m.insert(normalize(&pattern), rec);
+            }
+            side.rich.insert(provider.to_string(), m);
+        }
+        self.has_rich
+            .store(!side.rich.is_empty(), Ordering::Relaxed);
+        let mut all_rules = old.rules.clone();
+        all_rules.insert(provider.to_string(), rules);
+        let mut next = Index {
+            order,
+            rules: all_rules,
+            ..Default::default()
+        };
+        next.rebuild(&mut side);
+        self.inner.store(Arc::new(next));
+    }
+
+    /// Rich static records for `provider:pattern` (zero lock when no rich records exist).
+    #[inline]
+    pub fn rich_for(&self, provider: &str, pattern: &str) -> Option<RichRecords> {
+        if !self.has_rich.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.rich_for_cold(provider, pattern)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rich_for_cold(&self, provider: &str, pattern: &str) -> Option<RichRecords> {
+        self.side
+            .read()
+            .unwrap()
+            .rich
+            .get(provider)?
+            .get(pattern)
+            .cloned()
     }
 
     /// PTR target for an `Upstream` match of `provider:pattern` (cold: only after an upstream
@@ -533,8 +658,8 @@ impl RewriteStore {
 
     /// Every published PTR rule as `(provider, rule)`, providers in priority order.
     pub fn all_ptr(&self) -> Vec<(String, PtrRule)> {
-        let idx = self.inner.read().unwrap();
         let side = self.side.read().unwrap();
+        let idx = self.inner.load();
         let mut out = vec![];
         for p in &idx.order {
             let mut v: Vec<&PtrRule> = side
@@ -552,7 +677,6 @@ impl RewriteStore {
     /// Set redundancy suppression and the view contexts it must hold in, then rebuild.
     /// `views` are configured views as `(name, providers)`; empty providers = all.
     pub fn configure(&self, dedupe: bool, views: &[(&str, &[String])]) {
-        let mut idx = self.inner.write().unwrap();
         let mut contexts: Vec<ViewContext> = vec![(None, None)];
         contexts.extend(views.iter().map(|(n, ps)| {
             (
@@ -566,7 +690,14 @@ impl RewriteStore {
         }
         side.dedupe = dedupe;
         side.contexts = contexts;
-        idx.rebuild(&mut side);
+        let old = self.inner.load();
+        let mut next = Index {
+            order: old.order.clone(),
+            rules: old.rules.clone(),
+            ..Default::default()
+        };
+        next.rebuild(&mut side);
+        self.inner.store(Arc::new(next));
     }
 
     /// Start a provider as a background task.
@@ -588,7 +719,7 @@ impl RewriteStore {
     /// Most specific rule that applies in `view`. Precedence is unchanged: exact > longer
     /// wildcard; within a pattern the earlier provider wins among rules that apply.
     pub fn lookup_view(&self, name: &str, view: Option<ViewCtx>) -> Option<RewriteMatch> {
-        let idx = self.inner.read().unwrap();
+        let idx = self.inner.load();
         let pick = |c: &Vec<(usize, RewriteRule)>| {
             c.iter().find_map(|(pi, r)| {
                 let provider = &idx.order[*pi];
@@ -664,8 +795,8 @@ impl RewriteStore {
     /// Independent copy of all providers' current rules (static included; it is
     /// republished by whoever uses the copy).
     pub fn detached_copy(&self) -> RewriteStore {
-        let idx = self.inner.read().unwrap();
         let old = self.side.read().unwrap();
+        let idx = self.inner.load();
         let mut side = Side {
             dedupe: old.dedupe,
             contexts: old
@@ -676,7 +807,9 @@ impl RewriteStore {
             suppressed: HashMap::new(),
             aliases: 0,
             ptr: old.ptr.clone(),
+            rich: old.rich.clone(),
         };
+        let has_rich = !side.rich.is_empty();
         let mut n = Index {
             order: idx.order.clone(),
             rules: idx.rules.clone(),
@@ -684,16 +817,17 @@ impl RewriteStore {
         };
         n.rebuild(&mut side);
         RewriteStore {
-            inner: Arc::new(RwLock::new(n)),
+            inner: Arc::new(ArcSwap::from_pointee(n)),
             side: Arc::new(RwLock::new(side)),
+            has_rich: Arc::new(AtomicBool::new(has_rich)),
         }
     }
 
     /// Every published rule as `(provider, rule)`, providers in priority order (PTR
     /// placeholders excluded, see [`Self::all_ptr`]).
     pub fn all(&self) -> Vec<(String, RewriteRule)> {
-        let idx = self.inner.read().unwrap();
         let side = self.side.read().unwrap();
+        let idx = self.inner.load();
         let is_ptr = |p: &str, r: &RewriteRule| {
             r.target == RewriteTarget::Upstream
                 && side.ptr.get(p).is_some_and(|m| m.contains_key(&r.pattern))
@@ -713,8 +847,9 @@ impl RewriteStore {
 
     /// Active (indexed) patterns; suppressed rules are not counted.
     pub fn len(&self) -> usize {
-        let idx = self.inner.read().unwrap();
-        idx.exact.len() + idx.wildcard.len() - self.side.read().unwrap().aliases
+        let side = self.side.read().unwrap();
+        let idx = self.inner.load();
+        idx.exact.len() + idx.wildcard.len() - side.aliases
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1174,11 +1309,43 @@ mod tests {
         s.sink("docker")
             .publish(vec![rule("app.asdf.cafe", Some("192.168.0.229"))]);
         assert_eq!(s.suppressed_count(), 1);
-        let slot = s.inner.read().unwrap().exact["app.asdf.cafe"].clone();
+        let slot = s.inner.load().exact["app.asdf.cafe"].clone();
         assert_eq!(
             (slot.len(), slot[0].1.pattern.as_str()),
             (1, "app.asdf.cafe")
         );
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn provider_filtered_view_not_shadowed_by_unscoped_higher_priority_provider() {
+        let s = RewriteStore::default();
+        s.configure(true, &[("docker-only", &["docker".to_string()])]);
+        s.sink("static").publish(vec![
+            rule("app.asdf.cafe", Some("10.0.0.1")),
+            rule("*.asdf.cafe", Some("10.0.0.99")),
+        ]);
+        s.sink("docker").publish(vec![
+            rule("app.asdf.cafe", Some("10.0.0.2")),
+            rule("*.asdf.cafe", Some("10.0.0.88")),
+        ]);
+        // Unscoped view still picks static (higher priority).
+        assert_eq!(s.lookup("app.asdf.cafe").unwrap().provider, "static");
+        assert_eq!(ips(&s.lookup("app.asdf.cafe").unwrap()), ["10.0.0.1"]);
+        // View restricted to docker must still find docker's exact and wildcard rules.
+        let only_docker = ["docker".to_string()];
+        let ctx = Some(ViewCtx {
+            name: "docker-only",
+            providers: Some(&only_docker),
+        });
+        let m = s.lookup_view("app.asdf.cafe", ctx).unwrap();
+        assert_eq!(m.provider, "docker");
+        assert_eq!(ips(&m), ["10.0.0.2"]);
+        let w = s.lookup_view("other.asdf.cafe", ctx).unwrap();
+        assert_eq!(w.provider, "docker");
+        assert_eq!(ips(&w), ["10.0.0.88"]);
+        // Because docker's exact rule is visible in docker-only with a different answer than
+        // docker's wildcard, it must not be marked suppressed.
+        assert_eq!(s.suppressed_count(), 0);
     }
 }

@@ -288,20 +288,34 @@ pub fn get() -> Arc<Catalog> {
         .unwrap_or_else(|| BUILTIN.clone())
 }
 
-/// Install `path` over the embedded catalog (`None` restores it). The merged result is validated.
-pub fn set_override(path: Option<&Path>) -> Result<()> {
-    let Some(p) = path else {
-        *OVERRIDE.write().unwrap() = None;
-        return Ok(());
-    };
-    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-    let user: Partial = crate::config::parse_jsonc(&text, &p.display().to_string())?;
+fn load_override(path: &Path) -> Result<Arc<Catalog>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let user: Partial = crate::config::parse_jsonc(&text, &path.display().to_string())?;
     let mut c = (**BUILTIN).clone();
     c.merge(user);
     c.fill_defaults();
     c.validate()
-        .with_context(|| format!("{}: invalid catalog", p.display()))?;
-    *OVERRIDE.write().unwrap() = Some(Arc::new(c));
+        .with_context(|| format!("{}: invalid catalog", path.display()))?;
+    Ok(Arc::new(c))
+}
+
+/// Validate an optional catalog override file against the embedded catalog without modifying
+/// the process-wide override.
+pub fn validate_override(path: Option<&Path>) -> Result<()> {
+    if let Some(p) = path {
+        load_override(p)?;
+    }
+    Ok(())
+}
+
+/// Install `path` over the embedded catalog (`None` restores it). The merged result is validated.
+pub fn set_override(path: Option<&Path>) -> Result<()> {
+    let next = match path {
+        None => None,
+        Some(p) => Some(load_override(p)?),
+    };
+    *OVERRIDE.write().unwrap() = next;
     Ok(())
 }
 

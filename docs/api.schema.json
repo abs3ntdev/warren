@@ -311,6 +311,36 @@
       ],
       "type": "object"
     },
+    "BlockResponseMode": {
+      "description": "How a blocked DNS query is answered.",
+      "oneOf": [
+        {
+          "const": "nxdomain",
+          "description": "NXDOMAIN with synthetic SOA (default).",
+          "type": "string"
+        },
+        {
+          "const": "zero_ip",
+          "description": "NOERROR with `0.0.0.0` (A) / `::` (AAAA) or NODATA for other qtypes.",
+          "type": "string"
+        },
+        {
+          "const": "nodata",
+          "description": "NOERROR with empty answers and synthetic SOA.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "REFUSED response.",
+          "type": "string"
+        },
+        {
+          "const": "custom_ip",
+          "description": "NOERROR with configured `response_ip` addresses (falling back to NODATA).",
+          "type": "string"
+        }
+      ]
+    },
     "BypassResp": {
       "description": "`GET /bypass`.",
       "properties": {
@@ -396,6 +426,30 @@
           "type": "object"
         }
       },
+      "type": "object"
+    },
+    "CaaRecordConfig": {
+      "additionalProperties": false,
+      "description": "CAA record target in a static rewrite.",
+      "properties": {
+        "flags": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tag",
+        "value"
+      ],
       "type": "object"
     },
     "CacheConfig": {
@@ -1620,6 +1674,41 @@
       ],
       "type": "object"
     },
+    "EcsConfig": {
+      "additionalProperties": false,
+      "description": "RFC 7871 EDNS Client Subnet settings (`upstream.ecs`).",
+      "properties": {
+        "custom_ip": {
+          "description": "Optional static IP to send instead of the client's IP (useful when clients are RFC 1918).",
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ipv4_prefix": {
+          "default": 24,
+          "description": "IPv4 prefix length (0..=32, default 24).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ipv6_prefix": {
+          "default": 56,
+          "description": "IPv6 prefix length (0..=128, default 56).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Effect": {
       "description": "`block` = newly blocked by the candidate, `unblock` = blocked now, allowed by the candidate.",
       "enum": [
@@ -1875,6 +1964,13 @@
           },
           "type": "array"
         },
+        "audit_lists": {
+          "description": "Blocklists evaluated in live shadow/audit mode: hits are logged and counted without blocking.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "block": {
           "default": [],
           "description": "Domains (suffix match) always blocked for this group.",
@@ -1895,6 +1991,13 @@
           },
           "type": "array"
         },
+        "block_qtypes": {
+          "description": "DNS query types to answer with clean empty NODATA (e.g. `[\"AAAA\", \"HTTPS\", \"SVCB\"]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "blocked_ttl": {
           "description": "Blocked-answer TTL for this group (default `blocking.nxdomain_ttl`).",
           "format": "uint32",
@@ -1904,7 +2007,15 @@
             "null"
           ]
         },
+        "client_ids": {
+          "description": "Client IDs (from DoH `/dns-query/<id>` or DoT/DoQ wildcard SNI) routed to this group\nwith priority over IP/CIDR matching.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "clients": {
+          "default": [],
           "items": {
             "type": "string"
           },
@@ -1914,6 +2025,10 @@
           "default": true,
           "description": "Check every CNAME target in upstream answers against this group's rules (CNAME\nuncloaking). A blocked hop blocks the whole answer.",
           "type": "boolean"
+        },
+        "default_action": {
+          "$ref": "#/$defs/GroupDefaultAction",
+          "description": "Default action when no allow or block rule matches (`allow` or `block` for allowlist mode)."
         },
         "enabled": {
           "default": true,
@@ -1928,6 +2043,29 @@
         },
         "name": {
           "type": "string"
+        },
+        "response_ip": {
+          "description": "Per-group override for `blocking.response_ip` (used when `response_mode` is `custom_ip`).",
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "response_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockResponseMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-group override for `blocking.response_mode`."
+        },
+        "safesearch": {
+          "$ref": "#/$defs/SafeSearchConfig",
+          "description": "SafeSearch & YouTube Restricted Mode enforcement via VIP CNAME redirection."
         },
         "schedules": {
           "default": [],
@@ -1944,11 +2082,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "upstream": {
+          "description": "Named upstream pool from `upstream.pools` for non-forwarded queries from this group.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "name",
-        "clients"
+        "name"
       ],
       "type": "object"
     },
@@ -1963,6 +2107,13 @@
           },
           "type": "array"
         },
+        "audit_lists": {
+          "description": "Blocklists evaluated in live shadow/audit mode: hits are logged and counted without blocking.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "block": {
           "default": [],
           "description": "Domains (suffix match) always blocked for this group.",
@@ -1983,6 +2134,13 @@
           },
           "type": "array"
         },
+        "block_qtypes": {
+          "description": "DNS query types to answer with clean empty NODATA (e.g. `[\"AAAA\", \"HTTPS\", \"SVCB\"]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "blocked_ttl": {
           "description": "Blocked-answer TTL for this group (default `blocking.nxdomain_ttl`).",
           "format": "uint32",
@@ -1992,7 +2150,15 @@
             "null"
           ]
         },
+        "client_ids": {
+          "description": "Client IDs (from DoH `/dns-query/<id>` or DoT/DoQ wildcard SNI) routed to this group\nwith priority over IP/CIDR matching.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "clients": {
+          "default": [],
           "items": {
             "type": "string"
           },
@@ -2002,6 +2168,10 @@
           "default": true,
           "description": "Check every CNAME target in upstream answers against this group's rules (CNAME\nuncloaking). A blocked hop blocks the whole answer.",
           "type": "boolean"
+        },
+        "default_action": {
+          "$ref": "#/$defs/GroupDefaultAction",
+          "description": "Default action when no allow or block rule matches (`allow` or `block` for allowlist mode)."
         },
         "enabled": {
           "default": true,
@@ -2016,6 +2186,29 @@
         },
         "name": {
           "type": "string"
+        },
+        "response_ip": {
+          "description": "Per-group override for `blocking.response_ip` (used when `response_mode` is `custom_ip`).",
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "response_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockResponseMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-group override for `blocking.response_mode`."
+        },
+        "safesearch": {
+          "$ref": "#/$defs/SafeSearchConfig",
+          "description": "SafeSearch & YouTube Restricted Mode enforcement via VIP CNAME redirection."
         },
         "schedules": {
           "default": [],
@@ -2032,13 +2225,27 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "upstream": {
+          "description": "Named upstream pool from `upstream.pools` for non-forwarded queries from this group.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "name",
-        "clients"
+        "name"
       ],
       "type": "object"
+    },
+    "GroupDefaultAction": {
+      "description": "Default action for a blocking group when no allow/block rule matches.",
+      "enum": [
+        "allow",
+        "block"
+      ],
+      "type": "string"
     },
     "GroupInfo": {
       "properties": {
@@ -2814,6 +3021,26 @@
         "role",
         "expires_at",
         "method"
+      ],
+      "type": "object"
+    },
+    "MxRecordConfig": {
+      "additionalProperties": false,
+      "description": "MX record target in a static rewrite.",
+      "properties": {
+        "exchange": {
+          "type": "string"
+        },
+        "preference": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "preference",
+        "exchange"
       ],
       "type": "object"
     },
@@ -4103,9 +4330,44 @@
             "null"
           ]
         },
+        "caa": {
+          "description": "Static CAA records.",
+          "items": {
+            "$ref": "#/$defs/CaaRecordConfig"
+          },
+          "type": "array"
+        },
+        "cname": {
+          "description": "Static CNAME target hostname.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mx": {
+          "description": "Static MX records.",
+          "items": {
+            "$ref": "#/$defs/MxRecordConfig"
+          },
+          "type": "array"
+        },
         "name": {
           "description": "`host.example.com` or `*.example.com`.",
           "type": "string"
+        },
+        "ptr": {
+          "description": "Static PTR target hostname.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "srv": {
+          "description": "Static SRV records.",
+          "items": {
+            "$ref": "#/$defs/SrvRecordConfig"
+          },
+          "type": "array"
         },
         "ttl": {
           "default": null,
@@ -4115,6 +4377,13 @@
             "integer",
             "null"
           ]
+        },
+        "txt": {
+          "description": "Static TXT record strings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "views": {
           "description": "Only apply this rewrite to clients in these views (empty = everyone).",
@@ -4330,6 +4599,42 @@
       ],
       "type": "object"
     },
+    "SafeSearchConfig": {
+      "additionalProperties": false,
+      "description": "Per-group SafeSearch & YouTube Restricted Mode settings.",
+      "properties": {
+        "bing": {
+          "default": true,
+          "type": "boolean"
+        },
+        "duckduckgo": {
+          "default": true,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "google": {
+          "default": true,
+          "type": "boolean"
+        },
+        "youtube": {
+          "$ref": "#/$defs/SafeSearchYoutube",
+          "default": "moderate"
+        }
+      },
+      "type": "object"
+    },
+    "SafeSearchYoutube": {
+      "description": "YouTube Restricted Mode enforcement level.",
+      "enum": [
+        "off",
+        "moderate",
+        "strict"
+      ],
+      "type": "string"
+    },
     "ScheduleConfig": {
       "additionalProperties": false,
       "description": "A recurring time window that adds blocking to its group while active.",
@@ -4505,6 +4810,40 @@
         "spooled",
         "replayed",
         "dropped"
+      ],
+      "type": "object"
+    },
+    "SrvRecordConfig": {
+      "additionalProperties": false,
+      "description": "SRV record target in a static rewrite.",
+      "properties": {
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priority": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "type": "string"
+        },
+        "weight": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "priority",
+        "weight",
+        "port",
+        "target"
       ],
       "type": "object"
     },
@@ -5675,6 +6014,17 @@
           },
           "description": "Background DNSSEC validation check of every upstream (never on the query path)."
         },
+        "ecs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EcsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "RFC 7871 EDNS Client Subnet forwarding for upstream queries. Off unless enabled."
+        },
         "eject_after": {
           "default": 0,
           "description": "Eject (circuit open) an upstream after this many consecutive failures. 0 (default) disables.",
@@ -5716,6 +6066,13 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "pools": {
+          "additionalProperties": {
+            "$ref": "#/$defs/UpstreamPoolConfig"
+          },
+          "description": "Named upstream routing pools assignable to client groups (`groups[].upstream`).",
+          "type": "object"
         },
         "servers": {
           "default": [
@@ -5762,11 +6119,50 @@
       ],
       "type": "object"
     },
+    "UpstreamPoolConfig": {
+      "additionalProperties": false,
+      "description": "Named upstream routing pool (`upstream.pools.<name>`).",
+      "properties": {
+        "fallback_servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "servers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "strategy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpstreamStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "UpstreamStrategy": {
       "description": "Upstream routing strategy.",
       "enum": [
         "race_all",
-        "fastest_n"
+        "fastest_n",
+        "strict_order"
       ],
       "type": "string"
     },

@@ -151,7 +151,7 @@ async fn insights_top_why_and_http_route() {
     let (st, j) = http_get(http, "/plugins/nope/top").await;
     assert_eq!(st, 404, "{j}");
     let (st, j) = http_get(http, "/plugins/insights/bogus").await;
-    assert_eq!(st, 400, "{j}");
+    assert_eq!(st, 403, "{j}");
 
     assert_eq!(call(&d, "stats", Value::Null).await["events"], 9);
     server.shutdown().await;

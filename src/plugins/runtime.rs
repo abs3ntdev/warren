@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -57,16 +58,23 @@ pub fn engine() -> &'static Engine {
     &ENGINE
 }
 
-/// Plugin-emitted metric series: rendered text key -> value.
+/// Plugin-emitted metric series: rendered text key -> (plugin name, value).
 #[derive(Default)]
 pub struct PluginMetrics {
-    counters: BTreeMap<String, f64>,
-    gauges: BTreeMap<String, f64>,
+    counters: BTreeMap<String, (String, f64)>,
+    gauges: BTreeMap<String, (String, f64)>,
 }
 
 pub fn metrics() -> &'static Mutex<PluginMetrics> {
     static M: LazyLock<Mutex<PluginMetrics>> = LazyLock::new(Default::default);
     &M
+}
+
+/// Remove all plugin-emitted metric series owned by `plugin`.
+pub fn remove_metrics(plugin: &str) {
+    let mut m = metrics().lock().unwrap();
+    m.counters.retain(|_, (p, _)| p != plugin);
+    m.gauges.retain(|_, (p, _)| p != plugin);
 }
 
 fn metric_ident(s: &str) -> String {
@@ -88,12 +96,17 @@ fn esc(s: &str) -> String {
 }
 
 fn series(prefix: &str, plugin: &str, name: &str, labels: &[(String, String)]) -> String {
-    let mut l = format!("plugin=\"{}\"", esc(plugin));
+    // Deduplicate normalized label names (e.g. `a-b` and `a_b` both map to `a_b`).
+    let mut dedup: BTreeMap<String, &str> = BTreeMap::new();
     for (k, v) in labels {
         let k = metric_ident(k);
         if k != "plugin" && !k.is_empty() {
-            l += &format!(",{k}=\"{}\"", esc(v));
+            dedup.insert(k, v.as_str());
         }
+    }
+    let mut l = format!("plugin=\"{}\"", esc(plugin));
+    for (k, v) in dedup {
+        l += &format!(",{k}=\"{}\"", esc(v));
     }
     format!("warren_plugin_{}{prefix}{{{l}}}", metric_ident(name))
 }
@@ -102,10 +115,10 @@ fn series(prefix: &str, plugin: &str, name: &str, labels: &[(String, String)]) -
 pub fn render_metrics(o: &mut String) {
     use std::fmt::Write;
     let m = metrics().lock().unwrap();
-    for (k, v) in &m.counters {
+    for (k, (_, v)) in &m.counters {
         let _ = writeln!(o, "{k} {v}");
     }
-    for (k, v) in &m.gauges {
+    for (k, (_, v)) in &m.gauges {
         let _ = writeln!(o, "{k} {v}");
     }
 }
@@ -160,6 +173,47 @@ pub(crate) struct AllowList {
     pub(crate) denied: Arc<Mutex<Vec<String>>>,
 }
 
+/// Parse an `allow_http` / `tls_pins` / `insecure_tls` entry into `(lowercase_host, Option<port>)`.
+fn parse_host_port(entry: &str) -> Option<(String, Option<u16>)> {
+    let s = entry.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        if h.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?;
+            Some(p.parse::<u16>().ok()?)
+        };
+        return Some((h.to_ascii_lowercase(), port));
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((s.to_ascii_lowercase(), None));
+    }
+    if let Some((h, p)) = s.rsplit_once(':') {
+        if h.is_empty() {
+            return None;
+        }
+        let port = p.parse::<u16>().ok()?;
+        Some((h.to_ascii_lowercase(), Some(port)))
+    } else {
+        Some((s.to_ascii_lowercase(), None))
+    }
+}
+
+fn tls_key(entry: &str) -> String {
+    match parse_host_port(entry) {
+        Some((h, Some(p))) => format!("{h}:{p}"),
+        Some((h, None)) => h,
+        None => entry.to_ascii_lowercase(),
+    }
+}
+
 impl AllowList {
     fn allows(&self, uri: &http::Uri) -> bool {
         let Some(a) = uri.authority() else {
@@ -170,12 +224,20 @@ impl AllowList {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_ascii_lowercase();
-        let with_port = a.port_u16().map(|p| format!("{host}:{p}"));
+        let effective_port = a.port_u16().or_else(|| {
+            if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+                Some(443)
+            } else if uri.scheme() == Some(&http::uri::Scheme::HTTP) {
+                Some(80)
+            } else {
+                None
+            }
+        });
         self.hosts.iter().any(|e| {
-            let e = e.to_ascii_lowercase();
-            e == host && a.port().is_none()
-                || e == host && !e.contains(':')
-                || Some(&e) == with_port.as_ref()
+            let Some((eh, ep)) = parse_host_port(e) else {
+                return false;
+            };
+            eh == host && (ep.is_none() || ep == effective_port)
         })
     }
 }
@@ -194,11 +256,11 @@ impl AllowList {
         use super::tls_pin::TlsMode;
         let mut tls = BTreeMap::new();
         for h in &c.insecure_tls {
-            tls.insert(h.to_ascii_lowercase(), TlsMode::Insecure);
+            tls.insert(tls_key(h), TlsMode::Insecure);
         }
         for (h, pin) in &c.tls_pins {
             tls.insert(
-                h.to_ascii_lowercase(),
+                tls_key(h),
                 TlsMode::Pin(pin.replace(':', "").to_ascii_lowercase()),
             );
         }
@@ -240,7 +302,10 @@ pub(crate) fn record_counter(plugin: &str, name: &str, labels: &[(String, String
     let k = series("_total", plugin, name, labels);
     let mut m = metrics().lock().unwrap();
     if m.counters.len() < 10_000 || m.counters.contains_key(&k) {
-        *m.counters.entry(k).or_default() += n as f64;
+        m.counters
+            .entry(k)
+            .or_insert_with(|| (plugin.to_string(), 0.0))
+            .1 += n as f64;
     }
 }
 
@@ -248,7 +313,7 @@ pub(crate) fn record_gauge(plugin: &str, name: &str, labels: &[(String, String)]
     let k = series("", plugin, name, labels);
     let mut m = metrics().lock().unwrap();
     if m.gauges.len() < 10_000 || m.gauges.contains_key(&k) {
-        m.gauges.insert(k, value);
+        m.gauges.insert(k, (plugin.to_string(), value));
     }
 }
 
@@ -427,14 +492,23 @@ impl PluginEnv {
         if text.len() > 16 << 20 {
             return Err("kv store exceeds 16 MiB".into());
         }
-        *m = next;
+        // Persist atomically before committing in memory so write failures never diverge state.
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
             let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, &text)?;
-            std::fs::rename(&tmp, path)
+            if let Err(e) = std::fs::write(&tmp, &text) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(())
         };
-        write().map_err(|e| format!("kv write: {e}"))
+        write().map_err(|e| format!("kv write: {e}"))?;
+        *m = next;
+        Ok(())
     }
 }
 
@@ -470,7 +544,8 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
     let e = engine();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     e.precompile_compatibility_hash().hash(&mut h);
-    let file = cache_dir.join(format!("{sha}-{:016x}.cwasm", h.finish()));
+    let compat = h.finish();
+    let file = cache_dir.join(format!("{sha}-{compat:016x}.cwasm"));
     if file.exists() {
         // SAFETY: the file was produced by `Component::serialize` from this engine config
         // (compatibility hash in the name) inside our own state dir.
@@ -486,10 +561,21 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
         .map_err(anyhow::Error::from)
         .context("compiling plugin component")?;
     let store = || -> Result<()> {
+        static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         std::fs::create_dir_all(cache_dir)?;
-        let tmp = file.with_extension("tmp");
-        std::fs::write(&tmp, c.serialize()?)?;
-        std::fs::rename(&tmp, &file)?;
+        let tmp = cache_dir.join(format!(
+            ".{sha}-{compat:016x}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        if let Err(err) = std::fs::write(&tmp, c.serialize()?) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, &file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     };
     if let Err(err) = store() {
@@ -889,6 +975,10 @@ mod tests {
         let a = AllowList::new(Arc::new(vec![
             "api.example.com".into(),
             "127.0.0.1:8080".into(),
+            "[::1]:8443".into(),
+            "fe80::1".into(),
+            "secure.example.com:443".into(),
+            "plain.example.com:80".into(),
         ]));
         assert!(a.allows(&"https://api.example.com/v1".parse().unwrap()));
         assert!(
@@ -899,5 +989,65 @@ mod tests {
         assert!(!a.allows(&"http://127.0.0.1:8081/".parse().unwrap()));
         assert!(!a.allows(&"https://evil.example.com/".parse().unwrap()));
         assert!(!a.allows(&"https://api.example.com.evil.net/".parse().unwrap()));
+        // IPv6 host:port and bare IPv6.
+        assert!(a.allows(&"https://[::1]:8443/api".parse().unwrap()));
+        assert!(!a.allows(&"https://[::1]:8444/api".parse().unwrap()));
+        assert!(!a.allows(&"https://[::1]/api".parse().unwrap()));
+        assert!(a.allows(&"https://[fe80::1]/api".parse().unwrap()));
+        assert!(a.allows(&"https://[fe80::1]:9443/api".parse().unwrap()));
+        // Explicit default ports match implicit scheme ports and reject mismatched schemes.
+        assert!(a.allows(&"https://secure.example.com/".parse().unwrap()));
+        assert!(a.allows(&"https://secure.example.com:443/".parse().unwrap()));
+        assert!(!a.allows(&"http://secure.example.com/".parse().unwrap()));
+        assert!(!a.allows(&"https://secure.example.com:8443/".parse().unwrap()));
+        assert!(a.allows(&"http://plain.example.com/".parse().unwrap()));
+        assert!(a.allows(&"http://plain.example.com:80/".parse().unwrap()));
+        assert!(!a.allows(&"https://plain.example.com/".parse().unwrap()));
+    }
+
+    #[test]
+    fn kv_update_keeps_memory_unchanged_on_write_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-kv-err-{}-{}",
+            std::process::id(),
+            super::super::bg::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Create a regular file where the parent directory of kv.json is expected so create_dir_all fails.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let env = PluginEnv {
+            name: "kvtest".into(),
+            secrets: Default::default(),
+            base_dir: dir.clone(),
+            kv_file: Some(blocker.join("kv.json")),
+            kv: Mutex::new(None),
+        };
+        let err = env.kv_update(|m| {
+            m.insert("k".into(), "v".into());
+        });
+        assert!(err.is_err());
+        assert_eq!(env.kv_get("k"), None, "failed write must not mutate memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_deduplicate_labels_and_remove_by_plugin() {
+        let s = series(
+            "_total",
+            "p_dedup",
+            "hits",
+            &[("a-b".into(), "1".into()), ("a_b".into(), "2".into())],
+        );
+        assert_eq!(s, "warren_plugin_hits_total{plugin=\"p_dedup\",a_b=\"2\"}");
+        record_counter("p_rm_a", "cnt", &[], 1);
+        record_gauge("p_rm_a", "g", &[], 2.0);
+        record_counter("p_rm_b", "cnt", &[], 3);
+        remove_metrics("p_rm_a");
+        let mut out = String::new();
+        render_metrics(&mut out);
+        assert!(!out.contains("plugin=\"p_rm_a\""), "{out}");
+        assert!(out.contains("plugin=\"p_rm_b\""), "{out}");
+        remove_metrics("p_rm_b");
     }
 }

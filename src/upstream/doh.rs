@@ -82,28 +82,116 @@ pub(super) fn label(addr: SocketAddr, sni: &str, path: &str) -> String {
     }
 }
 
-enum Sender {
-    H1(http1::SendRequest<Full<Bytes>>),
-    H2(http2::SendRequest<Full<Bytes>>),
+enum Connected {
+    H1(H1Connection),
+    H2(H2Client),
 }
-struct Connection {
-    sender: Sender,
+
+struct H1Connection {
+    sender: http1::SendRequest<Full<Bytes>>,
     driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
 }
-impl Drop for Connection {
+impl Drop for H1Connection {
     fn drop(&mut self) {
         self.driver.abort();
     }
 }
-struct Idle {
+
+struct H2Driver {
+    driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+}
+impl Drop for H2Driver {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+#[derive(Clone)]
+struct H2Client {
+    sender: http2::SendRequest<Full<Bytes>>,
+    driver: Arc<H2Driver>,
+}
+
+impl H2Client {
+    fn is_alive(&self) -> bool {
+        !self.sender.is_closed() && !self.driver.driver.is_finished()
+    }
+}
+
+struct IdleH1 {
     endpoint: String,
     config: Arc<rustls::ClientConfig>,
+    runtime_id: tokio::runtime::Id,
     since: Instant,
-    connection: Connection,
+    connection: H1Connection,
 }
-static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
 
-async fn connect(addr: SocketAddr, sni: &str, connector: &TlsConnector) -> Result<Connection> {
+struct ActiveH2 {
+    endpoint: String,
+    config: Arc<rustls::ClientConfig>,
+    runtime_id: tokio::runtime::Id,
+    last_used: Instant,
+    client: H2Client,
+}
+
+static IDLE_H1: Mutex<Vec<IdleH1>> = Mutex::new(Vec::new());
+static H2_ACTIVE: Mutex<Vec<ActiveH2>> = Mutex::new(Vec::new());
+const MAX_ACTIVE_H2: usize = 64;
+
+fn h2_get(
+    endpoint: &str,
+    config: &Arc<rustls::ClientConfig>,
+    rt_id: tokio::runtime::Id,
+) -> Option<H2Client> {
+    let ttl = super::idle_timeout();
+    if ttl.is_zero() {
+        return None;
+    }
+    let mut active = H2_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    active.retain(|e| e.last_used.elapsed() < ttl && e.client.is_alive());
+    let entry = active.iter_mut().find(|e| {
+        e.runtime_id == rt_id && e.endpoint == endpoint && Arc::ptr_eq(&e.config, config)
+    })?;
+    entry.last_used = Instant::now();
+    Some(entry.client.clone())
+}
+
+fn h2_put(
+    endpoint: &str,
+    config: &Arc<rustls::ClientConfig>,
+    rt_id: tokio::runtime::Id,
+    client: H2Client,
+) {
+    let ttl = super::idle_timeout();
+    if ttl.is_zero() || !client.is_alive() {
+        return;
+    }
+    let mut active = H2_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    active.retain(|e| {
+        e.last_used.elapsed() < ttl
+            && e.client.is_alive()
+            && !(e.runtime_id == rt_id && e.endpoint == endpoint && Arc::ptr_eq(&e.config, config))
+    });
+    if active.len() >= MAX_ACTIVE_H2
+        && let Some((oldest, _)) = active.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+    {
+        active.swap_remove(oldest);
+    }
+    active.push(ActiveH2 {
+        endpoint: endpoint.to_owned(),
+        config: config.clone(),
+        runtime_id: rt_id,
+        last_used: Instant::now(),
+        client,
+    });
+}
+
+fn h2_evict(client: &H2Client) {
+    let mut active = H2_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    active.retain(|e| !Arc::ptr_eq(&e.client.driver, &client.driver));
+}
+
+async fn connect(addr: SocketAddr, sni: &str, connector: &TlsConnector) -> Result<Connected> {
     let tcp = TcpStream::connect(addr).await?;
     let tls = connector
         .with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
@@ -112,16 +200,18 @@ async fn connect(addr: SocketAddr, sni: &str, connector: &TlsConnector) -> Resul
         .context("DoH TLS handshake")?;
     if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
         let (sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
-        Ok(Connection {
-            sender: Sender::H2(sender),
-            driver: tokio::spawn(conn),
-        })
+        Ok(Connected::H2(H2Client {
+            sender,
+            driver: Arc::new(H2Driver {
+                driver: tokio::spawn(conn),
+            }),
+        }))
     } else {
         let (sender, conn) = http1::handshake(TokioIo::new(tls)).await?;
-        Ok(Connection {
-            sender: Sender::H1(sender),
+        Ok(Connected::H1(H1Connection {
+            sender,
             driver: tokio::spawn(conn),
-        })
+        }))
     }
 }
 
@@ -143,27 +233,39 @@ pub(super) async fn query(
         host = format!("{host}:{}", addr.port());
     }
     let endpoint = label(addr, sni, path);
-    let matches = |i: &Idle| i.endpoint == endpoint && Arc::ptr_eq(&i.config, connector.config());
-    let cached = {
-        let mut idle = IDLE.lock().unwrap();
+    let rt_id = tokio::runtime::Handle::current().id();
+    let cached = if let Some(h2) = h2_get(&endpoint, connector.config(), rt_id) {
+        Some(Connected::H2(h2))
+    } else if !super::idle_timeout().is_zero() {
+        let mut idle = IDLE_H1.lock().unwrap_or_else(|e| e.into_inner());
         idle.retain(|i| i.since.elapsed() < super::idle_timeout());
         idle.iter()
-            .rposition(matches)
-            .map(|n| idle.swap_remove(n).connection)
+            .rposition(|i| {
+                i.runtime_id == rt_id
+                    && i.endpoint == endpoint
+                    && Arc::ptr_eq(&i.config, connector.config())
+            })
+            .map(|n| Connected::H1(idle.swap_remove(n).connection))
+    } else {
+        None
     };
     let mut reused = cached.is_some();
     let mut connection = match cached {
         Some(s) => s,
-        None => connect(addr, sni, &connector).await?,
+        None => {
+            let conn = connect(addr, sni, &connector).await?;
+            crate::metrics::global().upstream_conn_opened(&endpoint);
+            if let Connected::H2(ref client) = conn {
+                h2_put(&endpoint, connector.config(), rt_id, client.clone());
+            }
+            conn
+        }
     };
     let wire = Bytes::from(wire);
     let response = loop {
-        if !reused {
-            crate::metrics::global().upstream_conn_opened(&endpoint);
-        }
-        let builder = match connection.sender {
-            Sender::H1(_) => Request::post(path).header(header::HOST, &host),
-            Sender::H2(_) => {
+        let builder = match connection {
+            Connected::H1(_) => Request::post(path).header(header::HOST, &host),
+            Connected::H2(_) => {
                 Request::post(format!("https://{host}{path}")).version(http::Version::HTTP_2)
             }
         };
@@ -171,23 +273,37 @@ pub(super) async fn query(
             .header(header::CONTENT_TYPE, MEDIA)
             .header(header::ACCEPT, MEDIA)
             .body(Full::new(wire.clone()))?;
-        let result = match &mut connection.sender {
-            Sender::H1(s) => match s.ready().await {
-                Ok(()) => s.send_request(request).await,
+        let result = match &mut connection {
+            Connected::H1(c) => match c.sender.ready().await {
+                Ok(()) => c.sender.send_request(request).await,
                 Err(e) => Err(e),
             },
-            Sender::H2(s) => match s.ready().await {
-                Ok(()) => s.send_request(request).await,
+            Connected::H2(c) => match c.sender.ready().await {
+                Ok(()) => c.sender.send_request(request).await,
                 Err(e) => Err(e),
             },
         };
         match result {
             Ok(response) => break response,
             Err(_) if reused && req.metadata.op_code == hickory_proto::op::OpCode::Query => {
+                if let Connected::H2(ref dead) = connection {
+                    h2_evict(dead);
+                }
                 reused = false;
                 connection = connect(addr, sni, &connector).await?;
+                crate::metrics::global().upstream_conn_opened(&endpoint);
+                if let Connected::H2(ref client) = connection {
+                    h2_put(&endpoint, connector.config(), rt_id, client.clone());
+                }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                if let Connected::H2(ref dead) = connection
+                    && !dead.is_alive()
+                {
+                    h2_evict(dead);
+                }
+                return Err(e.into());
+            }
         }
     };
     ensure!(
@@ -221,16 +337,19 @@ pub(super) async fn query(
     if reused {
         crate::metrics::global().upstream_conn_reused(&endpoint);
     }
-    let mut idle = IDLE.lock().unwrap();
-    if !super::idle_timeout().is_zero()
-        && idle.iter().filter(|i| i.endpoint == endpoint).count() < super::POOL_MAX_IDLE
-    {
-        idle.push(Idle {
-            endpoint,
-            config: connector.config().clone(),
-            since: Instant::now(),
-            connection,
-        });
+    if let Connected::H1(conn) = connection {
+        let mut idle = IDLE_H1.lock().unwrap_or_else(|e| e.into_inner());
+        if !super::idle_timeout().is_zero()
+            && idle.iter().filter(|i| i.endpoint == endpoint).count() < super::POOL_MAX_IDLE
+        {
+            idle.push(IdleH1 {
+                endpoint,
+                config: connector.config().clone(),
+                runtime_id: rt_id,
+                since: Instant::now(),
+                connection: conn,
+            });
+        }
     }
     Ok(msg)
 }
@@ -294,6 +413,83 @@ async fn reuses_verified_h2_connection() -> Result<()> {
         .await??;
         assert_eq!(answer.metadata.id, id);
     }
+    server.abort();
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn multiplexes_concurrent_h2_requests_over_single_connection() -> Result<()> {
+    use hyper::{Response, service::service_fn};
+    let ck = rcgen::generate_simple_self_signed(vec!["mux.test".into()])?;
+    let cert = ck.cert.der().clone();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone())?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client));
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert],
+            ck.signing_key.serialize_der().try_into().unwrap(),
+        )?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let server = tokio::spawn({
+        let barrier = barrier.clone();
+        async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            drop(listener); // Only one TCP/H2 connection is accepted.
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let barrier = barrier.clone();
+                async move {
+                    let q = Message::from_vec(&req.into_body().collect().await?.to_bytes())?;
+                    // Hold the first request until the second arrives concurrently on the same H2 conn.
+                    if q.metadata.id != 1 {
+                        barrier.wait().await;
+                    }
+                    let answer = Message::response(q.metadata.id, q.metadata.op_code);
+                    Ok::<_, anyhow::Error>(
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, MEDIA)
+                            .body(Full::new(Bytes::from(answer.to_vec()?)))?,
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await;
+        }
+    });
+
+    // Warm the shared H2 connection with one request.
+    let mut warm = Message::query();
+    warm.metadata.id = 1;
+    let ans = query(addr, "mux.test", "/dns-query", &warm, connector.clone()).await?;
+    assert_eq!(ans.metadata.id, 1);
+
+    // Fire two concurrent requests; both must multiplex on the single H2 connection to pass the barrier.
+    let (mut q2, mut q3) = (Message::query(), Message::query());
+    q2.metadata.id = 2;
+    q3.metadata.id = 3;
+    let (r2, r3) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            query(addr, "mux.test", "/dns-query", &q2, connector.clone()),
+            query(addr, "mux.test", "/dns-query", &q3, connector.clone()),
+        )
+    })
+    .await?;
+    assert_eq!(r2?.metadata.id, 2);
+    assert_eq!(r3?.metadata.id, 3);
     server.abort();
     Ok(())
 }

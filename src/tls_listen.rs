@@ -8,9 +8,11 @@
 //! blocking group) is the transport peer address. Listeners are bound at start; changing
 //! `server.tls` needs a restart.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -24,13 +26,84 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::metrics::Transport;
 use crate::pipeline::Resolver;
 
 pub mod acme;
+
+/// Maximum concurrent client connections per encrypted listener (DoT, DoH, DoQ).
+const MAX_TLS_CONNS: usize = 1024;
+/// Maximum concurrent bidirectional streams per DoQ connection.
+const MAX_DOQ_STREAMS_PER_CONN: u32 = 100;
+/// Handshake deadline for DoT, DoH and DoQ.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// RFC 7858 idle timeout between DoT queries on an open connection.
+const DOT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-frame body read / response write timeout for DoT.
+const DOT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-request POST body read timeout for DoH.
+const DOH_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle timeout for DoH connections with zero in-flight requests.
+const DOH_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Per-stream read / write timeout for DoQ.
+const DOQ_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum valid DNS header length (RFC 1035).
+const MIN_DNS_MSG_LEN: usize = 12;
+
+/// RFC 9462 Discovery of Designated Resolvers (`_dns.resolver.arpa` SVCB synthesis).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct DdrConfig {
+    pub enabled: bool,
+    /// Designated resolver target hostname (e.g. `dns.example.com`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// IPv4 address hints (`ipv4hint`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipv4: Vec<std::net::Ipv4Addr>,
+    /// IPv6 address hints (`ipv6hint`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipv6: Vec<std::net::Ipv6Addr>,
+    /// Advertised DoT port (defaults to the first `dot_listen` port when set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dot_port: Option<u16>,
+    /// Advertised DoH port (defaults to the first `doh_listen` port when set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doh_port: Option<u16>,
+    /// Advertised DoQ port (defaults to the first `doq_listen` port when set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doq_port: Option<u16>,
+    /// Advertised DoH URI template path (defaults to `doh_path` + `{?dns}`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doh_path: Option<String>,
+    /// TTL for synthesized `_dns.resolver.arpa` SVCB records (default 3600).
+    pub ttl: u32,
+}
+
+impl Default for DdrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hostname: None,
+            ipv4: Vec::new(),
+            ipv6: Vec::new(),
+            dot_port: None,
+            doh_port: None,
+            doq_port: None,
+            doh_path: None,
+            ttl: 3600,
+        }
+    }
+}
+
+impl DdrConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// `server.tls`: encrypted listeners and their certificate source.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -62,6 +135,16 @@ pub struct TlsConfig {
     #[serde(default)]
     #[schemars(with = "Vec<String>")]
     pub acl: Vec<IpNet>,
+    /// Reverse proxies whose `X-Forwarded-For` header is trusted on DoH requests (right-to-left).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>")]
+    pub trusted_proxies: Vec<IpNet>,
+    /// Enable per-client ID routing via DoH `/dns-query/<client-id>` or DoT/DoQ wildcard SNI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_id: bool,
+    /// RFC 9462 Discovery of Designated Resolvers (`_dns.resolver.arpa` SVCB responses).
+    #[serde(default, skip_serializing_if = "DdrConfig::is_default")]
+    pub ddr: DdrConfig,
 }
 
 fn default_doh_path() -> String {
@@ -84,16 +167,138 @@ impl TlsConfig {
         if let Some(a) = &self.acme {
             a.validate()?;
         }
+        if self.ddr.enabled {
+            let host = self
+                .ddr
+                .hostname
+                .as_deref()
+                .map(crate::rewrite::normalize)
+                .unwrap_or_default();
+            if host.is_empty() || hickory_proto::rr::Name::from_ascii(format!("{host}.")).is_err() {
+                bail!("`ddr.hostname` must be a valid DNS hostname when `ddr.enabled` is true");
+            }
+            if let Some(p) = &self.ddr.doh_path
+                && !p.starts_with('/')
+            {
+                bail!("`ddr.doh_path` must start with `/`");
+            }
+        }
         Ok(())
     }
 
     fn allows(&self, ip: IpAddr) -> bool {
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-            c => c,
-        };
+        let ip = normalize_ip(ip);
         self.acl.is_empty() || self.acl.iter().any(|n| n.contains(&ip))
     }
+}
+
+/// Valid client ID segment: 1..=64 ASCII alphanumeric, `-`, or `_`.
+pub fn is_valid_client_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Match a DoH request path against `doh_path` (plus `/<client-id>` when `client_id` is enabled).
+/// Returns `None` if the path does not match (404), `Some(None)` for exact match, or
+/// `Some(Some(id))` for a client-ID path.
+pub fn parse_doh_path(req_path: &str, doh_path: &str, client_id: bool) -> Option<Option<String>> {
+    if req_path == doh_path {
+        return Some(None);
+    }
+    if client_id {
+        let base = doh_path.trim_end_matches('/');
+        if let Some(rest) = req_path
+            .strip_prefix(base)
+            .and_then(|r| r.strip_prefix('/'))
+            && is_valid_client_id(rest)
+        {
+            return Some(Some(rest.to_string()));
+        }
+    }
+    None
+}
+
+/// Extract the real client IP from `X-Forwarded-For` right-to-left when `peer` is in `trusted_proxies`.
+pub fn extract_xff_client(
+    peer: IpAddr,
+    headers: &http::HeaderMap,
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let peer = normalize_ip(peer);
+    if trusted_proxies.is_empty() || !trusted_proxies.iter().any(|n| n.contains(&peer)) {
+        return peer;
+    }
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(s) = val.to_str() else { continue };
+        for part in s.split(',') {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                ips.push(normalize_ip(ip));
+            }
+        }
+    }
+    for &ip in ips.iter().rev() {
+        if !trusted_proxies.iter().any(|n| n.contains(&ip)) {
+            return ip;
+        }
+    }
+    ips.first().copied().unwrap_or(peer)
+}
+
+/// Extract the first label from a TLS SNI matching `<client-id>.<base-domain>`.
+pub fn extract_sni_client_id(sni: &str, base_domains: &[String]) -> Option<String> {
+    let sni = sni.trim_end_matches('.').to_ascii_lowercase();
+    for raw in base_domains {
+        let base = raw.trim_end_matches('.').to_ascii_lowercase();
+        let base = base.strip_prefix("*.").unwrap_or(&base);
+        if base.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = sni.strip_suffix(base).and_then(|p| p.strip_suffix('.'))
+            && !prefix.contains('.')
+            && is_valid_client_id(prefix)
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    None
+}
+
+fn sni_base_domains(cfg: &TlsConfig, store: &CertStore) -> Vec<String> {
+    let mut bases = Vec::new();
+    if let Some(sans) = store.leaf_dns_names() {
+        for san in sans {
+            if san.starts_with("*.") {
+                bases.push(san);
+            }
+        }
+    }
+    if let Some(h) = &cfg.ddr.hostname {
+        bases.push(h.clone());
+    }
+    if let Some(a) = &cfg.acme {
+        bases.extend(a.domains.iter().cloned());
+    }
+    bases
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        c => c,
+    }
+}
+
+/// Check per-listener `tls.acl` and global `acl.allow` / `acl.deny` before accepting a TLS handshake.
+fn client_allowed(tls: &TlsConfig, resolver: &Resolver, ip: IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    if !tls.allows(ip) {
+        return false;
+    }
+    let acl = resolver.config().acl;
+    acl.allow.iter().any(|n| n.contains(&ip)) && !acl.deny.iter().any(|n| n.contains(&ip))
 }
 
 /// Bound encrypted listener addresses (useful with port 0).
@@ -139,6 +344,12 @@ impl CertStore {
         let ck = self.0.load_full()?;
         leaf_not_after(ck.cert.first()?.as_ref())
     }
+
+    /// Lowercased SAN DNS names of the current leaf certificate.
+    pub fn leaf_dns_names(&self) -> Option<BTreeSet<String>> {
+        let ck = self.0.load_full()?;
+        leaf_dns_names(ck.cert.first()?.as_ref())
+    }
 }
 
 /// `notAfter` of a DER certificate.
@@ -146,6 +357,20 @@ pub fn leaf_not_after(der: &[u8]) -> Option<SystemTime> {
     let (_, c) = x509_parser::parse_x509_certificate(der).ok()?;
     let ts = c.validity().not_after.timestamp();
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(ts).ok()?))
+}
+
+/// Lowercased SAN DNS names of a DER certificate (trailing dot stripped).
+pub fn leaf_dns_names(der: &[u8]) -> Option<BTreeSet<String>> {
+    let (_, c) = x509_parser::parse_x509_certificate(der).ok()?;
+    let mut names = BTreeSet::new();
+    if let Ok(Some(san)) = c.subject_alternative_name() {
+        for gn in &san.value.general_names {
+            if let x509_parser::extensions::GeneralName::DNSName(d) = gn {
+                names.insert(d.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+    }
+    Some(names)
 }
 
 /// `notAfter` of the first certificate in a PEM file.
@@ -255,6 +480,7 @@ pub async fn start(
                 acceptor.clone(),
                 resolver.clone(),
                 cfg.clone(),
+                store.clone(),
                 stop.clone(),
             ));
         }
@@ -288,6 +514,8 @@ pub async fn start(
         let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic));
         let mut tc = quinn::TransportConfig::default();
         tc.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+        tc.max_concurrent_bidi_streams(quinn::VarInt::from_u32(MAX_DOQ_STREAMS_PER_CONN));
+        tc.max_concurrent_uni_streams(0u32.into());
         sc.transport_config(Arc::new(tc));
         for a in &cfg.doq_listen {
             let ep = quinn::Endpoint::server(sc.clone(), *a)
@@ -295,10 +523,51 @@ pub async fn start(
             let local = ep.local_addr()?;
             tracing::info!("doq listening on {local}");
             bound.doq.push(local);
-            tasks.spawn(serve_doq(ep, resolver.clone(), cfg.clone(), stop.clone()));
+            tasks.spawn(serve_doq(
+                ep,
+                resolver.clone(),
+                cfg.clone(),
+                store.clone(),
+                stop.clone(),
+            ));
         }
     }
     Ok((bound, store))
+}
+
+/// Write a 2-byte length-prefixed DNS frame via vectored I/O to avoid copying `payload`.
+async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let Ok(len) = u16::try_from(payload.len()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DNS frame exceeds 65535 bytes",
+        ));
+    };
+    let hdr = len.to_be_bytes();
+    let mut off = 0usize;
+    let total = hdr.len() + payload.len();
+    while off < total {
+        let n = if off < hdr.len() {
+            let bufs = [
+                std::io::IoSlice::new(&hdr[off..]),
+                std::io::IoSlice::new(payload),
+            ];
+            w.write_vectored(&bufs).await?
+        } else {
+            w.write(&payload[off - hdr.len()..]).await?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write DNS frame",
+            ));
+        }
+        off += n;
+    }
+    Ok(())
 }
 
 async fn serve_dot(
@@ -306,55 +575,95 @@ async fn serve_dot(
     acceptor: tokio_rustls::TlsAcceptor,
     resolver: Resolver,
     cfg: Arc<TlsConfig>,
+    store: Arc<CertStore>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let sem = Arc::new(Semaphore::new(MAX_TLS_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
-                if !cfg.allows(peer.ip()) {
+                if !client_allowed(&cfg, &resolver, peer.ip()) {
                     continue;
                 }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::debug!("dot connection limit ({MAX_TLS_CONNS}) reached, dropping {}", peer.ip());
+                    continue;
+                };
                 crate::api::onboarding::seen(peer.ip(), Transport::Dot);
-                let (acceptor, resolver) = (acceptor.clone(), resolver.clone());
+                let (acceptor, resolver, cfg_c, store_c) = (
+                    acceptor.clone(),
+                    resolver.clone(),
+                    cfg.clone(),
+                    store.clone(),
+                );
                 tokio::spawn(async move {
-                    let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else { return };
+                    let _permit = permit;
+                    let Ok(Ok(mut s)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else { return };
+                    let client_id = if cfg_c.client_id {
+                        s.get_ref()
+                            .1
+                            .server_name()
+                            .and_then(|sni| extract_sni_client_id(sni, &sni_base_domains(&cfg_c, &store_c)))
+                    } else {
+                        None
+                    };
                     loop {
                         // RFC 7858 idle timeout: close after 30 s without a query.
-                        let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(30), s.read_u16()).await else { break };
+                        let Ok(Ok(len)) = tokio::time::timeout(DOT_IDLE_TIMEOUT, s.read_u16()).await else { break };
+                        if (len as usize) < MIN_DNS_MSG_LEN {
+                            break;
+                        }
                         let mut buf = vec![0u8; len as usize];
-                        if s.read_exact(&mut buf).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(DOT_IO_TIMEOUT, s.read_exact(&mut buf)).await,
+                            Ok(Ok(_))
+                        ) {
                             break;
                         }
                         crate::metrics::global().transport(Transport::Dot);
-                        let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer.ip(), &buf, true).await } else { resolver.handle_bytes(peer.ip(), &buf).await };
+                        let resp = if resolver.ratelimit().enabled() {
+                            resolver
+                                .handle_bytes_limited_with_client_id(
+                                    peer.ip(),
+                                    &buf,
+                                    true,
+                                    client_id.as_deref(),
+                                )
+                                .await
+                        } else {
+                            resolver
+                                .handle_bytes_with_client_id(peer.ip(), &buf, client_id.as_deref())
+                                .await
+                        };
                         let Some(resp) = resp else { break };
-                        let mut out = (resp.len() as u16).to_be_bytes().to_vec();
-                        out.extend_from_slice(&resp);
-                        if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
+                        if u16::try_from(resp.len()).is_err() {
+                            break;
+                        }
+                        let write_res = tokio::time::timeout(DOT_IO_TIMEOUT, async {
+                            write_frame(&mut s, &resp).await?;
+                            s.flush().await
+                        })
+                        .await;
+                        if !matches!(write_res, Ok(Ok(()))) {
                             break;
                         }
                     }
-                    let _ = s.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), s.shutdown()).await;
                 });
             }
         }
     }
 }
 
-/// Smallest TTL in a wire response (for DoH `Cache-Control`), 0 if none.
-fn min_ttl(resp: &[u8]) -> u32 {
-    hickory_proto::op::Message::from_vec(resp)
-        .ok()
-        .and_then(|m| {
-            m.answers
-                .iter()
-                .chain(m.authorities.iter())
-                .map(|r| r.ttl)
-                .min()
-        })
-        .unwrap_or(0)
+/// RFC 8484 media type check: ignore parameters after `;`, compare ASCII case-insensitively.
+fn is_dns_message_content_type(ct: &str) -> bool {
+    ct.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/dns-message")
 }
 
 type DohBody = http_body_util::Full<bytes::Bytes>;
@@ -380,7 +689,7 @@ async fn doh_handle(
     req: hyper::Request<hyper::body::Incoming>,
     peer: IpAddr,
     resolver: Resolver,
-    path: Arc<str>,
+    cfg: Arc<TlsConfig>,
 ) -> hyper::Response<DohBody> {
     use base64::Engine;
     use http_body_util::BodyExt;
@@ -393,14 +702,15 @@ async fn doh_handle(
             None,
         )
     };
-    if req.uri().path() != &*path {
+    let Some(client_id) = parse_doh_path(req.uri().path(), &cfg.doh_path, cfg.client_id) else {
         return doh_resp(
             http::StatusCode::NOT_FOUND,
             "text/plain",
             b"not found".to_vec(),
             None,
         );
-    }
+    };
+    let client_ip = extract_xff_client(peer, req.headers(), &cfg.trusted_proxies);
     let query = match *req.method() {
         http::Method::GET => {
             let Some(q) = req
@@ -421,7 +731,7 @@ async fn doh_handle(
                 .get(http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if !ct.starts_with("application/dns-message") {
+            if !is_dns_message_content_type(ct) {
                 return doh_resp(
                     http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "text/plain",
@@ -430,13 +740,21 @@ async fn doh_handle(
                 );
             }
             let limited = http_body_util::Limited::new(req.into_body(), MAX);
-            match limited.collect().await {
-                Ok(b) => b.to_bytes().to_vec(),
-                Err(_) => {
+            match tokio::time::timeout(DOH_BODY_TIMEOUT, limited.collect()).await {
+                Ok(Ok(b)) => b.to_bytes().to_vec(),
+                Ok(Err(_)) => {
                     return doh_resp(
                         http::StatusCode::PAYLOAD_TOO_LARGE,
                         "text/plain",
                         b"too large".to_vec(),
+                        None,
+                    );
+                }
+                Err(_) => {
+                    return doh_resp(
+                        http::StatusCode::REQUEST_TIMEOUT,
+                        "text/plain",
+                        b"request body timeout".to_vec(),
                         None,
                     );
                 }
@@ -451,22 +769,31 @@ async fn doh_handle(
             );
         }
     };
+    if query.len() < MIN_DNS_MSG_LEN {
+        return bad("malformed dns message");
+    }
     crate::metrics::global().transport(Transport::Doh);
     let resp = if resolver.ratelimit().enabled() {
-        resolver.handle_bytes_limited(peer, &query, true).await
+        resolver
+            .handle_bytes_meta_limited_with_client_id(
+                &query,
+                client_ip,
+                false,
+                client_id.as_deref(),
+            )
+            .await
     } else {
-        resolver.handle_bytes(peer, &query).await
+        resolver
+            .handle_bytes_meta_with_client_id(&query, client_ip, client_id.as_deref())
+            .await
     };
     match resp {
-        Some(resp) => {
-            let ttl = min_ttl(&resp);
-            doh_resp(
-                http::StatusCode::OK,
-                "application/dns-message",
-                resp,
-                Some(ttl),
-            )
-        }
+        Some(resp) => doh_resp(
+            http::StatusCode::OK,
+            "application/dns-message",
+            resp.bytes,
+            Some(resp.min_ttl),
+        ),
         // Dropped by ACL / malformed: DoH has no silent drop, answer 400/403.
         None if hickory_proto::op::Message::from_vec(&query).is_err() => {
             bad("malformed dns message")
@@ -480,6 +807,72 @@ async fn doh_handle(
     }
 }
 
+/// Tracks in-flight DoH requests and notifies the connection driver of activity so active
+/// HTTP/2 sessions stay alive indefinitely while idle connections close gracefully.
+struct ActiveGuard {
+    active: Arc<AtomicUsize>,
+    activity: Arc<Notify>,
+}
+
+impl ActiveGuard {
+    fn enter(active: &Arc<AtomicUsize>, activity: &Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        activity.notify_one();
+        Self {
+            active: active.clone(),
+            activity: activity.clone(),
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.activity.notify_one();
+    }
+}
+
+async fn drive_doh_connection<I, S>(
+    conn: hyper_util::server::conn::auto::Connection<'_, I, S, hyper_util::rt::TokioExecutor>,
+    active: Arc<AtomicUsize>,
+    activity: Arc<Notify>,
+    idle_timeout: Duration,
+    mut stop: watch::Receiver<bool>,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    S: hyper::service::Service<
+            hyper::Request<hyper::body::Incoming>,
+            Response = hyper::Response<DohBody>,
+        > + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut conn = std::pin::pin!(conn);
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut conn => return,
+            _ = stop.changed() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut conn).await;
+                return;
+            }
+            _ = activity.notified() => {
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+            }
+            _ = &mut sleep => {
+                if active.load(Ordering::Acquire) == 0 {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut conn).await;
+                    return;
+                }
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+            }
+        }
+    }
+}
+
 async fn serve_doh(
     l: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
@@ -488,28 +881,53 @@ async fn serve_doh(
     mut stop: watch::Receiver<bool>,
 ) {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-    let path: Arc<str> = cfg.doh_path.as_str().into();
+    let sem = Arc::new(Semaphore::new(MAX_TLS_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
-                if !cfg.allows(peer.ip()) {
+                if !client_allowed(&cfg, &resolver, peer.ip()) {
                     continue;
                 }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::debug!("doh connection limit ({MAX_TLS_CONNS}) reached, dropping {}", peer.ip());
+                    continue;
+                };
                 crate::api::onboarding::seen(peer.ip(), Transport::Doh);
-                let (acceptor, resolver, path) = (acceptor.clone(), resolver.clone(), path.clone());
+                let (acceptor, resolver, cfg_c, stop_conn) = (
+                    acceptor.clone(),
+                    resolver.clone(),
+                    cfg.clone(),
+                    stop.clone(),
+                );
                 tokio::spawn(async move {
-                    let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else { return };
+                    let _permit = permit;
+                    let Ok(Ok(tls)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else { return };
+                    let active = Arc::new(AtomicUsize::new(0));
+                    let activity = Arc::new(Notify::new());
+                    let (svc_active, svc_activity) = (active.clone(), activity.clone());
                     let svc = hyper::service::service_fn(move |req| {
-                        let (resolver, path) = (resolver.clone(), path.clone());
-                        async move { Ok::<_, std::convert::Infallible>(doh_handle(req, peer.ip(), resolver, path).await) }
+                        let (resolver, cfg_c) = (resolver.clone(), cfg_c.clone());
+                        let guard = ActiveGuard::enter(&svc_active, &svc_activity);
+                        async move {
+                            let _guard = guard;
+                            Ok::<_, std::convert::Infallible>(
+                                doh_handle(req, peer.ip(), resolver, cfg_c).await,
+                            )
+                        }
                     });
                     let mut b = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                    b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
-                    b.http2().timer(TokioTimer::new()).keep_alive_interval(Duration::from_secs(30)).max_concurrent_streams(100);
+                    b.http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10));
+                    b.http2()
+                        .timer(TokioTimer::new())
+                        .keep_alive_interval(Duration::from_secs(30))
+                        .keep_alive_timeout(Duration::from_secs(10))
+                        .max_concurrent_streams(100);
                     let conn = b.serve_connection(TokioIo::new(tls), svc);
-                    let _ = tokio::time::timeout(Duration::from_secs(300), conn).await;
+                    drive_doh_connection(conn, active, activity, DOH_IDLE_TIMEOUT, stop_conn).await;
                 });
             }
         }
@@ -520,8 +938,10 @@ async fn serve_doq(
     ep: quinn::Endpoint,
     resolver: Resolver,
     cfg: Arc<TlsConfig>,
+    store: Arc<CertStore>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let sem = Arc::new(Semaphore::new(MAX_TLS_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => {
@@ -530,39 +950,87 @@ async fn serve_doq(
             }
             inc = ep.accept() => {
                 let Some(inc) = inc else { return };
-                if !cfg.allows(inc.remote_address().ip()) {
+                if !client_allowed(&cfg, &resolver, inc.remote_address().ip()) {
                     inc.ignore();
                     continue;
                 }
-                let resolver = resolver.clone();
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::debug!("doq connection limit ({MAX_TLS_CONNS}) reached, ignoring {}", inc.remote_address().ip());
+                    inc.ignore();
+                    continue;
+                };
+                let (resolver, cfg_c, store_c) = (resolver.clone(), cfg.clone(), store.clone());
                 tokio::spawn(async move {
-                    let Ok(conn) = inc.await else { return };
+                    let _permit = permit;
+                    let Ok(Ok(conn)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, async move { inc.await }).await else { return };
                     let peer = conn.remote_address().ip();
+                    let client_id: Option<Arc<str>> = if cfg_c.client_id {
+                        conn.handshake_data()
+                            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                            .and_then(|h| h.server_name)
+                            .and_then(|sni| {
+                                extract_sni_client_id(&sni, &sni_base_domains(&cfg_c, &store_c))
+                            })
+                            .map(Arc::from)
+                    } else {
+                        None
+                    };
                     crate::api::onboarding::seen(peer, Transport::Doq);
                     // RFC 9250: one query per client-initiated bidirectional stream.
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                        let resolver = resolver.clone();
+                        let (resolver, client_id) = (resolver.clone(), client_id.clone());
                         tokio::spawn(async move {
-                            let mut len = [0u8; 2];
-                            if recv.read_exact(&mut len).await.is_err() {
+                            let read_res = tokio::time::timeout(DOQ_STREAM_TIMEOUT, async {
+                                let mut len = [0u8; 2];
+                                recv.read_exact(&mut len).await.ok()?;
+                                let frame_len = u16::from_be_bytes(len) as usize;
+                                if frame_len < MIN_DNS_MSG_LEN {
+                                    return None;
+                                }
+                                let mut buf = vec![0u8; frame_len];
+                                recv.read_exact(&mut buf).await.ok()?;
+                                Some(buf)
+                            })
+                            .await;
+                            let Ok(Some(buf)) = read_res else {
+                                let _ = send.reset(0x2u32.into()); // DOQ_PROTOCOL_ERROR
                                 return;
-                            }
-                            let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
-                            if recv.read_exact(&mut buf).await.is_err() {
-                                return;
-                            }
+                            };
                             crate::metrics::global().transport(Transport::Doq);
-                            let resp = if resolver.ratelimit().enabled() { resolver.handle_bytes_limited(peer, &buf, true).await } else { resolver.handle_bytes(peer, &buf).await };
+                            let resp = if resolver.ratelimit().enabled() {
+                                resolver
+                                    .handle_bytes_limited_with_client_id(
+                                        peer,
+                                        &buf,
+                                        true,
+                                        client_id.as_deref(),
+                                    )
+                                    .await
+                            } else {
+                                resolver
+                                    .handle_bytes_with_client_id(peer, &buf, client_id.as_deref())
+                                    .await
+                            };
                             let Some(resp) = resp else {
                                 let _ = send.reset(0x2u32.into()); // DOQ_PROTOCOL_ERROR-ish refusal
                                 return;
                             };
-                            let mut out = (resp.len() as u16).to_be_bytes().to_vec();
-                            out.extend_from_slice(&resp);
-                            if send.write_all(&out).await.is_ok() {
-                                let _ = send.finish();
-                                let _ = send.stopped().await;
-                            }
+                            let Ok(resp_len) = u16::try_from(resp.len()) else {
+                                let _ = send.reset(0x2u32.into());
+                                return;
+                            };
+                            let len_be = resp_len.to_be_bytes();
+                            let _ = tokio::time::timeout(DOQ_STREAM_TIMEOUT, async {
+                                let mut chunks = [
+                                    bytes::Bytes::copy_from_slice(&len_be),
+                                    bytes::Bytes::from(resp),
+                                ];
+                                if send.write_all_chunks(&mut chunks).await.is_ok() {
+                                    let _ = send.finish();
+                                    let _ = send.stopped().await;
+                                }
+                            })
+                            .await;
                         });
                     }
                 });
@@ -591,6 +1059,9 @@ mod tests {
             key_file: None,
             acme: None,
             acl: vec![],
+            trusted_proxies: vec![],
+            client_id: false,
+            ddr: DdrConfig::default(),
         };
         assert!(base.validate().is_err());
         let files = TlsConfig {
@@ -684,11 +1155,232 @@ mod tests {
             key_file: None,
             acme: None,
             acl: vec![],
+            trusted_proxies: vec![],
+            client_id: false,
+            ddr: DdrConfig::default(),
         };
         assert!(c.allows("8.8.8.8".parse().unwrap()));
         c.acl = vec!["10.0.0.0/8".parse().unwrap()];
         assert!(c.allows("10.1.1.1".parse().unwrap()));
         assert!(c.allows("::ffff:10.1.1.1".parse().unwrap()));
         assert!(!c.allows("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn doh_content_type_parsing() {
+        assert!(is_dns_message_content_type("application/dns-message"));
+        assert!(is_dns_message_content_type("APPLICATION/DNS-MESSAGE"));
+        assert!(is_dns_message_content_type(
+            "Application/Dns-Message; charset=utf-8"
+        ));
+        assert!(is_dns_message_content_type(
+            "  application/dns-message ; version=1"
+        ));
+        assert!(!is_dns_message_content_type(
+            "application/dns-message-extra"
+        ));
+        assert!(!is_dns_message_content_type("text/plain"));
+        assert!(!is_dns_message_content_type(""));
+        assert!(!is_dns_message_content_type(";application/dns-message"));
+    }
+
+    #[test]
+    fn leaf_dns_names_extracts_lowercased_sans() {
+        let ck = rcgen::generate_simple_self_signed(vec![
+            "DNS.Example.Test".into(),
+            "*.Sub.Example.Test".into(),
+        ])
+        .unwrap();
+        let store = CertStore::default();
+        store
+            .install_pem(
+                ck.cert.pem().as_bytes(),
+                ck.signing_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.leaf_dns_names().unwrap(),
+            BTreeSet::from([
+                "*.sub.example.test".to_string(),
+                "dns.example.test".to_string(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn write_frame_prefixes_and_rejects_oversized() {
+        // Tiny duplex buffer forces multiple partial vectored writes.
+        let (mut tx, mut rx) = tokio::io::duplex(4);
+        let payload = b"0123456789abcdef".to_vec();
+        let expected = payload.clone();
+        let reader = tokio::spawn(async move {
+            let len = rx.read_u16().await.unwrap();
+            assert_eq!(len as usize, expected.len());
+            let mut buf = vec![0u8; len as usize];
+            rx.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, expected);
+        });
+        write_frame(&mut tx, &payload).await.unwrap();
+        tx.flush().await.unwrap();
+        reader.await.unwrap();
+
+        let oversized = vec![0u8; u16::MAX as usize + 1];
+        let err = write_frame(&mut tx, &oversized).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn doh_idle_timeout_keeps_active_h2_alive_and_closes_idle() {
+        use http_body_util::{BodyExt, Full};
+        use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let active = Arc::new(AtomicUsize::new(0));
+        let activity = Arc::new(Notify::new());
+        let (svc_active, svc_activity) = (active.clone(), activity.clone());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            let svc =
+                hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let guard = ActiveGuard::enter(&svc_active, &svc_activity);
+                    async move {
+                        let _guard = guard;
+                        Ok::<_, std::convert::Infallible>(doh_resp(
+                            http::StatusCode::OK,
+                            "text/plain",
+                            b"ok".to_vec(),
+                            None,
+                        ))
+                    }
+                });
+            let mut b = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            b.http2()
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(100);
+            let conn = b.serve_connection(TokioIo::new(server_io), svc);
+            drive_doh_connection(conn, active, activity, Duration::from_millis(120), stop_rx).await;
+        });
+
+        let (mut send, h2_conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let client_task = tokio::spawn(h2_conn);
+
+        // Keep sending requests every 40 ms across 240 ms (> 2x idle_timeout): must stay alive.
+        for _ in 0..6 {
+            let req = hyper::Request::get("https://dns.test/dns-query")
+                .body(Full::new(bytes::Bytes::new()))
+                .unwrap();
+            let resp = send.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // Now stay idle: server should gracefully close the connection shortly after 120 ms.
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("idle connection should close")
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    }
+
+    #[test]
+    fn client_allowed_checks_tls_and_global_acl() {
+        let mut cfg = crate::config::Config::default();
+        cfg.acl.allow = vec!["10.0.0.0/8".parse().unwrap()];
+        cfg.acl.deny = vec!["10.0.0.99/32".parse().unwrap()];
+        let resolver = Resolver::new(&cfg).unwrap();
+        let tls = TlsConfig {
+            dot_listen: vec![],
+            doh_listen: vec![],
+            doh_path: default_doh_path(),
+            doq_listen: vec![],
+            cert_file: None,
+            key_file: None,
+            acme: None,
+            acl: vec!["10.0.0.0/24".parse().unwrap()],
+            trusted_proxies: vec![],
+            client_id: false,
+            ddr: DdrConfig::default(),
+        };
+        assert!(client_allowed(&tls, &resolver, "10.0.0.1".parse().unwrap()));
+        assert!(client_allowed(
+            &tls,
+            &resolver,
+            "::ffff:10.0.0.1".parse().unwrap()
+        ));
+        // Blocked by global acl.deny
+        assert!(!client_allowed(
+            &tls,
+            &resolver,
+            "10.0.0.99".parse().unwrap()
+        ));
+        // Allowed by global acl.allow, blocked by tls.acl
+        assert!(!client_allowed(
+            &tls,
+            &resolver,
+            "10.1.0.1".parse().unwrap()
+        ));
+        // Blocked by global acl.allow
+        assert!(!client_allowed(&tls, &resolver, "8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn doh_path_client_id_and_xff_and_sni() {
+        // DoH path parsing
+        assert_eq!(
+            parse_doh_path("/dns-query", "/dns-query", false),
+            Some(None)
+        );
+        assert_eq!(
+            parse_doh_path("/dns-query/kids-ipad", "/dns-query", false),
+            None
+        );
+        assert_eq!(
+            parse_doh_path("/dns-query/kids-ipad", "/dns-query", true),
+            Some(Some("kids-ipad".into()))
+        );
+        assert_eq!(
+            parse_doh_path("/dns-query/bad/extra", "/dns-query", true),
+            None
+        );
+        assert_eq!(
+            parse_doh_path("/dns-query/bad.id", "/dns-query", true),
+            None
+        );
+
+        // X-Forwarded-For right-to-left with trusted_proxies
+        let mut hdrs = http::HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            "198.51.100.1, 192.168.1.50, 10.0.0.2".parse().unwrap(),
+        );
+        let proxies = vec!["10.0.0.0/8".parse().unwrap()];
+        // Untrusted peer ignores XFF
+        assert_eq!(
+            extract_xff_client("192.168.1.9".parse().unwrap(), &hdrs, &proxies),
+            "192.168.1.9".parse::<IpAddr>().unwrap()
+        );
+        // Trusted peer walks right-to-left skipping trusted proxies
+        assert_eq!(
+            extract_xff_client("10.0.0.1".parse().unwrap(), &hdrs, &proxies),
+            "192.168.1.50".parse::<IpAddr>().unwrap()
+        );
+
+        // Wildcard SNI extraction
+        let bases = vec!["*.dns.example.com".to_string()];
+        assert_eq!(
+            extract_sni_client_id("kids-ipad.dns.example.com", &bases),
+            Some("kids-ipad".into())
+        );
+        assert_eq!(
+            extract_sni_client_id("a.b.dns.example.com", &bases),
+            None,
+            "multi-label prefix rejected"
+        );
+        assert_eq!(extract_sni_client_id("dns.example.com", &bases), None);
     }
 }

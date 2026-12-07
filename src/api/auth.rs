@@ -18,10 +18,10 @@
 //!
 //! Failed logins are rate limited per (client IP, username) by [`LoginLimiter`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
@@ -66,6 +66,8 @@ struct Static {
     name: String,
     role: ApiRole,
     digest: [u8; 32],
+    /// Short digest of the static token secret bound into `Exchange` sessions.
+    pv: String,
 }
 
 struct User {
@@ -86,6 +88,8 @@ struct Claims {
     jti: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sub: Option<String>,
 }
 
 pub struct Auth {
@@ -96,6 +100,8 @@ pub struct Auth {
     pub(crate) oidc: Option<std::sync::Arc<super::oidc::Oidc>>,
     pub(crate) max_failures: u32,
     pub(crate) lockout: Duration,
+    /// Persisted revocation file (`state_dir/revoked_sessions.json`) when `keys.shared == true`.
+    revoked_file: Option<PathBuf>,
 }
 
 /// HMAC keys derived from the session secret.
@@ -200,10 +206,78 @@ impl Keys {
     }
 }
 
+const MAX_REVOKED: usize = 10_000;
+
 /// Node-local revoked session ids (`jti` -> expiry), process-wide so reloads keep them.
-fn revoked() -> &'static Mutex<HashMap<String, u64>> {
-    static R: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    R.get_or_init(Mutex::default)
+fn revoked() -> &'static RwLock<HashMap<String, u64>> {
+    static R: OnceLock<RwLock<HashMap<String, u64>>> = OnceLock::new();
+    R.get_or_init(RwLock::default)
+}
+
+fn insert_revoked(map: &mut HashMap<String, u64>, jti: String, exp: u64, now: u64) {
+    if exp <= now {
+        return;
+    }
+    if map.len() >= MAX_REVOKED && !map.contains_key(&jti) {
+        map.retain(|_, e| *e > now);
+        while map.len() >= MAX_REVOKED {
+            let Some(earliest) = map.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            map.remove(&earliest);
+        }
+    }
+    map.insert(jti, exp);
+}
+
+fn load_revoked(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(disk) = serde_json::from_str::<HashMap<String, u64>>(&text) else {
+        tracing::warn!(
+            "ignoring unreadable revoked sessions file {}",
+            path.display()
+        );
+        return;
+    };
+    let now = now_unix();
+    let mut r = revoked().write().unwrap();
+    for (jti, exp) in disk {
+        if exp > now {
+            insert_revoked(&mut r, jti, exp, now);
+        }
+    }
+}
+
+fn persist_revoked(path: &Path, entries: &HashMap<String, u64>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(body) = serde_json::to_vec(entries) else {
+        return;
+    };
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", random_hex(8)));
+    let tmp_path = PathBuf::from(&tmp);
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp_path, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        tracing::warn!("persisting {}: {e}", path.display());
+    }
 }
 
 /// Argon2id (OWASP default parameters: m=19 MiB, t=2, p=1) PHC string for `password`.
@@ -239,13 +313,21 @@ impl Auth {
     /// Resolve token secrets and the session key. Tokens whose secret is missing or empty are
     /// skipped with a warning (the token value itself is never logged).
     pub fn new(cfg: &ApiConfig, base_dir: &Path) -> Self {
+        Self::with_state_dir(cfg, base_dir, None)
+    }
+
+    /// Like [`Auth::new`], also loading/persisting `state_dir/revoked_sessions.json` when a
+    /// shared `api.session_secret` is configured so restarts do not resurrect logged-out sessions.
+    pub fn with_state_dir(cfg: &ApiConfig, base_dir: &Path, state_dir: Option<&Path>) -> Self {
         let mut tokens = vec![];
         for t in &cfg.tokens {
             if let Some(v) = read_secret(&t.secret, base_dir, &format!("api token {}", t.name)) {
+                let d = digest(&v);
                 tokens.push(Static {
                     name: t.name.clone(),
                     role: t.role,
-                    digest: digest(&v),
+                    pv: hex::encode(&d[..8]),
+                    digest: d,
                 });
             }
         }
@@ -277,6 +359,15 @@ impl Auth {
             .oidc
             .as_ref()
             .and_then(|o| super::oidc::Oidc::new(o, base_dir).map(std::sync::Arc::new));
+        let revoked_file = if keys.shared {
+            state_dir.map(|d| {
+                let p = d.join("revoked_sessions.json");
+                load_revoked(&p);
+                p
+            })
+        } else {
+            None
+        };
         Self {
             tokens,
             users,
@@ -285,6 +376,7 @@ impl Auth {
             oidc,
             max_failures: cfg.login_max_failures.max(1),
             lockout: Duration::from_secs(cfg.login_lockout_secs.max(1)),
+            revoked_file,
         }
     }
 
@@ -312,6 +404,11 @@ impl Auth {
         hit
     }
 
+    /// Alias for [`Auth::check`].
+    pub fn authenticate(&self, header: Option<&str>) -> Option<Principal> {
+        self.check(header)
+    }
+
     /// Principal for an `Authorization` header value.
     pub fn check(&self, header: Option<&str>) -> Option<Principal> {
         let tok = bearer(header)?;
@@ -331,13 +428,24 @@ impl Auth {
                 let u = self.users.iter().find(|u| u.name == c.u)?;
                 (c.pv.as_deref() == Some(u.pv.as_str())).then_some(u.role.min_with(c.r))?
             }
-            AuthMethod::Exchange => self
-                .tokens
-                .iter()
-                .find(|t| t.name == c.u)?
-                .role
-                .min_with(c.r),
-            AuthMethod::Oidc | AuthMethod::Token => c.r,
+            AuthMethod::Exchange => {
+                let t = self.tokens.iter().find(|t| t.name == c.u)?;
+                (c.pv.as_deref() == Some(t.pv.as_str())).then_some(t.role.min_with(c.r))?
+            }
+            AuthMethod::Oidc => {
+                let o = self.oidc.as_ref()?;
+                if !o.cfg.allowed_users.is_empty()
+                    && !o
+                        .cfg
+                        .allowed_users
+                        .iter()
+                        .any(|a| a == &c.u || c.sub.as_deref() == Some(a.as_str()))
+                {
+                    return None;
+                }
+                c.r
+            }
+            AuthMethod::Token => return None,
         };
         Some(Principal {
             user: c.u,
@@ -354,22 +462,41 @@ impl Auth {
         if c.exp <= now {
             return None;
         }
-        let mut r = revoked().lock().unwrap();
-        r.retain(|_, exp| *exp > now);
-        (!r.contains_key(&c.jti)).then_some(c)
+        let r = revoked().read().unwrap();
+        (!r.get(&c.jti).is_some_and(|&exp| exp > now)).then_some(c)
     }
 
     /// Mint a signed session token.
     pub fn issue(&self, user: &str, role: ApiRole, method: AuthMethod) -> (String, Principal) {
+        self.issue_with_sub(user, None, role, method)
+    }
+
+    /// Mint a signed OIDC session token carrying the provider `sub` claim.
+    pub fn issue_oidc(&self, user: &str, sub: &str, role: ApiRole) -> (String, Principal) {
+        self.issue_with_sub(user, Some(sub.to_string()), role, AuthMethod::Oidc)
+    }
+
+    fn issue_with_sub(
+        &self,
+        user: &str,
+        sub: Option<String>,
+        role: ApiRole,
+        method: AuthMethod,
+    ) -> (String, Principal) {
         let exp = now_unix() + self.ttl.as_secs();
-        let pv = (method == AuthMethod::Password)
-            .then(|| {
-                self.users
-                    .iter()
-                    .find(|u| u.name == user)
-                    .map(|u| u.pv.clone())
-            })
-            .flatten();
+        let pv = match method {
+            AuthMethod::Password => self
+                .users
+                .iter()
+                .find(|u| u.name == user)
+                .map(|u| u.pv.clone()),
+            AuthMethod::Exchange => self
+                .tokens
+                .iter()
+                .find(|t| t.name == user)
+                .map(|t| t.pv.clone()),
+            AuthMethod::Oidc | AuthMethod::Token => None,
+        };
         let c = Claims {
             u: user.into(),
             r: role,
@@ -377,6 +504,7 @@ impl Auth {
             exp,
             jti: random_hex(16),
             pv,
+            sub,
         };
         let tok = format!(
             "ws1.{}",
@@ -411,12 +539,22 @@ impl Auth {
         None
     }
 
-    /// Revoke a session token on this node. Returns its `jti` (static tokens cannot be revoked).
+    /// Revoke a session token on this node. Returns whether a live session was revoked
+    /// (static tokens cannot be revoked).
     pub fn logout(&self, header: Option<&str>) -> bool {
         let Some(c) = bearer(header).and_then(|t| self.session_claims(t)) else {
             return false;
         };
-        revoked().lock().unwrap().insert(c.jti, c.exp);
+        let now = now_unix();
+        let snapshot = {
+            let mut r = revoked().write().unwrap();
+            r.retain(|_, exp| *exp > now);
+            insert_revoked(&mut r, c.jti, c.exp, now);
+            self.revoked_file.as_ref().map(|_| r.clone())
+        };
+        if let (Some(path), Some(entries)) = (self.revoked_file.as_deref(), snapshot.as_ref()) {
+            persist_revoked(path, entries);
+        }
         true
     }
 }
@@ -454,16 +592,21 @@ struct Attempts {
     last: Instant,
 }
 
-/// Failed-login tracker per (client IP, lowercased user name). After `max` failures every
-/// further failure locks the key for `base * 2^(failures - max)` (capped at 1 h). A success
-/// clears the key. Process-wide so config reloads do not reset it.
+/// Failed-login tracker per (client IP, lowercased user name), plus a per-IP sliding-window
+/// rate limit checked before Argon2 verification (blocks username spraying and semaphore
+/// starvation). After `max` failures every further failure locks the key for
+/// `base * 2^(failures - max)` (capped at 1 h). A success clears the key. Process-wide so
+/// config reloads do not reset it.
 #[derive(Default)]
 pub struct LoginLimiter {
     m: Mutex<HashMap<(Option<IpAddr>, String), Attempts>>,
+    per_ip: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
 }
 
 const MAX_LOCK: Duration = Duration::from_secs(3600);
 const MAX_KEYS: usize = 10_000;
+const IP_WINDOW: Duration = Duration::from_secs(60);
+const IP_MAX_ATTEMPTS: usize = 20;
 
 impl LoginLimiter {
     pub fn global() -> &'static LoginLimiter {
@@ -473,6 +616,45 @@ impl LoginLimiter {
 
     fn key(ip: Option<IpAddr>, user: &str) -> (Option<IpAddr>, String) {
         (ip, user.to_lowercase().chars().take(128).collect())
+    }
+
+    /// Per-IP sliding-window limit checked before acquiring the Argon2 semaphore.
+    /// Records the attempt when allowed; returns `Err(retry_after)` when the IP is over budget.
+    pub fn check_ip(&self, ip: Option<IpAddr>, now: Instant) -> Result<(), Duration> {
+        let Some(ip) = ip else {
+            return Ok(());
+        };
+        let mut table = self.per_ip.lock().unwrap();
+        if table.len() >= MAX_KEYS && !table.contains_key(&ip) {
+            table.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.saturating_duration_since(*t) < IP_WINDOW)
+            });
+            if table.len() >= MAX_KEYS
+                && let Some(oldest) = table
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| *k)
+            {
+                table.remove(&oldest);
+            }
+        }
+        let q = table.entry(ip).or_default();
+        while let Some(&front) = q.front() {
+            if now.saturating_duration_since(front) >= IP_WINDOW {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= IP_MAX_ATTEMPTS {
+            let wait = IP_WINDOW
+                .saturating_sub(now.saturating_duration_since(*q.front().unwrap()))
+                .max(Duration::from_secs(1));
+            return Err(wait);
+        }
+        q.push_back(now);
+        Ok(())
     }
 
     /// `Err(retry_after)` while locked.
@@ -494,7 +676,8 @@ impl LoginLimiter {
         now: Instant,
     ) -> Option<Duration> {
         let mut m = self.m.lock().unwrap();
-        if m.len() >= MAX_KEYS {
+        let k = Self::key(ip, user);
+        if m.len() >= MAX_KEYS && !m.contains_key(&k) {
             m.retain(|_, a| {
                 now.saturating_duration_since(a.last) < MAX_LOCK
                     || a.locked_until.is_some_and(|t| t > now)
@@ -502,8 +685,16 @@ impl LoginLimiter {
             if m.len() >= MAX_KEYS {
                 m.retain(|_, a| a.locked_until.is_some_and(|t| t > now));
             }
+            // Hard cap: even if every entry is locked, evict the oldest entry so memory stays bounded.
+            while m.len() >= MAX_KEYS {
+                let Some(oldest) = m.iter().min_by_key(|(_, a)| a.last).map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                m.remove(&oldest);
+            }
         }
-        let a = m.entry(Self::key(ip, user)).or_insert(Attempts {
+        let a = m.entry(k).or_insert(Attempts {
             failures: 0,
             locked_until: None,
             last: now,
@@ -624,6 +815,16 @@ mod tests {
         assert!(!a.logout(Some("Bearer static-token-value")));
     }
 
+    fn oidc_cfg(allowed: Vec<&str>) -> crate::config::OidcConfig {
+        serde_json::from_value(serde_json::json!({
+            "issuer": "https://idp.example",
+            "client_id": "warren",
+            "redirect_url": "https://warren.example/api/v1/auth/oidc/callback",
+            "allowed_users": allowed,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn shared_secret_sessions_cross_nodes() {
         let d = std::env::temp_dir().join(format!("warren-auth-unit-{}", std::process::id()));
@@ -634,12 +835,34 @@ mod tests {
             file: Some("s.key".into()),
             env: None,
         });
+        c.oidc = Some(oidc_cfg(vec![]));
         let (n1, n2) = (Auth::new(&c, &d), Auth::new(&c, &d));
         assert!(n1.keys.shared);
-        let (tok, _) = n1.issue("pid-user", ApiRole::Read, AuthMethod::Oidc);
+        let (tok, _) = n1.issue_oidc("pid-user", "sub-pid", ApiRole::Read);
         assert_eq!(
             n2.check(Some(&format!("Bearer {tok}"))).unwrap().user,
             "pid-user"
+        );
+        // Removing OIDC config invalidates OIDC sessions.
+        let mut no_oidc = c.clone();
+        no_oidc.oidc = None;
+        assert_eq!(
+            Auth::new(&no_oidc, &d).check(Some(&format!("Bearer {tok}"))),
+            None
+        );
+        // Restricting allowed_users invalidates OIDC sessions for users not listed.
+        let mut restricted = c.clone();
+        restricted.oidc = Some(oidc_cfg(vec!["other-user"]));
+        assert_eq!(
+            Auth::new(&restricted, &d).check(Some(&format!("Bearer {tok}"))),
+            None
+        );
+        let mut allowed_by_sub = c.clone();
+        allowed_by_sub.oidc = Some(oidc_cfg(vec!["sub-pid"]));
+        assert!(
+            Auth::new(&allowed_by_sub, &d)
+                .check(Some(&format!("Bearer {tok}")))
+                .is_some()
         );
         // A node with another secret rejects it.
         std::fs::write(d.join("s.key"), "another-secret-another-secret-another").unwrap();
@@ -648,6 +871,99 @@ mod tests {
             None
         );
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn exchange_session_invalidated_on_static_token_rotation() {
+        let d = std::env::temp_dir().join(format!("warren-auth-exch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("bot.tok"), "secret-v1\n").unwrap();
+        let c = ApiConfig {
+            tokens: vec![ApiToken {
+                name: "bot".into(),
+                role: ApiRole::Admin,
+                secret: SecretSource {
+                    file: Some("bot.tok".into()),
+                    env: None,
+                },
+            }],
+            ..Default::default()
+        };
+        let a1 = Auth::new(&c, &d);
+        let (tok, _) = a1.issue("bot", ApiRole::Admin, AuthMethod::Exchange);
+        assert!(a1.authenticate(Some(&format!("Bearer {tok}"))).is_some());
+        // Rotate the static token secret file (same token name, different secret).
+        std::fs::write(d.join("bot.tok"), "secret-v2\n").unwrap();
+        let a2 = Auth::new(&c, &d);
+        assert_eq!(
+            a2.authenticate(Some(&format!("Bearer {tok}"))),
+            None,
+            "rotating static token secret must invalidate exchanged sessions"
+        );
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn revoked_sessions_persist_with_shared_secret() {
+        let d = std::env::temp_dir().join(format!("warren-auth-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("s.key"),
+            "shared-secret-for-revocation-test-012345\n",
+        )
+        .unwrap();
+        let mut c = cfg(vec![]);
+        c.session_secret = Some(SecretSource {
+            file: Some("s.key".into()),
+            env: None,
+        });
+        c.oidc = Some(oidc_cfg(vec![]));
+        let a1 = Auth::with_state_dir(&c, &d, Some(&d));
+        let (tok, _) = a1.issue_oidc("alice", "sub-alice", ApiRole::Admin);
+        assert!(a1.check(Some(&format!("Bearer {tok}"))).is_some());
+        assert!(a1.logout(Some(&format!("Bearer {tok}"))));
+        let rev_file = d.join("revoked_sessions.json");
+        assert!(rev_file.exists());
+        // Simulate process restart by clearing the in-memory table, then reloading from state_dir.
+        let body = tok.strip_prefix("ws1.").unwrap();
+        let claims: Claims = serde_json::from_slice(&a1.keys.open(false, body).unwrap()).unwrap();
+        revoked().write().unwrap().remove(&claims.jti);
+        assert!(a1.check(Some(&format!("Bearer {tok}"))).is_some());
+        let a2 = Auth::with_state_dir(&c, &d, Some(&d));
+        assert_eq!(
+            a2.check(Some(&format!("Bearer {tok}"))),
+            None,
+            "revoked jti must reload from state_dir/revoked_sessions.json"
+        );
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn login_limiter_per_ip_and_hard_cap() {
+        let l = LoginLimiter::default();
+        let ip = Some("198.51.100.10".parse().unwrap());
+        let other_ip = Some("198.51.100.11".parse().unwrap());
+        let t0 = Instant::now();
+        for _ in 0..IP_MAX_ATTEMPTS {
+            assert!(l.check_ip(ip, t0).is_ok());
+        }
+        assert!(l.check_ip(ip, t0).is_err());
+        assert!(l.check_ip(other_ip, t0).is_ok());
+        // After the sliding window passes, the IP can try again.
+        assert!(
+            l.check_ip(ip, t0 + IP_WINDOW + Duration::from_secs(1))
+                .is_ok()
+        );
+
+        // Hard MAX_KEYS cap even when every single entry is locked.
+        let l2 = LoginLimiter::default();
+        let base = Duration::from_secs(60);
+        for i in 0..(MAX_KEYS + 25) {
+            let t = t0 + Duration::from_millis(i as u64);
+            l2.fail(ip, &format!("u{i}"), 1, base, t);
+        }
+        assert!(l2.m.lock().unwrap().len() <= MAX_KEYS);
     }
 
     #[test]

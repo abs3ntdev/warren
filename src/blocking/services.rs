@@ -42,12 +42,12 @@ fn all() -> Arc<Map> {
     with_override(|o| o.read().unwrap().clone()).unwrap_or_else(|| BUILTIN.clone())
 }
 
-/// Install bundles from `path` over the embedded defaults (`None` restores the defaults).
-/// Names are lowercased; domains are validated.
-pub fn set_override(path: Option<&Path>) -> Result<()> {
+/// Load bundles from `path` merged over the embedded defaults (`None` returns the embedded
+/// defaults), without modifying the process-wide override. Names are lowercased; domains are
+/// validated.
+pub fn load_from_override(path: Option<&Path>) -> Result<Arc<BTreeMap<String, Vec<String>>>> {
     let Some(p) = path else {
-        with_override(|o| *o.write().unwrap() = None);
-        return Ok(());
+        return Ok(BUILTIN.clone());
     };
     let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
     let user: Map = crate::config::parse_jsonc(&text, &p.display().to_string())?;
@@ -62,7 +62,17 @@ pub fn set_override(path: Option<&Path>) -> Result<()> {
         }
         m.insert(k.to_ascii_lowercase(), v);
     }
-    with_override(|o| *o.write().unwrap() = Some(Arc::new(m)));
+    Ok(Arc::new(m))
+}
+
+/// Install bundles from `path` over the embedded defaults (`None` restores the defaults).
+/// Names are lowercased; domains are validated.
+pub fn set_override(path: Option<&Path>) -> Result<()> {
+    let next = match path {
+        None => None,
+        Some(_) => Some(load_from_override(path)?),
+    };
+    with_override(|o| *o.write().unwrap() = next);
     Ok(())
 }
 

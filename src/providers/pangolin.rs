@@ -8,6 +8,7 @@
 //! and loaded before the first fetch, so a Pangolin outage at restart keeps rules live.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +79,7 @@ pub struct PangolinProvider {
     statuses: ProviderStatuses,
     http: reqwest::Client,
     cache: Option<SnapshotCache>,
+    base_dir: Option<PathBuf>,
 }
 
 impl PangolinProvider {
@@ -91,7 +93,14 @@ impl PangolinProvider {
             statuses,
             http,
             cache: None,
+            base_dir: None,
         }
+    }
+
+    /// Resolve a relative `api_key_file` against `dir` (absolute paths are left as-is).
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(dir.into());
+        self
     }
 
     /// Enable the on-disk snapshot cache under `state_dir/providers/`.
@@ -122,8 +131,17 @@ impl PangolinProvider {
 
     fn api_key(&self) -> Result<String> {
         let key = match &self.cfg.api_key_file {
-            Some(f) => std::fs::read_to_string(f)
-                .with_context(|| format!("reading api_key_file {}", f.display()))?,
+            Some(f) => {
+                let path = if f.is_relative()
+                    && let Some(base) = &self.base_dir
+                {
+                    base.join(f)
+                } else {
+                    f.clone()
+                };
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading api_key_file {}", path.display()))?
+            }
             None => std::env::var(&self.cfg.api_key_env)
                 .with_context(|| format!("env {} not set", self.cfg.api_key_env))?,
         };
@@ -166,7 +184,7 @@ impl PangolinProvider {
             let n = data.resources.len();
             out.extend(data.resources);
             let total = data.pagination.map(|p| p.total).unwrap_or(0);
-            if n < PAGE_SIZE || out.len() >= total || page > 1000 {
+            if n < PAGE_SIZE || (total > 0 && out.len() >= total) || page > 1000 {
                 break;
             }
         }
@@ -248,5 +266,62 @@ impl RewriteProvider for PangolinProvider {
                 tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1))).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn pagination_continues_when_pagination_field_is_absent() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            for page in 1..=2 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains(&format!("page={page}")), "{req}");
+                let count = if page == 1 { PAGE_SIZE } else { 3 };
+                let resources: Vec<_> = (0..count)
+                    .map(|i| {
+                        serde_json::json!({
+                            "fullDomain": format!("r{page}-{i}.example"),
+                            "enabled": true,
+                            "sites": [{ "siteName": "Home" }]
+                        })
+                    })
+                    .collect();
+                // Omit `pagination` field completely to verify we don't stop after page 1.
+                let body = serde_json::json!({ "data": { "resources": resources } }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "warren-pangolin-pg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key.txt"), "secret\n").unwrap();
+        let cfg = PangolinConfig {
+            endpoint: format!("http://{addr}"),
+            api_key_file: Some(PathBuf::from("key.txt")),
+            ..Default::default()
+        };
+        let prov = PangolinProvider::new(cfg, ProviderStatuses::default()).with_base_dir(&dir);
+        let res = prov.fetch().await.unwrap();
+        assert_eq!(res.len(), PAGE_SIZE + 3);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

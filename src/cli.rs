@@ -77,6 +77,8 @@ pub enum Cmd {
     },
     /// Ask the running server to reload its config.
     Reload,
+    /// Check that the running server responds on the control socket (exits 0 on pong, 1 otherwise).
+    Ping,
     /// Show server statistics.
     Stats,
     /// Upstream scoreboard: score, breaker state, EWMA latency/error/timeout/divergence.
@@ -99,6 +101,43 @@ pub enum Cmd {
         /// Output file (default: stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Convert a Pi-hole v5/v6 config directory (pihole.toml, custom.list, adlists.list) to warren JSONC.
+    ImportPihole {
+        dir: PathBuf,
+        /// Output file (default: stdout).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Convert an AdGuardHome.yaml file (or directory containing it) to warren JSONC.
+    ImportAdguard {
+        path: PathBuf,
+        /// Output file (default: stdout).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Run declarative JSONC DNS contract tests offline against the config.
+    Test {
+        /// Path to the JSONC test specification file.
+        spec: PathBuf,
+    },
+    /// Diagnose recent DNS blocks for a client and rank likely breakage culprits.
+    Triage {
+        /// Client IP address to investigate.
+        #[arg(long)]
+        client: String,
+        /// Lookback window (e.g. `5m`, `15m`, `1h`).
+        #[arg(long, default_value = "5m")]
+        since: String,
+        /// Maximum number of candidate domains to show.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Run a native Model Context Protocol (MCP) server over stdio (newline-delimited JSON-RPC 2.0).
+    Mcp {
+        /// Expose mutating tools (`warren_temp_allow`, `warren_temp_block`, `warren_temp_remove`, `warren_rollback`).
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Temporarily allow a domain (suffix match), bypassing blocking.
     Allow(TempArgs),
@@ -127,6 +166,9 @@ pub enum Cmd {
         /// Number of top queried names to check.
         #[arg(long, default_value_t = 1000)]
         top: usize,
+        /// Output format: `json` (default) or `markdown` (GitHub PR comment summary).
+        #[arg(long, value_enum, default_value_t = DiffFormat::Json)]
+        format: DiffFormat,
     },
     /// Inspect WASM plugins on the running server.
     Plugin {
@@ -155,6 +197,13 @@ pub enum Cmd {
         #[arg(value_parser = ["MASTER", "BACKUP", "FAULT", "STOP"], ignore_case = true)]
         state: String,
     },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffFormat {
+    #[default]
+    Json,
+    Markdown,
 }
 
 #[derive(Subcommand, Debug)]
@@ -428,7 +477,7 @@ fn human_explain(v: &Value) -> String {
 }
 
 /// Add `verdict` and, for blocks, a `suggestion` command to an explain result.
-fn with_suggestion(mut v: Value) -> Value {
+pub(crate) fn with_suggestion(mut v: Value) -> Value {
     let decided = v
         .get("decided_by")
         .and_then(|x| x.as_str())
@@ -569,7 +618,212 @@ async fn serve(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<()> {
+const MAX_DIFF_MARKDOWN_ROWS: usize = 50;
+
+fn md_escape(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn is_blocked_answer(ans: &Value) -> bool {
+    matches!(
+        ans.get("decided_by").and_then(Value::as_str),
+        Some("blocking")
+    )
+}
+
+fn format_diff_side(ans: &Value) -> String {
+    let stage = ans.get("decided_by").and_then(Value::as_str).unwrap_or("-");
+    let rcode = ans.get("rcode").and_then(Value::as_str).unwrap_or("-");
+    let answers: Vec<&str> = ans
+        .get("answers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if answers.is_empty() {
+        format!("`{stage}` (`{rcode}`)")
+    } else {
+        format!("`{stage}` (`{rcode}`: {})", md_escape(&answers.join(", ")))
+    }
+}
+
+/// Render a `warren diff` JSON report as a GitHub PR-comment Markdown summary.
+pub fn format_diff_markdown(v: &Value) -> String {
+    let checked = v.get("checked").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let diffs = v
+        .get("differences")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let changed = v
+        .get("changed")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(diffs.len());
+    let unchanged = checked.saturating_sub(changed);
+
+    let mut newly_blocked = 0usize;
+    let mut newly_allowed = 0usize;
+    let mut changed_answers = 0usize;
+    for d in &diffs {
+        let was_blocked = is_blocked_answer(&d["current"]);
+        let now_blocked = is_blocked_answer(&d["candidate"]);
+        match (was_blocked, now_blocked) {
+            (false, true) => newly_blocked += 1,
+            (true, false) => newly_allowed += 1,
+            _ => changed_answers += 1,
+        }
+    }
+
+    let mut out = format!(
+        "## Warren DNS Diff Summary\n\n\
+         | Metric | Count |\n\
+         | --- | ---: |\n\
+         | Checked | {checked} |\n\
+         | Unchanged | {unchanged} |\n\
+         | Newly blocked | {newly_blocked} |\n\
+         | Newly allowed | {newly_allowed} |\n\
+         | Changed answers | {changed_answers} |\n"
+    );
+
+    if diffs.is_empty() {
+        out.push_str("\nNo answer differences detected.");
+        return out;
+    }
+
+    out.push_str(&format!(
+        "\n### Changed Domains ({changed})\n\n\
+         | Domain | Type | Queries | Before | After |\n\
+         | --- | --- | ---: | --- | --- |\n"
+    ));
+    for d in diffs.iter().take(MAX_DIFF_MARKDOWN_ROWS) {
+        let name = md_escape(d.get("name").and_then(Value::as_str).unwrap_or("-"));
+        let qtype = md_escape(d.get("qtype").and_then(Value::as_str).unwrap_or("-"));
+        let count = d.get("count").and_then(Value::as_u64).unwrap_or(0);
+        let before = format_diff_side(&d["current"]);
+        let after = format_diff_side(&d["candidate"]);
+        out.push_str(&format!(
+            "| `{name}` | {qtype} | {count} | {before} | {after} |\n"
+        ));
+    }
+    if diffs.len() > MAX_DIFF_MARKDOWN_ROWS {
+        let rem = diffs.len() - MAX_DIFF_MARKDOWN_ROWS;
+        out.push_str(&format!("\n_...and {rem} more changed domain(s)._"));
+    }
+    out.trim_end().to_string()
+}
+
+fn history_diff_markdown(v: &Value) -> String {
+    let rev = |e: &Value| format!("rev {} (`{}`)", e["rev"], e["id"].as_str().unwrap_or("?"));
+    let changes = v["changes"].as_array().cloned().unwrap_or_default();
+    let mut out = format!(
+        "## Warren Config History Diff\n\n{} -> {}: **{} change(s)**\n",
+        rev(&v["from"]),
+        rev(&v["to"]),
+        changes.len()
+    );
+    if !changes.is_empty() {
+        out.push_str("\n| Path | Old | New |\n| --- | --- | --- |\n");
+        for c in &changes {
+            let fmt = |x: &Value| {
+                if x.is_null() {
+                    "-".to_string()
+                } else {
+                    md_escape(&x.to_string())
+                }
+            };
+            out.push_str(&format!(
+                "| `{}` | `{}` | `{}` |\n",
+                md_escape(c["path"].as_str().unwrap_or("")),
+                fmt(&c["old"]),
+                fmt(&c["new"]),
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Format a `triage` control-RPC result as a ranked human-readable table with fix suggestions.
+pub fn human_triage(v: &Value) -> String {
+    let client = v.get("client").and_then(Value::as_str).unwrap_or("-");
+    let since_secs = v.get("since_secs").and_then(Value::as_u64).unwrap_or(0);
+    let candidates = v
+        .get("candidates")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = format!(
+        "triage for {client} (last {since_secs}s): {} candidate(s)\n",
+        candidates.len()
+    );
+    if candidates.is_empty() {
+        out.push_str("  (no blocked queries found in window)");
+        return out;
+    }
+    out.push_str(&format!(
+        "{:<3} {:>6} {:>6}  {:<36} {:<12} {}\n",
+        "#", "SCORE", "COUNT", "DOMAIN", "GROUP", "RULE"
+    ));
+    let mut suggestions = Vec::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        let domain = c.get("domain").and_then(Value::as_str).unwrap_or("-");
+        let count = c.get("count").and_then(Value::as_u64).unwrap_or(0);
+        let score = c.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        let group = c.get("group").and_then(Value::as_str).unwrap_or("-");
+        let rule = c.get("rule").and_then(Value::as_str).unwrap_or("-");
+        out.push_str(&format!(
+            "{:<3} {:>6.1} {:>6}  {:<36} {:<12} {}\n",
+            idx + 1,
+            score,
+            count,
+            domain,
+            group,
+            rule,
+        ));
+        if let Some(chain) = c.get("cname_chain").and_then(Value::as_array) {
+            let hops: Vec<&str> = chain.iter().filter_map(Value::as_str).collect();
+            if !hops.is_empty() {
+                out.push_str(&format!("                  cname: {}\n", hops.join(" -> ")));
+            }
+        }
+        if let Some(s) = c
+            .get("suggestion")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            suggestions.push(s.to_string());
+        }
+    }
+    if !suggestions.is_empty() {
+        out.push_str("\nSuggested fixes:\n");
+        for s in suggestions {
+            out.push_str(&format!("  {s}\n"));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn write_imported_config(
+    imp: &crate::import::Import,
+    source_cmd: &str,
+    output: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let text = imp.to_jsonc_with_source(source_cmd)?;
+    Config::from_jsonc(&text, "generated").context("generated config does not validate")?;
+    match output {
+        Some(o) => {
+            std::fs::write(o, &text).with_context(|| format!("writing {}", o.display()))?;
+            let v = json!({"output": o, "todos": imp.todos});
+            print(json_out, &v, |_| {
+                format!("wrote {} ({} TODOs)", o.display(), imp.todos.len())
+            });
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
     match &cli.cmd {
         Cmd::Serve => serve(&cli).await?,
         Cmd::Validate { path } => {
@@ -649,6 +903,12 @@ async fn run(cli: Cli) -> Result<()> {
             let v = control::call(&socket_path(&cli), "reload", Value::Null).await?;
             print(cli.json, &v, |_| "reloaded".into());
         }
+        Cmd::Ping => {
+            let v = control::call(&socket_path(&cli), "ping", Value::Null).await?;
+            print(cli.json, &json!({"ok": true, "reply": v}), |_| {
+                v.as_str().unwrap_or("pong").to_string()
+            });
+        }
         Cmd::NotifyState { state } => {
             let state = state.to_uppercase();
             let cfg = Config::load(&cli.config).ok();
@@ -689,18 +949,42 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::ImportTechnitium { dir, output } => {
             let imp = crate::import::import(dir)?;
-            let text = imp.to_jsonc()?;
-            Config::from_jsonc(&text, "generated").context("generated config does not validate")?;
-            match output {
-                Some(o) => {
-                    std::fs::write(o, &text).with_context(|| format!("writing {}", o.display()))?;
-                    let v = json!({"output": o, "todos": imp.todos});
-                    print(cli.json, &v, |_| {
-                        format!("wrote {} ({} TODOs)", o.display(), imp.todos.len())
-                    });
-                }
-                None => print!("{text}"),
+            write_imported_config(
+                &imp,
+                "warren import-technitium",
+                output.as_deref(),
+                cli.json,
+            )?;
+        }
+        Cmd::ImportPihole { dir, output } => {
+            let imp = crate::import::import_pihole(dir)?;
+            write_imported_config(&imp, "warren import-pihole", output.as_deref(), cli.json)?;
+        }
+        Cmd::ImportAdguard { path, output } => {
+            let imp = crate::import::import_adguard_yaml(path)?;
+            write_imported_config(&imp, "warren import-adguard", output.as_deref(), cli.json)?;
+        }
+        Cmd::Test { spec } => {
+            let ok = crate::contract_test::run_cli(&cli.config, spec, cli.json).await?;
+            if !ok {
+                return Ok(ExitCode::FAILURE);
             }
+        }
+        Cmd::Triage {
+            client,
+            since,
+            limit,
+        } => {
+            let v = control::call(
+                &socket_path(&cli),
+                "triage",
+                json!({"client": client, "since": since, "limit": limit}),
+            )
+            .await?;
+            print(cli.json, &v, human_triage);
+        }
+        Cmd::Mcp { allow_writes } => {
+            crate::mcp::run_stdio(socket_path(&cli), cli.config.clone(), *allow_writes).await?;
         }
         Cmd::Allow(a) | Cmd::Block(a) => {
             let action = if matches!(cli.cmd, Cmd::Allow(_)) {
@@ -782,7 +1066,10 @@ async fn run(cli: Cli) -> Result<()> {
             });
         }
         Cmd::Diff {
-            candidate, rev2, ..
+            candidate,
+            rev2,
+            format,
+            ..
         } if rev2.is_some() || !Path::new(candidate).exists() => {
             let v = history_call(
                 &cli,
@@ -790,7 +1077,10 @@ async fn run(cli: Cli) -> Result<()> {
                 json!({"from": candidate, "to": rev2.as_deref().unwrap_or("HEAD")}),
             )
             .await?;
-            print(cli.json, &v, history_diff_text);
+            match format {
+                DiffFormat::Markdown if !cli.json => println!("{}", history_diff_markdown(&v)),
+                _ => print(cli.json, &v, history_diff_text),
+            }
         }
         Cmd::History { n } => {
             let v = history_call(&cli, "history", json!({"n": n})).await?;
@@ -854,7 +1144,12 @@ async fn run(cli: Cli) -> Result<()> {
                 )
             });
         }
-        Cmd::Diff { candidate, top, .. } => {
+        Cmd::Diff {
+            candidate,
+            top,
+            format,
+            ..
+        } => {
             let candidate = Path::new(candidate);
             let cand = Config::load(candidate).context("candidate config invalid")?;
             let text = serde_json::to_string(&cand)?;
@@ -864,7 +1159,10 @@ async fn run(cli: Cli) -> Result<()> {
                 json!({"config": text, "limit": top}),
             )
             .await?;
-            print(true, &v, |_| String::new());
+            match format {
+                DiffFormat::Markdown if !cli.json => println!("{}", format_diff_markdown(&v)),
+                _ => print(true, &v, |_| String::new()),
+            }
         }
         Cmd::Plugin {
             cmd: PluginCmd::List,
@@ -942,6 +1240,9 @@ async fn run(cli: Cli) -> Result<()> {
                     state_dir,
                 },
         } => {
+            if let Some(s) = sha256 {
+                validate_sha256(s)?;
+            }
             let state_dir = match state_dir {
                 Some(s) => s.clone(),
                 None => Config::load(&cli.config)
@@ -987,7 +1288,7 @@ async fn run(cli: Cli) -> Result<()> {
             print(true, &v, |_| String::new());
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 pub async fn main() -> ExitCode {
@@ -1000,7 +1301,7 @@ pub async fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_out = cli.json;
     match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             if json_out {
                 println!("{}", json!({"error": format!("{e:#}")}));
@@ -1173,4 +1474,256 @@ fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
         format!("{msg}; run `warren reload` to apply")
     });
     Ok(())
+}
+
+fn validate_sha256(s: &str) -> Result<()> {
+    anyhow::ensure!(
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        "--sha256 must be 64 ASCII hex characters"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_validation_requires_64_ascii_hex_chars() {
+        assert!(validate_sha256(&"a".repeat(64)).is_ok());
+        assert!(validate_sha256(&"0123456789abcdefABCDEF0123456789".repeat(2)).is_ok());
+        assert!(validate_sha256("short").is_err());
+        assert!(validate_sha256(&"g".repeat(64)).is_err());
+        assert!(validate_sha256(&"a".repeat(63)).is_err());
+        assert!(validate_sha256(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn ping_subcommand_parses() {
+        let cli = Cli::try_parse_from(["warren", "ping"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Ping));
+    }
+
+    #[test]
+    fn wave5_subcommands_parse() {
+        let cli = Cli::try_parse_from(["warren", "test", "contracts.jsonc", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.cmd, Cmd::Test { ref spec } if spec == Path::new("contracts.jsonc")));
+
+        let cli = Cli::try_parse_from([
+            "warren",
+            "diff",
+            "candidate.jsonc",
+            "--format",
+            "markdown",
+            "--top",
+            "250",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Diff {
+                ref candidate,
+                rev2: None,
+                top: 250,
+                format: DiffFormat::Markdown,
+            } if candidate == "candidate.jsonc"
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "diff", "candidate.jsonc"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Diff {
+                format: DiffFormat::Json,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "warren",
+            "triage",
+            "--client",
+            "192.168.0.5",
+            "--since",
+            "15m",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Triage {
+                ref client,
+                ref since,
+                limit: 5,
+            } if client == "192.168.0.5" && since == "15m"
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "triage", "--client", "10.0.0.2"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Triage {
+                ref since,
+                limit: 10,
+                ..
+            } if since == "5m"
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "mcp"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Mcp {
+                allow_writes: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "mcp", "--allow-writes"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Mcp { allow_writes: true }));
+
+        let cli =
+            Cli::try_parse_from(["warren", "import-pihole", "/tmp/pihole", "-o", "out.jsonc"])
+                .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::ImportPihole { ref dir, ref output }
+                if dir == Path::new("/tmp/pihole") && output.as_deref() == Some(Path::new("out.jsonc"))
+        ));
+
+        let cli = Cli::try_parse_from([
+            "warren",
+            "import-adguard",
+            "/tmp/AdGuardHome.yaml",
+            "-o",
+            "ag.jsonc",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::ImportAdguard { ref path, ref output }
+                if path == Path::new("/tmp/AdGuardHome.yaml") && output.as_deref() == Some(Path::new("ag.jsonc"))
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "import-adguard-upstreams", "/tmp/upstreams.txt"])
+            .unwrap();
+        assert!(matches!(cli.cmd, Cmd::ImportAdguardUpstreams { .. }));
+    }
+
+    #[test]
+    fn diff_markdown_summarizes_counts_and_caps_table() {
+        let report = json!({
+            "checked": 100,
+            "changed": 3,
+            "differences": [
+                {
+                    "name": "ads.example",
+                    "qtype": "A",
+                    "client": "192.168.0.5",
+                    "count": 42,
+                    "current": { "rcode": "No Error", "answers": ["A 93.184.216.34"], "decided_by": "upstream" },
+                    "candidate": { "rcode": "Non-Existent Domain", "answers": [], "decided_by": "blocking" }
+                },
+                {
+                    "name": "good.example",
+                    "qtype": "A",
+                    "client": "192.168.0.5",
+                    "count": 20,
+                    "current": { "rcode": "Non-Existent Domain", "answers": [], "decided_by": "blocking" },
+                    "candidate": { "rcode": "No Error", "answers": ["A 1.2.3.4"], "decided_by": "upstream" }
+                },
+                {
+                    "name": "app.lan",
+                    "qtype": "A",
+                    "client": "192.168.0.5",
+                    "count": 10,
+                    "current": { "rcode": "No Error", "answers": ["A 192.168.0.10"], "decided_by": "rewrite" },
+                    "candidate": { "rcode": "No Error", "answers": ["A 192.168.0.20"], "decided_by": "rewrite" }
+                }
+            ]
+        });
+        let md = format_diff_markdown(&report);
+        assert!(md.contains("## Warren DNS Diff Summary"), "{md}");
+        assert!(md.contains("| Checked | 100 |"), "{md}");
+        assert!(md.contains("| Unchanged | 97 |"), "{md}");
+        assert!(md.contains("| Newly blocked | 1 |"), "{md}");
+        assert!(md.contains("| Newly allowed | 1 |"), "{md}");
+        assert!(md.contains("| Changed answers | 1 |"), "{md}");
+        assert!(md.contains("| `ads.example` | A | 42 |"), "{md}");
+        assert!(
+            md.contains("`upstream` (`No Error`: A 93.184.216.34)"),
+            "{md}"
+        );
+        assert!(md.contains("`blocking` (`Non-Existent Domain`)"), "{md}");
+
+        // Empty diff report.
+        let empty = json!({ "checked": 50, "changed": 0, "differences": [] });
+        let md_empty = format_diff_markdown(&empty);
+        assert!(
+            md_empty.contains("No answer differences detected."),
+            "{md_empty}"
+        );
+
+        // Large diff report is capped cleanly.
+        let many: Vec<Value> = (0..55)
+            .map(|i| {
+                json!({
+                    "name": format!("d{i}.example"),
+                    "qtype": "A",
+                    "client": "127.0.0.1",
+                    "count": 1,
+                    "current": { "rcode": "No Error", "answers": ["A 1.1.1.1"], "decided_by": "upstream" },
+                    "candidate": { "rcode": "Non-Existent Domain", "answers": [], "decided_by": "blocking" }
+                })
+            })
+            .collect();
+        let md_many = format_diff_markdown(&json!({
+            "checked": 55,
+            "changed": 55,
+            "differences": many,
+        }));
+        assert!(
+            md_many.contains("_...and 5 more changed domain(s)._"),
+            "{md_many}"
+        );
+    }
+
+    #[test]
+    fn human_triage_formats_candidates_and_suggestions() {
+        let empty = json!({ "client": "192.168.0.5", "since_secs": 300, "candidates": [] });
+        let empty_out = human_triage(&empty);
+        assert!(empty_out.contains("no blocked queries"), "{empty_out}");
+
+        let populated = json!({
+            "client": "192.168.0.5",
+            "since_secs": 300,
+            "candidates": [
+                {
+                    "domain": "api.app.example",
+                    "count": 12,
+                    "last_seen": 1700000000,
+                    "rule": "list:oisd",
+                    "group": "lan",
+                    "cname_chain": ["edge.cdn.example", "track.ads.example"],
+                    "score": 87.5,
+                    "suggestion": "warren allow api.app.example --for 1h --group lan"
+                }
+            ]
+        });
+        let out = human_triage(&populated);
+        assert!(
+            out.contains("triage for 192.168.0.5 (last 300s): 1 candidate(s)"),
+            "{out}"
+        );
+        assert!(out.contains("api.app.example"), "{out}");
+        assert!(out.contains("87.5"), "{out}");
+        assert!(
+            out.contains("cname: edge.cdn.example -> track.ads.example"),
+            "{out}"
+        );
+        assert!(
+            out.contains("warren allow api.app.example --for 1h --group lan"),
+            "{out}"
+        );
+    }
 }

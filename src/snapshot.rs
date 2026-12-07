@@ -5,10 +5,13 @@
 //! `<unix_millis>-<hash>`. Each stores the raw source files (comments preserved)
 //! so rollback restores exactly what was in git, plus the parsed-config hash.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -30,11 +33,56 @@ fn now() -> u64 {
 // ---------------------------------------------------------------------------
 // Top-N counter
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopKey(String, RecordType);
+
+trait KeyLike {
+    fn key(&self) -> (&str, RecordType);
+}
+
+impl KeyLike for TopKey {
+    fn key(&self) -> (&str, RecordType) {
+        (&self.0, self.1)
+    }
+}
+
+impl KeyLike for (&str, RecordType) {
+    fn key(&self) -> (&str, RecordType) {
+        *self
+    }
+}
+
+impl Hash for TopKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn KeyLike + 'a> for TopKey {
+    fn borrow(&self) -> &(dyn KeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn KeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn KeyLike + '_ {}
+
+impl Hash for dyn KeyLike + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
 /// Bounded counter of recently queried `(name, qtype)` pairs. Keeps the last
 /// client seen so `diff` can evaluate names in the right blocking group.
 pub struct TopNames {
     cap: usize,
-    inner: Mutex<HashMap<(String, RecordType), (u64, IpAddr)>>,
+    inner: Mutex<HashMap<TopKey, (u64, IpAddr)>>,
 }
 
 impl Default for TopNames {
@@ -64,9 +112,13 @@ impl TopNames {
             return;
         }
         let mut m = self.inner.lock().unwrap();
-        let e = m.entry((name.to_string(), qtype)).or_insert((0, client));
-        e.0 += 1;
-        e.1 = client;
+        let lookup: &(dyn KeyLike + '_) = &(name, qtype);
+        if let Some(e) = m.get_mut(lookup) {
+            e.0 += 1;
+            e.1 = client;
+            return;
+        }
+        m.insert(TopKey(name.to_string(), qtype), (1, client));
         if m.len() > self.cap * 2 {
             // Keep the top `cap` and halve their counts so old favourites decay.
             let mut v: Vec<_> = m.drain().collect();
@@ -81,7 +133,7 @@ impl TopNames {
         let m = self.inner.lock().unwrap();
         let mut v: Vec<_> = m
             .iter()
-            .map(|((name, t), (c, ip))| TopEntry {
+            .map(|(TopKey(name, t), (c, ip))| TopEntry {
                 name: name.clone(),
                 qtype: t.to_string(),
                 count: *c,
@@ -164,7 +216,8 @@ impl SnapshotStore {
     /// newest snapshot has identical sources. Returns the snapshot taken, if any.
     pub fn record(&self, path: &Path, cfg: &Config, reason: &str) -> Result<Option<SnapshotMeta>> {
         let (dir, files) = read_sources(path)?;
-        if let Some(last) = self.list()?.first()
+        let existing = self.list()?;
+        if let Some(last) = existing.first()
             && let Ok(prev) = self.get(&last.id)
             && prev.files == files
         {
@@ -177,7 +230,7 @@ impl SnapshotStore {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        if let Some(last) = self.list()?.first() {
+        if let Some(last) = existing.first() {
             ms = ms.max(id_millis(&last.id) + 1);
         }
         let id = format!("{ms}-{}", &hash[..hash.len().min(12)]);
@@ -196,15 +249,11 @@ impl SnapshotStore {
         let tmp = self.dir.join(format!("{id}.tmp"));
         std::fs::write(&tmp, serde_json::to_vec_pretty(&snap)?)?;
         std::fs::rename(&tmp, self.dir.join(format!("{id}.json")))?;
-        self.prune()?;
-        Ok(Some(snap.meta))
-    }
-
-    fn prune(&self) -> Result<()> {
-        for old in self.list()?.into_iter().skip(self.keep) {
+        // New snapshot is the newest 1 of `self.keep`; prune older entries from the already-read list.
+        for old in existing.into_iter().skip(self.keep.saturating_sub(1)) {
             let _ = std::fs::remove_file(self.dir.join(format!("{}.json", old.id)));
         }
-        Ok(())
+        Ok(Some(snap.meta))
     }
 
     /// Newest first.
@@ -270,7 +319,8 @@ impl Snapshot {
     }
 
     /// Write this snapshot's sources back to `path` (a file or directory).
-    /// In directory mode, config files absent from the snapshot are removed.
+    /// In directory mode, all restored files are staged to unique temp files and renamed into
+    /// place before obsolete config files are removed.
     pub fn restore(&self, path: &Path) -> Result<()> {
         self.config()
             .context("snapshot does not validate, refusing to restore")?;
@@ -281,15 +331,38 @@ impl Snapshot {
                     path.display()
                 );
             }
+            // Stage every file into a unique temp file first so a write error leaves the live
+            // directory untouched.
+            let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(self.files.len());
+            for (n, s) in &self.files {
+                if n.is_empty() || n.contains(['/', '\\']) {
+                    cleanup_staged(&staged);
+                    bail!("invalid snapshot file name {n:?}");
+                }
+                let dst = path.join(n);
+                match stage_temp(&dst, s) {
+                    Ok(tmp) => staged.push((tmp, dst)),
+                    Err(e) => {
+                        cleanup_staged(&staged);
+                        return Err(e);
+                    }
+                }
+            }
+            for (i, (tmp, dst)) in staged.iter().enumerate() {
+                if let Err(e) = std::fs::rename(tmp, dst)
+                    .with_context(|| format!("renaming to {}", dst.display()))
+                {
+                    cleanup_staged(&staged[i..]);
+                    return Err(e);
+                }
+            }
+            // Delete obsolete config files LAST, after every restored file is safely in place.
             for e in std::fs::read_dir(path)? {
                 let p = e?.path();
                 let n = p.file_name().unwrap().to_string_lossy().into_owned();
                 if crate::config::is_config_file(&p) && !self.files.contains_key(&n) {
                     std::fs::remove_file(&p)?;
                 }
-            }
-            for (n, s) in &self.files {
-                write_atomic(&path.join(n), s)?;
             }
         } else {
             let s = self.files.values().next().context("empty snapshot")?;
@@ -306,12 +379,42 @@ fn id_millis(id: &str) -> u128 {
         .unwrap_or(0)
 }
 
-fn write_atomic(p: &Path, s: &str) -> Result<()> {
-    let mut tmp = p.as_os_str().to_owned();
-    tmp.push(".warren-tmp");
-    let tmp = PathBuf::from(tmp);
+fn unique_temp_path(p: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".into());
+    let tmp_name = format!(".{name}.warren-tmp-{}-{seq}", std::process::id());
+    match p.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn stage_temp(dst: &Path, s: &str) -> Result<PathBuf> {
+    let tmp = unique_temp_path(dst);
     std::fs::write(&tmp, s).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))?;
+    if let Ok(md) = std::fs::metadata(dst) {
+        let _ = std::fs::set_permissions(&tmp, md.permissions());
+    }
+    Ok(tmp)
+}
+
+fn cleanup_staged(staged: &[(PathBuf, PathBuf)]) {
+    for (tmp, _) in staged {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+fn write_atomic(p: &Path, s: &str) -> Result<()> {
+    let tmp = stage_temp(p, s)?;
+    if let Err(e) = std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -486,5 +589,46 @@ mod tests {
             m1.hash
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn restore_preserves_permissions_and_prunes_to_keep() {
+        let base = std::env::temp_dir().join(format!(
+            "warren-snap-perms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let cfgdir = base.join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        let f = cfgdir.join("10-rw.jsonc");
+        std::fs::write(&f, "{\"cache\": {\"min_ttl\": 1}}\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut store = SnapshotStore::new(&base.join("state"));
+        store.keep = 2;
+        for ttl in [1u32, 2, 3] {
+            std::fs::write(&f, format!("{{\"cache\": {{\"min_ttl\": {ttl}}}}}\n")).unwrap();
+            let c = Config::load(&cfgdir).unwrap();
+            store.record(&cfgdir, &c, "test").unwrap().unwrap();
+        }
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2, "pruned to keep=2");
+        let older = store.get(&list[1].id).unwrap();
+        older.restore(&cfgdir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 }

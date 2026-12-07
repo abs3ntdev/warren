@@ -25,6 +25,22 @@ pub const CACHE_SECS: u64 = 600;
 pub const MAX_PAIRS: u64 = 500_000;
 const PAGE: u32 = 10_000;
 const KEEP_JOBS: usize = 32;
+const MAX_CONCURRENT_JOBS: usize = 4;
+const MAX_ACTIVE_JOBS: usize = 16;
+
+static IMPACT_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_JOBS);
+
+fn impact_http_client() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("impact HTTP client")
+    });
+    &CLIENT
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -284,16 +300,31 @@ fn plan(cfg: &Config, r: &ImpactReq) -> ApiResult<Plan> {
 
 async fn fetch_list(l: &ListConfig) -> anyhow::Result<crate::blocking::parse::Parsed> {
     let url = l.url.as_deref().unwrap_or_default();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
-    let bytes = client
+    let max_bytes = usize::try_from(l.max_bytes).unwrap_or(usize::MAX);
+    let mut resp = impact_http_client()
         .get(url)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    if let Some(cl) = resp.content_length()
+        && cl > l.max_bytes
+    {
+        anyhow::bail!(
+            "list body is {cl} bytes, exceeds limit of {} bytes",
+            l.max_bytes
+        );
+    }
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map(|c| (c as usize).min(max_bytes).min(1024 * 1024))
+            .unwrap_or(0),
+    );
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("list download exceeds limit of {max_bytes} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let l = l.clone();
     tokio::task::spawn_blocking(move || crate::blocking::parse_bytes(&l, &bytes)).await?
 }
@@ -320,8 +351,12 @@ async fn device_names(server: &Server) -> HashMap<IpAddr, String> {
 pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
     let cfg = state.cfg();
     let p = plan(&cfg, &r)?;
-    let ql = super::querylog_plugin(&cfg)
-        .ok_or_else(|| ApiError::not_found("no query-log plugin configured"))?;
+    let ql = super::querylog_plugin(&cfg);
+    if ql.is_none() && !state.server.querylog.enabled() {
+        return Err(ApiError::not_found(
+            "no query-log plugin or local querylog configured",
+        ));
+    }
     let live = state.server.resolver.blocker().clone();
     let key = key_of(&r, live.generation(), &crate::cluster::config_hash(&cfg));
     {
@@ -352,6 +387,14 @@ pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
             };
             jobs.remove(i);
         }
+        let active = jobs.iter().filter(|e| e.job.finished_ms.is_none()).count();
+        if active >= MAX_ACTIVE_JOBS {
+            return Err(ApiError::new(
+                429,
+                "too_many_requests",
+                format!("too many impact jobs active (max {MAX_ACTIVE_JOBS})"),
+            ));
+        }
     }
     let id = format!("imp-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let job = Job {
@@ -374,7 +417,15 @@ pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
     let st = state.server.clone();
     let jid = id.clone();
     tokio::spawn(async move {
-        let out = run(&st, &jid, &ql, r, p, live, &cancel).await;
+        let _permit = match IMPACT_SEMAPHORE.acquire().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let out = if cancel.load(Ordering::Relaxed) {
+            Err("cancelled".into())
+        } else {
+            run(&st, &jid, ql.as_deref(), r, p, live, &cancel).await
+        };
         update(&jid, |j| {
             j.finished_ms = Some(now_ms());
             match out {
@@ -401,7 +452,7 @@ pub async fn start(state: &AppState, r: ImpactReq) -> ApiResult<ApiResponse> {
 async fn run(
     server: &Server,
     id: &str,
-    ql: &str,
+    ql: Option<&str>,
     r: ImpactReq,
     p: Plan,
     live: Blocker,
@@ -449,13 +500,21 @@ async fn run(
             return Err("cancelled".into());
         }
         let params = json!({"since": since_ms, "limit": PAGE, "cursor": cursor});
-        let out = server
-            .plugins
-            .call(ql, "pairs", &params.to_string())
-            .await
-            .map_err(|e| format!("query log: {e:#}"))?;
-        let v: Value = serde_json::from_str(&out)
-            .map_err(|_| "query log returned invalid JSON".to_string())?;
+        let v: Value = match ql {
+            Some(name) => match server
+                .plugins
+                .call(name, "pairs", &params.to_string())
+                .await
+            {
+                Ok(out) => serde_json::from_str(&out)
+                    .map_err(|_| "query log returned invalid JSON".to_string())?,
+                Err(e) if e.to_string().contains("is not running") && server.querylog.enabled() => {
+                    server.querylog.pairs(&params)
+                }
+                Err(e) => return Err(format!("query log: {e:#}")),
+            },
+            None => server.querylog.pairs(&params),
+        };
         if let Some(t) = v["total"].as_u64() {
             update(id, |j| j.progress.pairs_total = Some(t));
         }

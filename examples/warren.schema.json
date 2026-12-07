@@ -117,6 +117,7 @@
         "sync": {
           "debounce_ms": 2000,
           "mode": "auto",
+          "sync_temp_rules": true,
           "watch_files": true
         }
       }
@@ -152,6 +153,10 @@
         "docker": null,
         "pangolin": null
       }
+    },
+    "querylog": {
+      "description": "Built-in local query log ring buffer (no external database required).",
+      "$ref": "#/$defs/LocalQueryLogConfig"
     },
     "ratelimit": {
       "description": "Per-client token-bucket rate limit on every DNS listener (UDP, TCP, DoT, DoH, DoQ).",
@@ -385,6 +390,13 @@
             }
           ],
           "default": null
+        },
+        "webhooks": {
+          "description": "Multi-channel webhook targets (Generic JSON, Discord, Slack, Gotify, Apprise).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WebhookConfig"
+          }
         }
       },
       "additionalProperties": false
@@ -589,6 +601,36 @@
         "password_hash"
       ]
     },
+    "BlockResponseMode": {
+      "description": "How a blocked DNS query is answered.",
+      "oneOf": [
+        {
+          "description": "NXDOMAIN with synthetic SOA (default).",
+          "type": "string",
+          "const": "nxdomain"
+        },
+        {
+          "description": "NOERROR with `0.0.0.0` (A) / `::` (AAAA) or NODATA for other qtypes.",
+          "type": "string",
+          "const": "zero_ip"
+        },
+        {
+          "description": "NOERROR with empty answers and synthetic SOA.",
+          "type": "string",
+          "const": "nodata"
+        },
+        {
+          "description": "REFUSED response.",
+          "type": "string",
+          "const": "refused"
+        },
+        {
+          "description": "NOERROR with configured `response_ip` addresses (falling back to NODATA).",
+          "type": "string",
+          "const": "custom_ip"
+        }
+      ]
+    },
     "BlockingConfig": {
       "type": "object",
       "properties": {
@@ -610,6 +652,10 @@
             "null"
           ]
         },
+        "ede": {
+          "description": "Attach RFC 8914 Extended DNS Error (code 15 Blocked / 17 Filtered) to blocked responses\nwhen the client sent EDNS0.",
+          "type": "boolean"
+        },
         "enabled": {
           "type": "boolean",
           "default": true
@@ -625,6 +671,10 @@
           "items": {
             "$ref": "#/$defs/GroupConfig"
           }
+        },
+        "icloud_private_relay": {
+          "description": "Answer NXDOMAIN for Apple iCloud Private Relay canary domains (`mask.icloud.com`,\n`mask-h2.icloud.com`) in every enabled group (always NXDOMAIN per Apple's spec).",
+          "type": "boolean"
         },
         "lists": {
           "description": "Named domain lists referenced by groups.",
@@ -647,6 +697,18 @@
           "format": "uint64",
           "default": 86400,
           "minimum": 0
+        },
+        "response_ip": {
+          "description": "IPv4/IPv6 answers used when `response_mode` is `custom_ip`.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
+        "response_mode": {
+          "description": "How blocked queries are answered (`nxdomain`, `zero_ip`, `nodata`, `refused`, `custom_ip`).",
+          "$ref": "#/$defs/BlockResponseMode"
         },
         "services_file": {
           "description": "Optional JSONC file `{\"service\": [\"domain\", ...]}` whose bundles replace or add to the\nbuilt-in ones (`youtube`, `tiktok`, ...) by name.",
@@ -715,6 +777,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "CaaRecordConfig": {
+      "description": "CAA record target in a static rewrite.",
+      "type": "object",
+      "properties": {
+        "flags": {
+          "type": "integer",
+          "format": "uint8",
+          "default": 0,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "tag": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tag",
+        "value"
+      ]
     },
     "CacheConfig": {
       "type": "object",
@@ -930,8 +1016,87 @@
           "default": {
             "debounce_ms": 2000,
             "mode": "auto",
+            "sync_temp_rules": true,
             "watch_files": true
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DdrConfig": {
+      "description": "RFC 9462 Discovery of Designated Resolvers (`_dns.resolver.arpa` SVCB synthesis).",
+      "type": "object",
+      "properties": {
+        "doh_path": {
+          "description": "Advertised DoH URI template path (defaults to `doh_path` + `{?dns}`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "doh_port": {
+          "description": "Advertised DoH port (defaults to the first `doh_listen` port when set).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "doq_port": {
+          "description": "Advertised DoQ port (defaults to the first `doq_listen` port when set).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "dot_port": {
+          "description": "Advertised DoT port (defaults to the first `dot_listen` port when set).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "hostname": {
+          "description": "Designated resolver target hostname (e.g. `dns.example.com`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ipv4": {
+          "description": "IPv4 address hints (`ipv4hint`).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ipv4"
+          }
+        },
+        "ipv6": {
+          "description": "IPv6 address hints (`ipv6hint`).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ipv6"
+          }
+        },
+        "ttl": {
+          "description": "TTL for synthesized `_dns.resolver.arpa` SVCB records (default 3600).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3600,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -1095,6 +1260,41 @@
       },
       "additionalProperties": false
     },
+    "EcsConfig": {
+      "description": "RFC 7871 EDNS Client Subnet settings (`upstream.ecs`).",
+      "type": "object",
+      "properties": {
+        "custom_ip": {
+          "description": "Optional static IP to send instead of the client's IP (useful when clients are RFC 1918).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ip"
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "ipv4_prefix": {
+          "description": "IPv4 prefix length (0..=32, default 24).",
+          "type": "integer",
+          "format": "uint8",
+          "default": 24,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "ipv6_prefix": {
+          "description": "IPv6 prefix length (0..=128, default 56).",
+          "type": "integer",
+          "format": "uint8",
+          "default": 56,
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "FailurePolicy": {
       "type": "string",
       "enum": [
@@ -1144,6 +1344,13 @@
             "type": "string"
           }
         },
+        "audit_lists": {
+          "description": "Blocklists evaluated in live shadow/audit mode: hits are logged and counted without blocking.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "block": {
           "description": "Domains (suffix match) always blocked for this group.",
           "type": "array",
@@ -1164,6 +1371,13 @@
             "type": "string"
           }
         },
+        "block_qtypes": {
+          "description": "DNS query types to answer with clean empty NODATA (e.g. `[\"AAAA\", \"HTTPS\", \"SVCB\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "blocked_ttl": {
           "description": "Blocked-answer TTL for this group (default `blocking.nxdomain_ttl`).",
           "type": [
@@ -1173,8 +1387,16 @@
           "format": "uint32",
           "minimum": 0
         },
+        "client_ids": {
+          "description": "Client IDs (from DoH `/dns-query/<id>` or DoT/DoQ wildcard SNI) routed to this group\nwith priority over IP/CIDR matching.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "clients": {
           "type": "array",
+          "default": [],
           "items": {
             "type": "string"
           }
@@ -1183,6 +1405,10 @@
           "description": "Check every CNAME target in upstream answers against this group's rules (CNAME\nuncloaking). A blocked hop blocks the whole answer.",
           "type": "boolean",
           "default": true
+        },
+        "default_action": {
+          "description": "Default action when no allow or block rule matches (`allow` or `block` for allowlist mode).",
+          "$ref": "#/$defs/GroupDefaultAction"
         },
         "enabled": {
           "type": "boolean",
@@ -1197,6 +1423,29 @@
         },
         "name": {
           "type": "string"
+        },
+        "response_ip": {
+          "description": "Per-group override for `blocking.response_ip` (used when `response_mode` is `custom_ip`).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
+        "response_mode": {
+          "description": "Per-group override for `blocking.response_mode`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockResponseMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "safesearch": {
+          "description": "SafeSearch & YouTube Restricted Mode enforcement via VIP CNAME redirection.",
+          "$ref": "#/$defs/SafeSearchConfig"
         },
         "schedules": {
           "description": "Time windows that add blocking while active.",
@@ -1213,12 +1462,26 @@
           "items": {
             "type": "string"
           }
+        },
+        "upstream": {
+          "description": "Named upstream pool from `upstream.pools` for non-forwarded queries from this group.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
-        "name",
-        "clients"
+        "name"
+      ]
+    },
+    "GroupDefaultAction": {
+      "description": "Default action for a blocking group when no allow/block rule matches.",
+      "type": "string",
+      "enum": [
+        "allow",
+        "block"
       ]
     },
     "HealthConfig": {
@@ -1462,6 +1725,50 @@
         }
       ]
     },
+    "LocalQueryLogConfig": {
+      "description": "Built-in local query log ring buffer settings (`querylog`).",
+      "type": "object",
+      "properties": {
+        "anonymize_client_ip": {
+          "description": "Mask client IPs (/24 for IPv4, /56 for IPv6) before storing.",
+          "type": "boolean",
+          "default": false
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "exclude_clients": {
+          "description": "Client IPs / CIDRs excluded from the local query log.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclude_domains": {
+          "description": "Domains (suffix match) excluded from the local query log.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_entries": {
+          "description": "Maximum entries kept in memory (default 50,000).",
+          "type": "integer",
+          "format": "uint",
+          "default": 50000,
+          "minimum": 0
+        },
+        "persist": {
+          "description": "Persist entries to `state_dir` across restarts.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
     "LogHook": {
       "type": "object",
       "properties": {
@@ -1502,6 +1809,26 @@
         }
       },
       "additionalProperties": false
+    },
+    "MxRecordConfig": {
+      "description": "MX record target in a static rewrite.",
+      "type": "object",
+      "properties": {
+        "exchange": {
+          "type": "string"
+        },
+        "preference": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "preference",
+        "exchange"
+      ]
     },
     "NtfyConfig": {
       "type": "object",
@@ -2055,9 +2382,44 @@
             "$ref": "#/$defs/OneOrMany"
           }
         },
+        "caa": {
+          "description": "Static CAA records.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CaaRecordConfig"
+          }
+        },
+        "cname": {
+          "description": "Static CNAME target hostname.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mx": {
+          "description": "Static MX records.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MxRecordConfig"
+          }
+        },
         "name": {
           "description": "`host.example.com` or `*.example.com`.",
           "type": "string"
+        },
+        "ptr": {
+          "description": "Static PTR target hostname.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "srv": {
+          "description": "Static SRV records.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SrvRecordConfig"
+          }
         },
         "ttl": {
           "type": [
@@ -2067,6 +2429,13 @@
           "format": "uint32",
           "default": null,
           "minimum": 0
+        },
+        "txt": {
+          "description": "Static TXT record strings.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "views": {
           "description": "Only apply this rewrite to clients in these views (empty = everyone).",
@@ -2133,6 +2502,42 @@
         }
       },
       "additionalProperties": false
+    },
+    "SafeSearchConfig": {
+      "description": "Per-group SafeSearch & YouTube Restricted Mode settings.",
+      "type": "object",
+      "properties": {
+        "bing": {
+          "type": "boolean",
+          "default": true
+        },
+        "duckduckgo": {
+          "type": "boolean",
+          "default": true
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "google": {
+          "type": "boolean",
+          "default": true
+        },
+        "youtube": {
+          "$ref": "#/$defs/SafeSearchYoutube",
+          "default": "moderate"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SafeSearchYoutube": {
+      "description": "YouTube Restricted Mode enforcement level.",
+      "type": "string",
+      "enum": [
+        "off",
+        "moderate",
+        "strict"
+      ]
     },
     "ScheduleConfig": {
       "description": "A recurring time window that adds blocking to its group while active.",
@@ -2274,6 +2679,13 @@
             "type": "string"
           }
         },
+        "nsid": {
+          "description": "RFC 5001 DNS Name Server Identifier (NSID) returned when a client sends EDNS0 option 3.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state_dir": {
           "description": "Directory for persisted cache and downloaded lists.",
           "type": "string",
@@ -2292,6 +2704,40 @@
         }
       },
       "additionalProperties": false
+    },
+    "SrvRecordConfig": {
+      "description": "SRV record target in a static rewrite.",
+      "type": "object",
+      "properties": {
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "priority": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "target": {
+          "type": "string"
+        },
+        "weight": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "priority",
+        "weight",
+        "port",
+        "target"
+      ]
     },
     "StatsConfig": {
       "description": "`stats`: statistics settings (never used for answers).",
@@ -2318,6 +2764,11 @@
           "description": "`auto` (default), `manual` or `off`. Set it per node in `local.jsonc`.",
           "$ref": "#/$defs/SyncMode",
           "default": "auto"
+        },
+        "sync_temp_rules": {
+          "description": "Replicate temporary allow/block rules (`warren allow|block`, client pauses) to `cluster.peers`.",
+          "type": "boolean",
+          "default": true
         },
         "watch_files": {
           "description": "Auto mode: poll the config files for changes made outside warren and reload + push them.",
@@ -2399,6 +2850,14 @@
           ],
           "default": null
         },
+        "client_id": {
+          "description": "Enable per-client ID routing via DoH `/dns-query/<client-id>` or DoT/DoQ wildcard SNI.",
+          "type": "boolean"
+        },
+        "ddr": {
+          "description": "RFC 9462 Discovery of Designated Resolvers (`_dns.resolver.arpa` SVCB responses).",
+          "$ref": "#/$defs/DdrConfig"
+        },
         "doh_listen": {
           "description": "DNS-over-HTTPS listen addresses (HTTP/1.1 and HTTP/2 over TLS), e.g. `[\"0.0.0.0:443\"]`.",
           "type": "array",
@@ -2435,6 +2894,13 @@
             "null"
           ],
           "default": null
+        },
+        "trusted_proxies": {
+          "description": "Reverse proxies whose `X-Forwarded-For` header is trusted on DoH requests (right-to-left).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -2529,6 +2995,17 @@
             "timeout_ms": 3000
           }
         },
+        "ecs": {
+          "description": "RFC 7871 EDNS Client Subnet forwarding for upstream queries. Off unless enabled.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EcsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "eject_after": {
           "description": "Eject (circuit open) an upstream after this many consecutive failures. 0 (default) disables.",
           "type": "integer",
@@ -2571,6 +3048,13 @@
           "default": 30000,
           "minimum": 0
         },
+        "pools": {
+          "description": "Named upstream routing pools assignable to client groups (`groups[].upstream`).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/UpstreamPoolConfig"
+          }
+        },
         "servers": {
           "description": "Primary upstream endpoints: UDP (bare IP or `udp://`), `tcp://`, `tls://`, `https://`, `h3://`, `quic://` or a supported `sdns://` stamp. Hostname endpoints need bootstrap servers.",
           "type": "array",
@@ -2596,12 +3080,51 @@
       },
       "additionalProperties": false
     },
+    "UpstreamPoolConfig": {
+      "description": "Named upstream routing pool (`upstream.pools.<name>`).",
+      "type": "object",
+      "properties": {
+        "fallback_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "servers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "strategy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpstreamStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "UpstreamStrategy": {
       "description": "Upstream routing strategy.",
       "type": "string",
       "enum": [
         "race_all",
-        "fastest_n"
+        "fastest_n",
+        "strict_order"
       ]
     },
     "ViewConfig": {
@@ -2630,6 +3153,58 @@
       "additionalProperties": false,
       "required": [
         "name"
+      ]
+    },
+    "WebhookConfig": {
+      "description": "Outbound alert webhook target (`alerts.webhooks`).",
+      "type": "object",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/WebhookFormat",
+          "default": "generic"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "token_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "WebhookFormat": {
+      "description": "Alert webhook payload format.",
+      "type": "string",
+      "enum": [
+        "generic",
+        "discord",
+        "slack",
+        "gotify",
+        "apprise"
       ]
     },
     "Weekday": {

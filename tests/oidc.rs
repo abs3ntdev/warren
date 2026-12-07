@@ -415,9 +415,10 @@ async fn oidc_login_against_mock_issuer() {
         .unwrap()
         .pipe_json();
     assert_eq!(me2["user"], "bob");
-    // No handoff cookie -> 401.
+    // No handoff cookie -> 401 (with matching Origin).
     assert_eq!(
         c.post(format!("{base1}/auth/oidc/session"))
+            .header("origin", "http://warren.test")
             .send()
             .await
             .unwrap()
@@ -428,9 +429,20 @@ async fn oidc_login_against_mock_issuer() {
     // Read group -> read role.
     let r = login_flow(&c, &base1, &p, "carol", &["warren-readers"], false).await;
     let hand = cookie_pair(&cookies(&r), "warren_handoff").unwrap();
+    // Missing Origin header -> 403.
+    assert_eq!(
+        c.post(format!("{base1}/auth/oidc/session"))
+            .header("cookie", &hand)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     let s: Value = c
         .post(format!("{base1}/auth/oidc/session"))
         .header("cookie", &hand)
+        .header("origin", "http://warren.test")
         .send()
         .await
         .unwrap()

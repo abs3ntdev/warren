@@ -2,7 +2,7 @@
 //! declares `hooks.flows` (`control("flows")`, see PLUGINS.md "Integrating your router/controller")
 //! are matched against warren's own answers. Runs on API requests, never on the DNS path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 
 use ipnet::IpNet;
@@ -409,7 +409,7 @@ pub fn analyze(
             network: fs.iter().find_map(|f| f.src_network.clone()),
             ..Default::default()
         };
-        let mut dests: HashMap<(IpAddr, u16), Dest> = HashMap::new();
+        let mut dests: BTreeMap<(IpAddr, u16), Dest> = BTreeMap::new();
         for f in fs {
             t.flows += 1;
             t.bytes += f.bytes;
@@ -431,7 +431,11 @@ pub fn analyze(
         }
         let distinct: HashSet<IpAddr> = dests.keys().map(|(ip, _)| *ip).collect();
         t.destinations = distinct.len();
-        let mut unresolved: HashMap<IpAddr, Dest> = HashMap::new();
+        // Track `(merged_dest, best_port_rank)` per IP so dual-port destinations are classified
+        // deterministically regardless of map iteration order: higher `(flows, bytes)` wins; ties
+        // prefer non-web ports (avoiding false positives on P2P/VPN hosts), then lower port.
+        type PortRank = (u64, u64, bool, std::cmp::Reverse<u16>);
+        let mut unresolved: BTreeMap<IpAddr, (Dest, PortRank)> = BTreeMap::new();
         for ((ip, port), d) in dests {
             if warren.contains(&ip) {
                 continue;
@@ -452,20 +456,36 @@ pub fn analyze(
             if answered {
                 continue;
             }
+            let rank = (
+                d.flows,
+                d.bytes,
+                !WEB_PORTS.contains(&port),
+                std::cmp::Reverse(port),
+            );
             match unresolved.entry(ip) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    let u = e.get_mut();
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    let (u, best_rank) = e.get_mut();
                     u.flows += d.flows;
                     u.bytes += d.bytes;
+                    for dm in d.domains {
+                        if !u.domains.contains(&dm) && u.domains.len() < 3 {
+                            u.domains.push(dm);
+                        }
+                    }
+                    if rank > *best_rank {
+                        u.port = port;
+                        *best_rank = rank;
+                    }
                 }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(d);
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert((d, rank));
                 }
             }
         }
         t.resolved = distinct.iter().filter(|ip| mine.contains(ip)).count();
         let (elsewhere, none): (Vec<Dest>, Vec<Dest>) = unresolved
             .into_values()
+            .map(|(d, _)| d)
             .partition(|d| d.ip.parse().is_ok_and(|ip: IpAddr| global.contains(&ip)));
         t.resolved_elsewhere = elsewhere.len();
         let (mut none, other): (Vec<Dest>, Vec<Dest>) =
@@ -579,5 +599,49 @@ mod tests {
         );
         assert!(e.why(&["10.8.0.1".parse().unwrap()], None).is_none());
         assert_eq!(norm_mac("zz"), None);
+    }
+
+    #[test]
+    fn dual_port_unresolved_destination_is_classified_deterministically() {
+        // Equal counts on web (443) and non-web (6881) must deterministically prefer non-web
+        // regardless of input order.
+        let a = vec![
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.9", 443, 500),
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.9", 6881, 500),
+        ];
+        let b = vec![
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.9", 6881, 500),
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.9", 443, 500),
+        ];
+        for flows in [a, b] {
+            let t = analyze(
+                &flows,
+                &|_| HashSet::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                &DohSet::new(&[]),
+            );
+            assert_eq!(t[0].unresolved_count, 0);
+            assert_eq!(t[0].unresolved_other, 1);
+        }
+
+        // Higher flow count on 443 wins over a single flow on 6881 regardless of order.
+        let c = vec![
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.10", 6881, 500),
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.10", 443, 100),
+            flow("10.0.0.5", "aa:aa:aa:aa:aa:01", "203.0.113.10", 443, 100),
+        ];
+        let t = analyze(
+            &c,
+            &|_| HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &DohSet::new(&[]),
+        );
+        assert_eq!(t[0].unresolved_count, 1);
+        assert_eq!(t[0].unresolved[0].port, 443);
+        assert_eq!(t[0].unresolved[0].flows, 3);
+        assert_eq!(t[0].unresolved[0].bytes, 700);
+        assert_eq!(t[0].unresolved_other, 0);
     }
 }

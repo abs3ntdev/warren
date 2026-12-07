@@ -27,6 +27,22 @@ impl<K, V: Clone> Default for Group<K, V> {
     }
 }
 
+struct RemoveOnDrop<K: Eq + Hash, V: Clone> {
+    map: Arc<Mutex<HashMap<K, Flight<V>>>>,
+    key: Option<K>,
+}
+
+impl<K: Eq + Hash, V: Clone> Drop for RemoveOnDrop<K, V> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+}
+
 impl<K, V> Group<K, V>
 where
     K: Eq + Hash + Clone + Send + 'static,
@@ -34,7 +50,10 @@ where
 {
     /// True when work for `key` is currently running.
     pub fn in_flight(&self, key: &K) -> bool {
-        self.map.lock().unwrap().contains_key(key)
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
     }
 
     /// Run `make()` for `key` unless already running; returns the result and
@@ -46,22 +65,28 @@ where
         Fut: Future<Output = V> + Send + 'static,
     {
         let (flight, joined) = {
-            let mut map = self.map.lock().unwrap();
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(f) = map.get(&key) {
                 (f.clone(), true)
             } else {
                 let work = make();
-                let map2 = self.map.clone();
-                let k2 = key.clone();
+                let guard = RemoveOnDrop {
+                    map: self.map.clone(),
+                    key: Some(key.clone()),
+                };
                 let handle = tokio::spawn(async move {
-                    let v = work.await;
-                    map2.lock().unwrap().remove(&k2);
-                    v
+                    let _guard = guard;
+                    work.await
                 });
                 let fut: BoxFuture<'static, V> = async move {
                     match handle.await {
                         Ok(v) => v,
-                        Err(e) => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => {
+                            if e.is_panic() {
+                                std::panic::resume_unwind(e.into_panic());
+                            }
+                            panic!("singleflight leader task cancelled: {e}");
+                        }
                     }
                 }
                 .boxed();
@@ -105,6 +130,24 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(joined, 49);
+        assert!(!g.in_flight(&"k"));
+    }
+
+    #[tokio::test]
+    async fn leader_panic_cleans_up_key_for_subsequent_callers() {
+        let g: Arc<Group<&'static str, u32>> = Arc::default();
+        let g1 = g.clone();
+        let panicked = tokio::spawn(async move {
+            g1.run("k", || async move {
+                panic!("simulated leader panic");
+            })
+            .await
+        })
+        .await;
+        assert!(panicked.unwrap_err().is_panic());
+        assert!(!g.in_flight(&"k"), "panicked leader must not poison key");
+        let (val, joined) = g.run("k", || async { 42 }).await;
+        assert_eq!((val, joined), (42, false));
         assert!(!g.in_flight(&"k"));
     }
 }

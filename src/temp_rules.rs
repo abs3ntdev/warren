@@ -6,7 +6,7 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,7 @@ pub struct TempRule {
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs()
 }
 
@@ -63,8 +63,9 @@ pub const FOREVER: Duration = Duration::from_secs(100 * 365 * 86400);
 #[derive(Clone, Default)]
 pub struct TempRules {
     inner: Arc<RwLock<State>>,
-    /// Number of stored rules (live or not yet pruned). `0` = the pipeline skips the lock entirely.
-    len: Arc<AtomicUsize>,
+    /// Largest `expires_at` across stored rules (`0` when empty or all rules have expired).
+    /// `0` = the pipeline skips the clock and lock entirely (single atomic load).
+    max_expires_at: Arc<AtomicU64>,
 }
 
 impl TempRules {
@@ -85,14 +86,15 @@ impl TempRules {
             }
         }
         g.file = Some(path.to_path_buf());
-        Self::save(&mut g, &self.len);
+        Self::save(&mut g, &self.max_expires_at);
         Ok(g.rules.len())
     }
 
-    fn save(g: &mut State, len: &AtomicUsize) {
+    fn save(g: &mut State, max_expires_at: &AtomicU64) {
         let t = now();
         g.rules.retain(|r| r.expires_at > t);
-        len.store(g.rules.len(), Ordering::Release);
+        let max_exp = g.rules.iter().map(|r| r.expires_at).max().unwrap_or(0);
+        max_expires_at.store(max_exp, Ordering::Release);
         let Some(p) = g.file.clone() else { return };
         let res = (|| -> Result<()> {
             if let Some(d) = p.parent() {
@@ -151,7 +153,7 @@ impl TempRules {
             reason,
         };
         g.rules.push(r.clone());
-        Self::save(&mut g, &self.len);
+        Self::save(&mut g, &self.max_expires_at);
         r
     }
 
@@ -160,7 +162,7 @@ impl TempRules {
         let before = g.rules.len();
         g.rules.retain(|r| r.id != id);
         let removed = g.rules.len() != before;
-        Self::save(&mut g, &self.len);
+        Self::save(&mut g, &self.max_expires_at);
         removed
     }
 
@@ -190,10 +192,22 @@ impl TempRules {
         group: Option<&str>,
         client: Option<IpAddr>,
     ) -> Option<TempRule> {
-        if self.len.load(Ordering::Acquire) == 0 {
+        let max_exp = self.max_expires_at.load(Ordering::Acquire);
+        if max_exp == 0 {
             return None;
         }
         let t = now();
+        if t >= max_exp {
+            // Every stored rule has expired; atomically return to the 1-load fast path without
+            // acquiring `RwLock::read()`, and without clobbering a concurrent `add()`.
+            let _ = self.max_expires_at.compare_exchange(
+                max_exp,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return None;
+        }
         self.inner
             .read()
             .unwrap()
@@ -239,20 +253,28 @@ impl TempRules {
                 && r.client == client)
         });
         let n = before - g.rules.len();
-        Self::save(&mut g, &self.len);
+        Self::save(&mut g, &self.max_expires_at);
         n
     }
 
     /// Copy of all live rules into a detached store (used by `diff` sandboxes).
     pub fn detached_copy(&self) -> TempRules {
         let g = self.inner.read().unwrap();
+        let t = now();
+        let rules: Vec<TempRule> = g
+            .rules
+            .iter()
+            .filter(|r| r.expires_at > t)
+            .cloned()
+            .collect();
+        let max_exp = rules.iter().map(|r| r.expires_at).max().unwrap_or(0);
         TempRules {
             inner: Arc::new(RwLock::new(State {
                 next_id: g.next_id,
-                rules: g.rules.clone(),
+                rules,
                 file: None,
             })),
-            len: Arc::new(AtomicUsize::new(g.rules.len())),
+            max_expires_at: Arc::new(AtomicU64::new(max_exp)),
         }
     }
 }
@@ -389,5 +411,40 @@ mod tests {
         assert!(parse_duration("").is_err());
         assert!(parse_duration("99999999999999999999d").is_err());
         assert!(parse_duration("18446744073709551615w").is_err());
+    }
+
+    #[test]
+    fn expired_rules_return_to_fast_path() {
+        let t = TempRules::default();
+        assert_eq!(t.max_expires_at.load(Ordering::Relaxed), 0);
+        // Simulate a rule that was live when added and has now expired.
+        {
+            let mut g = t.inner.write().unwrap();
+            let past = now().saturating_sub(1).max(1);
+            g.rules.push(TempRule {
+                id: 1,
+                domain: "expired.example".into(),
+                action: TempAction::Block,
+                group: None,
+                client: None,
+                expires_at: past,
+                reason: None,
+            });
+            t.max_expires_at.store(past, Ordering::Release);
+        }
+        assert_ne!(t.max_expires_at.load(Ordering::Relaxed), 0);
+        // Lookup detects expiry without acquiring the read lock and resets the atomic to 0.
+        assert!(t.lookup("expired.example", None).is_none());
+        assert_eq!(t.max_expires_at.load(Ordering::Relaxed), 0);
+        // Adding a live rule re-arms max_expires_at; removing it resets back to 0.
+        let r = t.add(
+            "live.example",
+            TempAction::Allow,
+            None,
+            Duration::from_secs(60),
+        );
+        assert!(t.max_expires_at.load(Ordering::Relaxed) > now());
+        assert!(t.remove(r.id));
+        assert_eq!(t.max_expires_at.load(Ordering::Relaxed), 0);
     }
 }

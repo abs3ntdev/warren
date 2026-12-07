@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -50,7 +50,7 @@ pub fn parse_entry(e: &str) -> Option<(String, u16)> {
     let (h, p) = e.rsplit_once(':')?;
     let port = p.parse::<u16>().ok().filter(|p| *p != 0)?;
     let host = norm_host(h);
-    (!host.is_empty()).then_some((host, port))
+    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some((host, port))
 }
 
 #[derive(Default)]
@@ -76,7 +76,7 @@ pub struct NetAllow {
     /// socket check on every connect/send.
     current: ArcSwap<Vec<SocketAddr>>,
     /// Serializes rebuilds of `current`.
-    rebuild: Mutex<()>,
+    rebuild: tokio::sync::Mutex<()>,
 }
 
 impl NetAllow {
@@ -98,7 +98,7 @@ impl NetAllow {
             plugin: plugin.to_string(),
             entries,
             current: ArcSwap::from_pointee(vec![]),
-            rebuild: Mutex::new(()),
+            rebuild: tokio::sync::Mutex::new(()),
         };
         n.publish_literals();
         n
@@ -205,7 +205,7 @@ impl NetAllow {
                 if st.failing {
                     tracing::debug!(target: "warren::plugin", plugin = %self.plugin, entry = %target, "allow_net resolution still failing: {err}");
                 } else {
-                    tracing::warn!(target: "warren::plugin", plugin = %self.plugin, entry = %target, last_good = ?st.addrs, "allow_net resolution failed: {err} (keeping last good addresses, retry after {}s)", TTL.as_secs());
+                    tracing::warn!(target: "warren::plugin", plugin = %self.plugin, entry = %target, last_good = ?st.addrs, "allow_net resolution failed: {err} (keeping last good addresses, retry after {}s)", FAIL_RETRY.as_secs());
                 }
                 st.failing = true;
                 if st.addrs.is_empty() {
@@ -218,11 +218,11 @@ impl NetAllow {
     }
 
     async fn republish(&self) {
+        let _g = self.rebuild.lock().await;
         let mut set: BTreeSet<SocketAddr> = self.entries.iter().filter_map(|e| e.literal).collect();
         for e in self.entries.iter().filter(|e| e.literal.is_none()) {
             set.extend(e.state.lock().await.addrs.iter().copied());
         }
-        let _g = self.rebuild.lock().unwrap_or_else(|p| p.into_inner());
         self.current.store(Arc::new(set.into_iter().collect()));
     }
 }

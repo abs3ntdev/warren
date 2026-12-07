@@ -2,12 +2,18 @@
 //! refreshes names shortly before they are expected to be queried (or before expiry when
 //! they are likely re-queried in the next window), rate limited.
 //!
-//! Cost on the query path: one `record` call per cache-eligible query (a short mutex hold,
-//! only when `cache.predictive.enabled`). Cache hits are not changed.
+//! Cost on the query path: one `record` call per cache-eligible query (lock-free push into a
+//! bounded queue, dropping on full; only when `cache.predictive.enabled`). Drained off the query
+//! path by the background `predict_loop`. Cache hits are not changed.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use crossbeam_queue::ArrayQueue;
+
+/// Bounded lock-free queue between query threads and the background predictor drain.
+const QUEUE_CAP: usize = 8192;
 
 /// Prefetches issued by the predictor (process-wide, for `/metrics`).
 pub static PREFETCHED: AtomicU64 = AtomicU64::new(0);
@@ -49,6 +55,7 @@ pub struct Entry<C> {
 
 pub struct Predictor<C> {
     max_names: AtomicUsize,
+    queue: ArrayQueue<(String, C, u64)>,
     inner: Mutex<HashMap<String, Entry<C>>>,
 }
 
@@ -56,6 +63,7 @@ impl<C: Clone> Predictor<C> {
     pub fn new(max_names: usize) -> Self {
         Self {
             max_names: AtomicUsize::new(max_names.max(1)),
+            queue: ArrayQueue::new(QUEUE_CAP),
             inner: Mutex::new(HashMap::new()),
         }
     }
@@ -65,6 +73,7 @@ impl<C: Clone> Predictor<C> {
     }
 
     pub fn len(&self) -> usize {
+        self.drain();
         self.inner.lock().unwrap().len()
     }
 
@@ -72,31 +81,50 @@ impl<C: Clone> Predictor<C> {
         self.len() == 0
     }
 
-    /// Count one query for `key` at time `t`.
+    /// Enqueue one query observation for `key` at time `t` without blocking or locking.
+    /// Drops the sample if the bounded queue is full.
     pub fn record(&self, key: &str, ctx: impl FnOnce() -> C, t: u64) {
-        let s = slot_of(t);
-        let mut m = self.inner.lock().unwrap();
-        if let Some(e) = m.get_mut(key) {
-            e.hours[s] = e.hours[s].saturating_add(1);
-            e.total += 1;
-            e.last_seen = t;
+        if self.queue.is_full() {
             return;
         }
-        let max = self.max_names.load(Ordering::Relaxed);
-        if m.len() >= max * 2 {
-            Self::prune(&mut m, max);
+        let _ = self.queue.push((key.to_string(), ctx(), t));
+    }
+
+    /// Drain queued observations into the map and prune if over budget. Called by the
+    /// background `predict_loop` and before reading candidates/stats.
+    pub fn drain(&self) {
+        if self.queue.is_empty() {
+            return;
         }
-        let mut hours = Box::new([0u16; SLOTS]);
-        hours[s] = 1;
-        m.insert(
-            key.to_string(),
-            Entry {
-                hours,
-                total: 1,
-                ctx: ctx(),
-                last_seen: t,
-            },
-        );
+        let mut m = self.inner.lock().unwrap();
+        let max = self.max_names.load(Ordering::Relaxed);
+        for _ in 0..QUEUE_CAP {
+            let Some((key, ctx, t)) = self.queue.pop() else {
+                break;
+            };
+            let s = slot_of(t);
+            if let Some(e) = m.get_mut(&key) {
+                e.hours[s] = e.hours[s].saturating_add(1);
+                e.total += 1;
+                e.last_seen = t;
+                e.ctx = ctx;
+                continue;
+            }
+            if m.len() >= max * 2 {
+                Self::prune(&mut m, max);
+            }
+            let mut hours = Box::new([0u16; SLOTS]);
+            hours[s] = 1;
+            m.insert(
+                key,
+                Entry {
+                    hours,
+                    total: 1,
+                    ctx,
+                    last_seen: t,
+                },
+            );
+        }
     }
 
     /// Keep the `keep` most queried names; halve survivors so old habits decay.
@@ -117,6 +145,7 @@ impl<C: Clone> Predictor<C> {
     /// slot, plus names busy in the current slot: candidates to keep warm. Sorted by expected
     /// demand, highest first. `min_count`: minimum historical count in the target slot.
     pub fn candidates(&self, t: u64, min_count: u16, limit: usize) -> Vec<(String, C, u16)> {
+        self.drain();
         let (cur, next) = (slot_of(t), slot_of(t + 3600));
         let m = self.inner.lock().unwrap();
         let mut v: Vec<(String, C, u16)> = m
@@ -133,6 +162,7 @@ impl<C: Clone> Predictor<C> {
 
     #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<Entry<C>> {
+        self.drain();
         self.inner.lock().unwrap().get(key).cloned()
     }
 }
@@ -221,5 +251,22 @@ mod tests {
         let r = RateLimit::new(5);
         let n = (0..20).filter(|_| r.try_take()).count();
         assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn record_is_nonblocking_and_updates_ctx_on_drain() {
+        let p = Predictor::<&'static str>::new(10);
+        let t = 1_704_067_200;
+        // Holding inner mutex must not block record() on the hot path.
+        {
+            let _guard = p.inner.lock().unwrap();
+            p.record("app.example|A", || "route-old", t);
+            p.record("app.example|A", || "route-new", t + 1);
+            assert!(p.inner.try_lock().is_err());
+        }
+        p.drain();
+        let e = p.get("app.example|A").unwrap();
+        assert_eq!(e.total, 2);
+        assert_eq!(e.ctx, "route-new");
     }
 }

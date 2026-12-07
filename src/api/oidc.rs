@@ -166,8 +166,10 @@ impl std::fmt::Display for HttpErr {
 }
 impl std::error::Error for HttpErr {}
 
-/// `openidconnect` HTTP client over reqwest (redirects disabled). A named type with a boxed
-/// `Send` future, so the API router future stays `Send`.
+const MAX_OIDC_RESPONSE_BYTES: usize = 1 << 20;
+
+/// `openidconnect` HTTP client over reqwest (redirects disabled, 1 MiB response cap). A named
+/// type with a boxed `Send` future, so the API router future stays `Send`.
 struct Http(reqwest::Client);
 
 type HttpFut<'c> =
@@ -185,13 +187,28 @@ impl<'c> openidconnect::AsyncHttpClient<'c> for Http {
             for (k, v) in &parts.headers {
                 rb = rb.header(k, v);
             }
-            let r = rb.send().await.map_err(|e| HttpErr(e.to_string()))?;
+            let mut r = rb.send().await.map_err(|e| HttpErr(e.to_string()))?;
             let mut out = http::Response::builder().status(r.status());
             for (k, v) in r.headers() {
                 out = out.header(k, v);
             }
-            let b = r.bytes().await.map_err(|e| HttpErr(e.to_string()))?;
-            out.body(b.to_vec()).map_err(|e| HttpErr(e.to_string()))
+            if let Some(cl) = r.content_length()
+                && cl > MAX_OIDC_RESPONSE_BYTES as u64
+            {
+                return Err(HttpErr(format!(
+                    "OIDC response too large ({cl} bytes, max {MAX_OIDC_RESPONSE_BYTES})"
+                )));
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = r.chunk().await.map_err(|e| HttpErr(e.to_string()))? {
+                if buf.len().saturating_add(chunk.len()) > MAX_OIDC_RESPONSE_BYTES {
+                    return Err(HttpErr(format!(
+                        "OIDC response exceeded {MAX_OIDC_RESPONSE_BYTES} bytes"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            out.body(buf).map_err(|e| HttpErr(e.to_string()))
         })
     }
 }
@@ -233,7 +250,8 @@ impl Oidc {
     }
 
     pub fn secure_cookies(&self) -> bool {
-        self.cfg.redirect_url.starts_with("https://")
+        openidconnect::url::Url::parse(&self.cfg.redirect_url)
+            .is_ok_and(|u| u.scheme().eq_ignore_ascii_case("https"))
     }
 
     /// Discovered client, cached for [`DISCOVERY_TTL`]. `refresh` forces discovery (e.g. after
@@ -286,13 +304,13 @@ impl Oidc {
         Ok((url.to_string(), flow))
     }
 
-    /// Exchange `code`, validate the ID token, map the role. Returns `(user, role)`.
+    /// Exchange `code`, validate the ID token, map the role. Returns `(user, sub, role)`.
     pub async fn finish(
         &self,
         flow: Flow,
         code: &str,
         state: &str,
-    ) -> Result<(String, ApiRole), OidcError> {
+    ) -> Result<(String, String, ApiRole), OidcError> {
         if flow.exp <= super::auth::now_unix() {
             return Err(err("expired", "login took too long, try again"));
         }
@@ -372,7 +390,7 @@ impl Oidc {
         match map_role(&self.cfg, &user, &sub, &groups) {
             Some(r) => {
                 tracing::info!("oidc login: {user} ({}) as {r:?}", self.cfg.issuer);
-                Ok((user, r))
+                Ok((user, sub, r))
             }
             None => {
                 tracing::warn!("oidc login denied for {user} (groups {groups:?})");
@@ -489,5 +507,12 @@ mod tests {
             origin_of("https://warren.asdf.cafe/api/v1/auth/oidc/callback").as_deref(),
             Some("https://warren.asdf.cafe")
         );
+        let mut c = cfg();
+        c.redirect_url = "HTTPS://warren.example/api/v1/auth/oidc/callback".into();
+        let o = Oidc::new(&c, Path::new(".")).unwrap();
+        assert!(o.secure_cookies());
+        c.redirect_url = "http://warren.example/api/v1/auth/oidc/callback".into();
+        let o = Oidc::new(&c, Path::new(".")).unwrap();
+        assert!(!o.secure_cookies());
     }
 }

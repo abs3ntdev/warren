@@ -82,12 +82,15 @@ fn tls_hostname(cfg: &Config) -> Option<String> {
     })
 }
 
-pub fn endpoints(state: &AppState) -> Endpoints {
-    endpoints_for(
-        &state.cfg(),
-        &state.server.dns_addrs,
-        signer(state).is_some(),
-    )
+pub async fn endpoints(state: &AppState) -> ApiResult<Endpoints> {
+    let cfg = state.cfg();
+    let dns_addrs = state.server.dns_addrs.clone();
+    tokio::task::spawn_blocking(move || {
+        let can_sign = signer_for_cfg(&cfg).is_some();
+        endpoints_for(&cfg, &dns_addrs, can_sign)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.into()))
 }
 
 pub fn endpoints_for(cfg: &Config, bound: &[SocketAddr], can_sign: bool) -> Endpoints {
@@ -454,7 +457,10 @@ pub struct Signer {
 
 /// Signing material: `server.tls.cert_file` + `key_file`, or the ACME files in `state_dir/acme/`.
 pub fn signer(state: &AppState) -> Option<Signer> {
-    let cfg = state.cfg();
+    signer_for_cfg(&state.cfg())
+}
+
+fn signer_for_cfg(cfg: &Config) -> Option<Signer> {
     let tls = cfg.server.tls.as_ref()?;
     let (c, k) = match (&tls.cert_file, &tls.key_file) {
         // Same paths the TLS listener reads (as configured, not config-dir relative).
@@ -640,24 +646,33 @@ impl Signer {
 }
 
 /// Render the profile (signed when requested) as a raw response.
-pub fn profile_response(state: &AppState, r: &AppleProfileReq) -> ApiResult<ApiResponse> {
-    let ep = endpoints(state);
-    let xml = mobileconfig(&ep, r)?;
-    let bytes = if r.signed {
-        let s = signer(state).ok_or_else(|| {
-            ApiError::conflict(
-                "no usable TLS certificate/key to sign with (ECDSA P-256/P-384 or RSA, PKCS#8)",
-            )
-        })?;
-        s.sign(xml.as_bytes()).map_err(ApiError::internal)?
-    } else {
-        xml.into_bytes()
-    };
-    Ok(ApiResponse::raw(RawBody {
-        content_type: MOBILECONFIG_TYPE,
-        filename: Some(filename(&ep, r)),
-        bytes,
-    }))
+/// Cert/key disk reads and CMS signing run on the blocking pool.
+pub async fn profile_response(state: &AppState, r: &AppleProfileReq) -> ApiResult<ApiResponse> {
+    let cfg = state.cfg();
+    let dns_addrs = state.server.dns_addrs.clone();
+    let r = r.clone();
+    tokio::task::spawn_blocking(move || {
+        let s = signer_for_cfg(&cfg);
+        let ep = endpoints_for(&cfg, &dns_addrs, s.is_some());
+        let xml = mobileconfig(&ep, &r)?;
+        let bytes = if r.signed {
+            let s = s.ok_or_else(|| {
+                ApiError::conflict(
+                    "no usable TLS certificate/key to sign with (ECDSA P-256/P-384 or RSA, PKCS#8)",
+                )
+            })?;
+            s.sign(xml.as_bytes()).map_err(ApiError::internal)?
+        } else {
+            xml.into_bytes()
+        };
+        Ok(ApiResponse::raw(RawBody {
+            content_type: MOBILECONFIG_TYPE,
+            filename: Some(filename(&ep, &r)),
+            bytes,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.into()))?
 }
 
 // ---------------------------------------------------------------------------
@@ -678,14 +693,24 @@ fn tokens() -> &'static Mutex<HashMap<String, (Instant, AppleProfileReq)>> {
     T.get_or_init(Mutex::default)
 }
 
-pub fn issue_token(state: &AppState, r: AppleProfileReq) -> ApiResult<ApiResponse> {
+pub async fn issue_token(state: &AppState, r: AppleProfileReq) -> ApiResult<ApiResponse> {
     // Fail now (not when the phone scans) if the profile cannot be built.
-    mobileconfig(&endpoints(state), &r)?;
-    if r.signed && signer(state).is_none() {
-        return Err(ApiError::conflict(
-            "no usable TLS certificate/key to sign with",
-        ));
-    }
+    let cfg = state.cfg();
+    let dns_addrs = state.server.dns_addrs.clone();
+    let check_req = r.clone();
+    tokio::task::spawn_blocking(move || -> ApiResult<()> {
+        let has_signer = signer_for_cfg(&cfg).is_some();
+        let ep = endpoints_for(&cfg, &dns_addrs, has_signer);
+        mobileconfig(&ep, &check_req)?;
+        if check_req.signed && !has_signer {
+            return Err(ApiError::conflict(
+                "no usable TLS certificate/key to sign with",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.into()))??;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| ApiError::internal(anyhow::anyhow!("{e}")))?;
     let token = hex::encode(raw);
@@ -709,7 +734,7 @@ pub fn issue_token(state: &AppState, r: AppleProfileReq) -> ApiResult<ApiRespons
     })
 }
 
-pub fn download(state: &AppState, token: &str) -> ApiResult<ApiResponse> {
+pub async fn download(state: &AppState, token: &str) -> ApiResult<ApiResponse> {
     let r = {
         let mut t = tokens().lock().unwrap();
         let now = Instant::now();
@@ -723,7 +748,7 @@ pub fn download(state: &AppState, token: &str) -> ApiResult<ApiResponse> {
             "download link expired or unknown; generate a new QR code",
         )
     })?;
-    profile_response(state, &r)
+    profile_response(state, &r).await
 }
 
 fn unix_now() -> u64 {

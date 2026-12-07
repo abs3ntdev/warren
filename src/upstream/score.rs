@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, ResponseCode};
@@ -21,6 +21,8 @@ use crate::config::{UpstreamConfig, UpstreamStrategy};
 const ALPHA: f64 = 0.1;
 /// Latency assumed for upstreams without samples (ms); low so new upstreams get tried.
 const UNKNOWN_MS: f64 = 1.0;
+/// Maximum time a half-open probe slot may remain held before auto-resetting.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,8 +55,8 @@ struct Stats {
     failing_since: Option<Instant>,
     state: BreakerState,
     open_until: Option<Instant>,
-    /// A half-open probe is in flight; others skip this upstream until it resolves.
-    probing: bool,
+    /// When a half-open probe started; others skip this upstream until it resolves or times out.
+    probing_since: Option<Instant>,
     ejections: u64,
     divergences: u64,
 }
@@ -72,7 +74,7 @@ impl Default for Stats {
             failing_since: None,
             state: BreakerState::Closed,
             open_until: None,
-            probing: false,
+            probing_since: None,
             ejections: 0,
             divergences: 0,
         }
@@ -163,7 +165,7 @@ impl Scoreboard {
             s.timeout_rate = ewma(s.timeout_rate, 0.0);
             s.consecutive_failures = 0;
             s.failing_since = None;
-            s.probing = false;
+            s.probing_since = None;
             let was = s.state;
             s.state = BreakerState::Closed;
             s.open_until = None;
@@ -187,7 +189,7 @@ impl Scoreboard {
             if s.failing_since.is_none() {
                 s.failing_since = Some(Instant::now());
             }
-            s.probing = false;
+            s.probing_since = None;
             let trip = cfg.eject_after > 0
                 && (s.state == BreakerState::HalfOpen
                     || (s.state == BreakerState::Closed
@@ -217,41 +219,10 @@ impl Scoreboard {
         }
     }
 
-    /// Whether `label` may receive a query now. Open circuits past their cool-off become
-    /// half-open and admit exactly one probe.
-    fn admit(&self, label: &str, now: Instant) -> bool {
-        let mut m = self.stats.lock().unwrap();
-        let Some(s) = m.get_mut(label) else {
-            return true;
-        };
-        match s.state {
-            BreakerState::Closed => true,
-            BreakerState::Open if s.open_until.is_some_and(|t| now >= t) => {
-                s.state = BreakerState::HalfOpen;
-                s.probing = true;
-                true
-            }
-            BreakerState::Open => false,
-            BreakerState::HalfOpen if !s.probing => {
-                s.probing = true;
-                true
-            }
-            BreakerState::HalfOpen => false,
-        }
-    }
-
-    fn score(&self, label: &str) -> f64 {
-        self.stats
-            .lock()
-            .unwrap()
-            .get(label)
-            .map_or(UNKNOWN_MS, Stats::score)
-    }
-
     pub fn state(&self, label: &str) -> BreakerState {
         self.stats
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(label)
             .map_or(BreakerState::Closed, |s| s.state)
     }
@@ -384,44 +355,147 @@ impl Scoreboard {
     }
 }
 
-/// Indices of the upstreams to query for this request, per `strategy`.
-/// Ejected upstreams are skipped; if every upstream is ejected all are used (fail open).
-pub fn select(labels: &[String], cfg: &UpstreamConfig) -> Vec<usize> {
+/// Releases a half-open probe slot if the probing task is aborted, panics, or completes
+/// without calling [`Scoreboard::record_ok`] / [`Scoreboard::record_err`].
+pub(super) struct ProbeGuard {
+    label: Arc<str>,
+    started_at: Instant,
+    active: bool,
+}
+
+impl ProbeGuard {
+    pub(super) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut m = board().stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = m.get_mut(self.label.as_ref())
+            && s.state == BreakerState::HalfOpen
+            && s.probing_since == Some(self.started_at)
+        {
+            s.probing_since = None;
+        }
+    }
+}
+
+/// Evaluate circuit admission under an already-held scoreboard lock.
+/// Returns `(admitted, acquired_half_open_probe)`.
+fn admit_locked(s: &mut Stats, now: Instant) -> (bool, bool) {
+    match s.state {
+        BreakerState::Closed => (true, false),
+        BreakerState::Open if s.open_until.is_some_and(|t| now >= t) => {
+            s.state = BreakerState::HalfOpen;
+            s.probing_since = Some(now);
+            (true, true)
+        }
+        BreakerState::Open => (false, false),
+        BreakerState::HalfOpen => {
+            let expired = s
+                .probing_since
+                .is_none_or(|t| now.saturating_duration_since(t) >= PROBE_TIMEOUT);
+            if expired {
+                s.probing_since = Some(now);
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
+    }
+}
+
+fn select_inner(
+    labels: &[String],
+    cfg: &UpstreamConfig,
+    now: Instant,
+) -> Vec<(usize, Option<Instant>)> {
     let b = board();
-    let now = Instant::now();
-    let mut ok: Vec<usize> = (0..labels.len())
-        .filter(|&i| b.admit(&labels[i], now))
-        .collect();
-    if ok.is_empty() {
-        return (0..labels.len()).collect();
+    let mut m = b.stats.lock().unwrap_or_else(|e| e.into_inner());
+    let mut admitted: Vec<(usize, bool, f64)> = Vec::with_capacity(labels.len());
+    for (i, label) in labels.iter().enumerate() {
+        let (ok, probed, base_score) = match m.get_mut(label) {
+            Some(s) => {
+                let (ok, probed) = admit_locked(s, now);
+                (ok, probed, s.score())
+            }
+            None => (true, false, UNKNOWN_MS),
+        };
+        if ok {
+            admitted.push((i, probed, base_score));
+        }
+    }
+    if admitted.is_empty() {
+        return (0..labels.len()).map(|i| (i, None)).collect();
     }
     if cfg.strategy == UpstreamStrategy::FastestN {
         let n = cfg.fastest_n.max(1);
-        if ok.len() > n {
-            let mut scored: Vec<(f64, usize)> = ok
+        if admitted.len() > n {
+            let mut scored: Vec<(f64, usize, bool)> = admitted
                 .iter()
-                .map(|&i| (b.score(&labels[i]) * super::dnssec::penalty(&labels[i]), i))
+                .map(|&(i, probed, base)| (base * super::dnssec::penalty(&labels[i]), i, probed))
                 .collect();
             scored.sort_by(|a, c| a.0.total_cmp(&c.0).then(a.1.cmp(&c.1)));
-            let mut pick: Vec<usize> = scored[..n].iter().map(|x| x.1).collect();
+            let mut pick: Vec<(usize, Option<Instant>)> = scored[..n]
+                .iter()
+                .map(|&(_, i, probed)| (i, probed.then_some(now)))
+                .collect();
             let rest = &scored[n..];
-            if rand_f64() < cfg.explore && !rest.is_empty() {
+            let explored = if rand_f64() < cfg.explore && !rest.is_empty() {
                 let j = ((rand_f64() * rest.len() as f64) as usize).min(rest.len() - 1);
-                pick.push(rest[j].1);
-            }
-            // Release half-open probe slots we admitted but will not use.
-            for &(_, i) in rest {
-                if !pick.contains(&i) {
-                    let mut m = b.stats.lock().unwrap();
-                    if let Some(s) = m.get_mut(&labels[i]) {
-                        s.probing = false;
-                    }
+                pick.push((rest[j].1, rest[j].2.then_some(now)));
+                Some(j)
+            } else {
+                None
+            };
+            // Release half-open probe slots we admitted but will not use (under the same lock).
+            for (idx, &(_, i, probed)) in rest.iter().enumerate() {
+                if probed
+                    && explored != Some(idx)
+                    && let Some(s) = m.get_mut(&labels[i])
+                    && s.probing_since == Some(now)
+                {
+                    s.probing_since = None;
                 }
             }
-            ok = pick;
+            return pick;
         }
     }
-    ok
+    admitted
+        .into_iter()
+        .map(|(i, probed, _)| (i, probed.then_some(now)))
+        .collect()
+}
+
+/// Indices of the upstreams to query for this request, per `strategy`.
+/// Ejected upstreams are skipped; if every upstream is ejected all are used (fail open).
+pub fn select(labels: &[String], cfg: &UpstreamConfig) -> Vec<usize> {
+    select_inner(labels, cfg, Instant::now())
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Same as [`select`], attaching a [`ProbeGuard`] for any half-open probe slot acquired.
+pub(super) fn select_with_probes(
+    labels: &[String],
+    cfg: &UpstreamConfig,
+) -> Vec<(usize, Option<ProbeGuard>)> {
+    select_inner(labels, cfg, Instant::now())
+        .into_iter()
+        .map(|(i, started_at)| {
+            let guard = started_at.map(|started_at| ProbeGuard {
+                label: Arc::from(labels[i].as_str()),
+                started_at,
+                active: true,
+            });
+            (i, guard)
+        })
+        .collect()
 }
 
 /// Coarse answer signature, tolerant of CDN variance (different IPs, order, TTLs).
@@ -758,5 +832,50 @@ mod tests {
             "{o}"
         );
         assert!(o.contains("warren_upstream_divergence_total "), "{o}");
+    }
+
+    #[test]
+    fn half_open_probe_releases_on_guard_drop_and_timeout() {
+        let b = board();
+        let cfg = UpstreamConfig {
+            eject_after: 1,
+            eject_secs: 1,
+            ..Default::default()
+        };
+        let l = "test://probe-guard";
+        b.reset(l);
+        let labels = vec![l.to_string(), "test://probe-other".to_string()];
+        b.record_err(l, true, &cfg);
+        assert_eq!(b.state(l), BreakerState::Open);
+        b.stats.lock().unwrap().get_mut(l).unwrap().open_until = Some(Instant::now());
+
+        // Acquire probe guard, then drop it (simulating task abort/panic).
+        let picked = select_with_probes(&labels, &cfg);
+        assert_eq!(picked.len(), 2);
+        assert!(picked[0].1.is_some());
+        assert_eq!(
+            select(&labels, &cfg),
+            vec![1],
+            "second probe blocked while guard is held"
+        );
+        drop(picked);
+        assert_eq!(
+            select(&labels, &cfg),
+            vec![0, 1],
+            "dropping ProbeGuard must release the half-open probe slot"
+        );
+
+        // Even without a guard, a stale probe past PROBE_TIMEOUT auto-recovers.
+        assert_eq!(select(&labels, &cfg), vec![1]);
+        let expired = Instant::now() + PROBE_TIMEOUT;
+        let recovered: Vec<usize> = select_inner(&labels, &cfg, expired)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            recovered,
+            vec![0, 1],
+            "stale half-open probe must recover after PROBE_TIMEOUT"
+        );
     }
 }

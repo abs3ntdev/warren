@@ -95,6 +95,12 @@ pub fn statuses() -> BTreeMap<String, SpoolStatus> {
     STATUS.lock().unwrap().clone()
 }
 
+/// Remove a plugin's spool status (called when the plugin is unloaded/removed).
+pub fn remove(plugin: &str) {
+    STATUS.lock().unwrap().remove(plugin);
+    crate::metrics::global().plugin_spool(plugin, 0, 0);
+}
+
 pub struct Spool {
     plugin: String,
     path: PathBuf,
@@ -149,12 +155,38 @@ impl Spool {
 
     /// Append a failed batch; drops the oldest events beyond `max_bytes`.
     pub fn append(&mut self, batch: &[(QueryEvent, u32)], err: &str) -> std::io::Result<()> {
+        self.append_iter(batch.iter().map(|(e, t)| (e, *t)), batch.len(), err)
+    }
+
+    /// Append a failed tagged batch without cloning events.
+    pub(crate) fn append_tagged(
+        &mut self,
+        batch: &[super::hot::ex::query_log_ext::TaggedEvent],
+        err: &str,
+    ) -> std::io::Result<()> {
+        self.append_iter(
+            batch.iter().map(|te| (&te.event, te.tags)),
+            batch.len(),
+            err,
+        )
+    }
+
+    fn append_iter<'a>(
+        &mut self,
+        iter: impl Iterator<Item = (&'a QueryEvent, u32)>,
+        len: usize,
+        err: &str,
+    ) -> std::io::Result<()> {
         if let Some(d) = self.path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let mut buf = Vec::with_capacity(batch.len() * 160);
-        for (e, t) in batch {
-            serde_json::to_writer(&mut buf, &Line::from(e, *t)).map_err(std::io::Error::other)?;
+        let mut buf = Vec::with_capacity(len * 160);
+        let mut first_ts = None;
+        for (e, t) in iter {
+            if first_ts.is_none() {
+                first_ts = Some(e.timestamp_ms);
+            }
+            serde_json::to_writer(&mut buf, &Line::from(e, t)).map_err(std::io::Error::other)?;
             buf.push(b'\n');
         }
         let mut f = std::fs::OpenOptions::new()
@@ -162,10 +194,10 @@ impl Spool {
             .append(true)
             .open(&self.path)?;
         f.write_all(&buf)?;
-        self.events += batch.len() as u64;
+        self.events += len as u64;
         self.bytes += buf.len() as u64;
         if self.oldest_ms.is_none() {
-            self.oldest_ms = batch.first().map(|(e, _)| e.timestamp_ms);
+            self.oldest_ms = first_ts;
         }
         let dropped = if self.bytes > self.max_bytes {
             self.trim()?
@@ -176,10 +208,10 @@ impl Spool {
             tracing::warn!(target: "warren::plugin", plugin = %self.plugin, "query-log spool full ({} bytes): dropped {dropped} oldest events", self.max_bytes);
             crate::metrics::global().plugin_log_spool_dropped(&self.plugin, dropped);
         }
-        crate::metrics::global().plugin_log_spooled(&self.plugin, batch.len() as u64);
+        crate::metrics::global().plugin_log_spooled(&self.plugin, len as u64);
         let err = err.to_string();
         self.publish(|s| {
-            s.spooled += batch.len() as u64;
+            s.spooled += len as u64;
             s.dropped += dropped;
             s.last_error = Some(err);
         });
@@ -259,8 +291,10 @@ impl Spool {
         if done > 0 {
             tracing::info!(target: "warren::plugin", plugin = %self.plugin, "query-log spool: replayed {done} events");
             crate::metrics::global().plugin_log_replayed(&self.plugin, done as u64);
+            self.rewrite(&lines[done..]).map_err(|e| e.to_string())?;
+        } else if lines.is_empty() {
+            self.rewrite(&[]).map_err(|e| e.to_string())?;
         }
-        self.rewrite(&lines[done..]).map_err(|e| e.to_string())?;
         let err = res.as_ref().err().cloned();
         self.publish(|s| {
             s.replayed += done as u64;
@@ -363,6 +397,39 @@ mod tests {
         assert!(s.is_empty() && !path.exists());
         assert_eq!(*got.lock().unwrap(), (oldest..12).collect::<Vec<_>>());
         assert_eq!(statuses()["t"].last_error, None);
+        remove("t");
+        assert!(!statuses().contains_key("t"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replay_skips_rewrite_when_first_chunk_fails() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!(
+            "warren-spool-norewrite-{}-{}",
+            std::process::id(),
+            super::super::bg::now_ms()
+        ));
+        let path = dir.join("log-spool.jsonl");
+        let mut s = Spool::open("t_norewrite", path.clone(), 1 << 20);
+        s.append(&(0..4).map(ev).collect::<Vec<_>>(), "down")
+            .unwrap();
+        let meta_before = std::fs::metadata(&path).unwrap();
+        let r = s
+            .replay(2, |_| async { Err(anyhow::anyhow!("still down")) })
+            .await;
+        assert!(r.is_err());
+        let meta_after = std::fs::metadata(&path).unwrap();
+        // Because chunk 0 failed (done == 0), the spool file must not be rewritten/replaced.
+        assert_eq!(meta_before.ino(), meta_after.ino());
+        assert_eq!(meta_before.len(), meta_after.len());
+        assert_eq!(s.events, 4);
+        assert_eq!(
+            statuses()["t_norewrite"].last_error.as_deref(),
+            Some("still down")
+        );
+        remove("t_norewrite");
+        assert!(!statuses().contains_key("t_norewrite"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

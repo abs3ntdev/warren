@@ -8,8 +8,8 @@
 //! Server events go through a global broadcast channel; each plugin exporting `events`
 //! has a task that forwards them (lagging receivers drop and count, never block).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc};
@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::hot::HotPlugin;
 use super::hot::ex::events::{Event, EventKind};
 use super::hot::ex::query_log::QueryEvent;
+use super::hot::ex::query_log_ext::TaggedEvent;
 
 /// Runtime for background plugin work (query-log dispatch and batches), so WASM batch
 /// processing never occupies the workers that serve DNS. Two threads, built on first use.
@@ -58,6 +59,8 @@ impl Default for LogSinks {
             active: Default::default(),
             sinks: Default::default(),
             tagger: Default::default(),
+            local: Default::default(),
+            privacy: Default::default(),
         }))
     }
 }
@@ -68,6 +71,22 @@ struct LogShared {
     sinks: arc_swap::ArcSwap<Vec<LogSink>>,
     /// Event tags (`stats.system`, search leaks), applied on the drain thread only.
     tagger: arc_swap::ArcSwap<Tagger>,
+    /// Optional built-in local query log ring buffer.
+    local: arc_swap::ArcSwap<Option<Arc<crate::querylog::LocalQueryLog>>>,
+    /// Privacy filter applied on the drain thread before dispatching to local or plugin logs.
+    privacy: arc_swap::ArcSwap<crate::querylog::PrivacyFilter>,
+}
+
+impl LogShared {
+    fn is_consuming(&self) -> bool {
+        !self.sinks.load().is_empty()
+            || self
+                .local
+                .load()
+                .as_ref()
+                .as_ref()
+                .is_some_and(|l| l.enabled())
+    }
 }
 
 /// Tag bits of `query-log-ext` (`wit/v0.2`): system traffic.
@@ -202,6 +221,8 @@ pub struct LogRecord {
     pub group: Option<Inline<48>>,
     pub answers_n: u8,
     pub answers: [std::net::IpAddr; 8],
+    /// Pipeline-emitted query-log tags (e.g. `TAG_WOULD_BLOCK`).
+    pub tags: u32,
 }
 
 impl LogRecord {
@@ -239,6 +260,7 @@ impl LogRecord {
             group: trace.group.as_deref().map(Inline::new),
             answers_n,
             answers,
+            tags: trace.tags,
         }
     }
 }
@@ -292,6 +314,8 @@ impl LogSinks {
                 s.dropped.fetch_add(1, Ordering::Relaxed);
                 crate::metrics::global().plugin_log_dropped(&s.plugin);
             }
+        } else if DRAIN_PARKED.load(Ordering::SeqCst) {
+            wake_drainer();
         }
     }
 
@@ -300,9 +324,20 @@ impl LogSinks {
         self.0.tagger.store(Arc::new(t));
     }
 
-    pub(crate) fn set(&self, v: Vec<LogSink>) {
-        let active = !v.is_empty();
-        self.0.sinks.store(Arc::new(v));
+    /// Attach or detach the built-in local query log ring buffer.
+    pub fn set_local(&self, local: Option<Arc<crate::querylog::LocalQueryLog>>) {
+        self.0.local.store(Arc::new(local));
+        self.refresh_active();
+    }
+
+    /// Replace the privacy filter (applied on the drain thread before local or plugin logging).
+    pub fn set_privacy(&self, p: crate::querylog::PrivacyFilter) {
+        self.0.privacy.store(Arc::new(p));
+    }
+
+    /// Recompute the hot-path `active` flag (e.g. after toggling `LocalQueryLog::reconfigure`).
+    pub fn refresh_active(&self) {
+        let active = self.0.is_consuming();
         if active {
             registry()
                 .lock()
@@ -311,6 +346,14 @@ impl LogSinks {
             start_drainer();
         }
         self.0.active.store(active, Ordering::Relaxed);
+        if active {
+            wake_drainer();
+        }
+    }
+
+    pub(crate) fn set(&self, v: Vec<LogSink>) {
+        self.0.sinks.store(Arc::new(v));
+        self.refresh_active();
     }
 }
 
@@ -322,17 +365,58 @@ impl Drop for LogShared {
     }
 }
 
+static DRAIN_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+static DRAIN_PARKED: AtomicBool = AtomicBool::new(false);
+
+fn wake_drainer() {
+    if DRAIN_PARKED.swap(false, Ordering::AcqRel)
+        && let Some(t) = DRAIN_THREAD.get()
+    {
+        t.unpark();
+    }
+}
+
 fn start_drainer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("warren-log-drain".into())
             .spawn(drain_loop)
             .expect("spawn log drain thread");
+        let _ = DRAIN_THREAD.set(handle.thread().clone());
     });
 }
 
-/// Drain every ring every 5 ms; never touches the query threads' runtime.
+struct DrainTarget {
+    sinks: Arc<Vec<LogSink>>,
+    tagger: Arc<Tagger>,
+    local: Option<Arc<crate::querylog::LocalQueryLog>>,
+    privacy: Arc<crate::querylog::PrivacyFilter>,
+}
+
+impl DrainTarget {
+    fn is_consuming(&self) -> bool {
+        !self.sinks.is_empty() || self.local.as_ref().is_some_and(|l| l.enabled())
+    }
+}
+
+/// Apply the configured [`PrivacyFilter`](crate::querylog::PrivacyFilter) to a drained record.
+/// Returns `false` when the record must be dropped from query logging.
+fn apply_privacy(rec: &mut LogRecord, privacy: &crate::querylog::PrivacyFilter) -> bool {
+    if privacy.is_noop() {
+        return true;
+    }
+    if privacy.should_skip(rec.client, rec.name.as_str()) {
+        return false;
+    }
+    let anon = privacy.anonymize(rec.client);
+    if anon != rec.client {
+        rec.client = anon;
+    }
+    true
+}
+
+/// Drain every ring on a low-priority thread; parks when idle instead of spinning at 200 Hz.
 fn drain_loop() {
     // Lowest scheduling priority so draining never competes with query threads.
     #[cfg(target_os = "linux")]
@@ -342,14 +426,22 @@ fn drain_loop() {
         }
         nice(19);
     }
-    let mut sinks: std::collections::HashMap<u32, (Arc<Vec<LogSink>>, Arc<Tagger>)> =
-        Default::default();
+    let mut sinks: std::collections::HashMap<u32, DrainTarget> = Default::default();
+    let mut idle_passes: u32 = 0;
     loop {
-        std::thread::sleep(Duration::from_millis(5));
         sinks.clear();
         for (id, w) in registry().lock().unwrap().iter() {
             if let Some(sh) = w.upgrade() {
-                sinks.insert(*id, (sh.sinks.load_full(), sh.tagger.load_full()));
+                let local = sh.local.load_full().as_ref().clone();
+                sinks.insert(
+                    *id,
+                    DrainTarget {
+                        sinks: sh.sinks.load_full(),
+                        tagger: sh.tagger.load_full(),
+                        local,
+                        privacy: sh.privacy.load_full(),
+                    },
+                );
             }
         }
         let all: Vec<Arc<Ring>> = {
@@ -358,27 +450,76 @@ fn drain_loop() {
             r.retain(|x| Arc::strong_count(x) > 1 || !x.q.is_empty());
             r.clone()
         };
+        let mut drained = 0usize;
         for ring in &all {
             // Bounded per pass so one busy ring cannot starve the others.
             for _ in 0..RING {
-                let Some(rec) = ring.q.pop() else { break };
-                let Some((targets, tagger)) = sinks.get(&rec.sink).filter(|t| !t.0.is_empty())
-                else {
+                let Some(mut rec) = ring.q.pop() else { break };
+                drained += 1;
+                let Some(target) = sinks.get(&rec.sink).filter(|t| t.is_consuming()) else {
                     continue;
                 };
-                let tags = if tagger.is_empty() {
-                    0
-                } else {
-                    tagger.observe(&rec);
-                    tagger.tags(rec.client, rec.name.as_str())
-                };
-                let ev = to_event(&rec);
-                for s in targets.iter() {
-                    if s.tx.try_send((ev.clone(), tags)).is_err() {
-                        s.dropped.fetch_add(1, Ordering::Relaxed);
-                        crate::metrics::global().plugin_log_dropped(&s.plugin);
+                let mut tags = rec.tags;
+                if !target.tagger.is_empty() {
+                    target.tagger.observe(&rec);
+                    tags |= target.tagger.tags(rec.client, rec.name.as_str());
+                }
+                if !apply_privacy(&mut rec, &target.privacy) {
+                    continue;
+                }
+                if let Some(local) = &target.local
+                    && local.enabled()
+                {
+                    local.record(crate::querylog::LocalQueryEvent::from_log_record(
+                        &rec, tags,
+                    ));
+                }
+                if !target.sinks.is_empty() {
+                    let mut ev = Some(to_event(&rec));
+                    for (i, s) in target.sinks.iter().enumerate() {
+                        let event = if i + 1 == target.sinks.len() {
+                            ev.take().expect("last target")
+                        } else {
+                            ev.as_ref().expect("event").clone()
+                        };
+                        if s.tx.try_send(TaggedEvent { event, tags }).is_err() {
+                            s.dropped.fetch_add(1, Ordering::Relaxed);
+                            crate::metrics::global().plugin_log_dropped(&s.plugin);
+                        }
                     }
                 }
+            }
+        }
+        if drained > 0 {
+            idle_passes = 0;
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let has_sinks = sinks.values().any(DrainTarget::is_consuming);
+        if !has_sinks {
+            DRAIN_PARKED.store(true, Ordering::SeqCst);
+            let now_has_sinks = registry()
+                .lock()
+                .unwrap()
+                .values()
+                .any(|w| w.upgrade().is_some_and(|sh| sh.is_consuming()));
+            let any_pending = rings().lock().unwrap().iter().any(|x| !x.q.is_empty());
+            if !now_has_sinks && !any_pending {
+                std::thread::park();
+            }
+            DRAIN_PARKED.store(false, Ordering::Relaxed);
+            idle_passes = 0;
+        } else {
+            idle_passes = idle_passes.saturating_add(1);
+            if idle_passes < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            } else {
+                DRAIN_PARKED.store(true, Ordering::SeqCst);
+                let any_pending = rings().lock().unwrap().iter().any(|x| !x.q.is_empty());
+                if !any_pending {
+                    std::thread::park_timeout(Duration::from_secs(1));
+                }
+                DRAIN_PARKED.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -409,7 +550,7 @@ fn to_event(r: &LogRecord) -> QueryEvent {
 #[derive(Clone)]
 pub struct LogSink {
     pub plugin: String,
-    tx: mpsc::Sender<(QueryEvent, u32)>,
+    tx: mpsc::Sender<TaggedEvent>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -419,7 +560,7 @@ pub(crate) fn start_log(
     state_dir: &std::path::Path,
 ) -> (LogSink, tokio::task::JoinHandle<()>) {
     let cfg = hot.cfg.hooks.log.clone();
-    let (tx, mut rx) = mpsc::channel::<(QueryEvent, u32)>(cfg.queue);
+    let (tx, mut rx) = mpsc::channel::<TaggedEvent>(cfg.queue);
     let sink = LogSink {
         plugin: hot.cfg.name.clone(),
         tx,
@@ -437,15 +578,18 @@ pub(crate) fn start_log(
     });
     let task = bg_runtime().spawn(async move {
         let Some(hot) = p.v2() else { return };
-        let mut buf: Vec<(QueryEvent, u32)> = Vec::with_capacity(cfg.batch_size);
+        let mut buf: Vec<TaggedEvent> = Vec::with_capacity(cfg.batch_size);
         let flush = Duration::from_millis(cfg.flush_ms);
         let retry = Duration::from_secs(cfg.spool_retry_secs.max(1));
+        let mut next_retry_at: Option<tokio::time::Instant> = None;
         loop {
             // Wait for the first event, then gather until batch_size or flush interval. With a
-            // pending spool, wake every `spool_retry_secs` to retry the replay even when idle.
+            // pending spool, wake at `next_retry_at` to retry replay even when idle.
             let pending = spool.as_ref().is_some_and(|s| !s.is_empty());
             let first = if pending {
-                match tokio::time::timeout(retry, rx.recv()).await {
+                let wait_until =
+                    next_retry_at.unwrap_or_else(|| tokio::time::Instant::now() + retry);
+                match tokio::time::timeout_at(wait_until, rx.recv()).await {
                     Ok(e) => e.map(Some),
                     Err(_) => Some(None),
                 }
@@ -466,26 +610,55 @@ pub(crate) fn start_log(
                     }
                 }
             }
-            // Spooled events go first so rows arrive in order.
+            // Spooled events go first so rows arrive in order, rate-limited to at most once
+            // per `spool_retry_secs` during an outage even under continuous live DNS traffic.
+            let now = tokio::time::Instant::now();
             let replayed = match spool.as_mut() {
-                Some(s) if !s.is_empty() => s.replay(cfg.batch_size, |b| hot.log_batch(b)).await.is_ok(),
-                _ => true,
+                Some(s) if !s.is_empty() => {
+                    if next_retry_at.is_none_or(|t| now >= t) {
+                        let ok = s
+                            .replay(cfg.batch_size, |b| async move {
+                                let tagged: Vec<TaggedEvent> = b
+                                    .into_iter()
+                                    .map(|(event, tags)| TaggedEvent { event, tags })
+                                    .collect();
+                                hot.log_batch_tagged(&tagged).await
+                            })
+                            .await
+                            .is_ok();
+                        if ok {
+                            next_retry_at = None;
+                            true
+                        } else {
+                            next_retry_at = Some(tokio::time::Instant::now() + retry);
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    next_retry_at = None;
+                    true
+                }
             };
             if buf.is_empty() {
                 continue;
             }
             let n = buf.len();
             let batch = std::mem::replace(&mut buf, Vec::with_capacity(cfg.batch_size));
-            let res = match (replayed, spool.is_some()) {
-                (false, _) => Err(("spool replay pending".to_string(), batch)),
-                // Keep a copy only when there is a spool to put it in.
-                (true, true) => hot.log_batch(batch.clone()).await.map_err(|e| (format!("{e:#}"), batch)),
-                (true, false) => hot.log_batch(batch).await.map_err(|e| (format!("{e:#}"), vec![])),
+            let res = if !replayed {
+                Err("spool replay pending".to_string())
+            } else {
+                hot.log_batch_tagged(&batch)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
             };
-            if let Err((e, batch)) = res {
-                match spool.as_mut().map(|s| s.append(&batch, &e)) {
+            if let Err(e) = res {
+                match spool.as_mut().map(|s| s.append_tagged(&batch, &e)) {
                     Some(Ok(())) => {
                         if replayed {
+                            next_retry_at = Some(tokio::time::Instant::now() + retry);
                             tracing::warn!(target: "warren::plugin", plugin = %hot.cfg.name, "log.batch of {n} events failed (spooled): {e}");
                         }
                     }
@@ -540,7 +713,7 @@ pub fn emit(kind: EventKind, subject: impl Into<String>, detail: impl Into<Strin
 
 pub(crate) fn start_events(p: Arc<crate::plugins::runtime::Loaded>) -> tokio::task::JoinHandle<()> {
     let mut rx = bus().subscribe();
-    tokio::spawn(async move {
+    bg_runtime().spawn(async move {
         let Some(hot) = p.v2() else { return };
         loop {
             match rx.recv().await {
@@ -589,5 +762,91 @@ mod tests {
             TAG_SEARCH_LEAK
         );
         assert_eq!(t.tags(ip("192.168.0.5"), "printer.lan"), 0);
+    }
+
+    fn sample_record(client: &str, name: &str, tags: u32) -> LogRecord {
+        let trace = crate::pipeline::Trace {
+            name: name.into(),
+            qtype: "A".into(),
+            client: client.parse().unwrap(),
+            group: Some("lan".into()),
+            steps: vec![crate::pipeline::TraceStep {
+                stage: crate::pipeline::Stage::Upstream,
+                decision: "answer".into(),
+                rule: Some("1.1.1.1".into()),
+                detail: None,
+            }],
+            decided_by: Some(crate::pipeline::Stage::Upstream),
+            tags,
+        };
+        LogRecord::new(&trace, &crate::pipeline::Outcome::Drop, 1, 120)
+    }
+
+    #[test]
+    fn privacy_filter_skips_and_anonymizes_log_records() {
+        let filter = crate::querylog::PrivacyFilter::new(
+            vec!["10.0.0.5/32".parse().unwrap()],
+            vec!["secret.local".into()],
+            true,
+        );
+        let mut r_client = sample_record("10.0.0.5", "example.com", 0);
+        assert!(!apply_privacy(&mut r_client, &filter));
+
+        let mut r_domain = sample_record("192.168.1.42", "api.secret.local", 0);
+        assert!(!apply_privacy(&mut r_domain, &filter));
+
+        let mut r_keep = sample_record(
+            "192.168.1.42",
+            "api.example.com",
+            crate::pipeline::TAG_WOULD_BLOCK,
+        );
+        assert_eq!(r_keep.tags, crate::pipeline::TAG_WOULD_BLOCK);
+        assert!(apply_privacy(&mut r_keep, &filter));
+        assert_eq!(
+            r_keep.client,
+            "192.168.1.0".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn drain_delivers_to_local_querylog_without_wasm_plugins() {
+        let cfg = crate::config::LocalQueryLogConfig {
+            enabled: true,
+            max_entries: 64,
+            persist: false,
+            exclude_clients: vec!["10.9.9.9/32".parse().unwrap()],
+            exclude_domains: vec!["private.lan".into()],
+            anonymize_client_ip: true,
+        };
+        let ql = Arc::new(crate::querylog::LocalQueryLog::in_memory(&cfg));
+        let sinks = LogSinks::default();
+        assert!(!sinks.is_active());
+        sinks.set_privacy(crate::querylog::PrivacyFilter::from_config(&cfg));
+        sinks.set_local(Some(ql.clone()));
+        assert!(sinks.is_active());
+
+        // Excluded by client, excluded by domain, and kept with TAG_WOULD_BLOCK.
+        sinks.send(|| sample_record("10.9.9.9", "example.com", 0));
+        sinks.send(|| sample_record("192.168.5.12", "sub.private.lan", 0));
+        sinks.send(|| {
+            sample_record(
+                "192.168.5.12",
+                "shadow.example.com",
+                crate::pipeline::TAG_WOULD_BLOCK,
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ql.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sinks.set_local(None);
+        assert!(!sinks.is_active());
+        assert_eq!(ql.len(), 1);
+        let res = ql.search(&serde_json::json!({ "limit": 10 }));
+        let rows = res["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["client"], "192.168.5.0");
+        assert_eq!(rows[0]["name"], "shadow.example.com");
     }
 }

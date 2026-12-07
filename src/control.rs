@@ -4,9 +4,10 @@
 //! `cache.flush`, `cache.save`, `lists.refresh`, `blocklist.stats`, `rewrites.lookup {name}`,
 //! `temp.add {domain, action, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`,
 //! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`,
-//! `plugins.list`, `plugins.info {name}`.
+//! `triage {client, since?, limit?}`, `plugins.list`, `plugins.info {name}`.
 
 use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,9 @@ use tokio::sync::watch;
 use crate::blocking;
 use crate::server::Server;
 use crate::temp_rules::TempAction;
+
+/// Max JSON-RPC request line length accepted on the control socket (4 MiB).
+const MAX_LINE_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -51,7 +55,13 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
         }
         std::fs::remove_file(path)?;
     }
-    UnixListener::bind(path).with_context(|| format!("binding control socket {}", path.display()))
+    let listener = UnixListener::bind(path)
+        .with_context(|| format!("binding control socket {}", path.display()))?;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(e).with_context(|| format!("setting permissions on {}", path.display()));
+    }
+    Ok(listener)
 }
 
 pub async fn serve(l: UnixListener, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
@@ -66,10 +76,77 @@ pub async fn serve(l: UnixListener, server: Arc<Server>, mut stop: watch::Receiv
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLine {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<ReadLine> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(ReadLine::Eof);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return String::from_utf8(buf)
+                .map(ReadLine::Line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > max_bytes {
+                reader.consume(pos + 1);
+                return Ok(ReadLine::TooLong);
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return String::from_utf8(buf)
+                .map(ReadLine::Line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        let len = avail.len();
+        if buf.len() + len > max_bytes {
+            reader.consume(len);
+            return Ok(ReadLine::TooLong);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
+
 async fn handle_conn(s: UnixStream, server: Arc<Server>) {
     let (r, mut w) = s.into_split();
-    let mut lines = BufReader::new(r).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut reader = BufReader::new(r);
+    loop {
+        let line = match read_capped_line(&mut reader, MAX_LINE_BYTES).await {
+            Ok(ReadLine::Line(l)) => l,
+            Ok(ReadLine::TooLong) => {
+                let mut out = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request line exceeds {MAX_LINE_BYTES} byte limit")
+                    }
+                })
+                .to_string();
+                out.push('\n');
+                let _ = w.write_all(out.as_bytes()).await;
+                return;
+            }
+            Ok(ReadLine::Eof) | Err(_) => return,
+        };
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(req) => match dispatch(&server, &req.method, req.params).await {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": req.id, "result": result}),
@@ -212,18 +289,45 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
                 );
             }
             let reason = param(&p, "reason").map(String::from);
-            serde_json::to_value(r.temp_rules().add_with_reason(
+            let rule = r.temp_rules().add_with_reason(
                 domain,
                 action,
                 group,
                 Duration::from_secs(ttl),
                 reason,
-            ))?
+            );
+            server.sync.push_temp_rules(r.temp_rules().list());
+            serde_json::to_value(rule)?
         }
         "temp.list" => serde_json::to_value(r.temp_rules().list())?,
         "temp.remove" => {
             let id = p.get("id").and_then(|v| v.as_u64()).context("missing id")?;
-            json!({"removed": r.temp_rules().remove(id)})
+            let removed = r.temp_rules().remove(id);
+            if removed {
+                server.sync.push_temp_rules(r.temp_rules().list());
+            }
+            json!({"removed": removed})
+        }
+        "triage" => {
+            let client: IpAddr = param(&p, "client")
+                .context("missing client")?
+                .parse()
+                .context("bad client ip")?;
+            let since_secs = match p.get("since") {
+                None | Some(Value::Null) => 300,
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .filter(|&v| v > 0)
+                    .context("since must be a positive integer")?,
+                Some(Value::String(s)) => crate::temp_rules::parse_duration(s)?.as_secs(),
+                Some(_) => anyhow::bail!("bad since parameter"),
+            };
+            let limit = p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 100))
+                .unwrap_or(10);
+            crate::api::run_triage(server, client, since_secs, limit).await?
         }
         "vrrp.state" => {
             let state = param(&p, "state").context("missing state")?.to_uppercase();
@@ -238,6 +342,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         }
         "snapshots.list" => serde_json::to_value(server.snapshots().list()?)?,
         "snapshots.rollback" => {
+            let _guard = server.sync.write_lock.lock().await;
             let path = server
                 .config_path
                 .as_ref()
@@ -315,4 +420,57 @@ pub async fn call(socket: &Path, method: &str, params: Value) -> Result<Value> {
         );
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_sets_socket_mode_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-ctrl-mode-{}-{}",
+            std::process::id(),
+            crate::plugins::bg::now_ms()
+        ));
+        let path = dir.join("control.sock");
+        let _listener = bind(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "control socket must be 0600, got {mode:#o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_capped_line_enforces_limit() {
+        let data = b"hello\nworld\r\ntail";
+        let mut r = BufReader::new(&data[..]);
+        assert_eq!(
+            read_capped_line(&mut r, 16).await.unwrap(),
+            ReadLine::Line("hello".into())
+        );
+        assert_eq!(
+            read_capped_line(&mut r, 16).await.unwrap(),
+            ReadLine::Line("world".into())
+        );
+        assert_eq!(
+            read_capped_line(&mut r, 16).await.unwrap(),
+            ReadLine::Line("tail".into())
+        );
+        assert_eq!(read_capped_line(&mut r, 16).await.unwrap(), ReadLine::Eof);
+
+        // Oversized line (with and without newline) returns TooLong.
+        let big = [b'a'; 64];
+        let mut r = BufReader::new(&big[..]);
+        assert_eq!(
+            read_capped_line(&mut r, 16).await.unwrap(),
+            ReadLine::TooLong
+        );
+        let mut big_nl = vec![b'b'; 32];
+        big_nl.push(b'\n');
+        let mut r = BufReader::new(&big_nl[..]);
+        assert_eq!(
+            read_capped_line(&mut r, 16).await.unwrap(),
+            ReadLine::TooLong
+        );
+    }
 }

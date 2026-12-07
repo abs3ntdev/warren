@@ -43,14 +43,34 @@ pub fn provider_name(plugin: &str) -> String {
 struct Running {
     instance: Arc<runtime::Loaded>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// log.batch / events.on dispatchers.
+    /// Dedicated handle for `start_log` so `shutdown()` can give it a bounded drain window.
+    log_task: Option<tokio::task::JoinHandle<()>>,
+    /// Other background tasks (`events.on`, `blocklist-source`).
     bg: Vec<tokio::task::JoinHandle<()>>,
     log: Option<bg::LogSink>,
 }
 
+impl Running {
+    async fn stop(mut self) {
+        let tasks: Vec<_> = self
+            .task
+            .take()
+            .into_iter()
+            .chain(self.log_task.take())
+            .chain(std::mem::take(&mut self.bg))
+            .collect();
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
-        for t in self.task.iter().chain(&self.bg) {
+        for t in self.task.iter().chain(self.log_task.iter()).chain(&self.bg) {
             t.abort();
         }
     }
@@ -217,26 +237,19 @@ impl PluginManager {
             .cloned()
             .collect();
         for n in gone {
-            if let Some(mut r) = running.remove(&n) {
+            if let Some(r) = running.remove(&n) {
                 let pname = r.instance.cfg().provider();
+                let old_blocklist = r
+                    .instance
+                    .v2()
+                    .is_some_and(|h| h.exports.blocklist)
+                    .then(|| r.instance.cfg().blocklist_name());
+                // Abort and wait first: a task mid-poll on another worker could otherwise write its
+                // status or rules after we remove them below, leaving stale entries.
+                r.stop().await;
                 self.store.sink(&pname).publish(vec![]);
                 self.statuses.remove(&pname);
-                // Abort and wait: a task mid-poll on another worker could otherwise write its
-                // status (e.g. blocklist `failed`) after we remove it below, leaving a stale entry.
-                let tasks: Vec<_> = r
-                    .task
-                    .take()
-                    .into_iter()
-                    .chain(std::mem::take(&mut r.bg))
-                    .collect();
-                for t in &tasks {
-                    t.abort();
-                }
-                for t in tasks {
-                    let _ = t.await;
-                }
-                if r.instance.v2().is_some_and(|h| h.exports.blocklist) {
-                    let list = r.instance.cfg().blocklist_name();
+                if let Some(list) = old_blocklist {
                     if let Some(s) = self.list_sink.lock().unwrap().clone() {
                         s.set_plugin_list(&list, &blocklist::ListData::default());
                     }
@@ -246,6 +259,8 @@ impl PluginManager {
             if let Some(b) = self.group_sink.lock().unwrap().as_ref() {
                 b.set_dynamic(&n, Default::default());
             }
+            spool::remove(&n);
+            runtime::remove_metrics(&n);
             tracing::info!(plugin = %n, "plugin stopped");
         }
 
@@ -259,19 +274,6 @@ impl PluginManager {
                     == Some(r.instance.sha256())
             {
                 continue;
-            }
-            // Provider renamed (or rules hook dropped): withdraw the old provider's rules.
-            if let Some(r) = running.get(name)
-                && r.instance.cfg().provider() != pname
-            {
-                let old = r.instance.cfg().provider();
-                self.store.sink(&old).publish(vec![]);
-                self.statuses.remove(&old);
-            }
-            if !cfg.hooks.rules.as_ref().is_some_and(|r| r.groups)
-                && let Some(b) = self.group_sink.lock().unwrap().as_ref()
-            {
-                b.set_dynamic(name, Default::default());
             }
             let first = !running.contains_key(name);
             let sink = self.store.sink(&pname);
@@ -315,6 +317,44 @@ impl PluginManager {
                     let inst = Arc::new(inst);
                     tracing::info!(plugin = %name, sha256 = %inst.sha256(), api = inst.api(), "plugin loaded");
                     self.load_errors.lock().unwrap().remove(name);
+                    // Only after load succeeds: stop & await the previous instance's tasks
+                    // before starting new ones (no races on spool, status, or disk caches)
+                    // and clean up any renamed/removed provider, blocklist, group, or spool state.
+                    if let Some(prev) = running.remove(name) {
+                        let old_pname = prev.instance.cfg().provider();
+                        let old_blocklist = prev
+                            .instance
+                            .v2()
+                            .is_some_and(|h| h.exports.blocklist)
+                            .then(|| prev.instance.cfg().blocklist_name());
+                        prev.stop().await;
+                        if old_pname != pname {
+                            self.store.sink(&old_pname).publish(vec![]);
+                            self.statuses.remove(&old_pname);
+                        }
+                        if let Some(old_list) = old_blocklist {
+                            let keep_same = inst.v2().is_some_and(|h| h.exports.blocklist)
+                                && cfg.blocklist_name() == old_list;
+                            if !keep_same {
+                                if let Some(ls) = &list_sink {
+                                    ls.set_plugin_list(&old_list, &blocklist::ListData::default());
+                                }
+                                self.statuses.remove(&blocklist::status_name(&old_list));
+                            }
+                        }
+                        let new_has_spool = inst
+                            .v2()
+                            .is_some_and(|h| h.exports.log || h.exports.log_ext)
+                            && cfg.hooks.log.spool_max_mb > 0;
+                        if !new_has_spool {
+                            spool::remove(name);
+                        }
+                    }
+                    if (!inst.has_rules() || !cfg.hooks.rules.as_ref().is_some_and(|r| r.groups))
+                        && let Some(b) = self.group_sink.lock().unwrap().as_ref()
+                    {
+                        b.set_dynamic(name, Default::default());
+                    }
                     let task = if inst.has_rules() {
                         if !first || cfg.hooks.rules.is_none() {
                             self.statuses.register(&pname);
@@ -325,7 +365,7 @@ impl PluginManager {
                             .unwrap()
                             .clone()
                             .filter(|_| cfg.hooks.rules.as_ref().is_some_and(|r| r.groups));
-                        Some(tokio::spawn(run_rules(
+                        Some(bg::bg_runtime().spawn(run_rules(
                             inst.clone(),
                             sink,
                             cache,
@@ -341,11 +381,12 @@ impl PluginManager {
                     };
                     let mut bgt = vec![];
                     let mut log = None;
+                    let mut log_task = None;
                     if let Some(h) = inst.v2() {
                         if h.exports.log || h.exports.log_ext {
                             let (s, t) = bg::start_log(inst.clone(), h, &self.state_dir);
                             log = Some(s);
-                            bgt.push(t);
+                            log_task = Some(t);
                         }
                         if h.exports.events {
                             bgt.push(bg::start_events(inst.clone()));
@@ -358,7 +399,7 @@ impl PluginManager {
                                             &cfg.blocklist_name(),
                                         ));
                                     }
-                                    bgt.push(tokio::spawn(blocklist::run(
+                                    bgt.push(bg::bg_runtime().spawn(blocklist::run(
                                         inst.clone(),
                                         ls.clone(),
                                         self.list_cache_for(cfg),
@@ -371,12 +412,12 @@ impl PluginManager {
                             }
                         }
                     }
-                    // Replacing drops (aborts) the previous instance's tasks.
                     running.insert(
                         name.to_string(),
                         Running {
                             instance: inst,
                             task,
+                            log_task,
                             bg: bgt,
                             log,
                         },
@@ -479,12 +520,40 @@ impl PluginManager {
             .collect()
     }
 
-    /// Stop all plugin tasks.
+    /// Stop all plugin tasks, giving query-log tasks a bounded window to flush buffered logs.
     pub async fn shutdown(&self) {
         self.hot.set(vec![]);
         self.hot.logs.set(vec![]);
         self.callable.write().unwrap().clear();
-        self.running.lock().await.clear();
+        let drained: BTreeMap<String, Running> = {
+            let mut running = self.running.lock().await;
+            std::mem::take(&mut *running)
+        };
+        let mut log_tasks = vec![];
+        let mut log_aborts = vec![];
+        for (_name, mut r) in drained {
+            if let Some(t) = r.task.take() {
+                t.abort();
+            }
+            for t in std::mem::take(&mut r.bg) {
+                t.abort();
+            }
+            // Drop the last LogSink so `start_log` drains remaining queued events and exits.
+            r.log = None;
+            if let Some(t) = r.log_task.take() {
+                log_aborts.push(t.abort_handle());
+                log_tasks.push(t);
+            }
+        }
+        if !log_tasks.is_empty()
+            && tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(log_tasks))
+                .await
+                .is_err()
+        {
+            for a in log_aborts {
+                a.abort();
+            }
+        }
     }
 }
 
@@ -506,7 +575,23 @@ pub async fn verify(
         "config": config,
     }))?;
     cfg.validate()?;
-    let tmp = std::env::temp_dir().join(format!("warren-verify-{}", std::process::id()));
+    let mut rand_bytes = [0u8; 16];
+    getrandom::fill(&mut rand_bytes).map_err(|e| anyhow::anyhow!("rng failed: {e}"))?;
+    let tmp = std::env::temp_dir().join(format!(
+        "warren-verify-{}-{}",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&tmp)
+            .with_context(|| format!("creating temp dir {}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&tmp).with_context(|| format!("creating temp dir {}", tmp.display()))?;
     let r = runtime::load_any(&cfg, Path::new("."), &tmp, None, None).await;
     let _ = std::fs::remove_dir_all(&tmp);
     let inst = r?;

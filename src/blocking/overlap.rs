@@ -138,7 +138,7 @@ impl Blocker {
         };
         let n = c.sources.len();
         let mut out = Vec::new();
-        set::for_each_suffix(key.as_bytes(), |start, h| {
+        set::for_each_suffix_seeded(key.as_bytes(), c.set.seed(), |start, h| {
             let rule = &key[start..];
             let Some(mask) = c.set.get_hashed(h, rule.as_bytes()) else {
                 return;
