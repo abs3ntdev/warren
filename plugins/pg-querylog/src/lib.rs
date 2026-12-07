@@ -115,6 +115,47 @@ fn valid_ident(t: &str) -> bool {
         && t.split('.').all(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
+/// Fast check: has the schema already been migrated to the current version?
+/// Avoids taking the DDL lock or running the v2 backfill `UPDATE ... WHERE result IS NULL`
+/// on every fresh `rules.refresh` WASM instance.
+fn schema_current(c: &mut pg::Conn, table: &str) -> Result<bool, String> {
+    let r = c.query_params("SELECT to_regclass($1)::text", &[Some(format!("{table}_meta"))])?;
+    let exists = r.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()).is_some();
+    if !exists {
+        return Ok(false);
+    }
+    Ok(rollup::schema_version(c, table)?.is_some_and(|v| v >= rollup::SCHEMA_VERSION))
+}
+
+fn ensure_table(c: &mut pg::Conn, table: &str) -> Result<(), String> {
+    if schema_current(c, table)? {
+        return Ok(());
+    }
+    // Several instances (log, events, control) may connect at once: serialize the
+    // idempotent migration, since concurrent CREATE ... IF NOT EXISTS can still collide.
+    c.query("SELECT pg_advisory_lock(7346217801)")?;
+    let r = (|| -> Result<(), String> {
+        if schema_current(c, table)? {
+            return Ok(());
+        }
+        for stmt in query::ddl(table).iter().chain(rollup::ddl(table).iter()) {
+            c.query(stmt)?;
+        }
+        // Trigram index speeds up substring search; optional (needs pg_trgm + privileges).
+        for stmt in query::trigram_ddl(table) {
+            if let Err(e) = c.query(&stmt) {
+                log::info(format!("pg_trgm index skipped: {e}"));
+                break;
+            }
+        }
+        Ok(())
+    })();
+    let unlock = c.query("SELECT pg_advisory_unlock(7346217801)");
+    r?;
+    unlock?;
+    Ok(())
+}
+
 /// Run `f` with a live connection (connect lazily, reconnect once on failure).
 fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String>) -> Result<T, String> {
     let cfg = st.cfg.clone().ok_or("not initialized")?;
@@ -139,29 +180,26 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
             }
             let mut c = conn.ok_or(last)?;
             if cfg.create_table && !st.table_ready {
-                // Several instances (log, events, control) may connect at once: serialize the
-                // idempotent migration, since concurrent CREATE ... IF NOT EXISTS can still collide.
-                c.query("SELECT pg_advisory_lock(7346217801)")?;
-                let r = query::ddl(&cfg.table).iter().chain(rollup::ddl(&cfg.table).iter()).try_for_each(|stmt| c.query(stmt).map(|_| ()));
-                c.query("SELECT pg_advisory_unlock(7346217801)")?;
-                r?;
-                // Trigram index speeds up substring search; optional (needs pg_trgm + privileges).
-                for stmt in query::trigram_ddl(&cfg.table) {
-                    if let Err(e) = c.query(&stmt) {
-                        log::info(format!("pg_trgm index skipped: {e}"));
-                        break;
-                    }
-                }
+                ensure_table(&mut c, &cfg.table)?;
             }
             st.table_ready = true;
             st.conn = Some(c);
         }
         match f(st.conn.as_mut().expect("connected"), &cfg) {
             Ok(v) => return Ok(v),
-            Err(e) if attempt == 0 && (e.starts_with("read") || e.starts_with("write")) => {
-                st.conn = None;
+            Err(e) => {
+                // Drop `st.conn` on ANY Postgres protocol/connection error so framing or
+                // stream desyncs never poison subsequent calls; keep it on pure input
+                // validation errors where `Conn` was never broken.
+                let (broken, retryable) = st.conn.as_ref().map_or((false, false), |c| (c.is_broken(), c.is_retryable()));
+                if broken {
+                    st.conn = None;
+                }
+                if attempt == 0 && retryable {
+                    continue;
+                }
+                return Err(e);
             }
-            Err(e) => return Err(e),
         }
     }
     unreachable!()
@@ -182,7 +220,11 @@ fn prune(st: &mut St) -> Result<u64, String> {
 fn do_rollup(st: &mut St) -> Result<serde_json::Value, String> {
     let days = st.cfg.as_ref().map(|c| c.rollup_retention_days).unwrap_or(0);
     let mut v = with_conn(st, |c, cfg| rollup::run(c, &cfg.table))?;
-    v["pruned"] = with_conn(st, |c, cfg| rollup::prune(c, &cfg.table, days))?.into();
+    if v.get("skipped").and_then(|x| x.as_bool()) == Some(true) {
+        v["pruned"] = 0u64.into();
+    } else {
+        v["pruned"] = with_conn(st, |c, cfg| rollup::prune(c, &cfg.table, days))?.into();
+    }
     st.rollup_at_ms = host_now_ms();
     Ok(v)
 }

@@ -152,6 +152,7 @@ impl Seen {
 struct Client {
     first_min: u64,
     last_min: u64,
+    last_checked_min: Option<u64>,
     last_ms: u64,
     hours_decayed: u64,
     minutes: [Bucket; 60],
@@ -169,6 +170,7 @@ impl Client {
         Self {
             first_min: m,
             last_min: m,
+            last_checked_min: None,
             last_ms: 0,
             hours_decayed: m / 60,
             minutes: [Bucket::default(); 60],
@@ -245,8 +247,17 @@ pub struct Net(IpAddr, u8);
 
 impl Net {
     pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
         let (ip, len) = match s.split_once('/') {
-            Some((a, l)) => (a.parse().ok()?, l.parse().ok()?),
+            Some((a, l)) => {
+                let ip: IpAddr = a.trim().parse().ok()?;
+                let len: u8 = l.trim().parse().ok()?;
+                let max = if ip.is_ipv4() { 32 } else { 128 };
+                if len > max {
+                    return None;
+                }
+                (ip, len)
+            }
             None => {
                 let ip: IpAddr = s.parse().ok()?;
                 (ip, if ip.is_ipv4() { 32 } else { 128 })
@@ -277,13 +288,32 @@ pub struct Stats {
     pub names: HashMap<IpAddr, String>,
     /// Latest event minute seen (the plugin's clock).
     pub now_min: u64,
+    /// Last minute at which pending client buckets were swept for anomalies.
+    last_sweep_min: u64,
     pub events: u64,
 }
 
 impl Stats {
+    pub fn try_new(max_clients: usize, alerts: AlertCfg) -> Result<Self, String> {
+        let allow = alerts
+            .allow_clients
+            .iter()
+            .map(|s| Net::parse(s).ok_or_else(|| format!("alerts.allow_clients: invalid IP or CIDR {s:?}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            clients: HashMap::new(),
+            max_clients: max_clients.max(1),
+            alerts,
+            allow,
+            names: HashMap::new(),
+            now_min: 0,
+            last_sweep_min: 0,
+            events: 0,
+        })
+    }
+
     pub fn new(max_clients: usize, alerts: AlertCfg) -> Self {
-        let allow = alerts.allow_clients.iter().filter_map(|s| Net::parse(s)).collect();
-        Self { clients: HashMap::new(), max_clients: max_clients.max(1), alerts, allow, names: HashMap::new(), now_min: 0, events: 0 }
+        Self::try_new(max_clients, alerts).expect("valid alerts.allow_clients")
     }
 
     pub fn len(&self) -> usize {
@@ -293,7 +323,31 @@ impl Stats {
         self.clients.is_empty()
     }
 
-    /// Record one event; returns anomalies detected at this client's minute rollover.
+    /// Flush/check pending completed minute buckets for all active clients when the minute clock advances.
+    /// Catches one-shot bursts from clients that go quiet after bursting.
+    pub fn sweep(&mut self, ts_ms: u64) -> Vec<Anomaly> {
+        let now = ts_ms / 60_000;
+        self.now_min = self.now_min.max(now);
+        self.sweep_pending()
+    }
+
+    fn sweep_pending(&mut self) -> Vec<Anomaly> {
+        let now = self.now_min;
+        if now <= self.last_sweep_min {
+            return vec![];
+        }
+        self.last_sweep_min = now;
+        let mut out = vec![];
+        for (&ip, cl) in &mut self.clients {
+            if now > cl.last_min && cl.last_checked_min != Some(cl.last_min) {
+                out.extend(check(&self.alerts, &self.allow, ip, cl, now));
+                cl.last_checked_min = Some(cl.last_min);
+            }
+        }
+        out
+    }
+
+    /// Record one event; returns anomalies detected at minute rollover (including swept quiet clients).
     pub fn record(&mut self, client: IpAddr, name: &str, blocked: bool, ts_ms: u64) -> Vec<Anomaly> {
         let now = ts_ms / 60_000;
         self.now_min = self.now_min.max(now);
@@ -306,8 +360,9 @@ impl Stats {
         }
         let c = self.clients.entry(client).or_insert_with(|| Client::new(now));
         let mut out = vec![];
-        if now > c.last_min {
+        if now > c.last_min && c.last_checked_min != Some(c.last_min) {
             out = check(&self.alerts, &self.allow, client, c, now);
+            c.last_checked_min = Some(c.last_min);
         }
         c.last_min = c.last_min.max(now);
         c.last_ms = c.last_ms.max(ts_ms);
@@ -336,6 +391,9 @@ impl Stats {
             b.queries += 1;
             b.blocked += blocked as u32;
             b.new += new as u32;
+        }
+        if self.now_min > self.last_sweep_min {
+            out.extend(self.sweep_pending());
         }
         out
     }
@@ -426,13 +484,13 @@ pub fn parse_since(s: &str) -> Option<u64> {
     let s = s.trim();
     let (n, unit) = s.find(|c: char| !c.is_ascii_digit()).map(|i| s.split_at(i)).unwrap_or((s, "m"));
     let n: u64 = n.parse().ok()?;
-    Some(match unit {
-        "s" => n.div_ceil(60),
-        "m" | "min" => n,
-        "h" => n * 60,
-        "d" => n * 1440,
-        _ => return None,
-    })
+    match unit {
+        "s" => Some(n.div_ceil(60)),
+        "m" | "min" => Some(n),
+        "h" => n.checked_mul(60),
+        "d" => n.checked_mul(1440),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -566,9 +624,47 @@ mod tests {
         assert_eq!(parse_since("30"), Some(30));
         assert_eq!(parse_since("2d"), Some(2880));
         assert_eq!(parse_since("x"), None);
+        assert_eq!(parse_since("999999999999999999d"), None);
+        assert_eq!(parse_since("999999999999999999h"), None);
         assert!(Net::parse("10.0.0.0/8").unwrap().contains(&ip("10.9.9.9")));
         assert!(!Net::parse("10.0.0.1").unwrap().contains(&ip("10.0.0.2")));
         assert!(Net::parse("fd00::/8").unwrap().contains(&ip("fd12::1")));
+        assert!(Net::parse("10.0.0.0/33").is_none());
+        assert!(Net::parse("fd00::/129").is_none());
+    }
+
+    #[test]
+    fn allow_clients_rejects_invalid_cidrs() {
+        let mut a = quiet();
+        a.allow_clients = vec!["10.0.0.0/8".into(), "not-a-cidr".into()];
+        let err = Stats::try_new(100, a).err().unwrap();
+        assert!(err.contains("not-a-cidr"), "{err}");
+
+        let mut a = quiet();
+        a.allow_clients = vec!["192.168.1.0/33".into()];
+        assert!(Stats::try_new(100, a).is_err());
+    }
+
+    #[test]
+    fn one_shot_burst_detected_when_client_goes_quiet() {
+        let mut a = quiet();
+        a.new_domains_per_minute = 20;
+        a.rate_min_queries = 50;
+        let mut st = Stats::new(100, a);
+        let burster = ip("192.168.1.50");
+        let other = ip("192.168.1.51");
+        // Burster fires 60 distinct domains in minute 5, then goes completely silent.
+        for i in 0..60 {
+            assert!(st.record(burster, &format!("d{i}.burst.example"), false, 5 * MIN).is_empty());
+        }
+        // In minute 6, a completely different client sends a single query -> sweep catches burster!
+        let found = st.record(other, "ok.example", false, 6 * MIN);
+        assert!(found.iter().any(|x| matches!(x, Anomaly::RateSpike { client, last_minute: 60, .. } if client == "192.168.1.50")), "{found:?}");
+        assert!(found.iter().any(|x| matches!(x, Anomaly::NewDomains { client, count: 60, .. } if client == "192.168.1.50")), "{found:?}");
+        // Minute 7: burster stays silent -> must not double-alert for minute 5.
+        assert!(st.record(other, "ok.example", false, 7 * MIN).is_empty());
+        // If burster returns in minute 8, minute 5 was already checked so no duplicate alert.
+        assert!(st.record(burster, "ok.example", false, 8 * MIN).is_empty());
     }
 }
 

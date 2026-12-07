@@ -22,6 +22,10 @@ use crate::query::{Time, parse_params};
 
 pub const SCHEMA_VERSION: i64 = 3;
 
+/// Session advisory lock ID serializing incremental rollups across instances and HA nodes
+/// (distinct from the DDL migration lock ID `7346217801`).
+const ROLLUP_LOCK_ID: i64 = 7346217802;
+
 /// Latency histogram upper bounds in microseconds (`width_bucket` index 0..=len).
 pub const HIST_US: [i64; 21] = [
     250, 500, 1_000, 2_000, 3_000, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000, 40_000, 50_000, 75_000, 100_000, 150_000, 200_000, 300_000, 500_000,
@@ -66,6 +70,10 @@ pub fn ddl(t: &str) -> Vec<String> {
     ]
 }
 
+pub fn schema_version(c: &mut Conn, t: &str) -> Result<Option<i64>, String> {
+    Ok(meta(c, t, "schema_version")?.and_then(|v| v.parse().ok()))
+}
+
 fn meta(c: &mut Conn, t: &str, key: &str) -> Result<Option<String>, String> {
     let r = c.query_params(&format!("SELECT value FROM {t}_meta WHERE key = $1"), &[Some(key.into())])?;
     Ok(r.rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()))
@@ -83,8 +91,30 @@ fn affected(tags: &[String]) -> u64 {
     tags.iter().filter_map(|t| t.rsplit(' ').next()?.parse::<u64>().ok()).sum()
 }
 
-/// Incremental rollup. Returns rows written per table.
+/// Incremental rollup. Returns rows written per table (or `skipped: true` when another
+/// instance / HA node already holds the rollup advisory lock).
 pub fn run(c: &mut Conn, t: &str) -> Result<Value, String> {
+    let locked = c
+        .query(&format!("SELECT pg_try_advisory_lock({ROLLUP_LOCK_ID})"))?
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_deref())
+        == Some("t");
+    if !locked {
+        return Ok(json!({
+            "skipped": true, "hourly": 0, "domains_daily": 0,
+            "upstream_hourly": 0, "upstream_hist": 0, "seen": 0,
+        }));
+    }
+    let res = run_locked(c, t);
+    let unlock = c.query(&format!("SELECT pg_advisory_unlock({ROLLUP_LOCK_ID})"));
+    let v = res?;
+    unlock?;
+    Ok(v)
+}
+
+fn run_locked(c: &mut Conn, t: &str) -> Result<Value, String> {
     // Hours >= the watermark are recomputed (the watermark trails "now" by 5 minutes so
     // late-flushed batches land in a recomputed hour). First run backfills from the oldest row.
     let from = match meta(c, t, "rollup_from")? {
@@ -209,14 +239,16 @@ fn text(row: &[Option<String>], i: usize) -> Value {
 /// `24h`, `7d`, `30d`, `90d`, ... -> milliseconds.
 pub fn parse_range(s: &str) -> Result<i64, String> {
     let bad = || format!("range must look like 24h, 7d, 30d or 90d, got {s:?}");
-    let (n, unit) = s.split_at(s.len().saturating_sub(1));
-    let n: i64 = n.parse().map_err(|_| bad())?;
-    let ms = match unit {
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        "w" => 7 * 86_400_000,
-        _ => return Err(bad()),
+    let (n, ms) = if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400_000)
+    } else if let Some(n) = s.strip_suffix('w') {
+        (n, 7 * 86_400_000)
+    } else {
+        return Err(bad());
     };
+    let n: i64 = n.parse().map_err(|_| bad())?;
     if !(1..=3650).contains(&n) {
         return Err(bad());
     }
@@ -629,7 +661,7 @@ mod tests {
         assert_eq!(parse_range("7d").unwrap(), 7 * 86_400_000);
         assert_eq!(parse_range("24h").unwrap(), 86_400_000);
         assert_eq!(parse_range("2w").unwrap(), 14 * 86_400_000);
-        for bad in ["", "d", "7x", "0d", "-1d", "99999d", "7 d"] {
+        for bad in ["", "d", "7x", "0d", "-1d", "99999d", "7 d", "7é", "🔥", "é"] {
             assert!(parse_range(bad).is_err(), "{bad}");
         }
     }

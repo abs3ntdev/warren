@@ -665,13 +665,14 @@ pub fn search_leaks(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Res
     let clients = c
         .query_params(
             &format!(
-                "SELECT host(client), count(*), count(DISTINCT qname), (array_agg(qname ORDER BY ts DESC))[1]
+                "SELECT host(client), count(*), count(DISTINCT qname), (array_agg(qname ORDER BY ts DESC))[1],
+                        (sum(count(*)) OVER ())::bigint
                  FROM {table} WHERE {w} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {lim}::bigint"
             ),
             &p.0,
         )?
         .rows;
-    let total: i64 = clients.iter().map(|r| num(r, 1).as_i64().unwrap_or(0)).sum();
+    let total: i64 = clients.first().and_then(|r| num(r, 4).as_i64()).unwrap_or(0);
     Ok(json!({
         "total": total,
         "names": names.iter().map(|r| json!({

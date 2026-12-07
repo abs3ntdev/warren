@@ -136,7 +136,7 @@ async fn fetch(cfg: &Cfg, key: &str) -> Result<Vec<Resource>, String> {
         let n = data.resources.len();
         out.extend(data.resources);
         let total = data.pagination.map(|p| p.total).unwrap_or(0);
-        if n < PAGE_SIZE || out.len() >= total || page > 1000 {
+        if n < PAGE_SIZE || (total > 0 && out.len() >= total) || page > 1000 {
             break;
         }
     }

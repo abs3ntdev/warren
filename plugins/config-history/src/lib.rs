@@ -146,18 +146,51 @@ async fn gh(g: &Github, token: &str, method: &str, url: &str, body: Option<Strin
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
-/// PUT every changed file of `v` to GitHub. Unchanged blobs are skipped by comparing git blob shas.
-async fn push_github(g: &Github, v: &Version) -> Result<usize, String> {
+/// PUT every changed file of `v` to GitHub (with sensitive inline values redacted) and
+/// DELETE files removed from `v`. Unchanged blobs are skipped by comparing git blob shas.
+async fn push_github(g: &Github, v: &Version, prev: Option<&Version>) -> Result<usize, String> {
     let token = host::secret("github_token").ok_or("secret github_token not configured")?;
-    let base = format!("{}/repos/{}/contents/{}", g.api.trim_end_matches('/'), g.repo, g.path.trim_matches('/'));
+    let path = g.path.trim_matches('/');
+    let base = if path.is_empty() {
+        format!("{}/repos/{}/contents", g.api.trim_end_matches('/'), g.repo)
+    } else {
+        format!("{}/repos/{}/contents/{path}", g.api.trim_end_matches('/'), g.repo)
+    };
+    let mut remote: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut listed = false;
+    let (dir_st, dir_val) = gh(g, &token, "GET", &format!("{base}?ref={}", g.branch), None).await?;
+    match dir_st {
+        200 => {
+            if let Some(arr) = dir_val.as_array() {
+                listed = true;
+                for item in arr {
+                    if item.get("type").and_then(Value::as_str) == Some("file")
+                        && let (Some(name), Some(sha)) = (item.get("name").and_then(Value::as_str), item.get("sha").and_then(Value::as_str))
+                    {
+                        remote.insert(name.to_string(), sha.to_string());
+                    }
+                }
+            }
+        }
+        404 => {}
+        s => return Err(format!("GET {path}: HTTP {s}: {}", dir_val.get("message").and_then(Value::as_str).unwrap_or(""))),
+    }
+
     let mut pushed = 0;
-    for (name, text) in &v.files {
+    for (name, raw_text) in &v.files {
+        let text = store::redact_jsonc(raw_text);
         let url = format!("{base}/{name}");
-        let (st, cur) = gh(g, &token, "GET", &format!("{url}?ref={}", g.branch), None).await?;
-        let sha = match st {
-            200 => cur.get("sha").and_then(Value::as_str).map(String::from),
-            404 => None,
-            s => return Err(format!("GET {name}: HTTP {s}: {}", cur.get("message").and_then(Value::as_str).unwrap_or(""))),
+        let sha = if let Some(s) = remote.get(name) {
+            Some(s.clone())
+        } else if !listed || name.contains('/') {
+            let (st, cur) = gh(g, &token, "GET", &format!("{url}?ref={}", g.branch), None).await?;
+            match st {
+                200 => cur.get("sha").and_then(Value::as_str).map(String::from),
+                404 => None,
+                s => return Err(format!("GET {name}: HTTP {s}: {}", cur.get("message").and_then(Value::as_str).unwrap_or(""))),
+            }
+        } else {
+            None
         };
         if sha.as_deref() == Some(&git_blob_sha(text.as_bytes())) {
             continue;
@@ -174,6 +207,46 @@ async fn push_github(g: &Github, v: &Version) -> Result<usize, String> {
         let (st, r) = gh(g, &token, "PUT", &url, Some(body.to_string())).await?;
         if !(200..300).contains(&st) {
             return Err(format!("PUT {name}: HTTP {st}: {}", r.get("message").and_then(Value::as_str).unwrap_or("")));
+        }
+        pushed += 1;
+    }
+
+    // Delete files removed from the config (either present in the previous version or
+    // leftover config files in the remote directory).
+    let mut to_delete: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    if let Some(p) = prev {
+        for name in p.files.keys().filter(|n| !v.files.contains_key(*n)) {
+            to_delete.insert(name.clone(), remote.get(name).cloned());
+        }
+    }
+    for (name, sha) in &remote {
+        if !v.files.contains_key(name) && (name.ends_with(".jsonc") || (name.ends_with(".json") && !name.ends_with(".schema.json"))) {
+            to_delete.entry(name.clone()).or_insert_with(|| Some(sha.clone()));
+        }
+    }
+    for (name, known_sha) in to_delete {
+        let url = format!("{base}/{name}");
+        let sha = match known_sha {
+            Some(s) => Some(s),
+            None => {
+                let (st, cur) = gh(g, &token, "GET", &format!("{url}?ref={}", g.branch), None).await?;
+                match st {
+                    200 => cur.get("sha").and_then(Value::as_str).map(String::from),
+                    404 => None,
+                    s => return Err(format!("GET {name}: HTTP {s}: {}", cur.get("message").and_then(Value::as_str).unwrap_or(""))),
+                }
+            }
+        };
+        let Some(sha) = sha else { continue };
+        let body = json!({
+            "message": format!("{} (rev {}, config_hash {}): remove {name}", v.source, v.rev, v.hash),
+            "sha": sha,
+            "branch": g.branch,
+            "committer": { "name": "warren", "email": "warren@localhost" },
+        });
+        let (st, r) = gh(g, &token, "DELETE", &url, Some(body.to_string())).await?;
+        if !(200..300).contains(&st) && st != 404 {
+            return Err(format!("DELETE {name}: HTTP {st}: {}", r.get("message").and_then(Value::as_str).unwrap_or("")));
         }
         pushed += 1;
     }
@@ -233,7 +306,9 @@ fn on_config_changed(detail: &str) {
     };
     let cfg = cfg();
     let mut k = HostKv;
-    let v = match (Store { kv: &mut k, keep: cfg.keep }).record(c, now_ms()) {
+    let mut store = Store { kv: &mut k, keep: cfg.keep };
+    let prev = store.get(store.head_rev());
+    let v = match store.record(c, now_ms()) {
         Ok(Some(v)) => v,
         Ok(None) => return,
         Err(e) => return log::warn(format!("recording config version failed: {e}")),
@@ -241,7 +316,7 @@ fn on_config_changed(detail: &str) {
     log::info(format!("config version {} recorded ({}, hash {})", v.rev, v.source, v.hash));
     host::counter("versions", &[], 1);
     if let Some(g) = &cfg.github {
-        match wstd::runtime::block_on(push_github(g, &v)) {
+        match wstd::runtime::block_on(push_github(g, &v, prev.as_ref())) {
             Ok(n) => {
                 host::counter("github_pushes", &[], 1);
                 log::info(format!("rev {} backed up to github {} ({n} file(s) updated)", v.rev, g.repo));

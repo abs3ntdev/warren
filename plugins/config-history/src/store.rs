@@ -99,6 +99,22 @@ impl<K: Kv> Store<'_, K> {
         serde_json::from_str(&self.kv.get(&key(rev))?).ok()
     }
 
+    fn set_with_evict(&mut self, existing: &mut Vec<String>, k: &str, val: &str) -> Result<(), String> {
+        loop {
+            match self.kv.set(k, val) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.contains("16 MiB") || e.contains("exceeds") => {
+                    if existing.is_empty() {
+                        return Err(e);
+                    }
+                    let oldest = existing.remove(0);
+                    self.kv.delete(&oldest)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Record a change. Returns the new version, or `None` if the sources equal HEAD's.
     pub fn record(&mut self, c: Changed, time_ms: u64) -> Result<Option<Version>, String> {
         if c.files.is_empty() {
@@ -110,14 +126,19 @@ impl<K: Kv> Store<'_, K> {
             return Ok(None);
         }
         let v = Version { rev: head + 1, id, time_ms, source: c.source, hash: c.hash, dir: c.dir, files: c.files, config: c.config };
-        self.kv.set(&key(v.rev), &serde_json::to_string(&v).map_err(|e| e.to_string())?)?;
-        self.kv.set("head", &v.rev.to_string())?;
-        if self.keep > 0 && v.rev as usize > self.keep {
-            let cutoff = key(v.rev - self.keep as u64);
-            for k in self.kv.keys("v/").into_iter().filter(|k| *k <= cutoff) {
+        let encoded = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        // Prune BEFORE writing the new revision so hitting the host's 16 MiB KV cap cannot
+        // permanently wedge history recording.
+        let mut existing = self.kv.keys("v/");
+        existing.sort();
+        if self.keep > 0 && existing.len() >= self.keep {
+            let drop_n = existing.len() - (self.keep - 1);
+            for k in existing.drain(..drop_n) {
                 self.kv.delete(&k)?;
             }
         }
+        self.set_with_evict(&mut existing, &key(v.rev), &encoded)?;
+        self.set_with_evict(&mut existing, "head", &v.rev.to_string())?;
         Ok(Some(v))
     }
 
@@ -254,6 +275,103 @@ pub fn text_diff(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> 
     o
 }
 
+/// Redact inline string values for sensitive config keys (e.g. `password_hash`, inline `secret` /
+/// `token` / `password` / `api_key`) before pushing config files off-box to GitHub.
+/// Preserves JSONC comments, formatting, and `{ "file": ... }` / `{ "env": ... }` secret references.
+pub fn redact_jsonc(input: &str) -> String {
+    fn is_sensitive_key(k: &str) -> bool {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "password_hash"
+                | "password"
+                | "secret"
+                | "client_secret"
+                | "session_secret"
+                | "api_key"
+                | "token"
+                | "bearer_token"
+                | "private_key"
+                | "access_token"
+                | "refresh_token"
+                | "webhook_secret"
+        )
+    }
+
+    fn scan_string(b: &[u8], start: usize) -> Option<usize> {
+        let mut i = start + 1;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_ws_and_comments(b: &[u8], mut i: usize) -> usize {
+        while i < b.len() {
+            if b[i].is_ascii_whitespace() {
+                i += 1;
+            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && (b[i + 1] == b'/' || b[i + 1] == b'*') {
+            i = skip_ws_and_comments(b, i);
+            continue;
+        }
+        if b[i] == b'"' {
+            let Some(end) = scan_string(b, i) else { break };
+            let after_key = skip_ws_and_comments(b, end);
+            if after_key < b.len() && b[after_key] == b':' {
+                let val_start = skip_ws_and_comments(b, after_key + 1);
+                if val_start < b.len() && b[val_start] == b'"' {
+                    let Some(val_end) = scan_string(b, val_start) else { break };
+                    if let Ok(key) = serde_json::from_str::<String>(&input[i..end])
+                        && is_sensitive_key(&key)
+                        && let Ok(val) = serde_json::from_str::<String>(&input[val_start..val_end])
+                        && !val.is_empty()
+                        && val != "<REDACTED>"
+                    {
+                        out.push_str(&input[last_copied..val_start]);
+                        out.push_str("\"<REDACTED>\"");
+                        last_copied = val_end;
+                    }
+                    i = val_end;
+                } else {
+                    i = val_start;
+                }
+            } else {
+                i = end;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&input[last_copied..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +445,82 @@ mod tests {
         let b = BTreeMap::from([("w.jsonc".to_string(), "a\nB\nc\nd\n".to_string())]);
         assert_eq!(text_diff(&a, &b), "--- a/w.jsonc\n+++ b/w.jsonc\n-b\n+B\n+d\n");
         assert_eq!(text_diff(&a, &a), "");
+    }
+
+    #[test]
+    fn prunes_before_writing_and_evicts_on_kv_cap() {
+        struct CappedMem {
+            map: BTreeMap<String, String>,
+            max_bytes: usize,
+        }
+        impl Kv for CappedMem {
+            fn get(&self, k: &str) -> Option<String> {
+                self.map.get(k).cloned()
+            }
+            fn set(&mut self, k: &str, v: &str) -> Result<(), String> {
+                let mut next = self.map.clone();
+                next.insert(k.into(), v.into());
+                let size = serde_json::to_vec(&next).unwrap().len();
+                if size > self.max_bytes {
+                    return Err("kv store exceeds 16 MiB".into());
+                }
+                self.map = next;
+                Ok(())
+            }
+            fn delete(&mut self, k: &str) -> Result<(), String> {
+                self.map.remove(k);
+                Ok(())
+            }
+            fn keys(&self, p: &str) -> Vec<String> {
+                self.map.keys().filter(|k| k.starts_with(p)).cloned().collect()
+            }
+        }
+
+        // Size budget fits ~2 revisions: keep=10 would wedge if eviction didn't happen on cap,
+        // and keep=2 would wedge if pruning happened after set.
+        let mut kv = CappedMem { map: BTreeMap::new(), max_bytes: 650 };
+        let mut s = Store { kv: &mut kv, keep: 2 };
+        for i in 0..5u64 {
+            let body = format!("{{\"v\": {i}, \"pad\": \"{}\"}}", "x".repeat(60));
+            s.record(ch("reload", &body, json!({})), i + 1).unwrap().unwrap();
+        }
+        assert_eq!(s.head_rev(), 5);
+        assert_eq!(s.log(10).iter().map(|e| e.rev).collect::<Vec<_>>(), vec![5, 4]);
+
+        // Even with keep=0 (unlimited), size-cap eviction prevents wedging.
+        let mut kv = CappedMem { map: BTreeMap::new(), max_bytes: 650 };
+        let mut s = Store { kv: &mut kv, keep: 0 };
+        for i in 0..5u64 {
+            let body = format!("{{\"v\": {i}, \"pad\": \"{}\"}}", "y".repeat(60));
+            s.record(ch("reload", &body, json!({})), i + 1).unwrap().unwrap();
+        }
+        assert_eq!(s.head_rev(), 5);
+        assert!(s.get(5).is_some());
+    }
+
+    #[test]
+    fn redacts_sensitive_jsonc_fields_preserving_comments_and_refs() {
+        let src = r#"// "password": "comment-stays"
+{
+  "api": {
+    "tokens": [{ "name": "root", "secret": { "file": "admin.token" } }],
+    "users": [{ "name": "admin", "password_hash": "$argon2id$v=19$m=19456$abc" }],
+    "session_secret": "raw-inline-secret\"escaped"
+  },
+  "plugins": [{
+    "config": { "api_key_secret": "unifi_key", "token": "tok-123" }
+  }]
+}
+"#;
+        let out = redact_jsonc(src);
+        assert!(out.contains(r#"// "password": "comment-stays""#), "{out}");
+        assert!(out.contains(r#""secret": { "file": "admin.token" }"#), "{out}");
+        assert!(out.contains(r#""password_hash": "<REDACTED>""#), "{out}");
+        assert!(!out.contains("$argon2id$"), "{out}");
+        assert!(out.contains(r#""session_secret": "<REDACTED>""#), "{out}");
+        assert!(!out.contains("raw-inline-secret"), "{out}");
+        assert!(out.contains(r#""api_key_secret": "unifi_key""#), "{out}");
+        assert!(out.contains(r#""token": "<REDACTED>""#), "{out}");
+        assert!(!out.contains("tok-123"), "{out}");
     }
 }

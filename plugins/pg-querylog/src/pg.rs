@@ -16,6 +16,8 @@ use postgres_protocol::message::frontend;
 pub struct Conn {
     s: TcpStream,
     rbuf: BytesMut,
+    broken: bool,
+    retryable: bool,
 }
 
 /// Rows affected per statement (from CommandComplete tags) and the first column of any rows.
@@ -31,7 +33,7 @@ fn ioe(ctx: &str) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{ctx}: {e}")
 }
 
-fn error_text(body: &ErrorResponseBody) -> String {
+fn error_text(body: &ErrorResponseBody) -> (String, bool) {
     // Prefer S(everity) + M(essage) + D(etail).
     let (mut sev, mut m, mut detail) = (String::new(), String::new(), String::new());
     let mut it = body.fields();
@@ -44,16 +46,32 @@ fn error_text(body: &ErrorResponseBody) -> String {
             _ => {}
         }
     }
-    if detail.is_empty() { format!("{sev}: {m}") } else { format!("{sev}: {m} ({detail})") }
+    let fatal = sev.eq_ignore_ascii_case("FATAL") || sev.eq_ignore_ascii_case("PANIC");
+    let text = if detail.is_empty() { format!("{sev}: {m}") } else { format!("{sev}: {m} ({detail})") };
+    (text, fatal)
 }
 
 impl Conn {
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
+
+    fn fail<T>(&mut self, retryable: bool, err: String) -> Result<T, String> {
+        self.broken = true;
+        self.retryable |= retryable;
+        Err(err)
+    }
+
     pub fn connect(addr: SocketAddr, user: &str, password: &str, db: &str, timeout: Duration) -> Result<Self, String> {
         let s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
         let _ = s.set_read_timeout(Some(timeout));
         let _ = s.set_write_timeout(Some(timeout));
         let _ = s.set_nodelay(true);
-        let mut c = Conn { s, rbuf: BytesMut::new() };
+        let mut c = Conn { s, rbuf: BytesMut::new(), broken: false, retryable: false };
         let mut buf = BytesMut::new();
         frontend::startup_message(
             [("user", user), ("database", db), ("application_name", "warren-pg-querylog"), ("client_encoding", "UTF8")],
@@ -66,14 +84,17 @@ impl Conn {
         loop {
             match c.read()? {
                 Message::ReadyForQuery(_) => return Ok(c),
-                Message::ErrorResponse(e) => return Err(error_text(&e)),
+                Message::ErrorResponse(e) => return Err(error_text(&e).0),
                 _ => {}
             }
         }
     }
 
     fn send(&mut self, b: &[u8]) -> Result<(), String> {
-        self.s.write_all(b).map_err(ioe("write"))
+        if let Err(e) = self.s.write_all(b).map_err(ioe("write")) {
+            return self.fail(true, e);
+        }
+        Ok(())
     }
 
     fn read(&mut self) -> Result<Message, String> {
@@ -82,16 +103,21 @@ impl Conn {
             if self.rbuf.len() >= 5 {
                 let len = u32::from_be_bytes([self.rbuf[1], self.rbuf[2], self.rbuf[3], self.rbuf[4]]) as usize;
                 if !(4..=MAX_MSG).contains(&len) {
-                    return Err(format!("bad message length {len}"));
+                    return self.fail(true, format!("bad message length {len}"));
                 }
             }
-            if let Some(m) = Message::parse(&mut self.rbuf).map_err(ioe("read"))? {
-                return Ok(m);
+            match Message::parse(&mut self.rbuf).map_err(ioe("read")) {
+                Ok(Some(m)) => return Ok(m),
+                Ok(None) => {}
+                Err(e) => return self.fail(true, e),
             }
             let mut tmp = [0u8; 8192];
-            let n = self.s.read(&mut tmp).map_err(ioe("read"))?;
+            let n = match self.s.read(&mut tmp).map_err(ioe("read")) {
+                Ok(n) => n,
+                Err(e) => return self.fail(true, e),
+            };
             if n == 0 {
-                return Err("read: connection closed".into());
+                return self.fail(true, "read: connection closed".into());
             }
             self.rbuf.extend_from_slice(&tmp[..n]);
         }
@@ -102,7 +128,7 @@ impl Conn {
         loop {
             buf.clear();
             match self.read()? {
-                Message::ErrorResponse(e) => return Err(error_text(&e)),
+                Message::ErrorResponse(e) => return Err(error_text(&e).0),
                 Message::AuthenticationOk => return Ok(()),
                 Message::AuthenticationCleartextPassword => {
                     frontend::password_message(password.as_bytes(), &mut buf).map_err(ioe("password"))?;
@@ -140,7 +166,7 @@ impl Conn {
         self.send(&buf)?;
 
         match self.read()? {
-            Message::ErrorResponse(e) => return Err(error_text(&e)),
+            Message::ErrorResponse(e) => return Err(error_text(&e).0),
             Message::AuthenticationSaslContinue(b) => {
                 scram.update(b.data()).map_err(|e| format!("invalid SCRAM server-first message: {e}"))?
             }
@@ -151,14 +177,14 @@ impl Conn {
         self.send(&buf)?;
 
         match self.read()? {
-            Message::ErrorResponse(e) => return Err(error_text(&e)),
+            Message::ErrorResponse(e) => return Err(error_text(&e).0),
             Message::AuthenticationSaslFinal(b) => {
                 scram.finish(b.data()).map_err(|_| "SCRAM server signature mismatch".to_string())?
             }
             _ => return Err("SCRAM server signature mismatch".into()),
         }
         match self.read()? {
-            Message::ErrorResponse(e) => Err(error_text(&e)),
+            Message::ErrorResponse(e) => Err(error_text(&e).0),
             Message::AuthenticationOk => Ok(()),
             _ => Err("expected AuthenticationOk".into()),
         }
@@ -168,7 +194,9 @@ impl Conn {
     /// static SQL (DDL, fixed statements): never interpolate user input into `sql`.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, String> {
         let mut buf = BytesMut::new();
-        frontend::query(sql, &mut buf).map_err(ioe("query"))?;
+        if let Err(e) = frontend::query(sql, &mut buf).map_err(ioe("query")) {
+            return self.fail(false, e);
+        }
         self.send(&buf)?;
         self.collect()
     }
@@ -177,11 +205,13 @@ impl Conn {
     /// cast them in SQL, e.g. `$1::inet`). `None` binds SQL NULL. Results are text format.
     pub fn query_params(&mut self, sql: &str, params: &[Option<String>]) -> Result<QueryResult, String> {
         if params.len() > i16::MAX as usize {
-            return Err("too many parameters".into());
+            return self.fail(false, "too many parameters".into());
         }
         let mut buf = BytesMut::new();
-        frontend::parse("", sql, std::iter::empty(), &mut buf).map_err(ioe("parse"))?;
-        frontend::bind(
+        if let Err(e) = frontend::parse("", sql, std::iter::empty(), &mut buf).map_err(ioe("parse")) {
+            return self.fail(false, e);
+        }
+        let bind_res = frontend::bind(
             "",
             "",
             std::iter::once(0i16),
@@ -199,8 +229,13 @@ impl Conn {
         .map_err(|e| match e {
             frontend::BindError::Conversion(e) => format!("bind: {e}"),
             frontend::BindError::Serialization(e) => format!("bind: {e}"),
-        })?;
-        frontend::execute("", 0, &mut buf).map_err(ioe("execute"))?;
+        });
+        if let Err(e) = bind_res {
+            return self.fail(false, e);
+        }
+        if let Err(e) = frontend::execute("", 0, &mut buf).map_err(ioe("execute")) {
+            return self.fail(false, e);
+        }
         frontend::sync(&mut buf);
         self.send(&buf)?;
         self.collect()
@@ -208,21 +243,31 @@ impl Conn {
 
     fn collect(&mut self) -> Result<QueryResult, String> {
         let mut out = QueryResult::default();
-        let mut err = None;
+        let mut err: Option<(String, bool)> = None;
         loop {
             match self.read()? {
                 Message::CommandComplete(c) => out.tags.push(String::from_utf8_lossy(c.tag().map(str::as_bytes).unwrap_or(b"")).into_owned()),
                 Message::DataRow(d) => {
                     let data = d.buffer();
-                    let row = d
+                    let row = match d
                         .ranges()
                         .map(|r| Ok(r.map(|r| String::from_utf8_lossy(&data[r]).into_owned())))
                         .collect::<Vec<_>>()
-                        .map_err(ioe("data row"))?;
+                        .map_err(ioe("data row"))
+                    {
+                        Ok(r) => r,
+                        // Returning before ReadyForQuery leaves unread frames on the stream.
+                        Err(e) => return self.fail(true, e),
+                    };
                     out.rows.push(row);
                 }
                 Message::ErrorResponse(e) => err = Some(error_text(&e)),
-                Message::ReadyForQuery(_) => return err.map_or(Ok(out), Err),
+                Message::ReadyForQuery(_) => {
+                    return match err {
+                        None => Ok(out),
+                        Some((msg, fatal)) => self.fail(fatal, msg),
+                    };
+                }
                 _ => {}
             }
         }

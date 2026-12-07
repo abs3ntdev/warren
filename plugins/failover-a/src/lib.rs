@@ -9,12 +9,17 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use warren_plugin_sdk::prelude::*;
+
+const MAX_CONCURRENT_PROBES: usize = 16;
 
 const SCHEMA: &str = r#"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26,6 +31,7 @@ const SCHEMA: &str = r#"{
                "description": "name -> candidate IPs (in preference order)." },
     "check_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "TCP port probed on every IP." },
     "check_timeout_ms": { "type": "integer", "minimum": 50, "default": 1000 },
+    "refresh_budget_ms": { "type": "integer", "minimum": 100, "default": 8000, "description": "Total time budget for all health probes in one refresh tick (kept below bg_timeout_ms so partial progress persists to kv)." },
     "ttl": { "type": "integer", "minimum": 0, "default": 30 },
     "mode": { "enum": ["all", "first"], "default": "all" },
     "on_all_down": { "enum": ["all", "servfail", "pass"], "default": "all" },
@@ -40,6 +46,8 @@ struct Cfg {
     check_port: u16,
     #[serde(default = "d_timeout")]
     check_timeout_ms: u64,
+    #[serde(default = "d_budget")]
+    refresh_budget_ms: u64,
     #[serde(default = "d_ttl")]
     ttl: u32,
     #[serde(default)]
@@ -51,6 +59,9 @@ struct Cfg {
 }
 fn d_timeout() -> u64 {
     1000
+}
+fn d_budget() -> u64 {
+    8000
 }
 fn d_ttl() -> u32 {
     30
@@ -87,6 +98,40 @@ fn health_key(ip: &str) -> String {
 /// Exact-name match (filters use zones, which also match subdomains).
 fn candidates(c: &Cfg, name: &str) -> Option<Vec<String>> {
     c.names.get(name).cloned()
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
+
+/// Poll a set of concurrent futures until the next one finishes, removing and returning it.
+async fn next_ready<T>(futs: &mut Vec<BoxFuture<T>>) -> Option<T> {
+    if futs.is_empty() {
+        return None;
+    }
+    std::future::poll_fn(|cx| {
+        for i in 0..futs.len() {
+            if let Poll::Ready(v) = futs[i].as_mut().poll(cx) {
+                drop(futs.swap_remove(i));
+                return Poll::Ready(Some(v));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn record_health(c: &Cfg, ip: &str, ok: bool) -> Result<(), String> {
+    let state = if ok { "up" } else { "down" };
+    let prev = kv::get(&health_key(ip));
+    if prev.as_deref() != Some(state) {
+        kv::set(&health_key(ip), state).map_err(|e| format!("kv: {e} (enable capabilities.kv)"))?;
+        host::log(host::Level::Info, &format!("{ip}:{} is {state}", c.check_port));
+        if c.alert && prev.is_some() {
+            let prio = if ok { host::Priority::Default } else { host::Priority::High };
+            host::alert(&format!("{ip} {state}"), &format!("failover-a: {ip}:{} is now {state}", c.check_port), prio);
+        }
+    }
+    host::gauge("target_up", &[("ip".into(), ip.to_string())], if ok { 1.0 } else { 0.0 });
+    Ok(())
 }
 
 struct P;
@@ -143,41 +188,53 @@ impl Plugin for P {
     }
 
     /// Health checks. Publishes no rewrite rules (answers come from `resolve`).
+    /// Probes run concurrently in bounded chunks under `refresh_budget_ms`, persisting each
+    /// result to kv as soon as it finishes so partial progress / down states survive even when
+    /// many targets time out.
     fn refresh() -> Result<Vec<Rule>, String> {
         let c = CFG.with(|c| c.borrow().clone());
         let mut ips: Vec<String> = c.names.values().flatten().cloned().collect();
         ips.sort();
         ips.dedup();
-        let timeout = Duration::from_millis(c.check_timeout_ms);
-        let results: Vec<(String, bool)> = wstd::runtime::block_on(async {
-            let mut out = vec![];
-            for ip in &ips {
-                let addr = SocketAddr::new(ip.parse().unwrap(), c.check_port);
-                let ok = matches!(
-                    wstd::future::FutureExt::timeout(wstd::net::TcpStream::connect_addr(addr), wstd::time::Duration::from(timeout)).await,
-                    Ok(Ok(_))
-                );
-                out.push((ip.clone(), ok));
-            }
-            out
-        });
-        let mut down = 0;
-        for (ip, ok) in &results {
-            let state = if *ok { "up" } else { "down" };
-            let prev = kv::get(&health_key(ip));
-            if prev.as_deref() != Some(state) {
-                kv::set(&health_key(ip), state).map_err(|e| format!("kv: {e} (enable capabilities.kv)"))?;
-                host::log(host::Level::Info, &format!("{ip}:{} is {state}", c.check_port));
-                if c.alert && prev.is_some() {
-                    let prio = if *ok { host::Priority::Default } else { host::Priority::High };
-                    host::alert(&format!("{ip} {state}"), &format!("failover-a: {ip}:{} is now {state}", c.check_port), prio);
+        let timeout = Duration::from_millis(c.check_timeout_ms.max(50));
+        let budget = Duration::from_millis(c.refresh_budget_ms.max(100));
+        let deadline = Instant::now() + budget;
+        let (checked, down) = wstd::runtime::block_on(async {
+            let mut checked = 0usize;
+            let mut down = 0usize;
+            for chunk in ips.chunks(MAX_CONCURRENT_PROBES) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let skipped = ips.len().saturating_sub(checked);
+                    host::log(host::Level::Warn, &format!("failover-a: refresh budget ({}ms) exhausted with {skipped} target(s) remaining", budget.as_millis()));
+                    break;
+                }
+                let per_target = timeout.min(remaining);
+                let mut futs: Vec<BoxFuture<(String, bool)>> = chunk
+                    .iter()
+                    .map(|ip| {
+                        let ip = ip.clone();
+                        let port = c.check_port;
+                        Box::pin(async move {
+                            let addr = SocketAddr::new(ip.parse().unwrap(), port);
+                            let ok = matches!(
+                                wstd::future::FutureExt::timeout(wstd::net::TcpStream::connect_addr(addr), wstd::time::Duration::from(per_target)).await,
+                                Ok(Ok(_))
+                            );
+                            (ip, ok)
+                        }) as BoxFuture<(String, bool)>
+                    })
+                    .collect();
+                while let Some((ip, ok)) = next_ready(&mut futs).await {
+                    record_health(&c, &ip, ok)?;
+                    checked += 1;
+                    down += usize::from(!ok);
                 }
             }
-            host::gauge("target_up", &[("ip".into(), ip.clone())], if *ok { 1.0 } else { 0.0 });
-            down += usize::from(!ok);
-        }
-        if down == results.len() && !results.is_empty() {
-            return Err(format!("all {} targets down", results.len()));
+            Ok::<_, String>((checked, down))
+        })?;
+        if down == checked && checked > 0 {
+            return Err(format!("all {checked} targets down"));
         }
         Ok(vec![])
     }

@@ -182,7 +182,7 @@ impl Plugin for P {
 
     fn init(config: String) -> Result<Filters, String> {
         let cfg: Cfg = parse_config(&config)?;
-        let stats = Stats::new(cfg.max_clients, cfg.alerts);
+        let stats = Stats::try_new(cfg.max_clients, cfg.alerts)?;
         let recent = kv::get("anomalies").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         ST.with(|s| *s.borrow_mut() = Some(St { stats, include_system: cfg.include_system, system_skipped: 0, alerts_sent: 0, recent }));
         Ok(Filters::default())
@@ -208,6 +208,9 @@ impl Plugin for P {
                 }
                 let Ok(ip) = e.client.parse::<IpAddr>() else { continue };
                 found.extend(st.stats.record(ip, &e.name, is_blocked(&e.decision), e.timestamp_ms));
+            }
+            if ts > 0 {
+                found.extend(st.stats.sweep(ts));
             }
             st.alerts_sent += found.len() as u64;
             for a in &found {

@@ -11,9 +11,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use warren_plugin_sdk::host::{self, Level};
 use warren_plugin_sdk::prelude::*;
@@ -100,8 +100,71 @@ impl Device {
     }
 }
 
+const OAUTH_KV_KEY: &str = "oauth_token";
+const DEFAULT_OAUTH_TTL_SECS: u64 = 3600;
+
+#[derive(Serialize, Deserialize, Clone)]
+struct CachedToken {
+    access_token: String,
+    expires_at: u64,
+    key_hash: u64,
+}
+
 thread_local! {
     static CFG: RefCell<Option<Cfg>> = const { RefCell::new(None) };
+    static OAUTH_TOK: RefCell<Option<CachedToken>> = const { RefCell::new(None) };
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn fnv64(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for s in parts {
+        for b in s.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn load_cached_token(key_hash: u64, now: u64) -> Option<String> {
+    if let Some(t) = OAUTH_TOK.with(|c| c.borrow().clone())
+        && t.key_hash == key_hash
+        && t.expires_at > now
+    {
+        return Some(t.access_token);
+    }
+    let raw = kv::get(OAUTH_KV_KEY)?;
+    let t: CachedToken = serde_json::from_str(&raw).ok()?;
+    if t.key_hash == key_hash && t.expires_at > now {
+        OAUTH_TOK.with(|c| *c.borrow_mut() = Some(t.clone()));
+        return Some(t.access_token);
+    }
+    None
+}
+
+fn save_cached_token(tok: CachedToken) {
+    if let Ok(encoded) = serde_json::to_string(&tok) {
+        // Best-effort KV persistence across fresh `rules.refresh` instances when capabilities.kv is enabled.
+        let _ = kv::set(OAUTH_KV_KEY, &encoded);
+    }
+    OAUTH_TOK.with(|c| *c.borrow_mut() = Some(tok));
+}
+
+fn clear_cached_token() {
+    OAUTH_TOK.with(|c| *c.borrow_mut() = None);
+    let _ = kv::delete(OAUTH_KV_KEY);
+}
+
+fn token_expires_at(now: u64, expires_in: Option<u64>) -> u64 {
+    let ttl = expires_in.unwrap_or(DEFAULT_OAUTH_TTL_SECS);
+    let margin = (ttl / 10).clamp(30, 300).min(ttl);
+    now.saturating_add(ttl.saturating_sub(margin))
 }
 
 fn normalize(n: &str) -> String {
@@ -130,26 +193,33 @@ fn client(cfg: &Cfg) -> wstd::http::Client {
     client
 }
 
-async fn send(client: &wstd::http::Client, req: wstd::http::Request<wstd::http::Body>, what: &str) -> Result<String, String> {
+async fn send(client: &wstd::http::Client, req: wstd::http::Request<wstd::http::Body>, what: &str) -> Result<(u16, String), String> {
     let resp = client.send(req).await.map_err(|e| format!("{what} request: {e:?}"))?;
     let status = resp.status();
+    let code = status.as_u16();
     let mut body = resp.into_body();
     let text = body.str_contents().await.map_err(|e| format!("reading body: {e:?}"))?.to_string();
     if !status.is_success() {
         return Err(format!("{what} HTTP {status}: {}", text.chars().take(200).collect::<String>()));
     }
-    Ok(text)
+    Ok((code, text))
 }
 
-/// Bearer token: `api_key`, else OAuth client-credentials exchange.
-async fn token(cfg: &Cfg, client: &wstd::http::Client) -> Result<String, String> {
+/// Bearer token: `api_key`, else cached/exchanged OAuth client-credentials token.
+/// Returns `(token, from_oauth_cache)`.
+async fn token(cfg: &Cfg, client: &wstd::http::Client, force_refresh: bool) -> Result<(String, bool), String> {
     use wstd::http::{Body, Request};
     if let Some(k) = secret("api_key") {
-        return Ok(k);
+        return Ok((k, false));
     }
     let (Some(id), Some(sec)) = (secret("oauth_client_id"), secret("oauth_client_secret")) else {
         return Err("no credentials: set secret api_key or oauth_client_id + oauth_client_secret".into());
     };
+    let key_hash = fnv64(&[cfg.api_base.trim_end_matches('/'), &id]);
+    let now = now_secs();
+    if !force_refresh && let Some(cached) = load_cached_token(key_hash, now) {
+        return Ok((cached, true));
+    }
     let url = format!("{}/api/v2/oauth/token", cfg.api_base.trim_end_matches('/'));
     let body = format!("grant_type=client_credentials&client_id={}&client_secret={}", escape(&id), escape(&sec));
     let req = Request::post(&url)
@@ -157,25 +227,41 @@ async fn token(cfg: &Cfg, client: &wstd::http::Client) -> Result<String, String>
         .header("user-agent", "warren-plugin-tailscale/0.1")
         .body(Body::from(body))
         .map_err(|e| format!("building request: {e}"))?;
-    let text = send(client, req, "tailscale oauth").await?;
+    let (_, text) = send(client, req, "tailscale oauth").await?;
     #[derive(Deserialize)]
     struct Tok {
         access_token: String,
+        #[serde(default)]
+        expires_in: Option<u64>,
     }
-    Ok(serde_json::from_str::<Tok>(&text).map_err(|e| format!("decoding oauth token: {e}"))?.access_token)
+    let tok: Tok = serde_json::from_str(&text).map_err(|e| format!("decoding oauth token: {e}"))?;
+    let expires_at = token_expires_at(now, tok.expires_in);
+    if expires_at > now {
+        save_cached_token(CachedToken { access_token: tok.access_token.clone(), expires_at, key_hash });
+    }
+    Ok((tok.access_token, false))
 }
 
 async fn fetch(cfg: &Cfg) -> Result<Vec<Device>, String> {
     use wstd::http::{Body, Request};
     let client = client(cfg);
-    let tok = token(cfg, &client).await?;
     let url = format!("{}/api/v2/tailnet/{}/devices", cfg.api_base.trim_end_matches('/'), escape(&cfg.tailnet));
-    let req = Request::get(&url)
-        .header("authorization", format!("Bearer {tok}"))
-        .header("user-agent", "warren-plugin-tailscale/0.1")
-        .body(Body::empty())
-        .map_err(|e| format!("building request: {e}"))?;
-    let text = send(&client, req, "tailscale").await?;
+    let (mut tok, mut from_cache) = token(cfg, &client, false).await?;
+    let text = loop {
+        let req = Request::get(&url)
+            .header("authorization", format!("Bearer {tok}"))
+            .header("user-agent", "warren-plugin-tailscale/0.1")
+            .body(Body::empty())
+            .map_err(|e| format!("building request: {e}"))?;
+        match send(&client, req, "tailscale").await {
+            Ok((_, text)) => break text,
+            Err(e) if from_cache && e.contains("HTTP 401") => {
+                clear_cached_token();
+                (tok, from_cache) = token(cfg, &client, true).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let d: Devices = serde_json::from_str(&text).map_err(|e| format!("decoding tailscale devices: {e}"))?;
     Ok(d.devices)
 }

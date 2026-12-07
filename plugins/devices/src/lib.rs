@@ -287,7 +287,7 @@ impl Default for Fields {
 }
 
 /// `dev:<ip>`: passive activity.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Act {
     first_seen: u64,
     last_seen: u64,
@@ -305,7 +305,7 @@ struct Lease {
 }
 
 /// `ptr:<ip>`.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Ptr {
     name: Option<String>,
     checked: u64,
@@ -346,15 +346,19 @@ struct St {
     alert_ignore: Vec<Net>,
     /// Loaded lazily from kv on the first batch / control call of this instance.
     acts: Option<BTreeMap<String, Act>>,
-    /// Last persisted `last_seen` per device.
-    persisted: BTreeMap<String, u64>,
+    /// Last persisted `(last_seen, snapshot)` per device so unchanged or non-due updates skip kv writes.
+    persisted: BTreeMap<String, (u64, Act)>,
+    /// Cached `doh:<ip>` entries (loaded lazily alongside `acts`).
+    doh: Option<BTreeMap<String, Doh>>,
+    /// Last persisted `(ts, snapshot)` per `doh:<ip>`.
+    doh_persisted: BTreeMap<String, (u64, Doh)>,
     started: u64,
     /// Built-in DoH / DoT provider hostnames.
     encrypted: BTreeSet<&'static str>,
 }
 
 /// `doh:<ip>`: encrypted-DNS provider and Firefox canary lookups by a client.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Doh {
     #[serde(default)]
     count: u64,
@@ -388,11 +392,62 @@ fn kv_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
 }
 
 fn kv_put<T: Serialize>(key: &str, v: &T) -> Result<(), String> {
-    kv::set(key, &serde_json::to_string(v).map_err(|e| e.to_string())?)
+    let encoded = serde_json::to_string(v).map_err(|e| e.to_string())?;
+    if kv::get(key).as_deref() == Some(encoded.as_str()) {
+        return Ok(());
+    }
+    kv::set(key, &encoded)
+}
+
+fn kv_del_if_exists(key: &str) -> Result<(), String> {
+    if kv::get(key).is_some() {
+        kv::delete(key)?;
+    }
+    Ok(())
 }
 
 fn load_acts() -> BTreeMap<String, Act> {
     kv::keys("dev:").into_iter().filter_map(|k| Some((k["dev:".len()..].to_string(), kv_json::<Act>(&k)?))).collect()
+}
+
+fn load_doh() -> BTreeMap<String, Doh> {
+    kv::keys("doh:").into_iter().filter_map(|k| Some((k["doh:".len()..].to_string(), kv_json::<Doh>(&k)?))).collect()
+}
+
+fn doh_retention_secs(cfg: &Cfg) -> u64 {
+    cfg.bypass.window_hours.max(24 * 7) * 3600
+}
+
+fn is_doh_stale(d: &Doh, now_secs: u64, retention_secs: u64) -> bool {
+    d.last.max(d.canary_last) < now_secs.saturating_sub(retention_secs)
+}
+
+fn should_persist_act(is_new: bool, cur: &Act, prev: Option<&(u64, Act)>, persist_secs: u64) -> bool {
+    if is_new {
+        return true;
+    }
+    match prev {
+        None => true,
+        Some((pt, last)) => last != cur && cur.last_seen.saturating_sub(*pt) >= persist_secs,
+    }
+}
+
+fn should_persist_doh(cur: &Doh, prev: Option<&(u64, Doh)>, latest_ts: u64, persist_secs: u64) -> bool {
+    match prev {
+        None => true,
+        Some((_, last)) if last == cur => false,
+        Some((pt, last)) => last.names != cur.names || (last.canary == 0 && cur.canary > 0) || latest_ts.saturating_sub(*pt) >= persist_secs,
+    }
+}
+
+/// Pick the least-recently-seen device to evict when `acts` reaches `max_devices`.
+/// Prefers evicting an IP not active in the current batch when possible.
+fn oldest_act_ip(acts: &BTreeMap<String, Act>, keep: &BTreeSet<String>) -> Option<String> {
+    acts.iter()
+        .filter(|(ip, _)| !keep.contains(*ip))
+        .min_by_key(|(ip, a)| (a.last_seen, ip.as_str()))
+        .or_else(|| acts.iter().min_by_key(|(ip, a)| (a.last_seen, ip.as_str())))
+        .map(|(ip, _)| ip.clone())
 }
 
 fn with_st<R>(f: impl FnOnce(&mut St) -> Result<R, String>) -> Result<R, String> {
@@ -403,9 +458,17 @@ fn with_st<R>(f: impl FnOnce(&mut St) -> Result<R, String>) -> Result<R, String>
             st.persisted = BTreeMap::new();
             let acts = load_acts();
             for (ip, a) in &acts {
-                st.persisted.insert(ip.clone(), a.last_seen);
+                st.persisted.insert(ip.clone(), (a.last_seen, a.clone()));
             }
             st.acts = Some(acts);
+        }
+        if st.doh.is_none() {
+            st.doh_persisted = BTreeMap::new();
+            let doh = load_doh();
+            for (ip, d) in &doh {
+                st.doh_persisted.insert(ip.clone(), (d.last.max(d.canary_last), d.clone()));
+            }
+            st.doh = Some(doh);
         }
         f(st)
     })
@@ -719,7 +782,7 @@ fn refresh_flows(cfg: &Cfg, u: &Unifi) -> Result<(), String> {
             host::gauge("unifi_flows", &[], snap.flows.len() as f64);
             host::gauge("unifi_flows_fetch_ms", &[], snap.fetch_ms as f64);
             kv_put("unifi:flows", &snap)?;
-            kv::delete("unifi:flows_error")
+            kv_del_if_exists("unifi:flows_error")
         }
         Err(e) => {
             host::log(Level::Warn, &format!("devices plugin: flows: {e}"));
@@ -843,7 +906,7 @@ fn reasons<'a>(out: &'a mut BTreeMap<String, Value>, acts: &BTreeMap<String, Act
 }
 
 /// Bypass suspects (see PLUGINS.md `### devices`). Background only: reads kv + memory.
-fn bypass(cfg: &Cfg, acts: &BTreeMap<String, Act>, window_hours: u64) -> Value {
+fn bypass(cfg: &Cfg, acts: &BTreeMap<String, Act>, doh: &BTreeMap<String, Doh>, window_hours: u64) -> Value {
     let t = now();
     let since = t.saturating_sub(window_hours * 3600);
     let snap: Option<UnifiSnap> = kv_json("unifi:clients");
@@ -865,10 +928,8 @@ fn bypass(cfg: &Cfg, acts: &BTreeMap<String, Act>, window_hours: u64) -> Value {
     }
     // 2 + 3. Encrypted DNS provider and Firefox canary lookups.
     let by_ip = unifi_by_ip(&snap);
-    for k in kv::keys("doh:") {
-        let ip = &k["doh:".len()..];
-        let Some(d) = kv_json::<Doh>(&k) else { continue };
-        let c = by_ip.get(ip).copied();
+    for (ip, d) in doh {
+        let c = by_ip.get(ip.as_str()).copied();
         let key = c.map(|c| c.mac.clone()).unwrap_or_else(|| ip.to_string());
         if d.last >= since && d.count > 0 {
             {
@@ -963,13 +1024,25 @@ impl Plugin for Devices {
             }
         };
         host::log(Level::Info, &format!("devices plugin: {} lease source(s), ptr {}, learning until {}", cfg.leases.len(), cfg.ptr, started + cfg.learning_secs));
-        ST.with(|s| *s.borrow_mut() = Some(St { cfg, ignore, alert_ignore, acts: None, persisted: BTreeMap::new(), started, encrypted: unifi::encrypted_set() }));
+        ST.with(|s| {
+            *s.borrow_mut() = Some(St {
+                cfg,
+                ignore,
+                alert_ignore,
+                acts: None,
+                persisted: BTreeMap::new(),
+                doh: None,
+                doh_persisted: BTreeMap::new(),
+                started,
+                encrypted: unifi::encrypted_set(),
+            })
+        });
         Ok(Filters::default())
     }
 
     fn log_batch(events: Vec<QueryEvent>) -> Result<(), String> {
         let mut seen: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        let mut doh: BTreeMap<String, Vec<(u64, &str)>> = BTreeMap::new();
+        let mut doh_hits: BTreeMap<String, Vec<(u64, &str)>> = BTreeMap::new();
         let encrypted = ST.with(|s| s.borrow().as_ref().map(|s| s.encrypted.clone())).unwrap_or_default();
         for e in &events {
             let Some(ip) = canon(&e.client) else { continue };
@@ -978,30 +1051,14 @@ impl Plugin for Devices {
             s.0 = s.0.max(t);
             s.1 += 1;
             if e.name == unifi::FIREFOX_CANARY || unifi::encrypted_match(&encrypted, &e.name).is_some() {
-                doh.entry(ip).or_default().push((t, e.name.as_str()));
+                doh_hits.entry(ip).or_default().push((t, e.name.as_str()));
             }
-        }
-        for (ip, hits) in doh {
-            let k = format!("doh:{ip}");
-            let mut d: Doh = kv_json(&k).unwrap_or_default();
-            for (t, name) in hits {
-                if name == unifi::FIREFOX_CANARY {
-                    d.canary += 1;
-                    d.canary_last = d.canary_last.max(t);
-                } else {
-                    d.count += 1;
-                    d.last = d.last.max(t);
-                    if !d.names.iter().any(|n| n == name) {
-                        d.names.insert(0, name.to_string());
-                        d.names.truncate(8);
-                    }
-                }
-            }
-            host::counter("encrypted_dns_queries", &[], 1);
-            kv_put(&k, &d)?;
         }
         with_st(|st| {
+            let max_devices = st.cfg.max_devices.max(1);
+            let batch_ips: BTreeSet<String> = seen.keys().cloned().collect();
             let acts = st.acts.as_mut().expect("loaded");
+            let doh_map = st.doh.as_mut().expect("loaded");
             let mut new = vec![];
             for (ip, (t, n)) in seen {
                 let addr: IpAddr = ip.parse().expect("canonical");
@@ -1009,20 +1066,59 @@ impl Plugin for Devices {
                     continue;
                 }
                 let is_new = !acts.contains_key(&ip);
-                if is_new && acts.len() >= st.cfg.max_devices {
-                    host::counter("devices_dropped", &[], 1);
-                    continue;
+                if is_new {
+                    // Evict oldest-last-seen device(s) instead of permanently halting discovery
+                    // (e.g. rotating IPv6 privacy addresses filling `max_devices`).
+                    while acts.len() >= max_devices {
+                        let Some(victim) = oldest_act_ip(acts, &batch_ips) else { break };
+                        acts.remove(&victim);
+                        st.persisted.remove(&victim);
+                        doh_map.remove(&victim);
+                        st.doh_persisted.remove(&victim);
+                        for p in ["dev", "ptr", "doh"] {
+                            kv_del_if_exists(&format!("{p}:{victim}"))?;
+                        }
+                        host::counter("devices_evicted", &[], 1);
+                    }
                 }
                 let a = acts.entry(ip.clone()).or_insert(Act { first_seen: t, last_seen: t, queries: 0 });
                 a.last_seen = a.last_seen.max(t);
                 a.queries += n;
-                let due = st.persisted.get(&ip).is_none_or(|p| a.last_seen.saturating_sub(*p) >= st.cfg.persist_secs);
-                if is_new || due {
+                if should_persist_act(is_new, a, st.persisted.get(&ip), st.cfg.persist_secs) {
                     kv_put(&format!("dev:{ip}"), a)?;
-                    st.persisted.insert(ip.clone(), a.last_seen);
+                    st.persisted.insert(ip.clone(), (a.last_seen, a.clone()));
                 }
                 if is_new {
                     new.push((ip, addr, t));
+                }
+            }
+            // Process DoH/canary hits AFTER `st.ignore` and `max_devices` checks above so ignored
+            // or untracked clients never create unbounded `doh:<ip>` keys, and debounce KV writes.
+            for (ip, hits) in doh_hits {
+                let addr: IpAddr = ip.parse().expect("canonical");
+                if st.ignore.iter().any(|c| c.contains(&addr)) || !acts.contains_key(&ip) {
+                    continue;
+                }
+                let d = doh_map.entry(ip.clone()).or_default();
+                let mut latest_ts = 0u64;
+                for (t, name) in hits {
+                    latest_ts = latest_ts.max(t);
+                    if name == unifi::FIREFOX_CANARY {
+                        d.canary += 1;
+                        d.canary_last = d.canary_last.max(t);
+                    } else {
+                        d.count += 1;
+                        d.last = d.last.max(t);
+                        if !d.names.iter().any(|n| n == name) {
+                            d.names.insert(0, name.to_string());
+                            d.names.truncate(8);
+                        }
+                    }
+                }
+                host::counter("encrypted_dns_queries", &[], 1);
+                if should_persist_doh(d, st.doh_persisted.get(&ip), latest_ts, st.cfg.persist_secs) {
+                    kv_put(&format!("doh:{ip}"), d)?;
+                    st.doh_persisted.insert(ip, (latest_ts, d.clone()));
                 }
             }
             for (ip, addr, t) in new {
@@ -1042,7 +1138,14 @@ impl Plugin for Devices {
 
     /// Lease sources + rate-limited PTR lookups. Publishes no rules.
     fn refresh() -> Result<Vec<Rule>, String> {
-        let cfg = ST.with(|s| s.borrow().as_ref().map(|s| s.cfg.clone())).ok_or("not initialized")?;
+        let (cfg, ignore) = ST
+            .with(|s| {
+                s.borrow().as_ref().map(|s| {
+                    let nets = s.cfg.ignore.iter().filter_map(|c| Net::parse(c).ok()).collect::<Vec<_>>();
+                    (s.cfg.clone(), nets)
+                })
+            })
+            .ok_or("not initialized")?;
         if kv::get("meta:started").is_none() {
             kv::set("meta:started", &now().to_string()).map_err(|e| format!("kv: {e} (set capabilities.kv: true)"))?;
         }
@@ -1052,7 +1155,7 @@ impl Plugin for Devices {
             match wstd::runtime::block_on(fetch_unifi(&cfg, u)) {
                 Ok(snap) => {
                     store_unifi(&snap)?;
-                    kv::delete("unifi:error")?;
+                    kv_del_if_exists("unifi:error")?;
                     host::gauge("unifi_clients", &[], snap.clients.len() as f64);
                 }
                 Err(e) => {
@@ -1088,27 +1191,41 @@ impl Plugin for Devices {
                 Err(e) => errors.push(e),
             }
         }
+        // Expire stale or ignored `doh:*` keys during periodic refresh.
+        let t = now();
+        let doh_ret = doh_retention_secs(&cfg);
+        for k in kv::keys("doh:") {
+            let ip = &k["doh:".len()..];
+            let ignored = ip.parse::<IpAddr>().is_ok_and(|a| ignore.iter().any(|c| c.contains(&a)));
+            let stale = kv_json::<Doh>(&k).is_none_or(|d| is_doh_stale(&d, t, doh_ret));
+            if ignored || stale {
+                kv::delete(&k)?;
+            }
+        }
         if cfg.ptr && cfg.ptr_per_refresh > 0 {
-            let t = now();
-            let mut due: Vec<(u64, String)> = kv::keys("dev:")
+            let mut due: Vec<(u64, String, Option<Ptr>)> = kv::keys("dev:")
                 .into_iter()
                 .map(|k| k["dev:".len()..].to_string())
                 .filter_map(|ip| {
-                    let checked = kv_json::<Ptr>(&format!("ptr:{ip}")).map(|p| p.checked).unwrap_or(0);
-                    (t.saturating_sub(checked) >= cfg.ptr_ttl_secs).then_some((checked, ip))
+                    let prev = kv_json::<Ptr>(&format!("ptr:{ip}"));
+                    let checked = prev.as_ref().map(|p| p.checked).unwrap_or(0);
+                    (t.saturating_sub(checked) >= cfg.ptr_ttl_secs).then_some((checked, ip, prev))
                 })
                 .collect();
-            due.sort();
-            for (_, ip) in due.into_iter().take(cfg.ptr_per_refresh) {
+            due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, ip, prev) in due.into_iter().take(cfg.ptr_per_refresh) {
                 let Ok(addr) = ip.parse::<IpAddr>() else { continue };
                 let name = match dns::resolve(&reverse_name(&addr), PTR) {
                     Ok(rs) => rs.iter().find(|r| r.rtype == PTR).and_then(|r| clean_name(&r.data)),
                     Err(e) if e.contains("NXDomain") || e.contains("Non-Existent") => None,
                     Err(e) if e.contains("capability") => return Err(format!("ptr: {e} (set capabilities.dns_resolve: true or ptr: false)")),
-                    Err(_) => None,
+                    Err(_) => prev.as_ref().and_then(|p| p.name.clone()),
                 };
                 host::counter("ptr_lookups", &[], 1);
-                kv_put(&format!("ptr:{ip}"), &Ptr { name, checked: t })?;
+                let next = Ptr { name, checked: t };
+                if prev.as_ref() != Some(&next) {
+                    kv_put(&format!("ptr:{ip}"), &next)?;
+                }
             }
         }
         if errors.is_empty() { Ok(rules) } else { Err(errors.join("; ")) }
@@ -1158,18 +1275,28 @@ impl Plugin for Devices {
                 }
                 "forget" => {
                     let (_, ip) = ip_param(&params)?;
-                    let existed = acts.remove(&ip).is_some() | kv::get(&format!("lease:{ip}")).is_some() | kv::get(&format!("label:{ip}")).is_some();
+                    let doh_map = st.doh.as_mut().expect("loaded");
+                    let existed = acts.remove(&ip).is_some()
+                        | doh_map.remove(&ip).is_some()
+                        | kv::get(&format!("lease:{ip}")).is_some()
+                        | kv::get(&format!("label:{ip}")).is_some();
                     st.persisted.remove(&ip);
+                    st.doh_persisted.remove(&ip);
                     for p in ["dev", "lease", "ptr", "label", "doh"] {
-                        kv::delete(&format!("{p}:{ip}"))?;
+                        kv_del_if_exists(&format!("{p}:{ip}"))?;
                     }
                     json!({ "ip": ip, "forgotten": existed })
                 }
                 "label" => {
                     let (v, ip) = ip_param(&params)?;
                     match v.get("name").and_then(|v| v.as_str()).and_then(clean_name) {
-                        Some(n) => kv::set(&format!("label:{ip}"), &n)?,
-                        None => kv::delete(&format!("label:{ip}"))?,
+                        Some(n) => {
+                            let k = format!("label:{ip}");
+                            if kv::get(&k).as_deref() != Some(n.as_str()) {
+                                kv::set(&k, &n)?;
+                            }
+                        }
+                        None => kv_del_if_exists(&format!("label:{ip}"))?,
                     }
                     let n = name_of(&ip);
                     json!({ "ip": ip, "name": n.name, "source": n.source })
@@ -1177,7 +1304,8 @@ impl Plugin for Devices {
                 "bypass" => {
                     let v: Value = serde_json::from_str(if params.trim().is_empty() { "{}" } else { &params }).map_err(|e| format!("params: {e}"))?;
                     let w = v.get("window_hours").and_then(|w| w.as_u64().or_else(|| w.as_str()?.parse().ok())).unwrap_or(st.cfg.bypass.window_hours).clamp(1, 24 * 30);
-                    bypass(&st.cfg, acts, w)
+                    let doh_map = st.doh.as_ref().expect("loaded");
+                    bypass(&st.cfg, acts, doh_map, w)
                 }
                 "unifi" => {
                     let snap: Option<UnifiSnap> = kv_json("unifi:clients");
@@ -1215,4 +1343,54 @@ impl Plugin for Devices {
 }
 
 warren_plugin_sdk::export!(Devices);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn act_persist_debounce_and_change_detection() {
+        let a1 = Act { first_seen: 100, last_seen: 100, queries: 1 };
+        assert!(should_persist_act(true, &a1, None, 60));
+        // Unchanged snapshot does not re-persist even when persist_secs == 0.
+        assert!(!should_persist_act(false, &a1, Some(&(100, a1.clone())), 0));
+        // Changed snapshot within debounce window does not persist.
+        let a2 = Act { first_seen: 100, last_seen: 130, queries: 5 };
+        assert!(!should_persist_act(false, &a2, Some(&(100, a1.clone())), 60));
+        // Changed snapshot once debounce window elapses persists.
+        let a3 = Act { first_seen: 100, last_seen: 160, queries: 6 };
+        assert!(should_persist_act(false, &a3, Some(&(100, a1)), 60));
+    }
+
+    #[test]
+    fn doh_persist_and_staleness() {
+        let d1 = Doh { count: 1, last: 1000, names: vec!["dns.google".into()], canary: 0, canary_last: 0 };
+        assert!(should_persist_doh(&d1, None, 1000, 60));
+        assert!(!should_persist_doh(&d1, Some(&(1000, d1.clone())), 1000, 0));
+        // Same provider hit within persist_secs is debounced.
+        let d2 = Doh { count: 2, last: 1010, names: vec!["dns.google".into()], canary: 0, canary_last: 0 };
+        assert!(!should_persist_doh(&d2, Some(&(1000, d1.clone())), 1010, 60));
+        // New provider name persists immediately.
+        let d3 = Doh { count: 3, last: 1015, names: vec!["cloudflare-dns.com".into(), "dns.google".into()], canary: 0, canary_last: 0 };
+        assert!(should_persist_doh(&d3, Some(&(1000, d1.clone())), 1015, 60));
+        // First canary hit persists immediately.
+        let d4 = Doh { canary: 1, canary_last: 1020, ..d1.clone() };
+        assert!(should_persist_doh(&d4, Some(&(1000, d1.clone())), 1020, 60));
+        // Staleness check uses max(last, canary_last).
+        assert!(!is_doh_stale(&d4, 1020 + 3600, 86400));
+        assert!(is_doh_stale(&d4, 1020 + 86401, 86400));
+    }
+
+    #[test]
+    fn oldest_eviction_prefers_non_batch_oldest_last_seen() {
+        let acts = BTreeMap::from([
+            ("10.0.0.1".to_string(), Act { first_seen: 1, last_seen: 50, queries: 10 }),
+            ("10.0.0.2".to_string(), Act { first_seen: 2, last_seen: 10, queries: 1 }),
+            ("10.0.0.3".to_string(), Act { first_seen: 3, last_seen: 30, queries: 2 }),
+        ]);
+        let keep = BTreeSet::from(["10.0.0.2".to_string()]);
+        assert_eq!(oldest_act_ip(&acts, &keep).as_deref(), Some("10.0.0.3"));
+        assert_eq!(oldest_act_ip(&acts, &BTreeSet::new()).as_deref(), Some("10.0.0.2"));
+    }
+}
 
