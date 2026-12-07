@@ -65,7 +65,7 @@ accepted inline. Changing `api` takes effect on reload.
 - **Auth:** `Authorization: Bearer <token>`. A token is either a configured static token or a session token
   from `POST /auth/login` / the OIDC flow. Static token comparisons are constant time (SHA-256 digests).
   See [Authentication](#authentication) for sessions, users, OIDC and lockout.
-- **Roles:** `read` may call every `GET`, `POST /config/diff`, `POST /settings/dns/preview`, `POST /auth/logout` and allowlisted plugin
+- **Roles:** `read` may call every `GET` (except admin-only `GET /history/diff`, `GET /history/{rev}`, `GET /cluster/sync/export`, and `GET /onboarding/apple/profile`), `POST /config/diff`, `POST /settings/dns/preview`, `POST /auth/logout` and allowlisted plugin
   methods. Everything else needs `admin`.
 - **Errors:** non-2xx with `{"error": {"code", "message"}}`. Codes: `unauthorized` (401), `invalid_credentials`
   (401, login), `too_many_attempts` (429, login lockout, with `Retry-After`), `forbidden` (403, read token on an admin route), `not_found` (404, also: API disabled, plugin
@@ -89,7 +89,7 @@ accepted inline. Changing `api` takes effect on reload.
 | POST | `/auth/login` | `{username, password}`: a local user (`api.users`), or for compatibility a token name + token value | `LoginResp` `{token, user, role, expires_at, method}`. `401 invalid_credentials`, `429 too_many_attempts` (+ `Retry-After`) |
 | GET | `/auth/oidc/start` | none, **no auth**, browser navigation | `302` to the provider, sets the `warren_oidc` flow cookie |
 | GET | `/auth/oidc/callback` | `?code&state` (from the provider), **no auth** | `302 /?oidc=ok` + `warren_handoff` cookie, or `302 /?oidc_error=<code>` (`access_denied`, `state_mismatch`, `expired`, `discovery`, `token_exchange`, `invalid_id_token`, `no_id_token`, `provider_error`, `not_configured`) |
-| POST | `/auth/oidc/session` | none, **no auth** (reads the hand-off cookie; `Origin` must be the UI's) | `LoginResp` once, clears the cookie. `401` without a pending login, `403` cross-origin |
+| POST | `/auth/oidc/session` | none, **no auth** (reads the hand-off cookie; `Origin` header is required and must match the UI's origin) | `LoginResp` once, clears the cookie. `401` without a pending login, `403` missing or cross-origin `Origin` |
 | POST | `/auth/logout` | none | `204` (revokes a session token on this node and, best effort, on `cluster.peers`) |
 | GET | `/auth/me` | none | `Principal` `{user, role, expires_at \| null, method}` (`expires_at` `null` and `method: "token"` for static tokens; else `password`, `exchange` or `oidc`) |
 
@@ -129,7 +129,7 @@ on it. Cookies are used only inside the OIDC flow, all `HttpOnly; SameSite=Lax; 
 (`Secure` when `redirect_url` is https): `warren_oidc` (10 min) holds the HMAC-signed `state`, `nonce` and
 PKCE verifier (the `state` check in the callback is the CSRF protection of the login itself),
 `warren_handoff` (2 min) carries the new session from the callback redirect to the SPA, which picks it up
-once with `POST /auth/oidc/session`. That POST is refused when `Origin` is not the `redirect_url`'s origin,
+once with `POST /auth/oidc/session`. That POST strictly requires `Origin` to be present and equal to the `redirect_url`'s origin (returning `403` if missing or mismatched),
 and SameSite=Lax keeps the cookie off cross-site POSTs. The SPA stores the session in `localStorage` as
 before.
 
@@ -182,6 +182,7 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 | GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, pause: Pause \| null, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}, log_spool: {plugin: {events, bytes, max_bytes, spooled, replayed, dropped, oldest_ms, last_error}}, commit, plugin_hashes: {plugin: sha256}, build_drift: [{peer, kind: version\|commit\|plugin, plugin?, ours, theirs}]}` (`commit` is the git sha baked in at build time, `unknown` without git; `build_drift` compares this node with each peer's `/health` `build` from the last drift check, and the UI shows it as a banner together with UI-bundle vs server mismatches; `reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
 | GET | `/stats?top=20&include_system=false` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}`. `top_names` hides `stats.system` names / clients unless `include_system=true` (read-time filter; the counter also feeds `diff`). |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
+| GET | `/triage?client=IP&since=5m&limit=10` | `{client, since_secs, candidates: [{domain, count, last_seen, rule, group, cname_chain, score, suggestion}]}`: ranks recent blocked domains for `client` within `since` (`limit` 1..100, default 10), filtering common telemetry/ad noise and enriching top candidates via `explain`. Uses the query-log plugin or built-in `querylog` (`404` when neither is configured). |
 | GET | `/upstreams` | `{strategy, divergence_total, dnssec_check, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences, dnssec: {validates: true\|false\|null, checked_at, detail, regressed}}]}`. `dnssec` comes from the background `upstream.dnssec_check` (`validates: null` = unknown / not checked yet, `regressed` = validated before, does not now). |
 | GET | `/upstreams/{label}/failures` | `{upstream, failures: [{ts, qname, qtype, client, kind, message, rcode, elapsed_ms}]}`: last 50 failures of a configured upstream, newest first. `label` is the URL-encoded `upstream` from `/upstreams` (e.g. `udp%3A%2F%2F9.9.9.9%3A53`); unknown -> 404. `kind`: `error` (transport), `timeout`, `servfail`, `refused` (`rcode` set for the last two). `ts` is unix ms. In memory only, recorded on the failure path only. `client` is `null` (not tracked at the upstream layer yet). |
 | GET | `/ratelimit` | `{enabled, qps, burst, action, limit_private, exempt, limited_total, tracked_clients, evicted_total, clients: [{client, limited, tokens, limiting}]}`: per-client rate limit (`ratelimit`, off by default), top 50 limited clients (most limited first). `limiting` = limited within the last 2 s. |
@@ -316,7 +317,7 @@ the returned `groups` (config).
 share the synced token config. Session tokens reach the peer when both nodes share `api.session_secret`
 (OIDC sessions, and password sessions of users present on both). Otherwise sessions are node-local and a
 session-authenticated pause reports the peer as `ok: false, error: "HTTP 401"` and does not sync; use a
-static admin token or set `session_secret` (the UI shows the per-peer result). Per-client pauses and one-click temp rules are not mirrored (temp rules are node-local state).
+static admin token or set `session_secret` (the UI shows the per-peer result). Temporary rules (including per-client pauses and one-click temp rules) are also pushed to peers via `POST /cluster/sync/temp-rules` when `cluster.sync.sync_temp_rules` is enabled (default `true`) and sync `mode != off`.
 
 ## Blocklists
 
@@ -439,17 +440,18 @@ that decided). Block rules match on the logged rule, so a list entry with the sa
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/config` | none | `{hash, config_hash, dir, text \| null, files: {name: text}}`. `hash` = content hash of the raw files |
+| GET | `/config` | none | `{hash, config_hash, dir, text \| null, files: {name: text}}`. `hash` = content hash of the raw files. For `read` callers, inline secret string literals and password hashes are redacted to `"<redacted>"` (comments, structure and `{file\|env}` pointers stay intact) |
 | PUT | `/config` | `{text, hash}` | `ConfigDoc` (`409` stale hash, `400` invalid, `400` for directory configs) |
 | POST | `/config/apply` | `{text}` or `{files}`, `hash?`, `source?` | `ConfigDoc`. Generic validate, write and reload. `files` for directory configs |
 | POST | `/config/diff` | `{text, limit?}` | `{changed, sections: [string], answers: {checked, changed, differences}}` (answers for the top queried names) |
 | GET | `/snapshots` | none | `[{id, created_at, hash, reason}]` newest first |
-| GET | `/snapshots/{id}` | none | `{id, created_at, hash, reason, dir, text, files}` |
+| GET | `/snapshots/{id}` | none | `{id, created_at, hash, reason, dir, text, files}` (same secret-literal redaction as `GET /config` for `read` callers) |
 | POST | `/snapshots/{id}/rollback` | none | `{rolled_back_to, config_hash}` |
 | GET | `/history?n=20` | none | config-history plugin `history`: `[{rev, id, time_ms, source, hash}]` |
-| GET | `/history/diff?from&to=HEAD` | none | plugin `diff`: `{from, to, changes: [{path, old?, new?}], text}` |
-| GET | `/history/{rev}` | none | plugin `show`: `{rev, id, time_ms, source, hash, dir, files}` |
+| GET | `/history/diff?from&to=HEAD` | none (admin) | plugin `diff`: `{from, to, changes: [{path, old?, new?}], text}` |
+| GET | `/history/{rev}` | none (admin) | plugin `show`: `{rev, id, time_ms, source, hash, dir, files}` |
 
+For `read` callers, `GET /config` and `GET /snapshots/{id}` replace inline string literals on sensitive keys (`password_hash`, `password`, `secret`, `client_secret`, `api_key`, `private_key`, `token`, `access_token`, `refresh_token`) with `"<redacted>"`; `hash` still reflects the raw files on disk. `GET /history/diff` and `GET /history/{rev}` require `admin`.
 Rolling back a history revision: `GET /history/{rev}`, then `POST /config/apply {files, source: "rollback to N"}`.
 
 ### Structured DNS settings
@@ -542,6 +544,7 @@ config keyed as `config.jsonc`), also exposed as `sync_hash` on `GET /health`.
 | POST | `/cluster/sync/pull` | `{peer?}` (default first peer) | fetch the peer's shared files and apply them here (overwrites local divergence): `{applied, hash, peer, status}` |
 | PUT | `/cluster/sync/mode` | `{mode: auto\|manual\|off}` | sets `cluster.sync.mode` in this node's `local.jsonc` (comments kept), reloads, returns `SyncStatus` |
 | POST | `/cluster/sync/receive` | `SyncPayload` `{node, dir, files, hash, history, force}` | peer endpoint (admin = the peer token). `{applied, hash, node}`; `409 sync_conflict` with `error.theirs` (receiver hash) when the receiver's hash is not in `history`; `400` if the files do not validate with the receiver's `local.jsonc` |
+| POST | `/cluster/sync/temp-rules` | `TempRulesPayload` `{node, rules: [TempRule]}` | peer endpoint (admin = the peer token). Applies peer temporary rules idempotently: `{applied: true, added, removed, count}`; `409` if `cluster.sync.mode == off` or `cluster.sync.sync_temp_rules` is `false` |
 | GET | `/cluster/sync/export` | none (admin) | `SyncPayload` of this node (used by `pull`) |
 
 Times are unix seconds. A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
@@ -585,7 +588,7 @@ encrypted connection was seen.
 |---|---|---|---|
 | GET | `/plugins` | none | `[PluginInfo]` (as `warren plugin list --json`) |
 | GET | `/plugins/{name}` | none | `PluginInfo` |
-| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, show, diff, name, events, trends, upstreams, new_domains, anomalies`, plus `api.read_methods`) |
+| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, name, events, trends, upstreams, new_domains, search_leaks, anomalies, top`, plus `insights:summary`, `insights:client`, and `api.read_methods`) |
 | GET | `/plugins/store` | none | `[{sha256, size, used_by}]`: modules in `state_dir/plugins/store/` |
 | POST | `/plugins/inspect` | `InspectReq {source, sha256?}` | `Inspected`. Admin. Pulls an OCI ref (registry in `api.plugin_registries`, else `403 registry_not_allowed`; `api.plugin_max_mb`, `api.plugin_pull_timeout_secs`; `502 pull_failed`) into the store, verifies the digest, compiles and inspects it offline (no capabilities, `init` not run; `422 invalid_plugin`). Nothing is configured or enabled |
 | POST | `/plugins/upload` | raw `.wasm` bytes | `201 Inspected` (`source: null`, `path` = store file). Admin. Body capped by `api.plugin_max_mb` (`413`) |
@@ -610,13 +613,17 @@ Config: `api.plugin_registries` (default `["ghcr.io"]`), `api.plugin_max_mb` (32
 
 ### Plugin-backed routes
 
-Thin proxies. `404 not_found` if the plugin is not configured.
+Thin proxies (`404 not_found` if the backing plugin is not configured). For `/querylog/*`, requests dispatch to
+the configured query-log plugin (`pg-querylog`) when running, and transparently fall back to the built-in local
+`querylog` ring buffer (`querylog.enabled: true`) when no query-log plugin is configured or it is not running
+(`404 not_found` only when neither is available; `GET /status` reports `querylog: true` for either).
 
 | method | path | plugin method |
 |---|---|---|
 | GET | `/querylog/search?since&until&client&domain&domain_match&qtype&result&group&system&limit&cursor` | `search` (numeric `limit, qtype, top, since, until` are converted). `system=include` (default) / `exclude` / `only` filters `stats.system` rows; rows carry `system: bool`. |
 | GET | `/querylog/stats?since&until&bucket&top&client&group&include_system` | `stats`. `stats.system` rows are excluded unless `include_system=true` (boolean params `include_system` are converted); `totals.system_hidden` counts what was left out. |
 | GET | `/querylog/clients/{ip}?since&top` | `client_summary` (`client` from the path) |
+| GET | `/querylog/client?client=IP&since&top` | `client_summary` (`client` from query parameter) |
 | GET | `/querylog/trends?range=7d\|30d\|90d&bucket=day\|week&clients=ip,ip&top` | `trends` (rollups) |
 | GET | `/querylog/upstreams?range=24h\|7d\|30d\|90d&bucket=hour\|day` | `upstreams` (race wins, latency percentiles, failures) |
 | GET | `/querylog/new-domains?client&since&until&result&domain&limit&burst` | `new_domains` (exact first-seen per client) |

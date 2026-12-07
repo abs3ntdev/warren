@@ -37,8 +37,8 @@ reference plugin `plugins/pangolin`.
   bind only to the wildcard ephemeral address, no listen/accept, no wasi name lookup). Names in `allow_net`
   resolve through the `net.resolve` import (see Capabilities).
 - [x] Reference plugins `plugins/rebinding` (response.post) and `plugins/failover-a` (request.resolve + TCP health
-  checks in `rules`, health shared via kv). `just plugins`, CI artifact and the image ship all three at
-  `/usr/share/warren/plugins/`.
+  checks in `rules`, health shared via kv). `just plugins` builds all 10 in-repo reference plugins into `plugins/dist/`;
+  CI artifacts and the container image ship the 9 bundled plugins (all except `example-leases`) at `/usr/share/warren/plugins/`.
 - [x] Measured added latency per hot call (trivial plugin, pooled instance, x86_64 Ryzen 9 5900X, debug test build):
   p50 ~16 us, p99 ~34 us (`cargo test --test hot_plugins hot_call_latency_bench -- --nocapture`).
 
@@ -74,7 +74,7 @@ reference plugin `plugins/pangolin`.
 - [x] `plugins/pg-querylog`: PostgreSQL query log over `allow_net` TCP (simple-query protocol; trust, cleartext, MD5 and
   SCRAM-SHA-256 auth; no TLS). Tested against `postgres:17-alpine` in docker (skipped with a message when docker is missing).
 - [x] SDKs: `sdk/rust` (`warren-plugin-sdk`: `Plugin` trait with default no-op hooks + `export!`, re-exported types and
-  imports, `norm` / `in_zone` / `parse_config` / `log::*`). All four reference plugins use it. `sdk/go` (TinyGo >= 0.34,
+  imports, `norm` / `in_zone` / `parse_config` / `log::*`). All 10 reference plugins use it. `sdk/go` (TinyGo >= 0.34,
   wasip2): `warren.Register(warren.Plugin{...})` with func-valued hooks; example `sdk/go/examples/blocklist`
   built and tested in CI.
 
@@ -87,9 +87,10 @@ reference plugin `plugins/pangolin`.
   reference it (config validation accepts names provided by enabled blocklist plugins). Status `blocklist:<list>` in
   `/health`; cached at `state_dir/plugins/<name>/blocklist.json` (served before the first fetch, kept on failure,
   invalidated by config change, `cache_max_age_secs`); withdrawn when the plugin is removed.
-- [x] Host coupling is the `ListSink` trait. The current adapter (`BlockerSink`) maps block+suffix entries and raw
-  text onto `Blocker::set_list`; allow / exact / subdomains-only entries are skipped with a warning until the
-  compiled blocking engine implements them.
+- [x] Host coupling is the `ListSink` trait. `BlockerSink` (`src/plugins/blocklist.rs`) compiles structured entries
+  (keeping full `block`/`allow` and `suffix`/`exact`/`subdomains-only` semantics) and raw list texts (via
+  `blocking::parse` with declared or auto-detected format, including regexes) into the compiled `Blocker` table via
+  `Blocker::set_list`.
 - [x] SDKs: Rust `Hook::BlocklistSource` + `fetch_blocklist()` (`ListEntry::block/allow`, `RawList::new`), Go
   `Plugin.FetchBlocklist`. Reference plugin `plugins/blocklist-http` (URLs via allow_http + static block/allow).
 
@@ -137,7 +138,7 @@ Config as implemented (all fields `deny_unknown_fields`):
 | `log.batch(list<query-event>)` | async, batched | IDnsQueryLogger | Postgres / SQLite / ClickHouse / Loki query logs, analytics |
 | `events.on(event)` | async | (new) | ntfy/Discord/webhook on failover, list failure, config reload |
 | `control.call(method, json) -> json` | CLI/control socket | app API | `warren plugin call <name> <method>` custom commands for agents |
-| `config-schema() -> string` | load time | app config | merged into `warren schema` so editors/agents validate plugin config |
+| `config-schema() -> string` | load time | app config | validated at plugin load (merging into `warren schema` is not yet implemented) |
 
 Hot-path hooks declare **filters** at init (zones, qtypes, client CIDRs, groups) so the
 host only enters WASM for matching queries. Each hot call has a timeout and a
@@ -151,8 +152,8 @@ ACL -> `request.filter` -> temp rules -> rewrites (static + providers + `rules.r
 
 ## Host capabilities (imports), all capability-gated per plugin in config
 
-- `log(level, msg)`; metrics: `counter(name, labels, n)`, `gauge(...)`, `histogram(...)`, exported under `warren_plugin_*{plugin="x"}`.
-- `kv`: persistent per-plugin key/value store in `state_dir/plugins/<name>/` (get/set/delete/list, TTL).
+- `log(level, msg)`; metrics: `counter(name, labels, n)`, `gauge(...)` (histograms not yet implemented), exported under `warren_plugin_*{plugin="x"}`.
+- `kv`: persistent per-plugin key/value store in `state_dir/plugins/<name>/` (get/set/delete/list; TTL not yet implemented).
 - `secret(name)`: values from files/env declared in config; never in plugin config text.
 - `wasi:http` outgoing, restricted to `allow_http` hosts.
 - `wasi:sockets` TCP/UDP, restricted to `allow_net` host:port (e.g. Postgres).
@@ -168,11 +169,11 @@ No filesystem, no env, no process spawning.
 ## Operations (agent friendly)
 
 - `warren plugin list|info <name>|pull <oci>|verify|call <name> <method> [json]`; web UI: [Managing plugins from the web UI](#managing-plugins-from-the-web-ui)
-- Hot reload of a plugin on config reload or file change; failed init keeps the previous instance.
-- Health in `/health` per plugin + per hook; metrics for calls, latency, errors, timeouts, fuel.
+- Hot reload of a plugin on config reload (file-change watching is not yet implemented); failed init keeps the previous instance.
+- Health in `/health` per plugin + per hook; metrics for calls, latency, errors and timeouts (per-plugin fuel accounting metrics not yet implemented).
 - Rule outputs from `rules.refresh` use the existing provider disk cache.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
-- Reference plugins in-repo: `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `config-history` (events + control: config versions, diff, rollback, GitHub backup), `insights` (log + rules + control: query analytics, uses `devices` names via call-plugin).
+- Reference plugins in-repo (10): `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `blocklist-http` (blocklist-source), `config-history` (events + control: config versions, diff, rollback, GitHub backup), `insights` (log + rules + control: query analytics, uses `devices` names via call-plugin), `example-leases` (rules + control: minimal router leases/flows template).
 
 ## Managing plugins from the web UI
 
