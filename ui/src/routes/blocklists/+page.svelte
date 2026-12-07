@@ -42,6 +42,8 @@
 			const bad = r.filter((x) => x.error);
 			app.notify(bad.length ? `${bad.length} list(s) failed: ${bad.map((b) => b.name).join(', ')}` : `Refreshed ${r.length} lists`, bad.length ? 'err' : 'ok');
 			await load();
+		} catch (e) {
+			app.notify(errText(e), 'err');
 		} finally {
 			refreshing = false;
 		}
@@ -119,8 +121,10 @@
 
 <PageHeader title="Blocklists" sub={`${lists.length} lists · ${fmtInt(lists.reduce((a, l) => a + l.entries, 0))} rules`}>
 	{#snippet actions()}
-		<button class="btn" disabled={refreshing} onclick={refresh}>{refreshing ? 'Refreshing…' : '↻ Refresh all'}</button>
-		<button class="btn-primary" onclick={() => edit()}>+ Add list</button>
+		{#if app.isAdmin}
+			<button class="btn" disabled={refreshing} onclick={refresh}>{refreshing ? 'Refreshing…' : '↻ Refresh all'}</button>
+			<button class="btn-primary" onclick={() => edit()}>+ Add list</button>
+		{/if}
 	{/snippet}
 </PageHeader>
 
@@ -146,7 +150,7 @@
 					<td class="text-right tabular-nums">{fmtInt(l.entries)}</td>
 					<td class="text-xs text-muted">{fmtAgo(l.updated_at)}</td>
 					<td class="hidden sm:table-cell">{#each l.used_by as g (g)}<span class="chip mr-1 bg-panel2">{g}</span>{:else}<span class="text-xs text-muted">unused</span>{/each}</td>
-					<td class="text-right whitespace-nowrap">{#if l.used_by.length}<button class="mr-2 text-xs text-muted hover:text-fg" title="What would removing this list unblock?" onclick={() => previewImpact({ remove_list: l.name }, 'Remove from groups')}>preview removal</button>{/if}{#if l.source === 'config'}<button class="text-xs text-muted hover:text-fg" onclick={() => edit(l)}>edit</button><button class="ml-2 text-xs text-muted hover:text-block" onclick={() => del(l)}>delete</button>{:else}<span class="text-xs text-muted" title="from a blocklist-source plugin">read-only</span>{/if}</td>
+					<td class="text-right whitespace-nowrap">{#if l.used_by.length}<button class="mr-2 text-xs text-muted hover:text-fg" title="What would removing this list unblock?" onclick={() => previewImpact({ remove_list: l.name }, 'Remove from groups')}>preview removal</button>{/if}{#if l.source === 'config'}{#if app.isAdmin}<button class="text-xs text-muted hover:text-fg" onclick={() => edit(l)}>edit</button><button class="ml-2 text-xs text-muted hover:text-block" onclick={() => del(l)}>delete</button>{/if}{:else}<span class="text-xs text-muted" title="from a blocklist-source plugin">read-only</span>{/if}</td>
 				</tr>
 			{/each}
 		</tbody>
@@ -154,6 +158,7 @@
 </div>
 
 <h2 class="mt-8 mb-3 text-lg font-semibold">Temporary rules</h2>
+{#if app.isAdmin}
 <form class="card mb-3 grid gap-2 sm:grid-cols-[1fr_auto_auto_auto_auto]" onsubmit={addTemp}>
 	<input class="input" placeholder="domain (suffix match)" bind:value={tform.domain} required />
 	<select class="input" bind:value={tform.action}><option value="block">block</option><option value="allow">allow</option></select>
@@ -162,6 +167,7 @@
 	<button class="btn-primary justify-center">Add</button>
 	<button type="button" class="btn justify-center sm:col-span-5 sm:justify-self-end" onclick={previewTemp}>Preview impact</button>
 </form>
+{/if}
 <div class="card p-0">
 	{#each temp as t (t.id)}
 		<div class="flex items-center justify-between gap-3 border-b border-line/60 px-4 py-2 text-sm last:border-0">
@@ -170,7 +176,7 @@
 				<span class="font-mono">{t.domain}</span>
 				<span class="ml-2 text-xs text-muted">{t.group ?? 'all groups'} · expires {fmtAgo(t.expires_at)}{t.reason ? ` · ${t.reason}` : ''}</span>
 			</div>
-			<button class="text-xs text-muted hover:text-block" onclick={() => delTemp(t.id)}>remove</button>
+			{#if app.isAdmin}<button class="text-xs text-muted hover:text-block" onclick={() => delTemp(t.id)}>remove</button>{/if}
 		</div>
 	{:else}
 		<p class="px-4 py-3 text-sm text-muted">No temporary rules.</p>
@@ -185,7 +191,7 @@
 		<label class="block space-y-1"><span class="label">URL</span><input class="input w-full" type="url" placeholder="https://…" bind:value={form.url} /></label>
 		<label class="block space-y-1"><span class="label">or local path</span><input class="input w-full" placeholder="/etc/warren/lists/mine.txt" bind:value={form.path} /></label>
 		<label class="block space-y-1"><span class="label">Format</span><select class="input w-full" bind:value={form.format}>{#each formats as f (f)}<option>{f}</option>{/each}</select></label>
-		<div class="flex justify-end gap-2 pt-2"><button type="button" class="btn mr-auto" disabled={!form.url} title="Replay recent history against this list" onclick={previewList}>Preview impact</button><button type="button" class="btn" onclick={() => (open = false)}>Cancel</button><button class="btn-primary" disabled={!form.url && !form.path}>Save</button></div>
+		<div class="flex justify-end gap-2 pt-2"><button type="button" class="btn mr-auto" disabled={!form.url} title="Replay recent history against this list" onclick={previewList}>Preview impact</button><button type="button" class="btn" onclick={() => (open = false)}>Cancel</button><button class="btn-primary" disabled={!app.isAdmin || (!form.url && !form.path)}>Save</button></div>
 	</form>
 </Modal>
 

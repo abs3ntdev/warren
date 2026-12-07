@@ -29,8 +29,17 @@
 	}
 	$effect(() => {
 		load();
-		const t = setInterval(load, 5000);
-		return () => clearInterval(t);
+		const t = setInterval(() => {
+			if (!document.hidden) load();
+		}, 5000);
+		const onVis = () => {
+			if (!document.hidden) load();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 	// score = latency_ms x (1 + 5*errors + 5*timeouts + 3*divergence); lower is better.
 	const ranked = $derived([...(u?.upstreams ?? [])].sort((a, b) => a.score - b.score));

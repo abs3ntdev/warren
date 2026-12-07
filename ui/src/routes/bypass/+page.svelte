@@ -49,6 +49,7 @@
 	const count = (k: BypassKind) => (data?.suspects ?? []).filter((s) => s.reasons.some((r) => r.kind === k)).length;
 
 	async function save(s: Parameters<typeof api.saveBypass>[0], msg: string) {
+		if (!app.isAdmin) return;
 		saving = true;
 		try {
 			const t = await api.saveBypass(s);
@@ -90,7 +91,7 @@
 				<input
 					type="checkbox"
 					aria-label="firefox canary"
-					disabled={saving}
+					disabled={saving || !app.isAdmin}
 					checked={data.toggles.firefox_canary}
 					onchange={(e) => save({ firefox_canary: e.currentTarget.checked }, e.currentTarget.checked ? 'Firefox canary on' : 'Firefox canary off')}
 				/>
@@ -106,7 +107,7 @@
 								<input
 									type="checkbox"
 									aria-label={`block encrypted dns for ${g.name}`}
-									disabled={saving}
+									disabled={saving || !app.isAdmin}
 									checked={g.block_encrypted_dns}
 									onchange={(e) =>
 										save({ groups: { [g.name]: e.currentTarget.checked } }, `${e.currentTarget.checked ? 'Blocking' : 'Allowing'} encrypted DNS for ${g.name}`)}

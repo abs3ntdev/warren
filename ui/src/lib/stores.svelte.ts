@@ -40,6 +40,9 @@ class AppState {
 			throw e;
 		}
 	}
+	get isAdmin() {
+		return this.role === 'admin';
+	}
 	get readOnly() {
 		return this.role === 'read';
 	}

@@ -29,8 +29,17 @@
 	}
 	$effect(() => {
 		load();
-		const t = setInterval(load, 60_000);
-		return () => clearInterval(t);
+		const t = setInterval(() => {
+			if (!document.hidden) load();
+		}, 60_000);
+		const onVis = () => {
+			if (!document.hidden) load();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 
 	const known = (c: string | undefined | null) => !!c && c !== 'unknown';

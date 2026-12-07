@@ -1,14 +1,14 @@
 // Data source for the topology page. Prefers the aggregate `GET /topology`; servers that predate
 // it (404) get the same shape assembled from older read endpoints, flagged with `partial`.
 
-import { ApiError, BASE, getToken, mockEnabled } from '../api';
+import { ApiError, BASE, getToken, handleUnauthorized, mockEnabled } from '../api';
 import type { BlockList, Device, Explain, Group, Rewrite, Status, TempRule, Upstreams } from '../types';
 import type { ProviderStatus, TopoPlugin, Topology } from './types';
 
 async function get<T>(path: string): Promise<T> {
 	const init: RequestInit = { headers: { Accept: 'application/json', ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}) } };
 	let res: Response;
-	if (mockEnabled()) {
+	if ((import.meta.env.DEV || import.meta.env.VITE_MOCK === '1') && mockEnabled()) {
 		const { handle } = await import('../mock');
 		if (path === '/topology') {
 			const { mockTopology } = await import('../mock/topology');
@@ -17,7 +17,10 @@ async function get<T>(path: string): Promise<T> {
 		res = await handle(new Request(new URL(`${BASE}${path}`, location.origin), init));
 	} else res = await fetch(`${BASE}${path}`, init);
 	const data = await res.json().catch(() => null);
-	if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? 'http_error', data?.error?.message ?? `${res.status} ${res.statusText}`);
+	if (!res.ok) {
+		if (res.status === 401) handleUnauthorized();
+		throw new ApiError(res.status, data?.error?.code ?? 'http_error', data?.error?.message ?? `${res.status} ${res.statusText}`);
+	}
 	return data as T;
 }
 

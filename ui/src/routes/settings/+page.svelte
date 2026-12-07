@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { api, ApiError, mockEnabled } from '#lib/api.ts';
+	import { api, ApiError, MOCK_AVAILABLE, mockEnabled } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 		import type { ConfigDiff, ConfigDoc } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -124,7 +124,7 @@
 		</div>
 		<div class="card space-y-2 text-sm">
 			<h3 class="label">This browser</h3>
-			<label class="flex items-center justify-between"><span>Use demo data (mock API)</span><input type="checkbox" checked={mockEnabled()} onchange={(e) => setMock(e.currentTarget.checked)} /></label>
+			{#if MOCK_AVAILABLE}<label class="flex items-center justify-between"><span>Use demo data (mock API)</span><input type="checkbox" checked={mockEnabled()} onchange={(e) => setMock(e.currentTarget.checked)} /></label>{/if}
 			<button class="btn w-full justify-center" onclick={() => app.logout()}>Sign out</button>
 		</div>
 	</div>

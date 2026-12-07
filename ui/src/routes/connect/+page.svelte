@@ -63,8 +63,19 @@
 	const localOrigin = $derived(typeof location !== 'undefined' && /^(localhost|127\.|\[::1\])/.test(location.hostname));
 	let now = $state(Date.now() / 1000);
 	$effect(() => {
-		const t = setInterval(() => (now = Date.now() / 1000), 1000);
-		return () => clearInterval(t);
+		if (!qr) return;
+		now = Date.now() / 1000;
+		const t = setInterval(() => {
+			if (!document.hidden) now = Date.now() / 1000;
+		}, 1000);
+		const onVis = () => {
+			if (!document.hidden) now = Date.now() / 1000;
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 	const left = $derived(qr ? Math.max(0, Math.round(qr.tok.expires_at - now)) : 0);
 
@@ -116,8 +127,17 @@
 	});
 	$effect(() => {
 		if (!watch) return;
-		const t = setInterval(runCheck, 5000);
-		return () => clearInterval(t);
+		const t = setInterval(() => {
+			if (!document.hidden) runCheck();
+		}, 5000);
+		const onVis = () => {
+			if (!document.hidden) runCheck();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 	const protoName: Record<string, string> = { doh: 'DNS-over-HTTPS', dot: 'DNS-over-TLS', doq: 'DNS-over-QUIC', plain: 'plain DNS (UDP/TCP 53)' };
 

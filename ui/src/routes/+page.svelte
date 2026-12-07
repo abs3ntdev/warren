@@ -25,25 +25,33 @@
 	let error = $state('');
 	let loaded = $state(false);
 
-	// Each source loads independently: core endpoints (/status, /stats, /upstreams) always work,
+	let gen = 0;
+
+	// Each source loads independently: core endpoints (/status, /stats, /upstreams, /ratelimit) always work,
 	// query history (/querylog/stats) only when a query-log plugin is configured.
 	async function load() {
+		const myGen = ++gen;
 		const sys = app.includeSystem;
-		const [o, c, u] = await Promise.allSettled([api.status(), api.coreStats(10, sys), api.upstreams()]);
+		const r = range;
+		const [o, c, u, rlRes] = await Promise.allSettled([api.status(), api.coreStats(10, sys), api.upstreams(), api.ratelimit()]);
+		if (myGen !== gen) return;
 		if (o.status === 'fulfilled') overview = o.value;
 		if (c.status === 'fulfilled') core = c.value;
 		if (u.status === 'fulfilled') ups = u.value;
+		rl = rlRes.status === 'fulfilled' ? rlRes.value : null;
 		const failed = [o, c, u].find((x) => x.status === 'rejected');
 		error = failed ? errText((failed as PromiseRejectedResult).reason) : '';
 		if (overview?.querylog) {
 			try {
-				stats = await api.stats({ since: Date.now() - range.ms, bucket: range.bucket, include_system: sys });
+				const s = await api.stats({ since: Date.now() - r.ms, bucket: r.bucket, include_system: sys });
+				if (myGen !== gen) return;
+				stats = s;
 			} catch (e) {
+				if (myGen !== gen) return;
 				stats = null;
 				error ||= errText(e);
 			}
 		} else stats = null;
-		rl = await api.ratelimit().catch(() => null);
 		loaded = true;
 	}
 
@@ -51,8 +59,17 @@
 		void range;
 		void app.includeSystem;
 		load();
-		const t = setInterval(load, 15000);
-		return () => clearInterval(t);
+		const t = setInterval(() => {
+			if (!document.hidden) load();
+		}, 15000);
+		const onVis = () => {
+			if (!document.hidden) load();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 
 	const t = $derived(stats?.totals);

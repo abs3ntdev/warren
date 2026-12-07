@@ -75,16 +75,18 @@
 <PageHeader title="Rewrites & views" sub="Local answers. Provider entries (pangolin, docker, tailscale) are read-only.">
 	{#snippet actions()}
 		<input class="input w-48" placeholder="filter" bind:value={filter} />
-		{#if dirty}<button class="btn" onclick={load} disabled={saving || loading}>Discard</button><button class="btn-primary" onclick={save} disabled={saving || loading}>Save & reload</button>{/if}
+		{#if dirty && app.isAdmin}<button class="btn" onclick={load} disabled={saving || loading}>Discard</button><button class="btn-primary" onclick={save} disabled={saving || loading}>Save & reload</button>{/if}
 	{/snippet}
 </PageHeader>
 
+{#if app.isAdmin}
 <form class="card mb-4 grid gap-2 sm:grid-cols-[1.4fr_1.4fr_6rem_auto]" onsubmit={add}>
 	<input class="input" placeholder="host.lan or *.example.com" bind:value={draft.name} required />
 	<input class="input" placeholder="IPs (blank = resolve upstream)" bind:value={draft.answer} />
 	<input class="input" placeholder="TTL" inputmode="numeric" bind:value={draft.ttl} />
 	<button class="btn-primary justify-center" disabled={!loaded || saving || loading}>Add</button>
 </form>
+{/if}
 
 <div class="card overflow-x-auto p-0">
 	<table class="tbl">
@@ -96,7 +98,7 @@
 					<td class="font-mono text-xs">{#if r.action === 'upstream'}<span class="text-muted">→ upstream (exception)</span>{:else if r.action === 'ptr'}<span class="text-muted">PTR</span> {r.ptr}{:else}{r.answer.join(', ')}{#each Object.entries(r.answers ?? {}) as [view, ips]}<div class="text-muted">{view}: {ips.join(', ')}</div>{/each}{/if}{#if r.views?.length}<div class="text-muted">Only views: {r.views.join(', ')}</div>{/if}</td>
 					<td class="text-right text-xs tabular-nums">{r.ttl ?? 'default'}</td>
 					<td><span class="chip {r.source === 'config' ? 'bg-panel2' : 'bg-purple-500/15 text-purple-400'}">{r.source}</span></td>
-					<td class="text-right">{#if r.source === 'config'}<button class="text-xs text-muted hover:text-block" onclick={() => remove(index)} disabled={saving || loading}>remove</button>{/if}</td>
+					<td class="text-right">{#if r.source === 'config' && app.isAdmin}<button class="text-xs text-muted hover:text-block" onclick={() => remove(index)} disabled={saving || loading}>remove</button>{/if}</td>
 				</tr>
 			{/each}
 		</tbody>

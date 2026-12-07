@@ -19,6 +19,9 @@
 	let window_ = $state(sp.get('window') ?? '24h');
 	let live = $state(true);
 
+	const MAX_LIVE_ROWS = 1000;
+	const MAX_EXPLAIN_CACHE = 200;
+
 	let rows = $state<(QueryRow & { _k: string; _c: string })[]>([]);
 	let cursor = $state<string | null>(null);
 	let loading = $state(false);
@@ -27,6 +30,7 @@
 	let explain = $state<Record<string, Explain | 'loading' | string>>({});
 	let sentinel: HTMLDivElement;
 	let gen = 0;
+	let polling = false;
 
 	const windows: Record<string, number | null> = { '15m': 900_000, '1h': 3600_000, '24h': 86400_000, '7d': 7 * 86400_000, all: null };
 	// Content key for dedup in live tail; not unique (identical queries in the same ms
@@ -64,6 +68,8 @@
 		const g = ++gen;
 		loading = true;
 		error = '';
+		expanded = null;
+		explain = {};
 		syncUrl();
 		try {
 			const r = await api.search(params());
@@ -71,7 +77,7 @@
 			rows = r.rows.map(tag);
 			cursor = r.next_cursor;
 		} catch (e) {
-			error = errText(e);
+			if (g === gen) error = errText(e);
 		} finally {
 			if (g === gen) loading = false;
 		}
@@ -95,30 +101,44 @@
 
 	/** Live tail: fetch rows newer than the newest one shown and prepend them. */
 	async function poll() {
-		if (!live || loading || !rows.length || document.hidden) return;
+		if (!live || loading || polling || document.hidden) return;
+		polling = true;
 		const g = gen;
 		try {
-			const newest = rows[0].ts;
-			const r = await api.search({ ...params(), since: newest, limit: 200 });
+			const base = params();
+			const newest = rows[0]?.ts;
+			const r = await api.search({ ...base, since: newest ?? base.since, limit: 200 });
 			if (g !== gen) return;
 			const seen = new Set(rows.slice(0, 300).map((x) => x._c));
 			const fresh = r.rows.filter((x) => !seen.has(key(x))).map(tag);
-			if (fresh.length) rows = [...fresh, ...rows];
+			if (fresh.length) {
+				const next = [...fresh, ...rows];
+				rows = next.length > MAX_LIVE_ROWS ? next.slice(0, MAX_LIVE_ROWS) : next;
+				if (!cursor && r.next_cursor && rows.length <= fresh.length) cursor = r.next_cursor;
+			}
 		} catch {
 			/* transient; next tick retries */
+		} finally {
+			polling = false;
 		}
 	}
 
-	let debounce: ReturnType<typeof setTimeout>;
 	$effect(() => {
 		void [domain, client, result, qtype, group, window_, app.includeSystem];
-		clearTimeout(debounce);
-		debounce = setTimeout(reset, 250);
+		const debounce = setTimeout(reset, 250);
+		return () => clearTimeout(debounce);
 	});
 
 	$effect(() => {
 		const t = setInterval(poll, 3000);
-		return () => clearInterval(t);
+		const onVis = () => {
+			if (!document.hidden) poll();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 
 	$effect(() => {
@@ -130,11 +150,17 @@
 	async function toggle(r: QueryRow & { _k: string }) {
 		expanded = expanded === r._k ? null : r._k;
 		if (expanded && !explain[r._k]) {
+			const keys = Object.keys(explain);
+			if (keys.length >= MAX_EXPLAIN_CACHE) {
+				for (const old of keys.slice(0, keys.length - MAX_EXPLAIN_CACHE + 1)) delete explain[old];
+			}
+			const g = gen;
 			explain[r._k] = 'loading';
 			try {
-				explain[r._k] = await api.explain(r.name, qtypeName(r.qtype), r.client);
+				const res = await api.explain(r.name, qtypeName(r.qtype), r.client);
+				if (g === gen) explain[r._k] = res;
 			} catch (e) {
-				explain[r._k] = errText(e);
+				if (g === gen) explain[r._k] = errText(e);
 			}
 		}
 	}

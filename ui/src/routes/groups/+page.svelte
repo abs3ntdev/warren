@@ -72,18 +72,90 @@
 		}
 	}
 	const allDays: Weekday[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
-	const memberCount = (g: Group) => app.devices.filter((d) => g.clients.some((c) => inCidr(d.ip, c))).length;
-	function inCidr(ip: string, cidr: string): boolean {
-		const [net, bits = '32'] = cidr.split('/');
-		const toN = (s: string) => s.split('.').reduce((a, o) => (a << 8) + Number(o), 0) >>> 0;
-		if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip) || !/^\d+\.\d+\.\d+\.\d+$/.test(net)) return false;
-		const m = Number(bits) === 0 ? 0 : (~0 << (32 - Number(bits))) >>> 0;
-		return (toN(ip) & m) === (toN(net) & m);
+
+	type ParsedIp = { v: 4 | 6; n: bigint };
+	function parseIp(raw: string): ParsedIp | null {
+		const s = raw.trim().split('%')[0];
+		if (s.includes(':')) {
+			const halves = s.split('::');
+			if (halves.length > 2) return null;
+			const parseHalf = (part: string): number[] | null => {
+				if (!part) return [];
+				const segs = part.split(':');
+				const out: number[] = [];
+				for (let i = 0; i < segs.length; i++) {
+					const seg = segs[i];
+					if (seg.includes('.')) {
+						if (i !== segs.length - 1) return null;
+						const v4 = parseIp(seg);
+						if (!v4 || v4.v !== 4) return null;
+						out.push(Number((v4.n >> 16n) & 0xffffn), Number(v4.n & 0xffffn));
+					} else {
+						if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null;
+						out.push(parseInt(seg, 16));
+					}
+				}
+				return out;
+			};
+			const a = parseHalf(halves[0]);
+			const b = halves.length === 2 ? parseHalf(halves[1]) : [];
+			if (!a || !b) return null;
+			const pad = 8 - a.length - b.length;
+			if (halves.length === 2 ? pad < 0 : a.length !== 8) return null;
+			const parts = halves.length === 2 ? [...a, ...Array<number>(pad).fill(0), ...b] : a;
+			let n = 0n;
+			for (const p of parts) n = (n << 16n) | BigInt(p);
+			return { v: 6, n };
+		}
+		const octs = s.split('.');
+		if (octs.length !== 4) return null;
+		let n = 0n;
+		for (const o of octs) {
+			if (!/^\d{1,3}$/.test(o)) return null;
+			const v = Number(o);
+			if (v > 255) return null;
+			n = (n << 8n) | BigInt(v);
+		}
+		return { v: 4, n };
 	}
+
+	function cidrMatchLen(ip: ParsedIp, cidr: string): number | null {
+		const slash = cidr.indexOf('/');
+		const net = parseIp(slash >= 0 ? cidr.slice(0, slash) : cidr);
+		if (!net || net.v !== ip.v) return null;
+		const maxBits = ip.v === 4 ? 32 : 128;
+		const prefix = slash >= 0 ? Number(cidr.slice(slash + 1)) : maxBits;
+		if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxBits) return null;
+		if (prefix === 0) return 0;
+		const shift = BigInt(maxBits - prefix);
+		return ip.n >> shift === net.n >> shift ? prefix : null;
+	}
+
+	const memberCounts = $derived.by(() => {
+		const counts = new Map<string, number>();
+		for (const d of app.devices) {
+			const ip = parseIp(d.ip);
+			if (!ip) continue;
+			let bestGroup: string | null = null;
+			let bestPrefix = -1;
+			for (const g of groups) {
+				for (const c of g.clients) {
+					const len = cidrMatchLen(ip, c);
+					if (len !== null && len >= bestPrefix) {
+						bestPrefix = len;
+						bestGroup = g.name;
+					}
+				}
+			}
+			if (bestGroup !== null) counts.set(bestGroup, (counts.get(bestGroup) ?? 0) + 1);
+		}
+		return counts;
+	});
+	const memberCount = (g: Group) => memberCounts.get(g.name) ?? 0;
 </script>
 
 <PageHeader title="Groups & schedules" sub="Clients are matched by longest CIDR prefix. Schedules add blocking while active.">
-	{#snippet actions()}<button class="btn-primary" onclick={() => open()}>+ New group</button>{/snippet}
+	{#snippet actions()}{#if app.isAdmin}<button class="btn-primary" onclick={() => open()}>+ New group</button>{/if}{/snippet}
 </PageHeader>
 
 {#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
@@ -106,13 +178,15 @@
 						</p>
 					{/if}
 				</div>
-				<div class="flex items-center gap-2">
-					<label class="relative inline-flex cursor-pointer items-center" title={g.enabled ? 'enabled' : 'disabled'}>
-						<input type="checkbox" class="peer sr-only" checked={g.enabled} onchange={() => toggle(g)} aria-label="enable {g.name}" />
-						<span class="h-5 w-9 rounded-full bg-line peer-checked:bg-accent after:absolute after:top-0.5 after:left-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-4"></span>
-					</label>
-					<button class="btn" onclick={() => open(g)}>Edit</button>
-				</div>
+				{#if app.isAdmin}
+					<div class="flex items-center gap-2">
+						<label class="relative inline-flex cursor-pointer items-center" title={g.enabled ? 'enabled' : 'disabled'}>
+							<input type="checkbox" class="peer sr-only" checked={g.enabled} onchange={() => toggle(g)} aria-label="enable {g.name}" />
+							<span class="h-5 w-9 rounded-full bg-line peer-checked:bg-accent after:absolute after:top-0.5 after:left-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-4"></span>
+						</label>
+						<button class="btn" onclick={() => open(g)}>Edit</button>
+					</div>
+				{/if}
 			</div>
 			<div class="mt-3 flex flex-wrap gap-1.5 text-xs">
 				{#each g.lists as l (l)}<span class="chip bg-panel2">{l}</span>{/each}
@@ -124,7 +198,7 @@
 			</div>
 			{#if g.schedules.length}
 				<div class="mt-4 border-t border-line pt-3">
-					<WeekTimeline schedules={g.schedules} onpick={(i) => (open(g), (schedIdx = i))} />
+					<WeekTimeline schedules={g.schedules} onpick={app.isAdmin ? (i) => (open(g), (schedIdx = i)) : undefined} />
 				</div>
 			{/if}
 		</div>
@@ -141,7 +215,7 @@
 					<label class="flex items-center gap-2"><input type="checkbox" bind:checked={edit.cname_inspection} /> CNAME inspection</label>
 				</div>
 			</div>
-			<label class="block space-y-1"><span class="label">Clients (CIDR)</span><TagInput bind:values={edit.clients} placeholder="192.168.0.0/24" suggestions={app.devices.map((d) => `${d.ip}/32`)} /></label>
+			<label class="block space-y-1"><span class="label">Clients (CIDR)</span><TagInput bind:values={edit.clients} placeholder="192.168.0.0/24" suggestions={app.devices.map((d) => `${d.ip}/${d.ip.includes(':') ? 128 : 32}`)} /></label>
 			<label class="block space-y-1"><span class="label">Blocklists</span><TagInput bind:values={edit.lists} suggestions={lists.map((l) => l.name)} /></label>
 			<label class="block space-y-1"><span class="label">Blocked services</span><TagInput bind:values={edit.services} suggestions={services} /></label>
 			<div class="grid gap-3 sm:grid-cols-2">
@@ -202,10 +276,10 @@
 			</div>
 
 			<div class="flex justify-between border-t border-line pt-4">
-				{#if editOrig}<button class="btn-danger" onclick={remove}>Delete group</button>{:else}<span></span>{/if}
+				{#if editOrig && app.isAdmin}<button class="btn-danger" onclick={remove}>Delete group</button>{:else}<span></span>{/if}
 				<div class="flex gap-2">
 					<button class="btn" onclick={() => (editOpen = false)}>Cancel</button>
-					<button class="btn-primary" disabled={saving || !edit.name} onclick={save}>{saving ? 'Saving…' : 'Save & reload'}</button>
+					<button class="btn-primary" disabled={saving || !edit.name || !app.isAdmin} onclick={save}>{saving ? 'Saving…' : 'Save & reload'}</button>
 				</div>
 			</div>
 		</div>

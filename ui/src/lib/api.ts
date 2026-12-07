@@ -68,7 +68,10 @@ export class ApiError extends Error {
 	}
 }
 
+export const MOCK_AVAILABLE = import.meta.env.DEV || import.meta.env.VITE_MOCK === '1';
+
 export function mockEnabled(): boolean {
+	if (!(import.meta.env.DEV || import.meta.env.VITE_MOCK === '1')) return false;
 	const o = typeof localStorage !== 'undefined' ? localStorage.getItem('warren.mock') : null;
 	if (o === '0' || o === '1') return o === '1';
 	return import.meta.env.VITE_MOCK === '1';
@@ -85,6 +88,10 @@ export function setToken(t: string | null) {
 export const getToken = () => token;
 export function onAuthLost(f: () => void) {
 	onUnauthorized = f;
+}
+export function handleUnauthorized() {
+	setToken(null);
+	onUnauthorized?.();
 }
 
 type Query = Record<string, string | number | boolean | undefined | null>;
@@ -110,7 +117,7 @@ export async function request<T>(method: string, path: string, opts: { query?: Q
 		typeof init.body === 'string' ? init.body : null
 	);
 	let res: Response;
-	if (mockEnabled()) {
+	if ((import.meta.env.DEV || import.meta.env.VITE_MOCK === '1') && mockEnabled()) {
 		const { handle } = await import('./mock');
 		// e2e tests simulate concurrent writers through the same in-browser backend.
 		(globalThis as { __warrenMock?: unknown }).__warrenMock = { handle };
@@ -122,8 +129,7 @@ export async function request<T>(method: string, path: string, opts: { query?: Q
 	const data = await res.json().catch(() => null);
 	if (!res.ok) {
 		if (res.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/oidc')) {
-			setToken(null);
-			onUnauthorized?.();
+			handleUnauthorized();
 		}
 		const e = data?.error ?? {};
 		throw new ApiError(res.status, e.code ?? 'http_error', e.message ?? `${res.status} ${res.statusText}`);
@@ -245,11 +251,12 @@ export async function downloadFile(path: string, query?: Query): Promise<void> {
 	const headers: Record<string, string> = {};
 	if (token) headers.Authorization = `Bearer ${token}`;
 	let res: Response;
-	if (mockEnabled()) {
+	if ((import.meta.env.DEV || import.meta.env.VITE_MOCK === '1') && mockEnabled()) {
 		const { handle } = await import('./mock');
 		res = await handle(new Request(new URL(url, location.origin), { headers }));
 	} else res = await fetch(url, { headers });
 	if (!res.ok) {
+		if (res.status === 401) handleUnauthorized();
 		const e = (await res.json().catch(() => null))?.error ?? {};
 		throw new ApiError(res.status, e.code ?? 'http_error', e.message ?? `${res.status}`);
 	}

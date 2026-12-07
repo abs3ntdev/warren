@@ -5,28 +5,73 @@ import { app, errText } from '../stores.svelte';
 class PauseStore {
 	pause = $state<Pause | null>(null);
 	now = $state(Date.now());
-	#timer: ReturnType<typeof setInterval> | undefined;
+	#pollTimer: ReturnType<typeof setInterval> | undefined;
+	#tickTimer: ReturnType<typeof setInterval> | undefined;
+	#onVis: (() => void) | undefined;
+	#started = false;
+
+	#syncTick() {
+		const needsTick = this.#started && !!this.pause && !this.pause.forever;
+		if (needsTick && !this.#tickTimer) {
+			this.now = Date.now();
+			this.#tickTimer = setInterval(() => {
+				if (document.hidden) return;
+				this.now = Date.now();
+				if (this.pause && !this.pause.forever && this.pause.expires_at * 1000 <= this.now) {
+					this.pause = null;
+					this.#syncTick();
+				}
+			}, 1000);
+		} else if (!needsTick && this.#tickTimer) {
+			clearInterval(this.#tickTimer);
+			this.#tickTimer = undefined;
+		}
+	}
 
 	async load() {
-		this.pause = (await clientsApi.pause().catch(() => null))?.pause ?? this.pause;
+		const res = await clientsApi.pause().catch(() => null);
+		if (res) {
+			this.pause = res.pause;
+			this.#syncTick();
+		}
 	}
 	start() {
+		this.stop();
+		this.#started = true;
 		this.load();
-		clearInterval(this.#timer);
-		this.#timer = setInterval(() => {
-			this.now = Date.now();
-			if (this.pause && !this.pause.forever && this.pause.expires_at * 1000 <= this.now) this.pause = null;
-			// Refresh occasionally so pauses set elsewhere (CLI, peer, other tab) show up.
-			if (Math.floor(this.now / 1000) % 15 === 0) this.load();
-		}, 1000);
+		// Refresh every 15s while visible so pauses set elsewhere (CLI, peer, other tab) show up.
+		this.#pollTimer = setInterval(() => {
+			if (!document.hidden) this.load();
+		}, 15_000);
+		this.#onVis = () => {
+			if (!document.hidden) {
+				this.now = Date.now();
+				if (this.pause && !this.pause.forever && this.pause.expires_at * 1000 <= this.now) {
+					this.pause = null;
+					this.#syncTick();
+				}
+				this.load();
+			}
+		};
+		document.addEventListener('visibilitychange', this.#onVis);
+		this.#syncTick();
 	}
 	stop() {
-		clearInterval(this.#timer);
+		this.#started = false;
+		clearInterval(this.#pollTimer);
+		clearInterval(this.#tickTimer);
+		this.#pollTimer = undefined;
+		this.#tickTimer = undefined;
+		if (this.#onVis) {
+			document.removeEventListener('visibilitychange', this.#onVis);
+			this.#onVis = undefined;
+		}
 	}
 	async set(ttl: number | null) {
 		try {
 			const r = await clientsApi.pauseAll(ttl);
 			this.pause = r.pause;
+			this.#syncTick();
 			const bad = r.peers.filter((p) => !p.ok);
 			app.notify(bad.length ? `Blocking paused here; peer sync failed: ${bad.map((p) => `${p.peer} (${p.error})`).join(', ')}` : `Blocking paused${r.peers.length ? ` on ${r.peers.length + 1} nodes` : ''}`, bad.length ? 'err' : 'ok');
 		} catch (e) {
@@ -36,6 +81,7 @@ class PauseStore {
 	async resume() {
 		try {
 			this.pause = (await clientsApi.resumeAll()).pause;
+			this.#syncTick();
 			app.notify('Blocking resumed');
 		} catch (e) {
 			app.notify(errText(e), 'err');

@@ -20,19 +20,41 @@
 	let tab = $state<'domains' | 'devices'>('domains');
 	let applying = $state(false);
 	let gen = 0;
+	let activeJobId: string | null = null;
+
+	function cancelInFlight() {
+		if (!activeJobId) return;
+		const id = activeJobId;
+		activeJobId = null;
+		impactApi.cancel(id).catch(() => {});
+	}
 
 	async function run(fresh = false) {
 		if (!req) return;
+		cancelInFlight();
 		const my = ++gen;
 		job = null;
 		try {
 			let j = await impactApi.start({ ...req, days, exceptions, fresh });
+			if (my !== gen || !open) {
+				if (!finished(j.state)) impactApi.cancel(j.id).catch(() => {});
+				return;
+			}
 			job = j;
+			activeJobId = finished(j.state) ? null : j.id;
 			while (!finished(j.state) && my === gen && open) {
 				await new Promise((r) => setTimeout(r, 400));
-				if (my !== gen) return;
+				if (my !== gen || !open) {
+					cancelInFlight();
+					return;
+				}
 				j = await impactApi.get(j.id);
+				if (my !== gen || !open) {
+					if (!finished(j.state)) impactApi.cancel(j.id).catch(() => {});
+					return;
+				}
 				job = j;
+				activeJobId = finished(j.state) ? null : j.id;
 			}
 		} catch (e) {
 			if (my === gen) app.notify(errText(e), 'err');
@@ -46,14 +68,24 @@
 			exceptions = [...(req?.exceptions ?? [])];
 			run();
 		}
-		if (!open) gen++;
+		if (!open) {
+			gen++;
+			cancelInFlight();
+		}
 		last = key;
+	});
+
+	$effect(() => () => {
+		gen++;
+		cancelInFlight();
 	});
 
 	async function cancel() {
 		if (!job) return;
+		const id = job.id;
+		activeJobId = null;
 		gen++;
-		job = await impactApi.cancel(job.id).catch(() => job);
+		job = await impactApi.cancel(id).catch(() => job);
 	}
 	function allow(domain: string) {
 		if (!exceptions.includes(domain)) exceptions = [...exceptions, domain];
@@ -189,7 +221,7 @@
 
 		<div class="flex justify-end gap-2 border-t border-line pt-3">
 			<button class="btn" data-testid="impact-close" onclick={() => (open = false)}>Close</button>
-			{#if onapply && !app.readOnly}
+			{#if onapply && app.isAdmin}
 				<button class="btn-primary" disabled={applying || job?.state !== 'done'} onclick={apply}>{applying ? 'Applying…' : exceptions.length ? `${applyLabel} with ${exceptions.length} exception${exceptions.length > 1 ? 's' : ''}` : applyLabel}</button>
 			{/if}
 		</div>

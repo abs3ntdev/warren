@@ -68,6 +68,7 @@
 	);
 
 	function toggle(id: string, on: boolean) {
+		if (!app.isAdmin) return;
 		const s = new Set(selected);
 		if (on) s.add(id);
 		else s.delete(id);
@@ -175,11 +176,11 @@
 						{@const tot = ov?.entries ?? l.live?.entries ?? 0}
 						{@const uniq = ov?.unique ?? l.live?.unique ?? 0}
 						<label
-							class="card flex cursor-pointer gap-3 p-3 {on ? 'border-accent/70' : ''} {on && redundantIds.has(l.id) ? 'border-warn' : ''}"
+							class="card flex gap-3 p-3 {app.isAdmin ? 'cursor-pointer' : ''} {on ? 'border-accent/70' : ''} {on && redundantIds.has(l.id) ? 'border-warn' : ''}"
 							data-testid="cat-{l.id}"
 							title={l.description}
 						>
-							<input type="checkbox" class="mt-1" checked={on} onchange={(e) => toggle(l.id, e.currentTarget.checked)} aria-label={`${s.p.name} ${l.name}`} />
+							<input type="checkbox" class="mt-1" checked={on} disabled={!app.isAdmin} onchange={(e) => toggle(l.id, e.currentTarget.checked)} aria-label={`${s.p.name} ${l.name}`} />
 							<div class="min-w-0 flex-1">
 								<div class="flex flex-wrap items-center gap-1.5">
 									<span class="font-medium">{l.name}</span>
@@ -234,7 +235,7 @@
 					</span>
 					<button class="btn ml-auto" onclick={() => (preview = !preview)}>{preview ? 'Hide' : 'Preview'} diff</button>
 					<button class="btn" onclick={() => (selected = new Set(enabled))}>Reset</button>
-					<button class="btn-primary" disabled={applying} onclick={apply}>{applying ? 'Applying…' : 'Apply'}</button>
+					<button class="btn-primary" disabled={applying || !app.isAdmin} onclick={apply}>{applying ? 'Applying…' : 'Apply'}</button>
 				</div>
 				{#if preview}
 					<pre class="mt-2 max-h-60 overflow-auto rounded bg-panel2 p-2 font-mono text-xs" data-testid="preview">{[

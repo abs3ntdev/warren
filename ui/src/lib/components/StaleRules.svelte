@@ -88,7 +88,7 @@
 				</select>
 			</label>
 			<label class="flex items-center gap-1.5 text-sm"><input type="checkbox" bind:checked={showAll} /> show active</label>
-			{#if picked.length}<button class="btn-danger" onclick={() => ask(picked)}>Remove {picked.length} selected…</button>{/if}
+			{#if app.isAdmin && picked.length}<button class="btn-danger" onclick={() => ask(picked)}>Remove {picked.length} selected…</button>{/if}
 		</div>
 	</div>
 
@@ -103,14 +103,14 @@
 			<table class="tbl">
 				<thead>
 					<tr>
-						<th class="w-8"><input type="checkbox" aria-label="select all unused" checked={allPicked} onchange={toggleAll} disabled={!removable.length} /></th>
+						<th class="w-8">{#if app.isAdmin}<input type="checkbox" aria-label="select all unused" checked={allPicked} onchange={toggleAll} disabled={!removable.length} />{/if}</th>
 						<th>Rule</th><th>Kind</th><th>Group</th><th>Last matched</th><th class="text-right">Hits</th><th>Source</th><th></th>
 					</tr>
 				</thead>
 				<tbody>
 					{#each rows as r (ruleKey(r))}
 						<tr data-testid="stale-row">
-							<td>{#if r.status !== 'active'}<input type="checkbox" aria-label="select {r.name}" bind:checked={selected[ruleKey(r)]} />{/if}</td>
+							<td>{#if app.isAdmin && r.status !== 'active'}<input type="checkbox" aria-label="select {r.name}" bind:checked={selected[ruleKey(r)]} />{/if}</td>
 							<td class="font-mono text-xs">{r.name}<div class="font-sans text-muted">{r.detail}{#if r.approximate}<span class="ml-1" title="Matched by name, not by the logged rule">· approx.</span>{/if}</div></td>
 							<td><span class="chip bg-panel2">{kindLabel[r.kind]}</span></td>
 							<td class="text-xs">{target(r)}</td>
@@ -120,7 +120,7 @@
 							</td>
 							<td class="text-right text-xs tabular-nums" title="{r.hits_in_window} in the last {data.days} days">{r.hits.toLocaleString()}</td>
 							<td class="text-xs"><span class="chip bg-panel2">{r.source}</span>{#if r.file}<div class="mt-0.5 text-muted">{r.file}</div>{/if}</td>
-							<td class="text-right">{#if r.status !== 'active'}<button class="text-xs text-muted hover:text-block" disabled={busy} onclick={() => quick(r)}>remove</button>{/if}</td>
+							<td class="text-right">{#if app.isAdmin && r.status !== 'active'}<button class="text-xs text-muted hover:text-block" disabled={busy} onclick={() => quick(r)}>remove</button>{/if}</td>
 						</tr>
 					{:else}
 						<tr><td colspan="8" class="py-6 text-center text-sm text-muted">{loading ? 'Loading…' : `Every one of ${data.checked} rules matched in the last ${data.days} days.`}</td></tr>
@@ -140,6 +140,6 @@
 	</ul>
 	<div class="flex justify-end gap-2">
 		<button class="btn" onclick={() => (confirmOpen = false)}>Cancel</button>
-		<button class="btn-danger" disabled={busy} onclick={() => removeRules(confirm)}>Remove {confirm.length}</button>
+		<button class="btn-danger" disabled={busy || !app.isAdmin} onclick={() => removeRules(confirm)}>Remove {confirm.length}</button>
 	</div>
 </Modal>

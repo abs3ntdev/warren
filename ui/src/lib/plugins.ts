@@ -176,18 +176,21 @@ export function normalize(r: Partial<PluginView>): PluginView {
 
 /** Raw `.wasm` upload (not JSON): `POST /plugins/upload`. */
 export async function uploadWasm(file: File): Promise<Inspected> {
-	const { BASE, getToken, mockEnabled, ApiError } = await import('./api');
+	const { BASE, getToken, mockEnabled, handleUnauthorized, ApiError } = await import('./api');
 	const headers: Record<string, string> = { 'Content-Type': 'application/wasm' };
 	const t = getToken();
 	if (t) headers.Authorization = `Bearer ${t}`;
 	const init: RequestInit = { method: 'POST', headers, body: file };
 	let res: Response;
-	if (mockEnabled()) {
+	if ((import.meta.env.DEV || import.meta.env.VITE_MOCK === '1') && mockEnabled()) {
 		const { handle } = await import('./mock');
 		res = await handle(new Request(new URL(`${BASE}/plugins/upload`, location.origin), { ...init, body: await file.arrayBuffer() }));
 	} else res = await fetch(`${BASE}/plugins/upload`, init);
 	const data = await res.json().catch(() => null);
-	if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? 'http_error', data?.error?.message ?? `${res.status}`);
+	if (!res.ok) {
+		if (res.status === 401) handleUnauthorized();
+		throw new ApiError(res.status, data?.error?.code ?? 'http_error', data?.error?.message ?? `${res.status}`);
+	}
 	return data as Inspected;
 }
 

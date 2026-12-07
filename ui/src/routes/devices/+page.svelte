@@ -28,10 +28,14 @@
 	// Numeric IP key: IPv4 before IPv6, both zero-padded so string order is numeric order.
 	const ipKey = (ip: string) => {
 		if (ip.includes(':')) {
-			const [h, t = ''] = ip.split('::');
-			const a = h ? h.split(':') : [];
-			const b = t ? t.split(':') : [];
-			const parts = ip.includes('::') ? [...a, ...Array(8 - a.length - b.length).fill('0'), ...b] : a;
+			const clean = ip.split('%')[0];
+			const halves = clean.split('::');
+			if (halves.length > 2) return '2' + ip;
+			const a = halves[0] ? halves[0].split(':') : [];
+			const b = halves[1] ? halves[1].split(':') : [];
+			const pad = 8 - a.length - b.length;
+			if (halves.length === 2 ? pad < 0 : a.length > 8) return '2' + ip;
+			const parts = halves.length === 2 ? [...a, ...Array<string>(pad).fill('0'), ...b] : a;
 			return '1' + parts.map((x) => x.padStart(4, '0')).join('');
 		}
 		return '0' + ip.split('.').map((x) => x.padStart(3, '0')).join('');
@@ -42,7 +46,7 @@
 		app.devices
 			.filter((d) => {
 				const f = filter.toLowerCase();
-				return !f || d.ip.includes(f) || (d.name ?? '').toLowerCase().includes(f) || (d.mac ?? '').includes(f);
+				return !f || d.ip.toLowerCase().includes(f) || (d.name ?? '').toLowerCase().includes(f) || (d.mac ?? '').toLowerCase().includes(f);
 			})
 			.sort((x, y) => {
 				const [a, b] = [key(x, sort), key(y, sort)];
@@ -129,8 +133,10 @@
 					<td class="text-xs text-muted">{fmtAgo(d.last_seen)}</td>
 					<td class="text-right tabular-nums">{fmtInt(d.queries)}</td>
 					<td class="text-right whitespace-nowrap">
-						<button class="text-xs text-muted hover:text-fg" onclick={() => ((editing = d.ip), (draft = d.source === 'label' ? (d.name ?? '') : ''))}>rename</button>
-						<button class="ml-2 text-xs text-muted hover:text-block" onclick={() => forget(d.ip)}>forget</button>
+						{#if app.isAdmin}
+							<button class="text-xs text-muted hover:text-fg" onclick={() => ((editing = d.ip), (draft = d.source === 'label' ? (d.name ?? '') : ''))}>rename</button>
+							<button class="ml-2 text-xs text-muted hover:text-block" onclick={() => forget(d.ip)}>forget</button>
+						{/if}
 					</td>
 				</tr>
 			{/each}

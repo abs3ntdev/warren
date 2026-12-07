@@ -19,12 +19,21 @@
 	}
 	$effect(() => {
 		load();
-		const t = setInterval(load, 10_000);
-		return () => clearInterval(t);
+		const t = setInterval(() => {
+			if (!document.hidden) load();
+		}, 10_000);
+		const onVis = () => {
+			if (!document.hidden) load();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(t);
+			document.removeEventListener('visibilitychange', onVis);
+		};
 	});
 	const legacy = $derived((rows ?? []).some((r) => r.legacy));
 	// Writes need a server with plugin management (older servers only list).
-	const admin = $derived(!app.readOnly && !legacy);
+	const admin = $derived(app.isAdmin && !legacy);
 	const hasPeers = $derived((rows ?? []).some((r) => r.peers.length));
 	const hooksOf = (r: PluginView) => (r.exports.length ? r.exports : (r.hooks_allow ?? []));
 	const short = (s: string | null | undefined) => (s ? s.slice(0, 12) : '–');
@@ -52,7 +61,7 @@
 	let params = $state('{}');
 	let callOut = $state('');
 	let calling = $state(false);
-	const methodAllowed = $derived(!app.readOnly || (sel?.read_methods ?? []).includes(method));
+	const methodAllowed = $derived(app.isAdmin || (sel?.read_methods ?? []).includes(method));
 	async function callMethod() {
 		if (!sel) return;
 		let p: unknown;
@@ -196,7 +205,19 @@
 
 <div class="grid grid-cols-1 gap-3 lg:grid-cols-2" data-testid="plugin-list">
 	{#each rows ?? [] as r (r.name)}
-		<div class="card min-w-0 cursor-pointer hover:border-accent/50" role="button" tabindex="0" data-testid="plugin-{r.name}" onclick={() => open(r)} onkeydown={(e) => e.key === 'Enter' && open(r)}>
+		<div
+			class="card min-w-0 cursor-pointer hover:border-accent/50"
+			role="button"
+			tabindex="0"
+			data-testid="plugin-{r.name}"
+			onclick={() => open(r)}
+			onkeydown={(e) => {
+				if (e.key === 'Enter' || e.key === ' ') {
+					e.preventDefault();
+					open(r);
+				}
+			}}
+		>
 			<div class="flex items-start justify-between gap-2">
 				<div class="min-w-0">
 					<div class="font-semibold">{r.name}</div>
@@ -311,7 +332,7 @@
 					<h3 class="mb-1 font-medium">Call method</h3>
 					{#if app.readOnly}<p class="mb-1 text-xs text-muted">Read role: only {sel.read_methods.slice(0, 6).join(', ')}… are allowed.</p>{/if}
 					<div class="flex flex-wrap gap-2">
-						{#if !app.readOnly}
+						{#if app.isAdmin}
 							<input class="input w-40 font-mono text-xs" placeholder="method" bind:value={method} data-testid="call-method" />
 						{:else}
 							<select class="input font-mono text-xs" bind:value={method} data-testid="call-method">{#each sel.read_methods as m (m)}<option>{m}</option>{/each}</select>
