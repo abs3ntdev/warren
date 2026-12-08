@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { api } from '#lib/api.ts';
+	import { api, mockEnabled } from '#lib/api.ts';
+	import { connectEvents } from '#lib/sse.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { QTYPE_OPTIONS, fmtDuration, fmtTime, qtypeName, rcodeName } from '#lib/format.ts';
 	import type { Explain, QueryResult, QueryRow, SearchParams } from '#lib/types.ts';
@@ -18,6 +19,7 @@
 	let group = $state(sp.get('group') ?? '');
 	let window_ = $state(sp.get('window') ?? '24h');
 	let live = $state(true);
+	let sseConnected = $state(false);
 
 	const MAX_LIVE_ROWS = 1000;
 	const MAX_EXPLAIN_CACHE = 200;
@@ -99,9 +101,37 @@
 		}
 	}
 
+	function matchesFilters(r: QueryRow): boolean {
+		if (!app.includeSystem && r.system) return false;
+		const cf = client.trim();
+		if (cf && r.client !== cf) return false;
+		if (result && r.result !== result) return false;
+		if (qtype && r.qtype !== Number(qtype)) return false;
+		if (group && r.group !== group) return false;
+		const df = domain.trim().toLowerCase().replace(/\.$/, '');
+		if (df) {
+			const name = r.name.toLowerCase().replace(/\.$/, '');
+			if (df.startsWith('*.') || df.startsWith('.')) {
+				const suffix = df.replace(/^\*?\./, '');
+				if (suffix && name !== suffix && !name.endsWith(`.${suffix}`)) return false;
+			} else if (!name.includes(df)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	function pushLiveRow(r: QueryRow) {
+		if (!live || !matchesFilters(r)) return;
+		const c = key(r);
+		if (rows.slice(0, 50).some((x) => x._c === c)) return;
+		const next = [tag(r), ...rows];
+		rows = next.length > MAX_LIVE_ROWS ? next.slice(0, MAX_LIVE_ROWS) : next;
+	}
+
 	/** Live tail: fetch rows newer than the newest one shown and prepend them. */
 	async function poll() {
-		if (!live || loading || polling || document.hidden) return;
+		if (!live || sseConnected || loading || polling || document.hidden) return;
 		polling = true;
 		const g = gen;
 		try {
@@ -130,9 +160,22 @@
 	});
 
 	$effect(() => {
+		if (!live || mockEnabled()) {
+			sseConnected = false;
+			return;
+		}
+		return connectEvents({
+			onQuery: pushLiveRow,
+			onState: (connected) => {
+				sseConnected = connected;
+			}
+		});
+	});
+
+	$effect(() => {
 		const t = setInterval(poll, 3000);
 		const onVis = () => {
-			if (!document.hidden) poll();
+			if (!document.hidden && !sseConnected) poll();
 		};
 		document.addEventListener('visibilitychange', onVis);
 		return () => {
@@ -173,7 +216,7 @@
 <PageHeader title="Query log" sub="Newest first. Click a row for the resolution chain.">
 	{#snippet actions()}
 		<label class="flex items-center gap-2 text-sm text-muted" title="Health checks and the server's own lookups (stats.system)"><input type="checkbox" data-testid="include-system" checked={app.includeSystem} onchange={(e) => app.setIncludeSystem(e.currentTarget.checked)} class="accent-[var(--color-accent)]" /> system</label>
-		<label class="flex items-center gap-2 text-sm text-muted"><input type="checkbox" bind:checked={live} class="accent-[var(--color-accent)]" /> live</label>
+		<label class="flex items-center gap-2 text-sm text-muted"><input type="checkbox" bind:checked={live} class="accent-[var(--color-accent)]" /> live{#if live && sseConnected}<span class="text-xs text-accent">· SSE</span>{/if}</label>
 	{/snippet}
 </PageHeader>
 

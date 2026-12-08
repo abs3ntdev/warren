@@ -11,18 +11,17 @@ class PauseStore {
 	#started = false;
 
 	#syncTick() {
-		const needsTick = this.#started && !!this.pause && !this.pause.forever;
-		if (needsTick && !this.#tickTimer) {
+		// Keep a 1s clock while visible so both global and per-client pause countdowns stay live.
+		if (this.#started && !this.#tickTimer) {
 			this.now = Date.now();
 			this.#tickTimer = setInterval(() => {
 				if (document.hidden) return;
 				this.now = Date.now();
 				if (this.pause && !this.pause.forever && this.pause.expires_at * 1000 <= this.now) {
 					this.pause = null;
-					this.#syncTick();
 				}
 			}, 1000);
-		} else if (!needsTick && this.#tickTimer) {
+		} else if (!this.#started && this.#tickTimer) {
 			clearInterval(this.#tickTimer);
 			this.#tickTimer = undefined;
 		}

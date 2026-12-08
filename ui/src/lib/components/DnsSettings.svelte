@@ -10,6 +10,8 @@
 		type DnsValue,
 		type EcsConfig,
 		type Forwarder,
+		type RecursorConfig,
+		type UpstreamMode,
 		type UpstreamPoolConfig,
 		type UpstreamStrategy,
 		type WebhookConfig,
@@ -56,7 +58,16 @@
 	const disabled = $derived(busy || app.readOnly || externalDirty || stale);
 	const lines = (value: DnsValue | undefined) => (Array.isArray(value) ? value.join('\n') : '');
 	const split = (text: string) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+	const DEFAULT_RECURSOR: RecursorConfig = {
+		dnssec: true,
+		ns_cache_size: 1024,
+		record_cache_size: 1024,
+		max_recursion_depth: 24,
+		root_hints_file: null
+	};
 	const forwarders = $derived((values.forwarders ?? []) as Forwarder[]);
+	const upstreamMode = $derived(((values['upstream.mode'] as UpstreamMode | null | undefined) ?? 'forward'));
+	const recursor = $derived(((values['upstream.recursor'] as RecursorConfig | null | undefined) ?? DEFAULT_RECURSOR));
 	const ecs = $derived((values['upstream.ecs'] as EcsConfig | null | undefined) ?? null);
 	const ecsEnabled = $derived(Boolean(ecs?.enabled));
 	const responseMode = $derived(((values['blocking.response_mode'] as BlockResponseMode | null | undefined) ?? 'nxdomain'));
@@ -106,7 +117,11 @@
 			if (key.startsWith('server.tls.') && !tlsEnabled) continue;
 			if (key.startsWith('server.tls.acme.') && certificateMode !== 'acme') continue;
 			if (key.startsWith('server.tls.') && !doc.tls_enabled) {
-				if (value === null || value === false || (Array.isArray(value) && !value.length)) continue;
+				if (key === 'server.tls.pad_responses') {
+					if (value === null || value === true) continue;
+				} else if (value === null || value === false || (Array.isArray(value) && !value.length)) {
+					continue;
+				}
 				if (key === 'server.tls.ddr' && value && typeof value === 'object' && !(value as DdrConfig).enabled) continue;
 			}
 			if (canonical(value) !== canonical(doc.values[key])) out[key] = value;
@@ -166,6 +181,13 @@
 
 	function set(key: string, value: DnsValue) {
 		values[key] = value;
+	}
+
+	function updateRecursor(patch: Partial<RecursorConfig>) {
+		const base: RecursorConfig = { ...DEFAULT_RECURSOR, ...recursor };
+		const next: RecursorConfig = { ...base, ...patch };
+		if (!next.root_hints_file) next.root_hints_file = null;
+		set('upstream.recursor', next);
 	}
 
 	function syncPools(rows: PoolRow[]) {
@@ -328,6 +350,22 @@
 		<div class="grid min-w-0 gap-4 lg:grid-cols-2">
 			<div class="min-w-0 space-y-3">
 				<h3 class="label">Upstream resolution · reload</h3>
+				<label class="block text-sm">Resolution mode<select class="input mt-1 w-full" aria-label="Resolution mode" value={upstreamMode} onchange={(e) => set('upstream.mode', e.currentTarget.value as UpstreamMode)}><option value="forward">Forward</option><option value="recursive">Recursive (root + DNSSEC)</option></select></label>
+				{#if upstreamMode === 'recursive'}
+				<div class="rounded-lg border border-line p-3 space-y-3">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span class="text-xs font-medium text-muted uppercase">Recursive resolver options</span>
+						<span class="chip bg-panel2 text-muted">{recursor.dnssec ? 'DNSSEC on' : 'DNSSEC off'}</span>
+					</div>
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={recursor.dnssec !== false} onchange={(e) => updateRecursor({ dnssec: e.currentTarget.checked })} />Validate DNSSEC signatures</label>
+					<div class="grid gap-3 sm:grid-cols-3">
+						<label class="block text-sm">NS cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.ns_cache_size} oninput={(e) => updateRecursor({ ns_cache_size: e.currentTarget.valueAsNumber })} /></label>
+						<label class="block text-sm">Record cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.record_cache_size} oninput={(e) => updateRecursor({ record_cache_size: e.currentTarget.valueAsNumber })} /></label>
+						<label class="block text-sm">Max recursion depth<input class="input mt-1 w-full" type="number" min="1" max="64" value={recursor.max_recursion_depth} oninput={(e) => updateRecursor({ max_recursion_depth: e.currentTarget.valueAsNumber })} /></label>
+					</div>
+					<label class="block text-sm">Root hints file (optional)<input class="input mt-1 w-full font-mono text-xs" placeholder="Blank uses built-in IANA root hints" value={recursor.root_hints_file ?? ''} oninput={(e) => updateRecursor({ root_hints_file: e.currentTarget.value.trim() || null })} /></label>
+				</div>
+				{/if}
 				<label class="block text-sm">Upstream servers, one per line<textarea class="input mt-1 min-h-24 w-full font-mono text-xs" aria-label="Upstream servers" value={lines(values['upstream.servers'])} oninput={(e) => set('upstream.servers', split(e.currentTarget.value))}></textarea></label>
 				<p class="text-xs text-muted">UDP: udp://1.1.1.1:53 · TCP: tcp://1.1.1.1:53 · TLS: tls://1.1.1.1:853#cloudflare-dns.com · HTTPS: https://1.1.1.1/dns-query#cloudflare-dns.com. Use h3:// for HTTP/3, quic:// for DoQ, or paste a supported sdns:// resolver stamp.</p>
 				<p class="text-xs text-muted">For a literal HTTPS endpoint, #dns-name sets its certificate identity. Without it the certificate must cover the IP. Hostname endpoints need a bootstrap resolver. Credentials and query strings are not supported.</p>
@@ -459,6 +497,8 @@
 				<h3 class="label">Server identity · reload</h3>
 				<label class="block text-sm">Server NSID (RFC 5001, applies on reload)<input class="input mt-1 w-full font-mono text-xs" aria-label="Server NSID" placeholder="Blank disables NSID" value={String(values['server.nsid'] ?? '')} oninput={(e) => set('server.nsid', e.currentTarget.value.trim() || null)} /></label>
 				<p class="text-xs text-muted">Returned in EDNS0 option 3 when clients request NSID. Updates live on reload without restarting listeners.</p>
+				<label class="flex items-center gap-2 pt-1 text-sm"><input type="checkbox" checked={values['server.dns_cookies'] !== false} onchange={(e) => set('server.dns_cookies', e.currentTarget.checked)} />DNS Cookies (RFC 7873)</label>
+				<p class="text-xs text-muted">Mitigates off-path spoofing and reflection on UDP. Applies live on reload without restarting listeners.</p>
 			</div>
 			<div class="rounded-lg border border-line p-3 space-y-2">
 				<h3 class="label">Cluster temp-rules sync · reload</h3>
@@ -476,8 +516,8 @@
 			</div>
 			<label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={tlsEnabled} />Enable encrypted DNS listeners</label>
 			{#if tlsEnabled}
-			<div class="grid gap-3 lg:grid-cols-3">
-				{#each [['dot_listen', 'DoT'], ['doh_listen', 'DoH'], ['doq_listen', 'DoQ']] as [key, label]}
+			<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+				{#each [['dot_listen', 'DoT'], ['doh_listen', 'DoH'], ['doh3_listen', 'DoH3'], ['doq_listen', 'DoQ']] as [key, label]}
 				<label class="block text-sm">{label} addresses, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`${label} listener addresses`} value={lines(values[`server.tls.${key}`])} oninput={(e) => set(`server.tls.${key}`, split(e.currentTarget.value))}></textarea></label>
 				{/each}
 			</div>
@@ -487,8 +527,9 @@
 			</div>
 			<div class="grid gap-3 lg:grid-cols-2">
 				<label class="block text-sm">Trusted proxies (DoH X-Forwarded-For, CIDRs one per line)<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Trusted proxies" value={lines(values['server.tls.trusted_proxies'])} oninput={(e) => set('server.tls.trusted_proxies', split(e.currentTarget.value))}></textarea></label>
-				<div class="flex items-center pt-2">
+				<div class="flex flex-col justify-center gap-2 pt-2">
 					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['server.tls.client_id'])} onchange={(e) => set('server.tls.client_id', e.currentTarget.checked)} />Extract ClientID from DoH path / DoT & DoQ SNI</label>
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={values['server.tls.pad_responses'] !== false} onchange={(e) => set('server.tls.pad_responses', e.currentTarget.checked)} />EDNS0 padding (RFC 8467)</label>
 				</div>
 			</div>
 			<div class="rounded-lg border border-line p-3 space-y-3">

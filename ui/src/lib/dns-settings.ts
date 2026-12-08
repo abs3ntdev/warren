@@ -1,6 +1,15 @@
 import { api } from './api';
 
 export type UpstreamStrategy = 'race_all' | 'fastest_n' | 'strict_order';
+export type UpstreamMode = 'forward' | 'recursive';
+
+export interface RecursorConfig {
+	dnssec: boolean;
+	ns_cache_size: number;
+	record_cache_size: number;
+	max_recursion_depth: number;
+	root_hints_file?: string | null;
+}
 
 export interface UpstreamPoolConfig {
 	servers: string[];
@@ -54,6 +63,7 @@ export type DnsValue =
 	| null
 	| Record<string, unknown>
 	| Record<string, UpstreamPoolConfig>
+	| RecursorConfig
 	| EcsConfig
 	| DdrConfig
 	| WebhookConfig[]

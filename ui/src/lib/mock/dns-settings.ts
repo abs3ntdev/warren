@@ -9,6 +9,8 @@ import type {
 	DnsSettingsPreview,
 	DnsValue,
 	EcsConfig,
+	RecursorConfig,
+	UpstreamMode,
 	UpstreamPoolConfig,
 	UpstreamStrategy,
 	WebhookConfig,
@@ -25,10 +27,19 @@ type Context = {
 };
 
 const STRATEGIES: readonly UpstreamStrategy[] = ['race_all', 'fastest_n', 'strict_order'];
+const UPSTREAM_MODES: readonly UpstreamMode[] = ['forward', 'recursive'];
 const RESPONSE_MODES: readonly BlockResponseMode[] = ['nxdomain', 'zero_ip', 'nodata', 'refused', 'custom_ip'];
 const WEBHOOK_FORMATS: readonly WebhookFormat[] = ['generic', 'discord', 'slack', 'gotify', 'apprise'];
 
 const fields: Record<string, DnsValue> = {
+	'upstream.mode': 'forward',
+	'upstream.recursor': {
+		dnssec: true,
+		ns_cache_size: 1024,
+		record_cache_size: 1024,
+		max_recursion_depth: 24,
+		root_hints_file: null
+	},
 	'upstream.servers': ['udp://1.1.1.1:53'],
 	'upstream.timeout_ms': 2000,
 	'upstream.bootstrap_servers': [],
@@ -45,10 +56,13 @@ const fields: Record<string, DnsValue> = {
 	'server.listen': ['0.0.0.0:53'],
 	'server.http_listen': '127.0.0.1:8053',
 	'server.nsid': null,
+	'server.dns_cookies': true,
 	'server.tls.dot_listen': null,
 	'server.tls.doh_listen': null,
+	'server.tls.doh3_listen': null,
 	'server.tls.doq_listen': null,
 	'server.tls.doh_path': null,
+	'server.tls.pad_responses': null,
 	'server.tls.cert_file': null,
 	'server.tls.key_file': null,
 	'server.tls.acl': null,
@@ -68,7 +82,8 @@ const fields: Record<string, DnsValue> = {
 	'cluster.sync.sync_temp_rules': true
 };
 
-const isRestartField = (field: string) => field !== 'server.nsid' && field.startsWith('server.');
+const isRestartField = (field: string) =>
+	field !== 'server.nsid' && field !== 'server.dns_cookies' && field.startsWith('server.');
 
 function canonical(value: unknown): string {
 	if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -113,11 +128,12 @@ function document(config: Record<string, unknown>, ctx: Context): DnsSettingsDoc
 	);
 	// Defaults inside an enabled TLS block mirror the server's TlsConfig defaults.
 	if (tls) {
-		for (const key of ['dot_listen', 'doh_listen', 'doq_listen', 'acl', 'trusted_proxies']) {
+		for (const key of ['dot_listen', 'doh_listen', 'doh3_listen', 'doq_listen', 'acl', 'trusted_proxies']) {
 			values[`server.tls.${key}`] ??= [];
 		}
 		values['server.tls.doh_path'] ??= '/dns-query';
 		values['server.tls.client_id'] ??= false;
+		values['server.tls.pad_responses'] ??= true;
 		values['server.tls.ddr'] ??= { enabled: false, ipv4: [], ipv6: [], ttl: 3600 };
 	}
 	return {
@@ -187,12 +203,31 @@ function validate(config: Record<string, unknown>, selected: string[]) {
 	if (!Array.isArray(bootstrap) || !bootstrap.every((v) => typeof v === 'string' && endpoint(v, false, true))) {
 		throw new Error('Bootstrap servers must be literal UDP endpoints');
 	}
+	const mode = (at(config, 'upstream.mode') ?? 'forward') as UpstreamMode;
+	if (!UPSTREAM_MODES.includes(mode)) {
+		throw new Error(`upstream.mode must be one of: ${UPSTREAM_MODES.join(', ')}`);
+	}
+	const recursor = at(config, 'upstream.recursor') as RecursorConfig | undefined;
+	if (recursor !== undefined && recursor !== null) {
+		if (typeof recursor !== 'object' || Array.isArray(recursor)) {
+			throw new Error('upstream.recursor must be an object');
+		}
+		if (!Number.isInteger(recursor.ns_cache_size) || recursor.ns_cache_size < 1) {
+			throw new Error('upstream.recursor.ns_cache_size must be a positive integer');
+		}
+		if (!Number.isInteger(recursor.record_cache_size) || recursor.record_cache_size < 1) {
+			throw new Error('upstream.recursor.record_cache_size must be a positive integer');
+		}
+		if (!Number.isInteger(recursor.max_recursion_depth) || recursor.max_recursion_depth < 1 || recursor.max_recursion_depth > 64) {
+			throw new Error('upstream.recursor.max_recursion_depth must be an integer between 1 and 64');
+		}
+	}
 	for (const field of ['upstream.servers', 'upstream.fallback_servers']) {
 		const servers = at(config, field) ?? fields[field];
 		if (
 			(selected.includes(field) || selected.includes('upstream.bootstrap_servers')) &&
 			(!Array.isArray(servers) ||
-				(!servers.length && field === 'upstream.servers') ||
+				(!servers.length && field === 'upstream.servers' && mode !== 'recursive') ||
 				servers.some((v) => typeof v !== 'string' || !endpoint(v, !!bootstrap.length)))
 		) {
 			throw new Error(`${field} must contain valid resolver endpoints. Hostnames need bootstrap servers.`);

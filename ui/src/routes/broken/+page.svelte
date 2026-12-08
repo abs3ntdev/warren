@@ -2,7 +2,8 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { api } from '#lib/api.ts';
+	import { api, mockEnabled } from '#lib/api.ts';
+	import { connectEvents } from '#lib/sse.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, rcodeName } from '#lib/format.ts';
 	import type { Explain, QueryRow, TriageResponse } from '#lib/types.ts';
@@ -16,6 +17,7 @@
 	let rows = $state<QueryRow[]>([]);
 	let error = $state('');
 	let live = $state(true);
+	let sseConnected = $state(false);
 	let windowMin = $state(10);
 	let ttl = $state(3600);
 	let explainFor = $state<string | null>(null);
@@ -88,8 +90,28 @@
 
 	$effect(() => {
 		if (picked) load();
-		const t = setInterval(() => live && !document.hidden && load(), 2500);
+		const t = setInterval(() => live && !sseConnected && !document.hidden && load(), 2500);
 		return () => clearInterval(t);
+	});
+
+	$effect(() => {
+		if (!picked || !live || mockEnabled()) {
+			sseConnected = false;
+			return;
+		}
+		return connectEvents({
+			client: picked,
+			blocked: true,
+			onQuery: (r) => {
+				if (!failed(r)) return;
+				const k = key(r);
+				if (rows.some((x) => key(x) === k)) return;
+				rows = [r, ...rows].sort((a, z) => z.ts.localeCompare(a.ts)).slice(0, 2000);
+			},
+			onState: (connected) => {
+				sseConnected = connected;
+			}
+		});
 	});
 
 	interface Group_ {
@@ -201,7 +223,7 @@
 	<div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm">
 		<span class="text-muted">
 			Watching <a class="font-medium text-fg hover:underline" href={`/clients/${encodeURIComponent(picked)}`}>{app.deviceName(picked) ?? picked}</a>
-			{#if live}<span class="ml-2 inline-block h-2 w-2 animate-pulse rounded-full bg-accent"></span>{/if}
+			{#if live}<span class="ml-2 inline-block h-2 w-2 animate-pulse rounded-full bg-accent"></span>{#if sseConnected}<span class="ml-1.5 text-xs text-accent">SSE</span>{/if}{/if}
 		</span>
 		{#if !app.readOnly}
 			<label class="flex items-center gap-2 text-muted">
