@@ -651,9 +651,12 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
         vals["upstream.recursor"],
         json!({
             "dnssec": true,
-            "ns_cache_size": 1024,
-            "record_cache_size": 1024,
+            "ns_cache_size": 4096,
+            "record_cache_size": 65536,
+            "validation_cache_size": 8192,
             "max_recursion_depth": 24,
+            "ipv4_only": false,
+            "prime": true,
             "root_hints_file": null
         })
     );
@@ -680,7 +683,10 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
             "dnssec": false,
             "ns_cache_size": 2048,
             "record_cache_size": 4096,
+            "validation_cache_size": 2048,
             "max_recursion_depth": 16,
+            "ipv4_only": true,
+            "prime": false,
             "root_hints_file": null
         },
         "server.dns_cookies": false
@@ -726,7 +732,10 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
     assert!(!live.upstream.recursor.dnssec);
     assert_eq!(live.upstream.recursor.ns_cache_size, 2048);
     assert_eq!(live.upstream.recursor.record_cache_size, 4096);
+    assert_eq!(live.upstream.recursor.validation_cache_size, 2048);
     assert_eq!(live.upstream.recursor.max_recursion_depth, 16);
+    assert!(live.upstream.recursor.ipv4_only);
+    assert!(!live.upstream.recursor.prime);
     assert!(live.upstream.recursor.root_hints_file.is_none());
     assert!(!live.server.dns_cookies);
     assert!(

@@ -277,6 +277,12 @@ impl Server {
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;
         *server.tasks.lock().await = tasks;
+        if cfg.upstream.mode == crate::config::UpstreamMode::Recursive
+            && cfg.upstream.recursor.prime
+            && let Some(rec) = server.resolver.recursor()
+        {
+            rec.spawn_prime();
+        }
         server.config_changed(&cfg, "start");
         server.snapshot(&cfg, "start");
         server.sync.note_reload(&cfg, "start");
@@ -296,6 +302,7 @@ impl Server {
             .context("server started without a config path")?;
         let cfg = Config::load(path)?;
         let old = self.resolver.config();
+        let old_recursor = self.resolver.recursor();
         let cache_schedule_changed = (
             old.cache.enabled,
             old.cache.persist,
@@ -306,6 +313,15 @@ impl Server {
             cfg.cache.persist_interval_secs,
         );
         self.resolver.reload(&cfg)?;
+        if cfg.upstream.mode == crate::config::UpstreamMode::Recursive
+            && cfg.upstream.recursor.prime
+            && let Some(rec) = self.resolver.recursor()
+            && !old_recursor
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, &rec))
+        {
+            rec.spawn_prime();
+        }
         self.acl.store(Arc::new(AclSnapshot::from_config(&cfg)));
         self.reload_gen.fetch_add(1, Ordering::Release);
         if cache_schedule_changed {

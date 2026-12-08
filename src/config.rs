@@ -452,8 +452,16 @@ fn default_true() -> bool {
     true
 }
 
-fn default_recursor_cache() -> usize {
-    1024
+fn default_recursor_ns_cache() -> usize {
+    4096
+}
+
+fn default_recursor_record_cache() -> usize {
+    65536
+}
+
+fn default_recursor_validation_cache() -> usize {
+    8192
 }
 
 fn default_recursion_limit() -> u8 {
@@ -467,15 +475,26 @@ pub struct RecursorConfig {
     /// Enable local cryptographic DNSSEC validation via ring and the IANA root trust anchor.
     #[serde(default = "default_true")]
     pub dnssec: bool,
-    /// Maximum nameserver delegation entries cached by the recursor (default 1024).
-    #[serde(default = "default_recursor_cache")]
+    /// Maximum nameserver delegation entries cached by the recursor (default 4096).
+    #[serde(default = "default_recursor_ns_cache")]
     pub ns_cache_size: usize,
-    /// Maximum DNS response entries cached internally by the recursor (default 1024).
-    #[serde(default = "default_recursor_cache")]
+    /// Maximum DNS response entries cached internally by the recursor (default 65536).
+    #[serde(default = "default_recursor_record_cache")]
     pub record_cache_size: usize,
+    /// Maximum DNSSEC cryptographic validation entries cached by the recursor (default 8192).
+    #[serde(default = "default_recursor_validation_cache")]
+    pub validation_cache_size: usize,
     /// Maximum recursion depth for iterative queries (default 24).
     #[serde(default = "default_recursion_limit")]
     pub max_recursion_depth: u8,
+    /// Force IPv4-only outbound recursive queries (default false; when false, IPv6 availability
+    /// is auto-detected from the host routing table and IPv6 nameservers are skipped if no IPv6
+    /// route exists).
+    #[serde(default)]
+    pub ipv4_only: bool,
+    /// Warm root and common TLD nameserver caches in the background on startup and reload (default true).
+    #[serde(default = "default_true")]
+    pub prime: bool,
     /// Optional path to a BIND-format root hints file (defaults to built-in IANA root hints).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_hints_file: Option<PathBuf>,
@@ -485,9 +504,12 @@ impl Default for RecursorConfig {
     fn default() -> Self {
         Self {
             dnssec: true,
-            ns_cache_size: default_recursor_cache(),
-            record_cache_size: default_recursor_cache(),
+            ns_cache_size: default_recursor_ns_cache(),
+            record_cache_size: default_recursor_record_cache(),
+            validation_cache_size: default_recursor_validation_cache(),
             max_recursion_depth: default_recursion_limit(),
+            ipv4_only: false,
+            prime: true,
             root_hints_file: None,
         }
     }
@@ -1830,10 +1852,11 @@ impl Config {
         }
         if u.recursor.ns_cache_size == 0
             || u.recursor.record_cache_size == 0
+            || u.recursor.validation_cache_size == 0
             || u.recursor.max_recursion_depth == 0
         {
             bail!(
-                "upstream.recursor: `ns_cache_size`, `record_cache_size` and `max_recursion_depth` must be > 0"
+                "upstream.recursor: `ns_cache_size`, `record_cache_size`, `validation_cache_size` and `max_recursion_depth` must be > 0"
             );
         }
         for s in &u.bootstrap_servers {

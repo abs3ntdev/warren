@@ -60,9 +60,12 @@
 	const split = (text: string) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 	const DEFAULT_RECURSOR: RecursorConfig = {
 		dnssec: true,
-		ns_cache_size: 1024,
-		record_cache_size: 1024,
+		ns_cache_size: 4096,
+		record_cache_size: 65536,
+		validation_cache_size: 8192,
 		max_recursion_depth: 24,
+		ipv4_only: false,
+		prime: true,
 		root_hints_file: null
 	};
 	const forwarders = $derived((values.forwarders ?? []) as Forwarder[]);
@@ -358,9 +361,12 @@
 						<span class="chip bg-panel2 text-muted">{recursor.dnssec ? 'DNSSEC on' : 'DNSSEC off'}</span>
 					</div>
 					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={recursor.dnssec !== false} onchange={(e) => updateRecursor({ dnssec: e.currentTarget.checked })} />Validate DNSSEC signatures</label>
-					<div class="grid gap-3 sm:grid-cols-3">
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(recursor.ipv4_only)} onchange={(e) => updateRecursor({ ipv4_only: e.currentTarget.checked })} />Force IPv4-only queries (auto-detects IPv6 when off)</label>
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={recursor.prime !== false} onchange={(e) => updateRecursor({ prime: e.currentTarget.checked })} />Prime root &amp; common TLD caches on startup</label>
+					<div class="grid gap-3 sm:grid-cols-2">
 						<label class="block text-sm">NS cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.ns_cache_size} oninput={(e) => updateRecursor({ ns_cache_size: e.currentTarget.valueAsNumber })} /></label>
 						<label class="block text-sm">Record cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.record_cache_size} oninput={(e) => updateRecursor({ record_cache_size: e.currentTarget.valueAsNumber })} /></label>
+						<label class="block text-sm">Validation cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.validation_cache_size ?? DEFAULT_RECURSOR.validation_cache_size} oninput={(e) => updateRecursor({ validation_cache_size: e.currentTarget.valueAsNumber })} /></label>
 						<label class="block text-sm">Max recursion depth<input class="input mt-1 w-full" type="number" min="1" max="64" value={recursor.max_recursion_depth} oninput={(e) => updateRecursor({ max_recursion_depth: e.currentTarget.valueAsNumber })} /></label>
 					</div>
 					<label class="block text-sm">Root hints file (optional)<input class="input mt-1 w-full font-mono text-xs" placeholder="Blank uses built-in IANA root hints" value={recursor.root_hints_file ?? ''} oninput={(e) => updateRecursor({ root_hints_file: e.currentTarget.value.trim() || null })} /></label>

@@ -7,7 +7,10 @@ export interface RecursorConfig {
 	dnssec: boolean;
 	ns_cache_size: number;
 	record_cache_size: number;
+	validation_cache_size: number;
 	max_recursion_depth: number;
+	ipv4_only: boolean;
+	prime: boolean;
 	root_hints_file?: string | null;
 }
 

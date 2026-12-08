@@ -695,6 +695,10 @@ impl Resolver {
     pub fn cache(&self) -> Arc<Cache> {
         self.rt().cache.clone()
     }
+    /// Active native recursive resolver, if `upstream.mode` is `recursive`.
+    pub fn recursor(&self) -> Option<Arc<crate::upstream::recursor::LocalRecursor>> {
+        self.rt().recursor.clone()
+    }
     pub fn temp_rules(&self) -> &TempRules {
         &self.inner.temp
     }

@@ -5,11 +5,12 @@
 //! trust anchor).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Record, RecordType};
+use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::recursor::{
@@ -102,6 +103,51 @@ pub fn parse_root_hints(text: &str) -> Result<Vec<IpAddr>> {
     Ok(addrs)
 }
 
+const PRIME_TIMEOUT: Duration = Duration::from_secs(4);
+const PRIME_CONCURRENCY: usize = 4;
+const PRIME_TLDS: &[&str] = &[
+    "com.", "net.", "org.", "io.", "dev.", "app.", "co.", "gg.", "cloud.", "me.",
+];
+
+/// Probe the host routing table for IPv6 reachability without sending any packets.
+fn has_ipv6_route() -> bool {
+    std::net::UdpSocket::bind("[::]:0")
+        .and_then(|s| s.connect("[2001:4860:4860::8888]:53"))
+        .is_ok()
+}
+
+fn build_recursor_options(
+    roots: &[IpAddr],
+    cfg: &RecursorConfig,
+    allow_loopback: bool,
+    ipv4_only: bool,
+) -> (Vec<IpAddr>, RecursorOptions) {
+    let effective_roots = if ipv4_only {
+        let v4: Vec<IpAddr> = roots.iter().copied().filter(IpAddr::is_ipv4).collect();
+        if v4.is_empty() { roots.to_vec() } else { v4 }
+    } else {
+        roots.to_vec()
+    };
+    let mut opts = RecursorOptions {
+        ns_cache_size: cfg.ns_cache_size.max(1),
+        response_cache_size: cfg.record_cache_size.max(1) as u64,
+        recursion_limit: cfg.max_recursion_depth.max(1),
+        ns_recursion_limit: cfg.max_recursion_depth.max(1),
+        // RFC 9156 relaxed QNAME minimization: continue past intermediate NXDOMAINs so
+        // non-RFC-8020 authoritative servers (e.g. twtrdns.net empty non-terminals) still resolve.
+        qname_minimization: QNameMinimization::Relaxed,
+        ..RecursorOptions::default()
+    };
+    if ipv4_only {
+        opts.deny_server.push("::/0".parse().unwrap());
+    }
+    if allow_loopback {
+        opts.allow_server.push("127.0.0.0/8".parse().unwrap());
+        opts.allow_server.push("::1/128".parse().unwrap());
+    }
+    (effective_roots, opts)
+}
+
 /// Native iterative recursive resolver with optional local DNSSEC validation.
 pub struct LocalRecursor {
     /// Primary recursor (validating when `dnssec` is true, security-unaware when false).
@@ -135,31 +181,34 @@ impl LocalRecursor {
         if roots.is_empty() {
             bail!("recursor requires at least one root hint address");
         }
-        let mut opts = RecursorOptions {
-            ns_cache_size: cfg.ns_cache_size.max(1),
-            response_cache_size: cfg.record_cache_size.max(1) as u64,
-            recursion_limit: cfg.max_recursion_depth.max(1),
-            ns_recursion_limit: cfg.max_recursion_depth.max(1),
-            qname_minimization: QNameMinimization::Strict,
-            ..RecursorOptions::default()
-        };
-        if allow_loopback {
-            opts.allow_server.push("127.0.0.0/8".parse().unwrap());
-            opts.allow_server.push("::1/128".parse().unwrap());
+        let ipv4_only = cfg.ipv4_only || (!allow_loopback && !has_ipv6_route());
+        let (effective_roots, opts) = build_recursor_options(roots, cfg, allow_loopback, ipv4_only);
+        if ipv4_only {
+            tracing::info!(
+                mode = if cfg.ipv4_only {
+                    "configured"
+                } else {
+                    "auto-detected"
+                },
+                roots = effective_roots.len(),
+                "recursive resolver using IPv4-only mode"
+            );
         }
 
         let provider = TokioRuntimeProvider::default();
         if cfg.dnssec {
+            let mut dnssec_cfg = DnssecConfig::default();
+            dnssec_cfg.validation_cache_size = Some(cfg.validation_cache_size.max(1));
             let primary = Recursor::new(
-                roots,
-                DnssecPolicy::ValidateWithStaticKey(DnssecConfig::default()),
+                &effective_roots,
+                DnssecPolicy::ValidateWithStaticKey(dnssec_cfg),
                 None,
                 opts.clone(),
                 provider.clone(),
             )
             .map_err(|e| anyhow!("initializing validating recursor: {e}"))?;
             let unchecked = Recursor::new(
-                roots,
+                &effective_roots,
                 DnssecPolicy::ValidationDisabled,
                 None,
                 opts,
@@ -172,8 +221,14 @@ impl LocalRecursor {
                 dnssec: true,
             })
         } else {
-            let primary = Recursor::new(roots, DnssecPolicy::SecurityUnaware, None, opts, provider)
-                .map_err(|e| anyhow!("initializing recursor: {e}"))?;
+            let primary = Recursor::new(
+                &effective_roots,
+                DnssecPolicy::SecurityUnaware,
+                None,
+                opts,
+                provider,
+            )
+            .map_err(|e| anyhow!("initializing recursor: {e}"))?;
             Ok(Self {
                 primary,
                 unchecked: None,
@@ -185,6 +240,71 @@ impl LocalRecursor {
     /// Whether cryptographic DNSSEC validation is enabled.
     pub fn is_validating(&self) -> bool {
         self.dnssec
+    }
+
+    /// Spawn a non-blocking background pass to prime root and common TLD nameserver caches.
+    pub fn spawn_prime(self: &Arc<Self>) {
+        let rec = Arc::clone(self);
+        tokio::spawn(async move {
+            rec.prime().await;
+        });
+    }
+
+    /// Warm the recursor's root and common TLD nameserver caches (best-effort, errors ignored).
+    pub async fn prime(self: &Arc<Self>) {
+        let started = Instant::now();
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+
+        let root_ns = Query::query(Name::root(), RecordType::NS);
+        match self
+            .query(&root_ns, self.dnssec, false, PRIME_TIMEOUT)
+            .await
+        {
+            Ok(_) => ok += 1,
+            Err(_) => failed += 1,
+        }
+        if self.dnssec {
+            let root_dnskey = Query::query(Name::root(), RecordType::DNSKEY);
+            match self.query(&root_dnskey, true, false, PRIME_TIMEOUT).await {
+                Ok(_) => ok += 1,
+                Err(_) => failed += 1,
+            }
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for &tld in PRIME_TLDS {
+            while set.len() >= PRIME_CONCURRENCY {
+                if let Some(res) = set.join_next().await {
+                    match res {
+                        Ok(true) => ok += 1,
+                        _ => failed += 1,
+                    }
+                }
+            }
+            let rec = Arc::clone(self);
+            let dnssec = self.dnssec;
+            set.spawn(async move {
+                let Ok(name) = Name::from_ascii(tld) else {
+                    return false;
+                };
+                let q = Query::query(name, RecordType::NS);
+                rec.query(&q, dnssec, false, PRIME_TIMEOUT).await.is_ok()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(true) => ok += 1,
+                _ => failed += 1,
+            }
+        }
+
+        tracing::debug!(
+            ok,
+            failed,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "recursive resolver priming finished"
+        );
     }
 
     /// Execute an iterative recursive lookup bounded by `timeout`.
@@ -209,6 +329,7 @@ impl LocalRecursor {
             (&self.primary, self.dnssec)
         };
 
+        let deadline = Instant::now() + timeout;
         let res = tokio::time::timeout(
             timeout,
             rec.resolve(query.clone(), Instant::now(), dnssec_ok),
@@ -249,6 +370,14 @@ impl LocalRecursor {
                 response, proof, ..
             }))) => {
                 if validating && proof.is_bogus() {
+                    if query.query_type != RecordType::CNAME
+                        && has_foreign_soa(&response.authorities, &query.name)
+                        && let Some(msg) =
+                            resolve_cross_zone_cname_negative(rec, &query, dnssec_ok, cd, deadline)
+                                .await
+                    {
+                        return Ok(msg);
+                    }
                     return Ok(empty_response(&query, ResponseCode::ServFail, cd));
                 }
                 let mut msg = response.into_message();
@@ -275,6 +404,165 @@ impl LocalRecursor {
             Err(e) => Err(anyhow!("recursive resolution failed: {e}")),
         }
     }
+}
+
+/// True when `authorities` has a SOA whose owner is NOT an ancestor of `qname`.
+///
+/// `hickory-net 0.26.4` checks NSEC/NSEC3 negative proofs against the original query name
+/// rather than the CNAME target, causing valid signed cross-zone CDN NODATA/NXDOMAIN replies
+/// (e.g. `foo.example.com -> foo.cdn.cloudflare.net`) to fail with
+/// `"SOA record is for the wrong zone"`.
+fn has_foreign_soa(authorities: &[Record], qname: &Name) -> bool {
+    authorities
+        .iter()
+        .any(|r| r.record_type() == RecordType::SOA && !r.name.zone_of(qname))
+}
+
+/// Re-validate a cross-zone CNAME negative response by resolving the CNAME chain and then
+/// resolving the target directly through the validating recursor (preserving strict DNSSEC).
+async fn resolve_cross_zone_cname_negative(
+    rec: &Recursor<TokioRuntimeProvider>,
+    query: &Query,
+    dnssec_ok: bool,
+    cd: bool,
+    deadline: Instant,
+) -> Option<Message> {
+    const MAX_HOPS: usize = 8;
+    let mut cur = query.name.clone();
+    let mut seen = vec![cur.clone()];
+    let mut cname_records: Vec<Record> = Vec::new();
+    let mut all_cnames_secure = true;
+
+    for _ in 0..MAX_HOPS {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let cquery = Query::query(cur.clone(), RecordType::CNAME);
+        let Ok(Ok(cmsg)) =
+            tokio::time::timeout(rem, rec.resolve(cquery, Instant::now(), dnssec_ok)).await
+        else {
+            break;
+        };
+        if cmsg.answers.iter().any(|r| r.proof.is_bogus()) {
+            return None;
+        }
+        let mut advanced = false;
+        // Follow any CNAME chain contained in this single response.
+        loop {
+            let next_target = cmsg.answers.iter().find_map(|r| {
+                if r.name == cur
+                    && let hickory_proto::rr::RData::CNAME(ref cname) = r.data
+                {
+                    return Some((r.clone(), cname.0.clone()));
+                }
+                None
+            });
+            let Some((rec_row, mut target)) = next_target else {
+                break;
+            };
+            if !target.is_fqdn() {
+                target.set_fqdn(true);
+            }
+            all_cnames_secure &= rec_row.proof.is_secure();
+            cname_records.push(rec_row);
+            if dnssec_ok {
+                for r in &cmsg.answers {
+                    if r.name == cur && r.record_type() == RecordType::RRSIG {
+                        cname_records.push(r.clone());
+                    }
+                }
+            }
+            if seen.contains(&target) {
+                return None;
+            }
+            seen.push(target.clone());
+            cur = target;
+            advanced = true;
+            if seen.len() > MAX_HOPS {
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+
+    if cur == query.name {
+        return None;
+    }
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    let target_query = Query::query(cur, query.query_type);
+    let res = tokio::time::timeout(
+        rem,
+        rec.resolve(target_query.clone(), Instant::now(), dnssec_ok),
+    )
+    .await
+    .ok()?;
+
+    let mut msg = match res {
+        Ok(mut m) => finalize_positive(&target_query, &mut m, true, cd),
+        Err(RecursorError::Negative(auth)) => {
+            let rcode = if auth.is_nx_domain() {
+                ResponseCode::NXDomain
+            } else {
+                ResponseCode::NoError
+            };
+            build_negative_response(
+                &target_query,
+                rcode,
+                auth.soa.map(|s| s.into_record_of_rdata()),
+                auth.authorities.as_deref(),
+                true,
+                dnssec_ok,
+                cd,
+            )
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(nr)))) => {
+            build_negative_response(
+                &target_query,
+                nr.response_code,
+                nr.soa.map(|s| s.into_record_of_rdata()),
+                nr.authorities.as_deref(),
+                true,
+                dnssec_ok,
+                cd,
+            )
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::Nsec {
+            response, proof, ..
+        }))) => {
+            if proof.is_bogus() {
+                return None;
+            }
+            let mut m = response.into_message();
+            m.metadata.authoritative = false;
+            m.metadata.recursion_available = true;
+            m.metadata.checking_disabled = cd;
+            m.metadata.authentic_data = proof.is_secure();
+            if !dnssec_ok {
+                strip_dnssec_records(&mut m.authorities);
+            }
+            m
+        }
+        Err(_) => return None,
+    };
+
+    if msg.metadata.response_code == ResponseCode::ServFail {
+        return None;
+    }
+    if !dnssec_ok {
+        strip_dnssec_records(&mut cname_records);
+    }
+    cname_records.append(&mut msg.answers);
+    msg.answers = cname_records;
+    msg.queries = vec![query.clone()];
+    msg.metadata.authentic_data = msg.metadata.authentic_data && all_cnames_secure;
+    Some(msg)
 }
 
 fn empty_response(q: &Query, rcode: ResponseCode, cd: bool) -> Message {
@@ -369,9 +657,10 @@ fn strip_dnssec_records(records: &mut Vec<Record>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use hickory_proto::dnssec::Proof;
+    use hickory_proto::rr::RData;
     use hickory_proto::rr::rdata::A;
-    use hickory_proto::rr::{Name, RData};
 
     #[test]
     fn builtin_root_hints_has_all_13_roots_v4_and_v6() {
@@ -458,5 +747,124 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         assert!(!out_cd.metadata.authentic_data);
         assert!(out_cd.metadata.checking_disabled);
         assert_eq!(out_cd.answers.len(), 1);
+    }
+
+    #[test]
+    fn ipv4_only_filters_ipv6_roots_and_denies_v6_servers() {
+        let cfg = RecursorConfig {
+            ipv4_only: true,
+            ..RecursorConfig::default()
+        };
+        let (roots_v4, opts_v4) = build_recursor_options(&IANA_ROOT_HINTS, &cfg, false, true);
+        assert_eq!(roots_v4.len(), 13);
+        assert!(roots_v4.iter().all(IpAddr::is_ipv4));
+        let v6_any = "::/0".parse().unwrap();
+        assert!(opts_v4.deny_server.contains(&v6_any));
+        assert_eq!(opts_v4.ns_cache_size, 4096);
+        assert_eq!(opts_v4.response_cache_size, 65536);
+
+        // Dual-stack mode keeps all 26 root hints and does not deny ::/0.
+        let (roots_dual, opts_dual) = build_recursor_options(&IANA_ROOT_HINTS, &cfg, false, false);
+        assert_eq!(roots_dual.len(), 26);
+        assert!(!opts_dual.deny_server.contains(&v6_any));
+
+        // Explicit IPv6-only root hints are preserved rather than resulting in an empty list.
+        let v6_only = [IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0503, 0xba3e, 0, 0, 0, 0x0002, 0x0030,
+        ))];
+        let (roots_kept, opts_kept) = build_recursor_options(&v6_only, &cfg, false, true);
+        assert_eq!(roots_kept, v6_only);
+        assert!(opts_kept.deny_server.contains(&v6_any));
+
+        // Constructing LocalRecursor with ipv4_only succeeds.
+        assert!(LocalRecursor::with_roots(&IANA_ROOT_HINTS, &cfg, false).is_ok());
+    }
+
+    #[test]
+    fn recursor_config_defaults_and_validation() {
+        let def = RecursorConfig::default();
+        assert!(def.dnssec);
+        assert_eq!(def.ns_cache_size, 4096);
+        assert_eq!(def.record_cache_size, 65536);
+        assert_eq!(def.validation_cache_size, 8192);
+        assert_eq!(def.max_recursion_depth, 24);
+        assert!(!def.ipv4_only);
+        assert!(def.prime);
+        assert!(def.root_hints_file.is_none());
+
+        let parsed = Config::from_jsonc(
+            r#"{"upstream": {"mode": "recursive", "servers": []}}"#,
+            "defaults.jsonc",
+        )
+        .unwrap();
+        assert_eq!(parsed.upstream.recursor, def);
+
+        let custom = Config::from_jsonc(
+            r#"{
+              "upstream": {
+                "mode": "recursive",
+                "servers": [],
+                "recursor": {
+                  "dnssec": true,
+                  "ns_cache_size": 2048,
+                  "record_cache_size": 16384,
+                  "validation_cache_size": 4096,
+                  "max_recursion_depth": 16,
+                  "ipv4_only": true,
+                  "prime": false
+                }
+              }
+            }"#,
+            "custom.jsonc",
+        )
+        .unwrap();
+        assert_eq!(custom.upstream.recursor.ns_cache_size, 2048);
+        assert_eq!(custom.upstream.recursor.record_cache_size, 16384);
+        assert_eq!(custom.upstream.recursor.validation_cache_size, 4096);
+        assert!(custom.upstream.recursor.ipv4_only);
+        assert!(!custom.upstream.recursor.prime);
+
+        for bad in [
+            r#"{"upstream": {"mode": "recursive", "servers": [], "recursor": {"ns_cache_size": 0}}}"#,
+            r#"{"upstream": {"mode": "recursive", "servers": [], "recursor": {"record_cache_size": 0}}}"#,
+            r#"{"upstream": {"mode": "recursive", "servers": [], "recursor": {"validation_cache_size": 0}}}"#,
+            r#"{"upstream": {"mode": "recursive", "servers": [], "recursor": {"max_recursion_depth": 0}}}"#,
+        ] {
+            assert!(
+                Config::from_jsonc(bad, "bad.jsonc").is_err(),
+                "expected validation failure for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_soa_and_relaxed_qname_minimization() {
+        let (_, opts) =
+            build_recursor_options(&IANA_ROOT_HINTS, &RecursorConfig::default(), false, false);
+        assert_eq!(opts.qname_minimization, QNameMinimization::Relaxed);
+
+        let soa_data = RData::SOA(hickory_proto::rr::rdata::SOA::new(
+            Name::from_ascii("ns1.cloudflare.net.").unwrap(),
+            Name::from_ascii("dns.cloudflare.com.").unwrap(),
+            1,
+            3600,
+            600,
+            86400,
+            300,
+        ));
+        let cf_soa = Record::from_rdata(
+            Name::from_ascii("cloudflare.net.").unwrap(),
+            300,
+            soa_data.clone(),
+        );
+        let same_soa = Record::from_rdata(
+            Name::from_ascii("clickhouse.cloud.").unwrap(),
+            300,
+            soa_data,
+        );
+
+        let qname = Name::from_ascii("auth.clickhouse.cloud.").unwrap();
+        assert!(has_foreign_soa(&[cf_soa], &qname));
+        assert!(!has_foreign_soa(&[same_soa], &qname));
     }
 }

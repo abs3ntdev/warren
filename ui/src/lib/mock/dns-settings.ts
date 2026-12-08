@@ -35,9 +35,12 @@ const fields: Record<string, DnsValue> = {
 	'upstream.mode': 'forward',
 	'upstream.recursor': {
 		dnssec: true,
-		ns_cache_size: 1024,
-		record_cache_size: 1024,
+		ns_cache_size: 4096,
+		record_cache_size: 65536,
+		validation_cache_size: 8192,
 		max_recursion_depth: 24,
+		ipv4_only: false,
+		prime: true,
 		root_hints_file: null
 	},
 	'upstream.servers': ['udp://1.1.1.1:53'],
@@ -218,8 +221,20 @@ function validate(config: Record<string, unknown>, selected: string[]) {
 		if (!Number.isInteger(recursor.record_cache_size) || recursor.record_cache_size < 1) {
 			throw new Error('upstream.recursor.record_cache_size must be a positive integer');
 		}
+		if (
+			recursor.validation_cache_size !== undefined &&
+			(!Number.isInteger(recursor.validation_cache_size) || recursor.validation_cache_size < 1)
+		) {
+			throw new Error('upstream.recursor.validation_cache_size must be a positive integer');
+		}
 		if (!Number.isInteger(recursor.max_recursion_depth) || recursor.max_recursion_depth < 1 || recursor.max_recursion_depth > 64) {
 			throw new Error('upstream.recursor.max_recursion_depth must be an integer between 1 and 64');
+		}
+		if (recursor.ipv4_only !== undefined && typeof recursor.ipv4_only !== 'boolean') {
+			throw new Error('upstream.recursor.ipv4_only must be a boolean');
+		}
+		if (recursor.prime !== undefined && typeof recursor.prime !== 'boolean') {
+			throw new Error('upstream.recursor.prime must be a boolean');
 		}
 	}
 	for (const field of ['upstream.servers', 'upstream.fallback_servers']) {
