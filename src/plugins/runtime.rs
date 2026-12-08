@@ -549,17 +549,35 @@ fn linker() -> Result<Linker<State>> {
 }
 
 /// Compile (or load the precompiled artifact from `cache_dir`) a component.
+/// When `WARREN_PLUGIN_CACHE_DIR` is set (used in test harnesses), precompiled `.cwasm`
+/// artifacts are shared across processes and hard-linked into `cache_dir` so each plugin
+/// is compiled once per test run while `cache_dir` still reflects the cached module.
 fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component> {
+    let env_cache = std::env::var_os("WARREN_PLUGIN_CACHE_DIR").map(PathBuf::from);
+    let active_dir = env_cache.as_deref().unwrap_or(cache_dir);
     let e = engine();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     e.precompile_compatibility_hash().hash(&mut h);
     let compat = h.finish();
-    let file = cache_dir.join(format!("{sha}-{compat:016x}.cwasm"));
+    let name = format!("{sha}-{compat:016x}.cwasm");
+    let file = active_dir.join(&name);
+    let mirror = |src: &Path| {
+        if active_dir != cache_dir {
+            let dst = cache_dir.join(&name);
+            if !dst.exists() && std::fs::create_dir_all(cache_dir).is_ok() {
+                let _ =
+                    std::fs::hard_link(src, &dst).or_else(|_| std::fs::copy(src, &dst).map(|_| ()));
+            }
+        }
+    };
     if file.exists() {
         // SAFETY: the file was produced by `Component::serialize` from this engine config
         // (compatibility hash in the name) inside our own state dir.
         match unsafe { Component::deserialize_file(e, &file) } {
-            Ok(c) => return Ok(c),
+            Ok(c) => {
+                mirror(&file);
+                return Ok(c);
+            }
             Err(err) => tracing::warn!(
                 "plugin module cache {} unusable, recompiling: {err:#}",
                 file.display()
@@ -572,8 +590,8 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
     let store = || -> Result<()> {
         static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::fs::create_dir_all(cache_dir)?;
-        let tmp = cache_dir.join(format!(
+        std::fs::create_dir_all(active_dir)?;
+        let tmp = active_dir.join(format!(
             ".{sha}-{compat:016x}.{}.{seq}.tmp",
             std::process::id()
         ));
@@ -585,6 +603,7 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
+        mirror(&file);
         Ok(())
     };
     if let Err(err) = store() {
@@ -744,8 +763,13 @@ pub async fn inspect(bytes: Vec<u8>, sandbox: &Path) -> Result<Inspection> {
     }
     let sha = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
-    // Not cached: unreviewed modules never write into the real state dir's compile cache.
+    // Not cached in production: unreviewed modules never write into the real state dir's compile
+    // cache. Tests may opt into a shared throwaway cache via `WARREN_PLUGIN_CACHE_DIR`.
+    let sha_c = sha.clone();
     let component = tokio::task::spawn_blocking(move || {
+        if let Some(dir) = std::env::var_os("WARREN_PLUGIN_CACHE_DIR").map(PathBuf::from) {
+            return load_component(&bytes, &sha_c, &dir);
+        }
         Component::new(engine(), &bytes)
             .map_err(anyhow::Error::from)
             .context("compiling plugin component")

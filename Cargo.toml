@@ -90,6 +90,20 @@ codegen-units = 1
 strip = true
 # panic stays "unwind": wasmtime relies on unwinding for traps.
 
+# Optimize Cranelift / Argon2 in dev & test builds so WASM plugin tests compile components
+# ~15-25x faster without affecting debug builds of warren itself.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+
+[profile.dev.package.argon2]
+opt-level = 2
+
 [[bench]]
 name = "cache"
 harness = false

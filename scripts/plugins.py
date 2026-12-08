@@ -55,6 +55,16 @@ def build(root, names, output):
         shutil.copy2(crate / "target" / TARGET / "release" / artifact, output / f"{name}.wasm")
 
 
+def build_fixtures(root, fixtures, output):
+    output.mkdir(parents=True, exist_ok=True)
+    for rel in fixtures:
+        crate = root / rel
+        name = crate.name
+        subprocess.run(["cargo", "build", "--release", "--locked", "--target", TARGET], cwd=crate, check=True)
+        artifact = f"warren_plugin_{name.replace('-', '_')}.wasm"
+        shutil.copy2(crate / "target" / TARGET / "release" / artifact, output / f"{name}.wasm")
+
+
 def stage(source, output, names):
     # Do not reuse a dirty staging directory: stale example/fixture artifacts must not ship.
     if output.exists() and any(output.iterdir()):
@@ -66,7 +76,7 @@ def stage(source, output, names):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "list", "build", "stage", "workspaces", "version", "go-build"])
+    parser.add_argument("command", choices=["check", "list", "build", "build-fixtures", "stage", "workspaces", "version", "go-build"])
     parser.add_argument("--group", choices=["build", "bundle", "publish"], default="build")
     parser.add_argument("--output", type=Path, default=ROOT / "plugins/dist")
     parser.add_argument("--source", type=Path, default=ROOT / "plugins/dist")
@@ -78,6 +88,8 @@ def main():
         print("\n".join(names))
     elif args.command == "build":
         build(ROOT, names, args.output.resolve())
+    elif args.command == "build-fixtures":
+        build_fixtures(ROOT, data["rust_fixtures"], args.output.resolve())
     elif args.command == "stage":
         stage(args.source.resolve(), args.output.resolve(), names)
     elif args.command == "workspaces":
