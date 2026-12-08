@@ -254,6 +254,7 @@
 						<div class="mt-3 flex flex-wrap gap-2">
 							<RuleActions domain={r.name} client={r.client} group={r.group} />
 							<a class="btn" href={`/clients/${encodeURIComponent(r.client)}`}>Client</a>
+							<a class="btn" href={`/broken?client=${encodeURIComponent(r.client)}`}>Triage client</a>
 							<button class="btn" onclick={() => (domain = r.name)}>Only this domain</button>
 						</div>
 					</div>

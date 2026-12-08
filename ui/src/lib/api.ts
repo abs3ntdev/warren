@@ -47,7 +47,8 @@ import type {
 	DeviceCheck,
 	RecentClient,
 	SearchLeaks,
-	ClientAttribution
+	ClientAttribution,
+	TriageResponse
 } from './types';
 import type { RewritesDocument } from './rewrites';
 
@@ -173,6 +174,7 @@ export const api = {
 	clientSummary: (client: string, since?: number) =>
 		request<ClientSummary>('GET', `/querylog/clients/${enc(client)}`, { query: { since } }),
 	explain: (name: string, qtype: string, client: string) => request<Explain>('GET', '/explain', { query: { name, qtype, client } }),
+	triage: (client: string, since?: string, limit?: number) => request<TriageResponse>('GET', '/triage', { query: { client, since, limit } }),
 
 	// temporary allow/block
 	tempRules: () => request<TempRule[]>('GET', '/temp-rules'),
@@ -194,7 +196,7 @@ export const api = {
 
 	// config-backed resources
 	groups: () => request<Group[]>('GET', '/groups'),
-	saveGroup: ({ active_schedules: _a, ...g }: Group, originalName?: string) =>
+	saveGroup: ({ active_schedules: _a, dynamic_clients: _d, ...g }: Group, originalName?: string) =>
 		originalName ? request<Group>('PUT', `/groups/${enc(originalName)}`, { body: g }) : request<Group>('POST', '/groups', { body: g }),
 	deleteGroup: (name: string) => request<void>('DELETE', `/groups/${enc(name)}`),
 	services: () => request<string[]>('GET', '/services'),

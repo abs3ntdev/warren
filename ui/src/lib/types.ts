@@ -235,6 +235,7 @@ export interface Upstreams {
 	strategy: string;
 	divergence_total: number;
 	upstreams: UpstreamRow[];
+	pools?: string[];
 }
 
 export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
@@ -251,6 +252,17 @@ export interface Schedule {
 	block_all: boolean;
 }
 
+export type BlockResponseMode = 'nxdomain' | 'zero_ip' | 'nodata' | 'refused' | 'custom_ip';
+export type SafeSearchYoutube = 'off' | 'moderate' | 'strict';
+export interface SafeSearchConfig {
+	enabled: boolean;
+	google: boolean;
+	bing: boolean;
+	duckduckgo: boolean;
+	youtube: SafeSearchYoutube;
+}
+export type GroupDefaultAction = 'allow' | 'block';
+
 export interface Group {
 	name: string;
 	clients: string[];
@@ -262,8 +274,17 @@ export interface Group {
 	cname_inspection: boolean;
 	block_ips: string[];
 	schedules: Schedule[];
+	block_encrypted_dns?: boolean;
 	/** Blocked-answer TTL override (seconds); absent = `blocking.nxdomain_ttl`. */
 	blocked_ttl?: number | null;
+	response_mode?: BlockResponseMode | null;
+	response_ip?: string[];
+	safesearch?: SafeSearchConfig;
+	block_qtypes?: string[];
+	upstream?: string | null;
+	client_ids?: string[];
+	default_action?: GroupDefaultAction;
+	audit_lists?: string[];
 	/** Read-only: schedules currently active (server-computed). */
 	active_schedules?: string[];
 	/** Read-only: clients placed here by a plugin (e.g. devices from their UniFi network), not by `clients`. */
@@ -299,6 +320,24 @@ export interface RefreshResult {
 	error?: string | null;
 }
 
+export interface MxRecord {
+	preference: number;
+	exchange: string;
+}
+
+export interface SrvRecord {
+	priority: number;
+	weight: number;
+	port: number;
+	target: string;
+}
+
+export interface CaaRecord {
+	flags: number;
+	tag: string;
+	value: string;
+}
+
 export interface Rewrite {
 	name: string;
 	answer: string[];
@@ -306,8 +345,18 @@ export interface Rewrite {
 	ttl: number | null;
 	answers?: Record<string, string[]> | null;
 	views?: string[];
-	/** PTR target (`action: ptr`, reverse names from plugins with `hooks.rules.ptr`). */
+	/** Static CNAME target hostname. */
+	cname?: string | null;
+	/** Static TXT record strings. */
+	txt?: string[];
+	/** Static MX records. */
+	mx?: MxRecord[];
+	/** Static SRV records. */
+	srv?: SrvRecord[];
+	/** PTR target (`action: ptr`, reverse names from plugins with `hooks.rules.ptr`, or static PTR). */
 	ptr?: string | null;
+	/** Static CAA records. */
+	caa?: CaaRecord[];
 	/** Provider rule that never answers: `provider:pattern` of the higher-precedence rule for the same name. */
 	shadowed_by?: string | null;
 	/** Provider-sourced rewrites (pangolin, docker, tailscale) are read-only. */
@@ -677,4 +726,22 @@ export interface ClientAttribution {
 	network: string;
 	/** Gateways: containers NATed behind it. */
 	containers?: string[];
+}
+
+/** `GET /triage`: ranked breakage culprit from recent client blocks. */
+export interface TriageCandidate {
+	domain: string;
+	count: number;
+	last_seen: number; // unix seconds
+	rule: string | null;
+	group: string | null;
+	cname_chain: string[];
+	score: number;
+	suggestion: string;
+}
+
+export interface TriageResponse {
+	client: string;
+	since_secs: number;
+	candidates: TriageCandidate[];
 }

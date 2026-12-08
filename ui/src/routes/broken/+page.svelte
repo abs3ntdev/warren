@@ -1,10 +1,11 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, rcodeName } from '#lib/format.ts';
-	import type { Explain, QueryRow } from '#lib/types.ts';
+	import type { Explain, QueryRow, TriageResponse } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import { clientsApi, registrable } from '#lib/clients/api.ts';
 	import { describeRule, undoToast } from '#lib/clients/state.svelte.ts';
@@ -18,8 +19,15 @@
 	let windowMin = $state(10);
 	let ttl = $state(3600);
 	let explainFor = $state<string | null>(null);
+	let triageExplainFor = $state<string | null>(null);
 	let explained = $state<Record<string, Explain | string>>({});
 	let allowed = $state<Record<string, boolean>>({});
+	let copiedSuggestion = $state<string | null>(null);
+
+	let triage = $state<TriageResponse | null>(null);
+	let triageLoading = $state(false);
+	let triageError = $state('');
+	let triageGen = 0;
 
 	const failed = (r: QueryRow) => r.result === 'blocked' || r.result === 'error' || (r.rcode !== null && r.rcode !== 0 && r.rcode !== 3) || r.rcode === null;
 	const key = (r: QueryRow) => `${r.ts}|${r.name}|${r.qtype}|${r.stage}`;
@@ -40,14 +48,44 @@
 		}
 	}
 
+	async function runTriage() {
+		if (!picked) {
+			triage = null;
+			triageError = '';
+			return;
+		}
+		const g = ++triageGen;
+		triageLoading = true;
+		triageError = '';
+		try {
+			const res = await api.triage(picked, `${windowMin}m`, 10);
+			if (g === triageGen) triage = res;
+		} catch (e) {
+			if (g === triageGen) {
+				triage = null;
+				triageError = errText(e);
+			}
+		} finally {
+			if (g === triageGen) triageLoading = false;
+		}
+	}
+
 	function start() {
 		picked = client.trim();
 		rows = [];
 		explained = {};
 		allowed = {};
+		explainFor = null;
+		triageExplainFor = null;
 		goto(picked ? `?client=${encodeURIComponent(picked)}` : '?', { replace: true, shallow: true });
 		load();
+		runTriage();
 	}
+
+	onMount(() => {
+		if (picked) runTriage();
+	});
+
 	$effect(() => {
 		if (picked) load();
 		const t = setInterval(() => live && !document.hidden && load(), 2500);
@@ -79,9 +117,8 @@
 		return [...m.values()].sort((a, b) => b.last.localeCompare(a.last));
 	});
 
-	async function explain(name: string) {
-		explainFor = explainFor === name ? null : name;
-		if (explainFor && !explained[name]) {
+	async function loadExplain(name: string) {
+		if (!explained[name]) {
 			try {
 				explained[name] = await api.explain(name, 'A', picked);
 			} catch (e) {
@@ -89,20 +126,44 @@
 			}
 		}
 	}
-	async function allow(g: Group_) {
+
+	async function explain(name: string) {
+		explainFor = explainFor === name ? null : name;
+		if (explainFor) await loadExplain(name);
+	}
+
+	async function explainTriage(name: string) {
+		triageExplainFor = triageExplainFor === name ? null : name;
+		if (triageExplainFor) await loadExplain(name);
+	}
+
+	async function allow(domain: string) {
 		try {
-			// Registrable domain covers every subdomain that failed (suffix match).
-			const r = await clientsApi.addRule({ domain: g.domain, action: 'allow', scope: 'client', client: picked, ttl_secs: ttl, reason: 'ui: site broken' });
-			allowed[g.domain] = true;
+			const r = await clientsApi.addRule({ domain, action: 'allow', scope: 'client', client: picked, ttl_secs: ttl, reason: 'ui: site broken' });
+			allowed[domain] = true;
 			undoToast.show(describeRule(r, `for ${app.deviceName(picked) ?? picked}`, ttl), async () => {
 				await clientsApi.undoRule(r);
-				allowed[g.domain] = false;
+				allowed[domain] = false;
 			});
 		} catch (e) {
 			app.notify(errText(e), 'err');
 		}
 	}
+
+	async function copySuggestion(text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			copiedSuggestion = text;
+			setTimeout(() => {
+				if (copiedSuggestion === text) copiedSuggestion = null;
+			}, 1500);
+		} catch {
+			app.notify('Could not copy to clipboard', 'err');
+		}
+	}
+
 	const blockStep = (e: Explain) => e.steps.find((s) => ['nxdomain', 'drop', 'refused', 'servfail', 'cname', 'ip'].includes(s.decision));
+	const scoreTone = (score: number) => (score >= 100 ? 'bg-block/15 text-block' : score >= 75 ? 'bg-warn/15 text-warn' : 'bg-panel2 text-muted');
 </script>
 
 <PageHeader title="Why is this site broken?" sub="Pick a device, reproduce the problem, and watch what gets blocked or fails." />
@@ -116,7 +177,16 @@
 >
 	<input class="input min-w-0 flex-1" placeholder="client IP" bind:value={client} aria-label="client" list="broken-clients" />
 	<datalist id="broken-clients">{#each app.devices as d (d.ip)}<option value={d.ip}>{d.name ?? ''}</option>{/each}</datalist>
-	<select class="input" bind:value={windowMin} aria-label="since" onchange={() => ((rows = []), load())}>
+	<select
+		class="input"
+		bind:value={windowMin}
+		aria-label="since"
+		onchange={() => {
+			rows = [];
+			load();
+			runTriage();
+		}}
+	>
 		<option value={2}>last 2 min</option>
 		<option value={10}>last 10 min</option>
 		<option value={60}>last hour</option>
@@ -144,6 +214,84 @@
 			</label>
 		{/if}
 	</div>
+
+	<section class="card mb-4 space-y-3" data-testid="triage-candidates">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<div>
+				<h2 class="text-sm font-semibold">Ranked Triage Suspects</h2>
+				<p class="text-xs text-muted">Likely app-breaking blocks (telemetry noise filtered out) over the last {windowMin}m.</p>
+			</div>
+			<button class="btn py-1 text-xs" onclick={runTriage} disabled={triageLoading}>{triageLoading ? 'Running…' : 'Re-run triage'}</button>
+		</div>
+
+		{#if triageError}
+			<p class="text-xs text-block">{triageError}</p>
+		{:else if triageLoading && !triage}
+			<p class="text-xs text-muted">Analyzing recent blocks…</p>
+		{:else if triage && triage.candidates.length === 0}
+			<p class="text-xs text-muted">No likely breakage culprits found in the last {windowMin}m.</p>
+		{:else if triage}
+			<ul class="space-y-2">
+				{#each triage.candidates as c (c.domain)}
+					{@const isAllowed = allowed[c.domain] || allowed[registrable(c.domain)]}
+					<li class="rounded-lg border border-line bg-panel2/40 p-3">
+						<div class="flex flex-wrap items-center gap-2">
+							<span class="chip font-mono text-xs tabular-nums {scoreTone(c.score)}" title="Triage likelihood score">score {c.score}</span>
+							<span class="font-mono text-sm font-medium">{c.domain}</span>
+							<span class="text-xs text-muted">×{c.count}</span>
+							<span class="text-xs text-muted">{fmtAgo(c.last_seen)}</span>
+							{#if c.group}<span class="chip bg-panel2 text-xs text-muted">{c.group}</span>{/if}
+							{#if c.rule}<span class="font-mono text-xs text-muted" title="Matched rule">{c.rule}</span>{/if}
+							<span class="flex-1"></span>
+							<button class="text-xs text-accent hover:underline" aria-expanded={triageExplainFor === c.domain} onclick={() => explainTriage(c.domain)}>why?</button>
+							{#if app.readOnly || !app.isAdmin}
+								<span class="text-xs text-muted">read-only</span>
+							{:else if isAllowed}
+								<span class="chip bg-accent/15 text-xs text-accent">allowed</span>
+							{:else}
+								<button class="btn-primary py-1 text-xs" onclick={() => allow(c.domain)}>Allow</button>
+							{/if}
+						</div>
+
+						{#if c.cname_chain.length}
+							<div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+								<span class="text-muted">CNAME:</span>
+								{#each c.cname_chain as hop (hop)}<span class="chip bg-panel2 font-mono text-muted">→ {hop}</span>{/each}
+							</div>
+						{/if}
+
+						<div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+							<code class="rounded bg-panel px-2 py-0.5 font-mono text-muted">{c.suggestion}</code>
+							<button class="text-muted hover:text-fg" onclick={() => copySuggestion(c.suggestion)}>
+								{copiedSuggestion === c.suggestion ? 'Copied' : 'Copy'}
+							</button>
+						</div>
+
+						{#if triageExplainFor === c.domain}
+							<div class="mt-2 rounded-lg border border-line bg-panel2 p-2 text-xs" role="dialog" aria-label={`explain ${c.domain}`}>
+								{#if !explained[c.domain]}
+									explaining…
+								{:else if typeof explained[c.domain] === 'string'}
+									<span class="text-block">{explained[c.domain]}</span>
+								{:else}
+									{@const ex = explained[c.domain] as Explain}
+									{@const s = blockStep(ex)}
+									{#if s}
+										<div><span class="text-muted">stage</span> <span class="font-mono">{s.stage}:{s.decision}</span></div>
+										<div><span class="text-muted">rule</span> <span class="font-mono">{s.rule ?? '–'}</span></div>
+										<div><span class="text-muted">list</span> <span class="font-mono">{s.detail ?? '–'}</span></div>
+									{:else}
+										<div>Not blocked right now ({ex.rcode}, decided by {ex.decided_by}). {c.rule ? `At the time: ${c.rule}` : ''}</div>
+									{/if}
+								{/if}
+							</div>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+
 	{#if groups.length === 0}
 		<div class="card text-sm text-muted">Nothing blocked or failing yet. Reproduce the problem on the device; new failures show up here within a few seconds.</div>
 	{/if}
@@ -161,7 +309,7 @@
 					{:else if allowed[g.domain]}
 						<span class="chip bg-accent/15 text-accent">allowed</span>
 					{:else if g.blocked}
-						<button class="btn-primary py-1 text-xs" onclick={() => allow(g)}>Allow</button>
+						<button class="btn-primary py-1 text-xs" onclick={() => allow(g.domain)}>Allow</button>
 					{/if}
 				</div>
 				<ul class="mt-2 space-y-1">

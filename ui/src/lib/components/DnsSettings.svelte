@@ -1,11 +1,44 @@
 <script lang="ts">
 	import { ApiError } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
-	import { dnsSettings, type DnsSettingsDoc, type DnsSettingsPreview, type DnsValue, type Forwarder } from '#lib/dns-settings.ts';
+	import {
+		dnsSettings,
+		type BlockResponseMode,
+		type DdrConfig,
+		type DnsSettingsDoc,
+		type DnsSettingsPreview,
+		type DnsValue,
+		type EcsConfig,
+		type Forwarder,
+		type UpstreamPoolConfig,
+		type UpstreamStrategy,
+		type WebhookConfig,
+		type WebhookFormat
+	} from '#lib/dns-settings.ts';
+
+	interface PoolRow {
+		id: number;
+		name: string;
+		pool: UpstreamPoolConfig;
+	}
+
+	interface WebhookRow {
+		id: number;
+		url: string;
+		format: WebhookFormat;
+		token_header: string;
+		token_file: string;
+		token_env: string;
+		headersText: string;
+	}
 
 	let { refreshKey = 0, externalDirty = false, onchange = () => {}, ondirty = (_dirty: boolean) => {} }: {
-		refreshKey?: number; externalDirty?: boolean; onchange?: () => void; ondirty?: (dirty: boolean) => void;
+		refreshKey?: number;
+		externalDirty?: boolean;
+		onchange?: () => void;
+		ondirty?: (dirty: boolean) => void;
 	} = $props();
+
 	let doc = $state<DnsSettingsDoc | null>(null);
 	let values = $state<Record<string, DnsValue>>({});
 	let preview = $state<DnsSettingsPreview | null>(null);
@@ -16,26 +49,85 @@
 	let savedRestart = $state(false);
 	let tlsEnabled = $state(false);
 	let certificateMode = $state('files');
+	let poolRows = $state<PoolRow[]>([]);
+	let webhookRows = $state<WebhookRow[]>([]);
+	let nextRowId = 0;
+
 	const disabled = $derived(busy || app.readOnly || externalDirty || stale);
-	const lines = (value: DnsValue | undefined) => Array.isArray(value) ? value.join('\n') : '';
-	const split = (text: string) => text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+	const lines = (value: DnsValue | undefined) => (Array.isArray(value) ? value.join('\n') : '');
+	const split = (text: string) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 	const forwarders = $derived((values.forwarders ?? []) as Forwarder[]);
+	const ecs = $derived((values['upstream.ecs'] as EcsConfig | null | undefined) ?? null);
+	const ecsEnabled = $derived(Boolean(ecs?.enabled));
+	const responseMode = $derived(((values['blocking.response_mode'] as BlockResponseMode | null | undefined) ?? 'nxdomain'));
+	const responseIps = $derived((Array.isArray(values['blocking.response_ip']) ? values['blocking.response_ip'] : []) as string[]);
+	const ddr = $derived((values['server.tls.ddr'] as DdrConfig | null | undefined) ?? null);
+	const ddrEnabled = $derived(Boolean(ddr?.enabled));
+
+	function canonical(value: unknown): string {
+		if (value === null || typeof value !== 'object') return JSON.stringify(value);
+		if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+		const entries = Object.entries(value as Record<string, unknown>)
+			.filter(([, v]) => v !== undefined)
+			.sort(([a], [b]) => a.localeCompare(b));
+		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+	}
+
+	function formatHeaders(headers?: Record<string, string>): string {
+		if (!headers) return '';
+		return Object.entries(headers)
+			.map(([k, v]) => `${k}: ${v}`)
+			.join('\n');
+	}
+
+	function parseHeaders(text: string): Record<string, string> {
+		const out: Record<string, string> = {};
+		for (const raw of text.split(/\r?\n/)) {
+			const line = raw.trim();
+			if (!line) continue;
+			const idx = line.indexOf(':');
+			if (idx <= 0) continue;
+			const key = line.slice(0, idx).trim();
+			const val = line.slice(idx + 1).trim();
+			if (key) out[key] = val;
+		}
+		return out;
+	}
+
+	function formatPreviewValue(value: DnsValue): string {
+		if (value === null || value === undefined) return 'null';
+		return JSON.stringify(value, null, 2);
+	}
+
 	const changes = $derived.by(() => {
 		if (!doc) return {};
 		const out: Record<string, DnsValue> = {};
 		for (const [key, value] of Object.entries(values)) {
 			if (key.startsWith('server.tls.') && !tlsEnabled) continue;
 			if (key.startsWith('server.tls.acme.') && certificateMode !== 'acme') continue;
-			if (key.startsWith('server.tls.') && !doc.tls_enabled && (value === null || (Array.isArray(value) && !value.length))) continue;
-			if (JSON.stringify(value) !== JSON.stringify(doc.values[key])) out[key] = value;
+			if (key.startsWith('server.tls.') && !doc.tls_enabled) {
+				if (value === null || value === false || (Array.isArray(value) && !value.length)) continue;
+				if (key === 'server.tls.ddr' && value && typeof value === 'object' && !(value as DdrConfig).enabled) continue;
+			}
+			if (canonical(value) !== canonical(doc.values[key])) out[key] = value;
 		}
 		if (doc.tls_enabled && !tlsEnabled) out['server.tls'] = null;
 		return out;
 	});
+
 	const dirty = $derived(Object.keys(changes).length > 0);
-	$effect(() => { ondirty(dirty); });
-	$effect(() => { refreshKey; void load(); });
-	$effect(() => { JSON.stringify(changes); preview = null; confirmed = false; });
+	$effect(() => {
+		ondirty(dirty);
+	});
+	$effect(() => {
+		refreshKey;
+		void load();
+	});
+	$effect(() => {
+		canonical(changes);
+		preview = null;
+		confirmed = false;
+	});
 
 	async function load() {
 		busy = true;
@@ -46,40 +138,163 @@
 			doc = fresh;
 			tlsEnabled = doc.tls_enabled;
 			certificateMode = values['server.tls.acme'] ? 'acme' : 'files';
+			const rawPools = (values['upstream.pools'] ?? {}) as Record<string, UpstreamPoolConfig>;
+			poolRows = Object.entries(rawPools).map(([name, pool]) => ({
+				id: ++nextRowId,
+				name,
+				pool: structuredClone(pool)
+			}));
+			const rawWebhooks = (Array.isArray(values['alerts.webhooks']) ? values['alerts.webhooks'] : []) as WebhookConfig[];
+			webhookRows = rawWebhooks.map((wh) => ({
+				id: ++nextRowId,
+				url: wh.url ?? '',
+				format: wh.format ?? 'generic',
+				token_header: wh.token_header ?? '',
+				token_file: wh.token_file ?? '',
+				token_env: wh.token_env ?? '',
+				headersText: formatHeaders(wh.headers)
+			}));
 			stale = false;
 			preview = null;
 			confirmed = false;
-		} catch (e) { error = errText(e); }
-		finally { busy = false; }
+		} catch (e) {
+			error = errText(e);
+		} finally {
+			busy = false;
+		}
 	}
-	function set(key: string, value: DnsValue) { values[key] = value; }
+
+	function set(key: string, value: DnsValue) {
+		values[key] = value;
+	}
+
+	function syncPools(rows: PoolRow[]) {
+		poolRows = rows;
+		const map: Record<string, UpstreamPoolConfig> = {};
+		for (const row of rows) {
+			const clean: UpstreamPoolConfig = { servers: row.pool.servers };
+			if (row.pool.strategy) clean.strategy = row.pool.strategy;
+			if (row.pool.timeout_ms != null && !Number.isNaN(row.pool.timeout_ms)) clean.timeout_ms = row.pool.timeout_ms;
+			if (row.pool.fallback_servers?.length) clean.fallback_servers = row.pool.fallback_servers;
+			map[row.name.trim()] = clean;
+		}
+		set('upstream.pools', map);
+	}
+
+	function updatePoolRow(id: number, patch: Partial<PoolRow>) {
+		syncPools(poolRows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+	}
+
+	function updatePoolConfig(id: number, patch: Partial<UpstreamPoolConfig>) {
+		syncPools(poolRows.map((row) => (row.id === id ? { ...row, pool: { ...row.pool, ...patch } } : row)));
+	}
+
+	function toggleEcs(enabled: boolean) {
+		if (!enabled) {
+			if (doc?.values['upstream.ecs'] === null) {
+				set('upstream.ecs', null);
+			} else {
+				const base = ecs ?? { enabled: false, ipv4_prefix: 24, ipv6_prefix: 56 };
+				set('upstream.ecs', { ...base, enabled: false });
+			}
+			return;
+		}
+		const base = ecs ?? { enabled: true, ipv4_prefix: 24, ipv6_prefix: 56 };
+		set('upstream.ecs', { ...base, enabled: true });
+	}
+
+	function updateEcs(patch: Partial<EcsConfig>) {
+		const base: EcsConfig = ecs ? { ...ecs } : { enabled: true, ipv4_prefix: 24, ipv6_prefix: 56 };
+		const next: EcsConfig = { ...base, ...patch };
+		if (!next.custom_ip) delete next.custom_ip;
+		set('upstream.ecs', next);
+	}
+
+	function toggleDdr(enabled: boolean) {
+		if (!enabled) {
+			if (doc?.values['server.tls.ddr'] === null) {
+				set('server.tls.ddr', null);
+			} else {
+				updateDdr({ enabled: false });
+			}
+			return;
+		}
+		updateDdr({ enabled: true });
+	}
+
+	function updateDdr(patch: Partial<DdrConfig>) {
+		const base: DdrConfig = ddr ? { ...ddr } : { enabled: false, ipv4: [], ipv6: [], ttl: 3600 };
+		const next: DdrConfig = { ...base, ...patch };
+		if (!next.hostname) delete next.hostname;
+		if (!next.doh_path) delete next.doh_path;
+		if (next.dot_port == null || Number.isNaN(next.dot_port)) delete next.dot_port;
+		if (next.doh_port == null || Number.isNaN(next.doh_port)) delete next.doh_port;
+		if (next.doq_port == null || Number.isNaN(next.doq_port)) delete next.doq_port;
+		if (!next.ipv4) next.ipv4 = [];
+		if (!next.ipv6) next.ipv6 = [];
+		if (next.ttl == null || Number.isNaN(next.ttl)) next.ttl = 3600;
+		set('server.tls.ddr', next);
+	}
+
+	function syncWebhooks(rows: WebhookRow[]) {
+		webhookRows = rows;
+		const list: WebhookConfig[] = rows.map((r) => {
+			const item: WebhookConfig = { url: r.url.trim(), format: r.format };
+			if (r.token_header.trim()) item.token_header = r.token_header.trim();
+			if (r.token_file.trim()) item.token_file = r.token_file.trim();
+			if (r.token_env.trim()) item.token_env = r.token_env.trim();
+			const headers = parseHeaders(r.headersText);
+			if (Object.keys(headers).length) item.headers = headers;
+			return item;
+		});
+		set('alerts.webhooks', list);
+	}
+
+	function updateWebhookRow(id: number, patch: Partial<WebhookRow>) {
+		syncWebhooks(webhookRows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+	}
+
+	function optionalPort(input: HTMLInputElement): number | undefined {
+		return input.value.trim() === '' ? undefined : input.valueAsNumber;
+	}
+
 	function failure(e: unknown) {
 		if (e instanceof ApiError && e.conflict) stale = true;
 		error = errText(e);
 		preview = null;
 	}
+
 	async function validate() {
 		if (!doc || disabled) return;
 		busy = true;
 		error = '';
-		try { preview = await dnsSettings.preview({ hash: doc.hash, changes }); }
-		catch (e) { failure(e); }
-		finally { busy = false; }
+		try {
+			preview = await dnsSettings.preview({ hash: doc.hash, changes });
+		} catch (e) {
+			failure(e);
+		} finally {
+			busy = false;
+		}
 	}
+
 	async function apply() {
 		if (!doc || !preview || !confirmed || disabled) return;
 		busy = true;
 		error = '';
 		try {
-			const restart = preview.changes.some(c => c.restart_required);
+			const restart = preview.changes.some((c) => c.restart_required);
 			await dnsSettings.apply({ hash: doc.hash, changes, preview_hash: preview.preview_hash });
 			savedRestart = restart;
 			await load();
 			onchange();
 			app.notify(restart ? 'DNS settings saved. Restart required for listener or TLS changes.' : 'DNS settings saved and reloaded');
-		} catch (e) { failure(e); }
-		finally { busy = false; }
+		} catch (e) {
+			failure(e);
+		} finally {
+			busy = false;
+		}
 	}
+
 	function setMode(mode: string) {
 		certificateMode = mode;
 		if (mode === 'files') set('server.tls.acme', null);
@@ -95,7 +310,10 @@
 
 <section class="card mb-4 min-w-0 space-y-4" aria-label="DNS settings" aria-busy={busy}>
 	<div class="flex flex-wrap items-start justify-between gap-3">
-		<div><h2 class="text-lg font-semibold">DNS settings</h2><p class="text-sm text-muted">Edit selected settings without replacing your JSONC or unrelated options.</p></div>
+		<div>
+			<h2 class="text-lg font-semibold">DNS settings</h2>
+			<p class="text-sm text-muted">Edit selected settings without replacing your JSONC or unrelated options.</p>
+		</div>
 		<button class="btn" disabled={busy} onclick={load}>{stale ? 'Reload DNS settings' : 'Discard & reload'}</button>
 	</div>
 	{#if busy && !doc}<p role="status">Loading DNS settings…</p>{/if}
@@ -110,60 +328,199 @@
 		<div class="grid min-w-0 gap-4 lg:grid-cols-2">
 			<div class="min-w-0 space-y-3">
 				<h3 class="label">Upstream resolution · reload</h3>
-				<label class="block text-sm">Upstream servers, one per line<textarea class="input mt-1 min-h-24 w-full font-mono text-xs" aria-label="Upstream servers" value={lines(values['upstream.servers'])} oninput={e => set('upstream.servers', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">Upstream servers, one per line<textarea class="input mt-1 min-h-24 w-full font-mono text-xs" aria-label="Upstream servers" value={lines(values['upstream.servers'])} oninput={(e) => set('upstream.servers', split(e.currentTarget.value))}></textarea></label>
 				<p class="text-xs text-muted">UDP: udp://1.1.1.1:53 · TCP: tcp://1.1.1.1:53 · TLS: tls://1.1.1.1:853#cloudflare-dns.com · HTTPS: https://1.1.1.1/dns-query#cloudflare-dns.com. Use h3:// for HTTP/3, quic:// for DoQ, or paste a supported sdns:// resolver stamp.</p>
 				<p class="text-xs text-muted">For a literal HTTPS endpoint, #dns-name sets its certificate identity. Without it the certificate must cover the IP. Hostname endpoints need a bootstrap resolver. Credentials and query strings are not supported.</p>
-				<label class="block text-sm">Bootstrap servers, one literal UDP endpoint per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Bootstrap servers" value={lines(values['upstream.bootstrap_servers'])} oninput={e => set('upstream.bootstrap_servers', split(e.currentTarget.value))}></textarea></label>
-				<label class="block text-sm">Fallback upstream servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Fallback upstream servers" value={lines(values['upstream.fallback_servers'])} oninput={e => set('upstream.fallback_servers', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">Bootstrap servers, one literal UDP endpoint per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Bootstrap servers" value={lines(values['upstream.bootstrap_servers'])} oninput={(e) => set('upstream.bootstrap_servers', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">Fallback upstream servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Fallback upstream servers" value={lines(values['upstream.fallback_servers'])} oninput={(e) => set('upstream.fallback_servers', split(e.currentTarget.value))}></textarea></label>
 				<p class="text-xs text-muted">Fallback runs only if the default upstream tier fails. NXDOMAIN is a reply, not a failure. Conditional forwarders never use this tier.</p>
 				<div class="grid grid-cols-2 gap-3">
-					<label class="text-sm">Timeout (ms)<input class="input mt-1 w-full" type="number" min="1" value={Number(values['upstream.timeout_ms'])} oninput={e => set('upstream.timeout_ms', e.currentTarget.valueAsNumber)} /></label>
-					<label class="text-sm">Strategy<select class="input mt-1 w-full" value={String(values['upstream.strategy'])} onchange={e => set('upstream.strategy', e.currentTarget.value)}><option value="race_all">Race all</option><option value="fastest_n">Fastest N</option></select></label>
+					<label class="text-sm">Timeout (ms)<input class="input mt-1 w-full" type="number" min="1" value={Number(values['upstream.timeout_ms'])} oninput={(e) => set('upstream.timeout_ms', e.currentTarget.valueAsNumber)} /></label>
+					<label class="text-sm">Strategy<select class="input mt-1 w-full" value={String(values['upstream.strategy'])} onchange={(e) => set('upstream.strategy', e.currentTarget.value)}><option value="race_all">Race all</option><option value="fastest_n">Fastest N</option><option value="strict_order">Strict order</option></select></label>
 				</div>
-				{#if values['upstream.strategy'] === 'fastest_n'}<label class="block text-sm">Upstreams per query<input class="input mt-1 w-full" type="number" min="1" value={Number(values['upstream.fastest_n'])} oninput={e => set('upstream.fastest_n', e.currentTarget.valueAsNumber)} /></label>{/if}
+				{#if values['upstream.strategy'] === 'fastest_n'}<label class="block text-sm">Upstreams per query<input class="input mt-1 w-full" type="number" min="1" value={Number(values['upstream.fastest_n'])} oninput={(e) => set('upstream.fastest_n', e.currentTarget.valueAsNumber)} /></label>{/if}
 			</div>
 			<div class="min-w-0 space-y-3">
 				<h3 class="label">Conditional forwarding · reload</h3>
 				<p class="text-xs text-muted">Longest zone suffix wins. Forwarded names bypass blocking and rebinding protection.</p>
 				{#each forwarders as f, i}
 				<div class="rounded-lg border border-line p-3 space-y-2">
-					<label class="block text-sm">Zone<input class="input mt-1 w-full" aria-label={`Forwarder ${i + 1} zone`} value={f.zone} oninput={e => set('forwarders', forwarders.map((row, n) => n === i ? { ...row, zone: e.currentTarget.value } : row))} /></label>
-					<label class="block text-sm">Servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`Forwarder ${i + 1} servers`} value={f.servers.join('\n')} oninput={e => set('forwarders', forwarders.map((row, n) => n === i ? { ...row, servers: split(e.currentTarget.value) } : row))}></textarea></label>
+					<label class="block text-sm">Zone<input class="input mt-1 w-full" aria-label={`Forwarder ${i + 1} zone`} value={f.zone} oninput={(e) => set('forwarders', forwarders.map((row, n) => (n === i ? { ...row, zone: e.currentTarget.value } : row)))} /></label>
+					<label class="block text-sm">Servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`Forwarder ${i + 1} servers`} value={f.servers.join('\n')} oninput={(e) => set('forwarders', forwarders.map((row, n) => (n === i ? { ...row, servers: split(e.currentTarget.value) } : row)))}></textarea></label>
 					<button class="btn" onclick={() => set('forwarders', forwarders.filter((_, n) => n !== i))}>Remove forwarder {i + 1}</button>
 				</div>
 				{/each}
 				<button class="btn" onclick={() => set('forwarders', [...forwarders, { zone: '', servers: [] }])}>Add conditional forwarder</button>
 			</div>
 		</div>
+
+		<div class="rounded-lg border border-line p-3 space-y-3">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h3 class="label">Upstream pools & EDNS Client Subnet · reload</h3>
+					<p class="text-xs text-muted">Named upstream pools assignable per client group (`groups[].upstream`) and optional RFC 7871 ECS forwarding.</p>
+				</div>
+				<span class="chip bg-panel2 text-muted">{poolRows.length} {poolRows.length === 1 ? 'pool' : 'pools'} · ECS {ecsEnabled ? 'on' : 'off'}</span>
+			</div>
+			<div class="space-y-3">
+				{#each poolRows as row, i (row.id)}
+				<div class="rounded-lg border border-line p-3 space-y-2">
+					<div class="grid gap-3 sm:grid-cols-3">
+						<label class="block text-sm">Pool name<input class="input mt-1 w-full font-mono text-xs" aria-label={`Pool ${i + 1} name`} placeholder="e.g. kids" value={row.name} oninput={(e) => updatePoolRow(row.id, { name: e.currentTarget.value })} /></label>
+						<label class="block text-sm">Pool strategy<select class="input mt-1 w-full" aria-label={`Pool ${i + 1} strategy`} value={row.pool.strategy ?? ''} onchange={(e) => updatePoolConfig(row.id, { strategy: (e.currentTarget.value || undefined) as UpstreamStrategy | undefined })}><option value="">Inherit global</option><option value="race_all">Race all</option><option value="fastest_n">Fastest N</option><option value="strict_order">Strict order</option></select></label>
+						<label class="block text-sm">Pool timeout (ms, optional)<input class="input mt-1 w-full" type="number" min="1" aria-label={`Pool ${i + 1} timeout`} value={row.pool.timeout_ms ?? ''} oninput={(e) => updatePoolConfig(row.id, { timeout_ms: optionalPort(e.currentTarget) })} /></label>
+					</div>
+					<div class="grid gap-3 lg:grid-cols-2">
+						<label class="block text-sm">Pool servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`Pool ${i + 1} servers`} value={row.pool.servers.join('\n')} oninput={(e) => updatePoolConfig(row.id, { servers: split(e.currentTarget.value) })}></textarea></label>
+						<label class="block text-sm">Pool fallback servers, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`Pool ${i + 1} fallback servers`} value={(row.pool.fallback_servers ?? []).join('\n')} oninput={(e) => updatePoolConfig(row.id, { fallback_servers: split(e.currentTarget.value) })}></textarea></label>
+					</div>
+					<button class="btn" onclick={() => syncPools(poolRows.filter((p) => p.id !== row.id))}>Remove pool {i + 1}</button>
+				</div>
+				{/each}
+				<button class="btn" onclick={() => syncPools([...poolRows, { id: ++nextRowId, name: '', pool: { servers: [] } }])}>Add upstream pool</button>
+			</div>
+			<div class="border-t border-line pt-3 space-y-2">
+				<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={ecsEnabled} onchange={(e) => toggleEcs(e.currentTarget.checked)} />Enable EDNS Client Subnet (ECS)</label>
+				{#if ecsEnabled}
+				<div class="grid gap-3 sm:grid-cols-3">
+					<label class="block text-sm">IPv4 prefix length<input class="input mt-1 w-full" type="number" min="0" max="32" value={ecs?.ipv4_prefix ?? 24} oninput={(e) => updateEcs({ ipv4_prefix: e.currentTarget.valueAsNumber })} /></label>
+					<label class="block text-sm">IPv6 prefix length<input class="input mt-1 w-full" type="number" min="0" max="128" value={ecs?.ipv6_prefix ?? 56} oninput={(e) => updateEcs({ ipv6_prefix: e.currentTarget.valueAsNumber })} /></label>
+					<label class="block text-sm">Custom ECS IP (optional)<input class="input mt-1 w-full font-mono text-xs" placeholder="e.g. 198.51.100.0" value={ecs?.custom_ip ?? ''} oninput={(e) => updateEcs({ custom_ip: e.currentTarget.value.trim() || undefined })} /></label>
+				</div>
+				{/if}
+			</div>
+		</div>
+
+		<div class="rounded-lg border border-line p-3 space-y-3">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<h3 class="label">Blocking policy · reload</h3>
+				<span class="chip bg-panel2 text-muted">{responseMode}</span>
+			</div>
+			<div class="grid gap-3 lg:grid-cols-2">
+				<label class="block text-sm">Block response mode<select class="input mt-1 w-full" value={responseMode} onchange={(e) => set('blocking.response_mode', e.currentTarget.value as BlockResponseMode)}><option value="nxdomain">NXDOMAIN (default)</option><option value="zero_ip">Zero IP (0.0.0.0 / ::)</option><option value="nodata">NODATA (empty answer)</option><option value="refused">REFUSED</option><option value="custom_ip">Custom IP</option></select></label>
+				<div class="flex flex-col justify-center gap-2 pt-1">
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['blocking.ede'])} onchange={(e) => set('blocking.ede', e.currentTarget.checked)} />RFC 8914 Extended DNS Errors (EDE)</label>
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['blocking.icloud_private_relay'])} onchange={(e) => set('blocking.icloud_private_relay', e.currentTarget.checked)} />Block Apple iCloud Private Relay canary domains</label>
+				</div>
+			</div>
+			{#if responseMode === 'custom_ip' || responseIps.length > 0}
+			<label class="block text-sm">Custom block response IPs, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Custom block response IPs" placeholder="192.0.2.1&#10;2001:db8::1" value={lines(values['blocking.response_ip'])} oninput={(e) => set('blocking.response_ip', split(e.currentTarget.value))}></textarea></label>
+			{/if}
+		</div>
+
+		<div class="rounded-lg border border-line p-3 space-y-3">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h3 class="label">Local query log & privacy · reload</h3>
+					<p class="text-xs text-muted">In-memory query log ring buffer with optional disk persistence. Privacy filters also apply to query-log plugins.</p>
+				</div>
+				<span class="chip bg-panel2 text-muted">{values['querylog.enabled'] ? 'enabled' : 'disabled'}</span>
+			</div>
+			<div class="flex flex-wrap gap-x-5 gap-y-2">
+				<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['querylog.enabled'])} onchange={(e) => set('querylog.enabled', e.currentTarget.checked)} />Enable built-in local query log</label>
+				<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['querylog.persist'])} onchange={(e) => set('querylog.persist', e.currentTarget.checked)} />Persist to disk (querylog.jsonl)</label>
+				<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['querylog.anonymize_client_ip'])} onchange={(e) => set('querylog.anonymize_client_ip', e.currentTarget.checked)} />Anonymize client IPs (/24, /48)</label>
+			</div>
+			<div class="grid gap-3 lg:grid-cols-3">
+				<label class="block text-sm">Max entries<input class="input mt-1 w-full" type="number" min="1" value={Number(values['querylog.max_entries'] ?? 50000)} oninput={(e) => set('querylog.max_entries', e.currentTarget.valueAsNumber)} /></label>
+				<label class="block text-sm">Exclude client CIDRs, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Exclude client CIDRs" value={lines(values['querylog.exclude_clients'])} oninput={(e) => set('querylog.exclude_clients', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">Exclude domain suffixes, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Exclude domain suffixes" value={lines(values['querylog.exclude_domains'])} oninput={(e) => set('querylog.exclude_domains', split(e.currentTarget.value))}></textarea></label>
+			</div>
+		</div>
+
+		<div class="rounded-lg border border-line p-3 space-y-3">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h3 class="label">Alert webhooks · reload</h3>
+					<p class="text-xs text-muted">Outbound alert targets. Reference secrets by file path or environment variable name—never inline tokens.</p>
+				</div>
+				<span class="chip bg-panel2 text-muted">{webhookRows.length} {webhookRows.length === 1 ? 'webhook' : 'webhooks'}</span>
+			</div>
+			{#each webhookRows as row, i (row.id)}
+			<div class="rounded-lg border border-line p-3 space-y-2">
+				<div class="grid gap-3 lg:grid-cols-3">
+					<label class="block text-sm lg:col-span-2">Webhook URL<input class="input mt-1 w-full font-mono text-xs" aria-label={`Webhook ${i + 1} URL`} placeholder="https://hooks.example.com/..." value={row.url} oninput={(e) => updateWebhookRow(row.id, { url: e.currentTarget.value })} /></label>
+					<label class="block text-sm">Payload format<select class="input mt-1 w-full" aria-label={`Webhook ${i + 1} format`} value={row.format} onchange={(e) => updateWebhookRow(row.id, { format: e.currentTarget.value as WebhookFormat })}><option value="generic">Generic</option><option value="discord">Discord</option><option value="slack">Slack</option><option value="gotify">Gotify</option><option value="apprise">Apprise</option></select></label>
+				</div>
+				<div class="grid gap-3 lg:grid-cols-3">
+					<label class="block text-sm">Token header (optional)<input class="input mt-1 w-full font-mono text-xs" aria-label={`Webhook ${i + 1} token header`} placeholder="Authorization" value={row.token_header} oninput={(e) => updateWebhookRow(row.id, { token_header: e.currentTarget.value })} /></label>
+					<label class="block text-sm">Token file (optional)<input class="input mt-1 w-full font-mono text-xs" aria-label={`Webhook ${i + 1} token file`} placeholder="/run/secrets/webhook-token" value={row.token_file} oninput={(e) => updateWebhookRow(row.id, { token_file: e.currentTarget.value })} /></label>
+					<label class="block text-sm">Token env var (optional)<input class="input mt-1 w-full font-mono text-xs" aria-label={`Webhook ${i + 1} token env`} placeholder="WEBHOOK_TOKEN" value={row.token_env} oninput={(e) => updateWebhookRow(row.id, { token_env: e.currentTarget.value })} /></label>
+				</div>
+				<label class="block text-sm">Extra headers (Key: Value, one per line)<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`Webhook ${i + 1} headers`} placeholder="X-Source: warren" value={row.headersText} oninput={(e) => updateWebhookRow(row.id, { headersText: e.currentTarget.value })}></textarea></label>
+				<button class="btn" onclick={() => syncWebhooks(webhookRows.filter((w) => w.id !== row.id))}>Remove webhook {i + 1}</button>
+			</div>
+			{/each}
+			<button class="btn" onclick={() => syncWebhooks([...webhookRows, { id: ++nextRowId, url: '', format: 'generic', token_header: '', token_file: '', token_env: '', headersText: '' }])}>Add webhook</button>
+		</div>
+
+		<div class="grid gap-3 lg:grid-cols-2">
+			<div class="rounded-lg border border-line p-3 space-y-2">
+				<h3 class="label">Server identity · reload</h3>
+				<label class="block text-sm">Server NSID (RFC 5001, applies on reload)<input class="input mt-1 w-full font-mono text-xs" aria-label="Server NSID" placeholder="Blank disables NSID" value={String(values['server.nsid'] ?? '')} oninput={(e) => set('server.nsid', e.currentTarget.value.trim() || null)} /></label>
+				<p class="text-xs text-muted">Returned in EDNS0 option 3 when clients request NSID. Updates live on reload without restarting listeners.</p>
+			</div>
+			<div class="rounded-lg border border-line p-3 space-y-2">
+				<h3 class="label">Cluster temp-rules sync · reload</h3>
+				<label class="flex items-center gap-2 pt-1 text-sm"><input type="checkbox" checked={values['cluster.sync.sync_temp_rules'] !== false} onchange={(e) => set('cluster.sync.sync_temp_rules', e.currentTarget.checked)} />Replicate expiring allow/block temp rules across cluster peers</label>
+				<p class="text-xs text-muted">Propagates temporary overrides and client pauses to configured cluster peers.</p>
+			</div>
+		</div>
+
 		<div class="border-t border-line pt-4 space-y-3">
 			<h3 class="label">Client listeners · restart required</h3>
 			<p class="text-sm text-muted">These addresses bind only at startup. Saving does not move the running DNS or web listener. Keep a working management path before restarting.</p>
 			<div class="grid gap-3 lg:grid-cols-2">
-				<label class="block text-sm">UDP + TCP addresses, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="DNS listener addresses" value={lines(values['server.listen'])} oninput={e => set('server.listen', split(e.currentTarget.value))}></textarea></label>
-				<label class="block text-sm">HTTP management address (blank disables)<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.http_listen'] ?? '')} oninput={e => set('server.http_listen', e.currentTarget.value.trim() || null)} /><span class="mt-1 block text-xs text-muted">IP:port, for example 127.0.0.1:8053 or [::1]:8053</span></label>
+				<label class="block text-sm">UDP + TCP addresses, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="DNS listener addresses" value={lines(values['server.listen'])} oninput={(e) => set('server.listen', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">HTTP management address (blank disables)<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.http_listen'] ?? '')} oninput={(e) => set('server.http_listen', e.currentTarget.value.trim() || null)} /><span class="mt-1 block text-xs text-muted">IP:port, for example 127.0.0.1:8053 or [::1]:8053</span></label>
 			</div>
 			<label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={tlsEnabled} />Enable encrypted DNS listeners</label>
 			{#if tlsEnabled}
 			<div class="grid gap-3 lg:grid-cols-3">
 				{#each [['dot_listen', 'DoT'], ['doh_listen', 'DoH'], ['doq_listen', 'DoQ']] as [key, label]}
-				<label class="block text-sm">{label} addresses, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`${label} listener addresses`} value={lines(values[`server.tls.${key}`])} oninput={e => set(`server.tls.${key}`, split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">{label} addresses, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label={`${label} listener addresses`} value={lines(values[`server.tls.${key}`])} oninput={(e) => set(`server.tls.${key}`, split(e.currentTarget.value))}></textarea></label>
 				{/each}
 			</div>
 			<div class="grid gap-3 lg:grid-cols-2">
-				<label class="block text-sm">DoH path<input class="input mt-1 w-full" value={String(values['server.tls.doh_path'] ?? '/dns-query')} oninput={e => set('server.tls.doh_path', e.currentTarget.value)} /></label>
-				<label class="block text-sm">Encrypted listener ACL (CIDRs, one per line)<textarea class="input mt-1 w-full font-mono text-xs" value={lines(values['server.tls.acl'])} oninput={e => set('server.tls.acl', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">DoH path<input class="input mt-1 w-full" value={String(values['server.tls.doh_path'] ?? '/dns-query')} oninput={(e) => set('server.tls.doh_path', e.currentTarget.value)} /></label>
+				<label class="block text-sm">Encrypted listener ACL (CIDRs, one per line)<textarea class="input mt-1 w-full font-mono text-xs" value={lines(values['server.tls.acl'])} oninput={(e) => set('server.tls.acl', split(e.currentTarget.value))}></textarea></label>
 			</div>
-			<label class="block text-sm">Certificate source<select class="input mt-1 w-full" value={certificateMode} onchange={e => setMode(e.currentTarget.value)}><option value="files">PEM file references</option><option value="acme">ACME with Cloudflare</option></select></label>
+			<div class="grid gap-3 lg:grid-cols-2">
+				<label class="block text-sm">Trusted proxies (DoH X-Forwarded-For, CIDRs one per line)<textarea class="input mt-1 w-full font-mono text-xs" aria-label="Trusted proxies" value={lines(values['server.tls.trusted_proxies'])} oninput={(e) => set('server.tls.trusted_proxies', split(e.currentTarget.value))}></textarea></label>
+				<div class="flex items-center pt-2">
+					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(values['server.tls.client_id'])} onchange={(e) => set('server.tls.client_id', e.currentTarget.checked)} />Extract ClientID from DoH path / DoT & DoQ SNI</label>
+				</div>
+			</div>
+			<div class="rounded-lg border border-line p-3 space-y-3">
+				<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={ddrEnabled} onchange={(e) => toggleDdr(e.currentTarget.checked)} />Discovery of Designated Resolvers (DDR — _dns.resolver.arpa)</label>
+				{#if ddrEnabled}
+				<div class="grid gap-3 lg:grid-cols-2">
+					<label class="block text-sm">DDR hostname<input class="input mt-1 w-full font-mono text-xs" placeholder="dns.example.com" value={ddr?.hostname ?? ''} oninput={(e) => updateDdr({ hostname: e.currentTarget.value.trim() || undefined })} /></label>
+					<label class="block text-sm">DDR TTL (seconds)<input class="input mt-1 w-full" type="number" min="0" value={ddr?.ttl ?? 3600} oninput={(e) => updateDdr({ ttl: e.currentTarget.valueAsNumber })} /></label>
+				</div>
+				<div class="grid gap-3 lg:grid-cols-2">
+					<label class="block text-sm">DDR IPv4 hints, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="DDR IPv4 hints" value={(ddr?.ipv4 ?? []).join('\n')} oninput={(e) => updateDdr({ ipv4: split(e.currentTarget.value) })}></textarea></label>
+					<label class="block text-sm">DDR IPv6 hints, one per line<textarea class="input mt-1 w-full font-mono text-xs" aria-label="DDR IPv6 hints" value={(ddr?.ipv6 ?? []).join('\n')} oninput={(e) => updateDdr({ ipv6: split(e.currentTarget.value) })}></textarea></label>
+				</div>
+				<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+					<label class="block text-sm">DDR DoT port (optional)<input class="input mt-1 w-full" type="number" min="1" max="65535" value={ddr?.dot_port ?? ''} oninput={(e) => updateDdr({ dot_port: optionalPort(e.currentTarget) })} /></label>
+					<label class="block text-sm">DDR DoH port (optional)<input class="input mt-1 w-full" type="number" min="1" max="65535" value={ddr?.doh_port ?? ''} oninput={(e) => updateDdr({ doh_port: optionalPort(e.currentTarget) })} /></label>
+					<label class="block text-sm">DDR DoQ port (optional)<input class="input mt-1 w-full" type="number" min="1" max="65535" value={ddr?.doq_port ?? ''} oninput={(e) => updateDdr({ doq_port: optionalPort(e.currentTarget) })} /></label>
+					<label class="block text-sm">DDR DoH path (optional)<input class="input mt-1 w-full font-mono text-xs" placeholder="/dns-query" value={ddr?.doh_path ?? ''} oninput={(e) => updateDdr({ doh_path: e.currentTarget.value.trim() || undefined })} /></label>
+				</div>
+				{/if}
+			</div>
+			<label class="block text-sm">Certificate source<select class="input mt-1 w-full" value={certificateMode} onchange={(e) => setMode(e.currentTarget.value)}><option value="files">PEM file references</option><option value="acme">ACME with Cloudflare</option></select></label>
 			{#if certificateMode === 'files'}
 			<div class="grid gap-3 lg:grid-cols-2">
-				<label class="block text-sm">Certificate file path<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.tls.cert_file'] ?? '')} oninput={e => set('server.tls.cert_file', e.currentTarget.value.trim() || null)} /></label>
-				<label class="block text-sm">Private key file path<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.tls.key_file'] ?? '')} oninput={e => set('server.tls.key_file', e.currentTarget.value.trim() || null)} /></label>
+				<label class="block text-sm">Certificate file path<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.tls.cert_file'] ?? '')} oninput={(e) => set('server.tls.cert_file', e.currentTarget.value.trim() || null)} /></label>
+				<label class="block text-sm">Private key file path<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.tls.key_file'] ?? '')} oninput={(e) => set('server.tls.key_file', e.currentTarget.value.trim() || null)} /></label>
 			</div>
 			<p class="text-xs text-muted">Paths only. File contents are never loaded here. Replacing certificate contents at the same configured paths is picked up every 10 seconds, without a restart.</p>
 			{:else}
 			<div class="grid gap-3 lg:grid-cols-2">
-				<label class="block text-sm">Certificate domains, one per line<textarea class="input mt-1 w-full" value={lines(values['server.tls.acme.domains'])} oninput={e => set('server.tls.acme.domains', split(e.currentTarget.value))}></textarea></label>
-				<label class="block text-sm">Cloudflare token environment variable<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.tls.acme.cloudflare.api_token_env'] ?? '')} oninput={e => set('server.tls.acme.cloudflare.api_token_env', e.currentTarget.value)} /></label>
+				<label class="block text-sm">Certificate domains, one per line<textarea class="input mt-1 w-full" value={lines(values['server.tls.acme.domains'])} oninput={(e) => set('server.tls.acme.domains', split(e.currentTarget.value))}></textarea></label>
+				<label class="block text-sm">Cloudflare token environment variable<input class="input mt-1 w-full font-mono text-xs" value={String(values['server.tls.acme.cloudflare.api_token_env'] ?? '')} oninput={(e) => set('server.tls.acme.cloudflare.api_token_env', e.currentTarget.value)} /></label>
 			</div>
 			<p class="text-xs text-muted">Enter the environment variable name, never the API token. Existing ACME directory, zone and renewal options are retained. Advanced options remain in JSONC.</p>
 			{/if}
@@ -177,9 +534,18 @@
 	{#if preview}
 	<div class="rounded-lg border border-line p-3 space-y-3" aria-label="DNS settings preview">
 		<h3 class="font-semibold">Review DNS changes</h3>
-		{#each preview.changes as c}<div class="min-w-0 text-sm"><b class="font-mono break-all">{c.field}</b><span class="ml-2 text-xs text-muted">{c.restart_required ? 'Restart required' : 'Applies on reload'}</span><div class="mt-1 grid gap-2 sm:grid-cols-2"><pre class="overflow-auto rounded bg-black/10 p-2 text-xs" aria-label={`${c.field} before`}>{JSON.stringify(c.before, null, 2)}</pre><pre class="overflow-auto rounded bg-black/10 p-2 text-xs" aria-label={`${c.field} after`}>{JSON.stringify(c.after, null, 2)}</pre></div></div>{/each}
+		{#each preview.changes as c}
+		<div class="min-w-0 text-sm">
+			<b class="font-mono break-all">{c.field}</b>
+			<span class="ml-2 text-xs text-muted">{c.restart_required ? 'Restart required' : 'Applies on reload'}</span>
+			<div class="mt-1 grid gap-2 sm:grid-cols-2">
+				<pre class="max-h-48 overflow-auto rounded bg-black/10 p-2 text-xs" aria-label={`${c.field} before`}>{formatPreviewValue(c.before)}</pre>
+				<pre class="max-h-48 overflow-auto rounded bg-black/10 p-2 text-xs" aria-label={`${c.field} after`}>{formatPreviewValue(c.after)}</pre>
+			</div>
+		</div>
+		{/each}
 		<p class="text-sm text-muted">Structural validation only. This preview does not send DNS queries, test server reachability or read certificate files.</p>
-		<label class="flex items-start gap-2 text-sm"><input type="checkbox" bind:checked={confirmed} disabled={disabled} />I reviewed these changes{preview.changes.some(c => c.restart_required) ? ' and understand that listener/TLS changes require a restart' : ''}.</label>
+		<label class="flex items-start gap-2 text-sm"><input type="checkbox" bind:checked={confirmed} disabled={disabled} />I reviewed these changes{preview.changes.some((c) => c.restart_required) ? ' and understand that listener/TLS changes require a restart' : ''}.</label>
 		<button class="btn-primary" disabled={disabled || !confirmed || !preview.changes.length} onclick={apply}>Confirm & save DNS settings</button>
 	</div>
 	{/if}

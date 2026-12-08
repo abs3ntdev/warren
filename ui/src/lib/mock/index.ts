@@ -18,6 +18,7 @@ import type {
 	TempRule,
 	TopEntry,
 	TraceStep,
+	TriageCandidate,
 	UpstreamRow
 } from '../types';
 import { handleClients, pauseFor, type MockCtx } from './clients';
@@ -426,13 +427,28 @@ const configText = () => `{
   },
   "cache": { "enabled": true, "max_entries": 100000 },
   "rewrites": ${JSON.stringify(
-		rewritesState.filter((r) => r.source === 'config').map((r) => ({ name: r.name, ...(r.answer.length ? { answer: r.answer } : {}), ...(r.action === 'upstream' ? { action: 'upstream' } : {}), ...(r.ttl != null ? { ttl: r.ttl } : {}), ...(r.answers ? { answers: r.answers } : {}), ...(r.views?.length ? { views: r.views } : {}) })),
+		rewritesState
+			.filter((r) => r.source === 'config')
+			.map((r) => ({
+				name: r.name,
+				...(r.answer.length ? { answer: r.answer } : {}),
+				...(r.action === 'upstream' ? { action: 'upstream' } : {}),
+				...(r.ttl != null ? { ttl: r.ttl } : {}),
+				...(r.answers ? { answers: r.answers } : {}),
+				...(r.views?.length ? { views: r.views } : {}),
+				...(r.cname ? { cname: r.cname } : {}),
+				...(r.txt?.length ? { txt: r.txt } : {}),
+				...(r.mx?.length ? { mx: r.mx } : {}),
+				...(r.srv?.length ? { srv: r.srv } : {}),
+				...(r.ptr ? { ptr: r.ptr } : {}),
+				...(r.caa?.length ? { caa: r.caa } : {})
+			})),
 		null,
 		2
 	).replace(/\n/g, '\n  ')},
   "blocking": {
     "lists": ${JSON.stringify(Object.fromEntries(listsState.filter((l) => l.source === 'config').map((l) => [l.name, { url: l.url, format: l.format }])), null, 2).replace(/\n/g, '\n    ')},
-    "groups": ${JSON.stringify(groups.map(({ active_schedules: _a, ...g }) => g), null, 2).replace(/\n/g, '\n    ')}
+    "groups": ${JSON.stringify(groups.map(({ active_schedules: _a, dynamic_clients: _d, ...g }) => g), null, 2).replace(/\n/g, '\n    ')}
   }
 }
 `;
@@ -483,7 +499,8 @@ function saveDemoConfig(text: string, source: string): void {
 	snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: source });
 	recordHistory(source, text);
 }
-const usedBy = (list: string) => groups.filter((g) => g.lists.includes(list) || g.schedules.some((s) => s.lists.includes(list))).map((g) => g.name);
+const usedBy = (list: string) =>
+	groups.filter((g) => g.lists.includes(list) || (g.audit_lists ?? []).includes(list) || g.schedules.some((s) => s.lists.includes(list))).map((g) => g.name);
 const noContent = () => new Response(null, { status: 204 });
 
 function parseTime(v: string | null): number | null {
@@ -583,6 +600,109 @@ function explainFor(name: string, qtype: string, client: string): Explain {
 		steps.push({ stage: 'rebinding', decision: 'pass' });
 	}
 	return { name, qtype, client, group, steps, decided_by: decided, rcode, answers };
+}
+
+const TELEMETRY_ZONES = [
+	'events.data.microsoft.com',
+	'pipe.aria.microsoft.com',
+	'mask.icloud.com',
+	'mask-h2.icloud.com',
+	'use-application-dns.net',
+	'doubleclick.net',
+	'googlesyndication.com',
+	'googleadservices.com',
+	'google-analytics.com',
+	'app-measurement.com',
+	'crashlytics.com',
+	'scorecardresearch.com',
+	'branch.io',
+	'adjust.com',
+	'appsflyer.com',
+	'adsrvr.org'
+];
+const TELEMETRY_LABELS = new Set([
+	'telemetry',
+	'metrics',
+	'beacon',
+	'beacons',
+	'doubleclick',
+	'googlesyndication',
+	'app-measurement',
+	'crashlytics',
+	'analytics',
+	'pixel',
+	'pixels',
+	'adservice',
+	'ads'
+]);
+const APP_CRITICAL_LABELS = new Set([
+	'api', 'auth', 'login', 'checkout', 'app', 'cdn', 'static', 'assets', 'media', 'graph',
+	'gateway', 'edge', 'play', 'store', 'stream', 'video', 'images', 'img', 'sso', 'oauth',
+	'accounts', 'id', 'cloud', 'sync', 'www'
+]);
+
+function isTelemetryNoise(domain: string): boolean {
+	const norm = domain.trim().replace(/\.$/, '').toLowerCase();
+	if (!norm) return true;
+	if (TELEMETRY_ZONES.some((z) => norm === z || norm.endsWith(`.${z}`))) return true;
+	return norm.split('.').some((l) => TELEMETRY_LABELS.has(l));
+}
+
+function parseDurationSecs(raw: string | null): number {
+	if (!raw) return 300;
+	const m = /^(\d+)([smhd])?$/i.exec(raw.trim());
+	if (!m) throw new Error(`bad since "${raw}"`);
+	const n = Number(m[1]);
+	const mult = { s: 1, m: 60, h: 3600, d: 86400 }[(m[2]?.toLowerCase() as 's' | 'm' | 'h' | 'd') ?? 's'];
+	return Math.max(1, n * mult);
+}
+
+function triageFor(client: string, sinceSecs: number, limit: number) {
+	const nowUnix = nowS();
+	const sinceMs = (nowUnix - sinceSecs) * 1000;
+	const agg = new Map<string, { count: number; last_seen: number; rule: string | null; group: string | null }>();
+	for (const r of rows) {
+		if (r.client !== client || r.result !== 'blocked' || r.tsMs < sinceMs) continue;
+		const domain = r.name.replace(/\.$/, '').toLowerCase();
+		if (isTelemetryNoise(domain)) continue;
+		const tsSecs = Math.floor(r.tsMs / 1000);
+		const prev = agg.get(domain);
+		if (prev) {
+			prev.count++;
+			if (tsSecs >= prev.last_seen) {
+				prev.last_seen = tsSecs;
+				if (r.rule) prev.rule = r.rule;
+				if (r.group) prev.group = r.group;
+			}
+		} else {
+			agg.set(domain, { count: 1, last_seen: tsSecs, rule: r.rule, group: r.group ?? groupOf(client) });
+		}
+	}
+	const candidates: TriageCandidate[] = [];
+	for (const [domain, a] of agg) {
+		const cname_chain = domain === 'graph.facebook.com' ? ['star.c10r.facebook.com'] : [];
+		let score = 50;
+		const age = Math.max(0, nowUnix - a.last_seen);
+		score += Math.min(40, Math.floor((Math.max(0, sinceSecs - age) * 40) / sinceSecs));
+		score += Math.min(40, Math.max(0, a.count - 1) * 10);
+		const labels = domain.split('.');
+		if (APP_CRITICAL_LABELS.has(labels[0])) score += 20;
+		else if (labels.length <= 2) score += 15;
+		if (cname_chain.length) score += 10;
+		const suggestion = a.group ? `warren allow ${domain} --for 1h --group ${a.group}` : `warren allow ${domain} --for 1h`;
+		candidates.push({
+			domain,
+			count: a.count,
+			last_seen: a.last_seen,
+			rule: a.rule,
+			group: a.group,
+			cname_chain,
+			score,
+			suggestion
+		});
+	}
+	candidates.sort((a, b) => b.score - a.score || b.last_seen - a.last_seen || b.count - a.count || a.domain.localeCompare(b.domain));
+	return { client, since_secs: sinceSecs, candidates: candidates.slice(0, limit) };
 }
 
 function upstreamRows(): UpstreamRow[] {
@@ -814,7 +934,7 @@ export async function handle(req: Request): Promise<Response> {
 				return json(anomalies(p));
 			}
 			case path === '/upstreams':
-				return json({ strategy: 'fastest_n', divergence_total: 10, upstreams: upstreamRows() });
+				return json({ strategy: 'fastest_n', divergence_total: 10, pools: ['family', 'work'], upstreams: upstreamRows() });
 			case !!(mt = path.match(/^\/upstreams\/([^/]+)\/failures$/)): {
 				const label = decodeURIComponent(mt![1]);
 				const i = upstreamLabels.indexOf(label);
@@ -909,6 +1029,14 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path === '/explain':
 				return json(explainFor(p.get('name') ?? '', p.get('qtype') ?? 'A', p.get('client') ?? '127.0.0.1'));
+			case path === '/triage' && m === 'GET': {
+				if (!querylogOn()) return err(404, 'not_found', 'no query-log plugin or local querylog configured');
+				const client = p.get('client')?.trim();
+				if (!client) return err(400, 'bad_request', 'missing required query parameter `client`');
+				const sinceSecs = parseDurationSecs(p.get('since'));
+				const limit = Math.min(Math.max(Number(p.get('limit') ?? 10) || 10, 1), 100);
+				return json(triageFor(client, sinceSecs, limit));
+			}
 			case path === '/temp-rules' && m === 'GET':
 				tempState = tempState.filter((t) => t.expires_at > nowS());
 				return json(tempState);
@@ -950,7 +1078,7 @@ export async function handle(req: Request): Promise<Response> {
 			case path === '/groups' && m === 'GET':
 				return json(groups.map((g) => ({ ...g, active_schedules: g.schedules.filter((s) => scheduleActive(s, new Date())).map((s) => s.name) })));
 			case path === '/groups' && m === 'POST': {
-				const g = await body<Group>();
+				const { active_schedules: _a, dynamic_clients: _d, ...g } = await body<Group>();
 				if (groups.some((x) => x.name === g.name)) return err(409, 'conflict', `group ${g.name} exists`);
 				groups.push(g);
 				return json(g, 201);
@@ -963,11 +1091,12 @@ export async function handle(req: Request): Promise<Response> {
 					groups.splice(i, 1);
 					return noContent();
 				}
-				const { active_schedules: _a, ...g } = await body<Group>();
-				groups[i] = g;
+				const { active_schedules: _a, dynamic_clients: _d, ...g } = await body<Group>();
+				const prevDyn = groups[i].dynamic_clients;
+				groups[i] = prevDyn?.length ? { ...g, dynamic_clients: prevDyn } : g;
 				cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0');
 				snaps.unshift({ id: `${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}-${cfgHash}`, created_at: nowS(), hash: cfgHash, reason: `ui: group ${g.name} updated` });
-				return json(g);
+				return json(groups[i]);
 			}
 			case path === '/services':
 				return json(services);

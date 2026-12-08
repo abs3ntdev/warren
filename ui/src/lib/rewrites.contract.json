@@ -3,7 +3,13 @@
     "hash": "contract-revision",
     "rewrites": [
       {"name":"split.lan", "answer":["10.0.0.1"], "action":null, "ttl":60, "answers":{"lan":"10.0.0.2","tailnet":["100.64.0.2"]}, "views":["lan"]},
-      {"name":"scalar.lan", "answer":"10.0.0.3", "action":null, "ttl":null}
+      {"name":"scalar.lan", "answer":"10.0.0.3", "action":null, "ttl":null},
+      {"name":"docs.lan", "cname":"wiki.lan", "ttl":300},
+      {"name":"_dmarc.lan", "txt":["v=DMARC1; p=none"]},
+      {"name":"mail.lan", "mx":[{"preference":10, "exchange":"mx1.lan"}]},
+      {"name":"_ldap._tcp.lan", "srv":[{"priority":10, "weight":5, "port":389, "target":"dc1.lan"}]},
+      {"name":"10.0.0.10.in-addr.arpa", "ptr":"host.lan"},
+      {"name":"example.lan", "caa":[{"flags":0, "tag":"issue", "value":"letsencrypt.org"}]}
     ]
   },
   "views": [{"name":"lan", "clients":["10.0.0.0/8"], "providers":["static","docker"]}]

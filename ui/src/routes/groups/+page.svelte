@@ -1,26 +1,56 @@
 <script lang="ts">
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
-	import type { BlockList, Group, Schedule, Weekday } from '#lib/types.ts';
+	import type { BlockList, BlockResponseMode, Group, GroupDefaultAction, SafeSearchConfig, SafeSearchYoutube, Schedule, Weekday } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import TagInput from '#lib/components/TagInput.svelte';
 	import WeekTimeline from '#lib/components/WeekTimeline.svelte';
 
+	type EditableGroup = Group & {
+		client_ids: string[];
+		audit_lists: string[];
+		block_qtypes: string[];
+		response_ip: string[];
+		safesearch: SafeSearchConfig;
+		default_action: GroupDefaultAction;
+		response_mode: BlockResponseMode | null;
+		upstream: string | null;
+	};
+
 	let groups = $state<Group[]>([]);
 	let lists = $state<BlockList[]>([]);
 	let services = $state<string[]>([]);
+	let pools = $state<string[]>([]);
 	let error = $state('');
 
 	let editOpen = $state(false);
-	let edit = $state<Group | null>(null);
+	let edit = $state<EditableGroup | null>(null);
 	let editOrig = $state<string | undefined>(undefined);
 	let schedIdx = $state<number | null>(null);
 	let saving = $state(false);
 
+	const qtypeSuggestions = ['AAAA', 'HTTPS', 'SVCB', 'ANY', 'TXT'];
+	const responseModes: { value: BlockResponseMode; label: string }[] = [
+		{ value: 'nxdomain', label: 'nxdomain' },
+		{ value: 'zero_ip', label: 'zero_ip (0.0.0.0 / ::)' },
+		{ value: 'nodata', label: 'nodata (empty NOERROR)' },
+		{ value: 'refused', label: 'refused' },
+		{ value: 'custom_ip', label: 'custom_ip' }
+	];
+	const youtubeModes: { value: SafeSearchYoutube; label: string }[] = [
+		{ value: 'off', label: 'Off' },
+		{ value: 'moderate', label: 'Moderate' },
+		{ value: 'strict', label: 'Strict' }
+	];
+
 	async function load() {
 		try {
-			[groups, lists, services] = await Promise.all([api.groups(), api.lists(), api.services()]);
+			const [g, l, s, u] = await Promise.all([api.groups(), api.lists(), api.services(), api.upstreams().catch(() => null)]);
+			groups = g;
+			lists = l;
+			services = s;
+			pools = u?.pools ?? [];
 		} catch (e) {
 			error = errText(e);
 		}
@@ -29,22 +59,84 @@
 		load();
 	});
 
-	const blank = (): Group => ({ name: '', clients: [], enabled: true, lists: [], allow: [], block: [], services: [], cname_inspection: true, block_ips: [], schedules: [] });
+	const defaultSafeSearch = (): SafeSearchConfig => ({ enabled: false, google: true, bing: true, duckduckgo: true, youtube: 'moderate' });
+	const blank = (): EditableGroup => ({
+		name: '',
+		clients: [],
+		enabled: true,
+		lists: [],
+		allow: [],
+		block: [],
+		services: [],
+		cname_inspection: true,
+		block_ips: [],
+		schedules: [],
+		blocked_ttl: null,
+		response_mode: null,
+		response_ip: [],
+		safesearch: defaultSafeSearch(),
+		block_qtypes: [],
+		upstream: null,
+		client_ids: [],
+		default_action: 'allow',
+		audit_lists: []
+	});
 	const blankSchedule = (): Schedule => ({ name: 'new-window', days: ['mon', 'tue', 'wed', 'thu', 'fri'], start: '21:00', end: '07:00', tz: null, block: [], services: [], lists: [], block_all: false });
 
 	function open(g?: Group) {
-		edit = g ? structuredClone($state.snapshot(g)) : blank();
+		const base = g ? structuredClone($state.snapshot(g)) : blank();
+		edit = {
+			...base,
+			client_ids: [...(base.client_ids ?? [])],
+			audit_lists: [...(base.audit_lists ?? [])],
+			block_qtypes: [...(base.block_qtypes ?? [])],
+			response_mode: base.response_mode ?? null,
+			response_ip: [...(base.response_ip ?? [])],
+			safesearch: { ...defaultSafeSearch(), ...(base.safesearch ?? {}) },
+			upstream: base.upstream ?? null,
+			default_action: base.default_action ?? 'allow'
+		};
 		editOrig = g?.name;
 		schedIdx = null;
 		editOpen = true;
+	}
+
+	function cleanPayload(g: EditableGroup): Group {
+		const mode = g.response_mode || null;
+		const upstream = g.upstream?.trim() || null;
+		const ss = g.safesearch.enabled ? { ...g.safesearch } : defaultSafeSearch();
+		const out: Group = {
+			name: g.name.trim(),
+			clients: g.clients,
+			enabled: g.enabled,
+			lists: g.lists,
+			allow: g.allow,
+			block: g.block,
+			services: g.services,
+			cname_inspection: g.cname_inspection,
+			block_ips: g.block_ips,
+			schedules: g.schedules,
+			blocked_ttl: g.blocked_ttl ?? null,
+			response_mode: mode,
+			response_ip: mode === 'custom_ip' ? g.response_ip.map((ip) => ip.trim()).filter(Boolean) : [],
+			safesearch: ss,
+			block_qtypes: g.block_qtypes.map((qt) => qt.trim().toUpperCase()).filter(Boolean),
+			upstream,
+			client_ids: g.client_ids.map((id) => id.trim()).filter(Boolean),
+			default_action: g.default_action,
+			audit_lists: g.audit_lists.map((l) => l.trim()).filter(Boolean)
+		};
+		if (g.block_encrypted_dns !== undefined) out.block_encrypted_dns = g.block_encrypted_dns;
+		return out;
 	}
 
 	async function save() {
 		if (!edit) return;
 		saving = true;
 		try {
-			await api.saveGroup(edit, editOrig);
-			app.notify(`Saved group ${edit.name}`);
+			const payload = cleanPayload(edit);
+			await api.saveGroup(payload, editOrig);
+			app.notify(`Saved group ${payload.name}`);
 			editOpen = false;
 			await load();
 		} catch (e) {
@@ -72,6 +164,21 @@
 		}
 	}
 	const allDays: Weekday[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+	function safeSearchSummary(ss?: SafeSearchConfig): string {
+		if (!ss?.enabled) return '';
+		const parts: string[] = [];
+		if (ss.google) parts.push('Google');
+		if (ss.bing) parts.push('Bing');
+		if (ss.duckduckgo) parts.push('DuckDuckGo');
+		if (ss.youtube !== 'off') parts.push(`YouTube (${ss.youtube})`);
+		return parts.join(', ');
+	}
+
+	const poolOptions = $derived.by(() => {
+		const cur = edit?.upstream;
+		return cur && !pools.includes(cur) ? [...pools, cur] : pools;
+	});
 
 	type ParsedIp = { v: 4 | 6; n: bigint };
 	function parseIp(raw: string): ParsedIp | null {
@@ -154,7 +261,7 @@
 	const memberCount = (g: Group) => memberCounts.get(g.name) ?? 0;
 </script>
 
-<PageHeader title="Groups & schedules" sub="Clients are matched by longest CIDR prefix. Schedules add blocking while active.">
+<PageHeader title="Groups & schedules" sub="Clients are matched by client ID or longest CIDR prefix. Schedules add blocking while active.">
 	{#snippet actions()}{#if app.isAdmin}<button class="btn-primary" onclick={() => open()}>+ New group</button>{/if}{/snippet}
 </PageHeader>
 
@@ -191,6 +298,13 @@
 			<div class="mt-3 flex flex-wrap gap-1.5 text-xs">
 				{#each g.lists as l (l)}<span class="chip bg-panel2">{l}</span>{/each}
 				{#each g.services as s (s)}<span class="chip bg-block/10 text-block">⛔ {s}</span>{/each}
+				{#if g.default_action === 'block'}<span class="chip bg-warn/15 text-warn">allowlist mode</span>{/if}
+				{#if g.safesearch?.enabled}<span class="chip bg-accent/15 text-accent" title={safeSearchSummary(g.safesearch)}>SafeSearch</span>{/if}
+				{#if g.upstream}<span class="chip bg-panel2 text-muted">pool: {g.upstream}</span>{/if}
+				{#if g.response_mode}<span class="chip bg-panel2 text-muted">response: {g.response_mode}</span>{/if}
+				{#if g.audit_lists?.length}<span class="chip bg-panel2 text-muted">{g.audit_lists.length} audit {g.audit_lists.length === 1 ? 'list' : 'lists'}</span>{/if}
+				{#if g.client_ids?.length}<span class="chip bg-panel2 text-muted">{g.client_ids.length} client {g.client_ids.length === 1 ? 'ID' : 'IDs'}</span>{/if}
+				{#if g.block_qtypes?.length}<span class="chip bg-panel2 text-muted">block qtypes: {g.block_qtypes.join(', ')}</span>{/if}
 				{#if g.allow.length}<span class="chip bg-accent/10 text-accent">{g.allow.length} allowed</span>{/if}
 				{#if g.block.length}<span class="chip bg-block/10 text-block">{g.block.length} blocked</span>{/if}
 				{#if g.cname_inspection}<span class="chip bg-panel2 text-muted">CNAME inspection</span>{/if}
@@ -216,7 +330,38 @@
 				</div>
 			</div>
 			<label class="block space-y-1"><span class="label">Clients (CIDR)</span><TagInput bind:values={edit.clients} placeholder="192.168.0.0/24" suggestions={app.devices.map((d) => `${d.ip}/${d.ip.includes(':') ? 128 : 32}`)} /></label>
+			<label class="block space-y-1" title="Matches DoH /dns-query/<id> or DoT/DoQ wildcard SNI with priority over CIDR matching.">
+				<span class="label">Client IDs (DoH path / DoT &amp; DoQ SNI)</span>
+				<TagInput bind:values={edit.client_ids} placeholder="alice-phone, kids-ipad" />
+			</label>
+
+			<div class="grid gap-3 border-t border-line pt-4 sm:grid-cols-2">
+				<label class="block space-y-1">
+					<span class="label">Default action</span>
+					<select class="input w-full" aria-label="Default action" bind:value={edit.default_action}>
+						<option value="allow">Allow (blocklist mode)</option>
+						<option value="block">Block (allowlist-only mode)</option>
+					</select>
+				</label>
+				<label class="block space-y-1">
+					<span class="label">Upstream pool</span>
+					<select
+						class="input w-full"
+						aria-label="Upstream pool"
+						value={edit.upstream ?? ''}
+						onchange={(e) => edit && (edit.upstream = e.currentTarget.value || null)}
+					>
+						<option value="">Default upstreams</option>
+						{#each poolOptions as p (p)}<option value={p}>{p}</option>{/each}
+					</select>
+				</label>
+			</div>
+
 			<label class="block space-y-1"><span class="label">Blocklists</span><TagInput bind:values={edit.lists} suggestions={lists.map((l) => l.name)} /></label>
+			<label class="block space-y-1" title="Evaluated without blocking; hits are logged and counted as would_block.">
+				<span class="label">Shadow / Audit lists</span>
+				<TagInput bind:values={edit.audit_lists} placeholder="test a list without blocking…" suggestions={lists.map((l) => l.name)} />
+			</label>
 			<label class="block space-y-1"><span class="label">Blocked services</span><TagInput bind:values={edit.services} suggestions={services} /></label>
 			<div class="grid gap-3 sm:grid-cols-2">
 				<label class="block space-y-1"><span class="label">Always allow</span><TagInput bind:values={edit.allow} placeholder="example.com" /></label>
@@ -224,18 +369,65 @@
 			</div>
 			<div class="grid gap-3 sm:grid-cols-2">
 				<label class="block space-y-1"><span class="label">Block answers in CIDRs</span><TagInput bind:values={edit.block_ips} placeholder="0.0.0.0/8" /></label>
-				<label class="block space-y-1" title="How long clients cache a blocked answer. Longer = fewer retries of blocked hosts.">
-					<span class="label">Blocked answer TTL (s)</span>
-					<input
-						class="input w-full"
-						type="number"
-						min="0"
-						data-testid="blocked-ttl"
-						placeholder="default"
-						value={edit.blocked_ttl ?? ''}
-						oninput={(e) => edit && (edit.blocked_ttl = e.currentTarget.value === '' ? null : Math.max(0, Math.floor(Number(e.currentTarget.value))))}
-					/>
+				<label class="block space-y-1" title="Query types answered with clean empty NODATA.">
+					<span class="label">Blocked query types</span>
+					<TagInput bind:values={edit.block_qtypes} placeholder="AAAA, HTTPS, SVCB" suggestions={qtypeSuggestions} />
 				</label>
+			</div>
+
+			<div class="space-y-3 border-t border-line pt-4">
+				<div class="grid gap-3 sm:grid-cols-2">
+					<label class="block space-y-1">
+						<span class="label">Block response override</span>
+						<select
+							class="input w-full"
+							aria-label="Block response override"
+							value={edit.response_mode ?? ''}
+							onchange={(e) => edit && (edit.response_mode = (e.currentTarget.value as BlockResponseMode) || null)}
+						>
+							<option value="">Global default</option>
+							{#each responseModes as m (m.value)}<option value={m.value}>{m.label}</option>{/each}
+						</select>
+					</label>
+					<label class="block space-y-1" title="How long clients cache a blocked answer. Longer = fewer retries of blocked hosts.">
+						<span class="label">Blocked answer TTL (s)</span>
+						<input
+							class="input w-full"
+							type="number"
+							min="0"
+							data-testid="blocked-ttl"
+							placeholder="default"
+							value={edit.blocked_ttl ?? ''}
+							oninput={(e) => edit && (edit.blocked_ttl = e.currentTarget.value === '' ? null : Math.max(0, Math.floor(Number(e.currentTarget.value))))}
+						/>
+					</label>
+				</div>
+				{#if edit.response_mode === 'custom_ip'}
+					<label class="block space-y-1">
+						<span class="label">Custom response IP(s)</span>
+						<TagInput bind:values={edit.response_ip} placeholder="192.168.0.10 or ::1" />
+					</label>
+				{/if}
+
+				<div class="space-y-2 rounded-lg border border-line bg-panel2/40 p-3">
+					<label class="flex items-center gap-2 text-sm font-medium">
+						<input type="checkbox" bind:checked={edit.safesearch.enabled} />
+						SafeSearch &amp; YouTube Restricted Mode
+					</label>
+					{#if edit.safesearch.enabled}
+						<div class="flex flex-wrap items-center gap-4 pt-1 text-sm">
+							<label class="flex items-center gap-1.5"><input type="checkbox" bind:checked={edit.safesearch.google} /> Google</label>
+							<label class="flex items-center gap-1.5"><input type="checkbox" bind:checked={edit.safesearch.bing} /> Bing</label>
+							<label class="flex items-center gap-1.5"><input type="checkbox" bind:checked={edit.safesearch.duckduckgo} /> DuckDuckGo</label>
+							<label class="flex items-center gap-2">
+								<span class="text-xs text-muted">YouTube</span>
+								<select class="input py-1 text-xs" aria-label="YouTube Restricted Mode" bind:value={edit.safesearch.youtube}>
+									{#each youtubeModes as ym (ym.value)}<option value={ym.value}>{ym.label}</option>{/each}
+								</select>
+							</label>
+						</div>
+					{/if}
+				</div>
 			</div>
 
 			<div class="border-t border-line pt-4">
