@@ -215,6 +215,13 @@
       "description": "Query statistics: which traffic counts as `system` (health checks, the server itself).\nTagged on the log drain thread, never on the query path.",
       "$ref": "#/$defs/StatsConfig"
     },
+    "tsig_keys": {
+      "description": "Shared-secret TSIG keys for authenticating zone transfers, NOTIFY, and dynamic updates.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TsigKeyConfig"
+      }
+    },
     "upstream": {
       "$ref": "#/$defs/UpstreamConfig",
       "default": {
@@ -254,6 +261,13 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/ViewConfig"
+      }
+    },
+    "zones": {
+      "description": "Authoritative DNS zones (`primary`, `secondary`, and `stub`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ZoneConfig"
       }
     }
   },
@@ -1100,6 +1114,26 @@
         }
       },
       "additionalProperties": false
+    },
+    "DnssecAlgorithm": {
+      "description": "DNSSEC signing algorithm for authoritative zones (`zones[].dnssec.algorithm`).",
+      "oneOf": [
+        {
+          "description": "ECDSA Curve P-256 with SHA-256 (algorithm 13, default).",
+          "type": "string",
+          "const": "ecdsa-p256-sha256"
+        },
+        {
+          "description": "ECDSA Curve P-384 with SHA-384 (algorithm 14).",
+          "type": "string",
+          "const": "ecdsa-p384-sha384"
+        },
+        {
+          "description": "Ed25519 (algorithm 15).",
+          "type": "string",
+          "const": "ed25519"
+        }
+      ]
     },
     "DnssecCheckConfig": {
       "type": "object",
@@ -3032,6 +3066,66 @@
       },
       "additionalProperties": false
     },
+    "TsigAlgorithm": {
+      "description": "HMAC algorithm for TSIG authentication (RFC 8945).",
+      "oneOf": [
+        {
+          "description": "HMAC-SHA256 (default).",
+          "type": "string",
+          "const": "hmac-sha256"
+        },
+        {
+          "description": "HMAC-SHA384.",
+          "type": "string",
+          "const": "hmac-sha384"
+        },
+        {
+          "description": "HMAC-SHA512.",
+          "type": "string",
+          "const": "hmac-sha512"
+        }
+      ]
+    },
+    "TsigKeyConfig": {
+      "description": "Shared-secret TSIG key definition (`tsig_keys`).",
+      "type": "object",
+      "properties": {
+        "algorithm": {
+          "description": "HMAC algorithm used to sign and verify messages (default `hmac-sha256`).",
+          "$ref": "#/$defs/TsigAlgorithm",
+          "default": "hmac-sha256"
+        },
+        "name": {
+          "description": "TSIG key name (e.g. `transfer-key.example.com.`).",
+          "type": "string"
+        },
+        "secret": {
+          "description": "Inline base64-encoded shared secret. Set exactly one of `secret`, `secret_env`, or `secret_file`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_env": {
+          "description": "Name of the environment variable holding the base64-encoded shared secret.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_file": {
+          "description": "File path (relative to the config directory) containing the base64-encoded shared secret.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
     "UpstreamConfig": {
       "type": "object",
       "properties": {
@@ -3313,6 +3407,318 @@
         "fri",
         "sat",
         "sun"
+      ]
+    },
+    "ZoneAclEntry": {
+      "description": "Access control entry for zone transfers (`allow_transfer`) or dynamic updates (`allow_update`).",
+      "type": "object",
+      "properties": {
+        "cidr": {
+          "description": "Optional client IP CIDR (e.g. `192.168.0.0/24` or `10.0.0.2/32`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tsig_key": {
+          "description": "Optional TSIG key name (must exist in `tsig_keys`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ZoneConfig": {
+      "description": "Authoritative DNS zone configuration (`zones`).",
+      "type": "object",
+      "properties": {
+        "allow_transfer": {
+          "description": "Access control list for AXFR/IXFR transfers from this zone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ZoneAclEntry"
+          }
+        },
+        "allow_update": {
+          "description": "Access control list for RFC 2136 dynamic DNS updates to this primary zone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ZoneAclEntry"
+          }
+        },
+        "also_notify": {
+          "description": "Secondary servers to send DNS NOTIFY messages to on zone changes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ZoneNotifyTarget"
+          }
+        },
+        "default_ttl": {
+          "description": "Default TTL in seconds for records without an explicit TTL (default `3600`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3600,
+          "minimum": 0
+        },
+        "dnssec": {
+          "description": "Online DNSSEC signing settings for this zone.",
+          "$ref": "#/$defs/ZoneDnssecConfig"
+        },
+        "enabled": {
+          "description": "Whether this zone is active (default `true`).",
+          "type": "boolean",
+          "default": true
+        },
+        "file": {
+          "description": "Optional BIND master zone file path (relative to the config directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Zone role: `primary` (default), `secondary`, or `stub`.",
+          "$ref": "#/$defs/ZoneKind",
+          "default": "primary"
+        },
+        "name": {
+          "description": "Zone apex domain name (e.g. `example.com` or `example.com.`).",
+          "type": "string"
+        },
+        "primaries": {
+          "description": "Upstream primary server addresses (`ip` or `ip:port`, default port `53`) for `secondary` or `stub` zones.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "primary_tsig": {
+          "description": "Optional TSIG key name used when transferring from `primaries` (must exist in `tsig_keys`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records": {
+          "description": "Inline resource records for a primary zone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ZoneRecordConfig"
+          }
+        },
+        "soa": {
+          "description": "Optional SOA record settings for a primary zone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZoneSoaConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "ZoneDnssecConfig": {
+      "description": "Online DNSSEC signing settings for a primary zone (`zones[].dnssec`).",
+      "type": "object",
+      "properties": {
+        "algorithm": {
+          "description": "DNSSEC signing algorithm (default `ecdsa-p256-sha256`).",
+          "$ref": "#/$defs/DnssecAlgorithm",
+          "default": "ecdsa-p256-sha256"
+        },
+        "enabled": {
+          "description": "Enable online DNSSEC signing for this zone (default `false`).",
+          "type": "boolean",
+          "default": false
+        },
+        "key_dir": {
+          "description": "Optional directory holding DNSSEC key material (relative to the config directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nsec3": {
+          "description": "Use NSEC3 authenticated denial of existence instead of NSEC (default `true`).",
+          "type": "boolean",
+          "default": true
+        },
+        "nsec3_iterations": {
+          "description": "Additional NSEC3 hash iterations (default `0`, max `100`).",
+          "type": "integer",
+          "format": "uint16",
+          "default": 0,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "nsec3_salt_len": {
+          "description": "NSEC3 salt length in bytes (default `0`, max `32`).",
+          "type": "integer",
+          "format": "uint8",
+          "default": 0,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "resign_before_days": {
+          "description": "Re-sign RRSIGs when fewer than this many days remain before expiry (default `3`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3,
+          "minimum": 0
+        },
+        "sig_validity_days": {
+          "description": "RRSIG validity period in days (default `14`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 14,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ZoneKind": {
+      "description": "Role of an authoritative DNS zone (`zones[].kind`).",
+      "oneOf": [
+        {
+          "description": "Primary (master) authoritative zone loaded from config and/or a BIND zone file.",
+          "type": "string",
+          "const": "primary"
+        },
+        {
+          "description": "Secondary (slave) zone replicated from `primaries` via AXFR/IXFR.",
+          "type": "string",
+          "const": "secondary"
+        },
+        {
+          "description": "Stub zone that forwards matching queries to `primaries`.",
+          "type": "string",
+          "const": "stub"
+        }
+      ]
+    },
+    "ZoneNotifyTarget": {
+      "description": "Secondary server notified via DNS NOTIFY on zone changes (`zones[].also_notify`).",
+      "type": "object",
+      "properties": {
+        "addr": {
+          "description": "Target IP address or `ip:port` (default port `53`).",
+          "type": "string"
+        },
+        "tsig_key": {
+          "description": "Optional TSIG key name used to sign NOTIFY messages (must exist in `tsig_keys`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "addr"
+      ]
+    },
+    "ZoneRecordConfig": {
+      "description": "Inline resource record definition inside `zones[].records`.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Record owner name (`\"@\"` for the zone apex, relative label, or FQDN).",
+          "type": "string"
+        },
+        "rtype": {
+          "description": "DNS record type mnemonic (e.g. `A`, `AAAA`, `CNAME`, `NS`, `TXT`, `MX`, `SRV`, `PTR`, `CAA`, `HTTPS`, `SVCB`, `NAPTR`, `DS`, `SOA`).",
+          "type": "string"
+        },
+        "ttl": {
+          "description": "Optional TTL in seconds (defaults to the zone's `default_ttl`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "value": {
+          "description": "Record data in standard BIND presentation format.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "rtype",
+        "value"
+      ]
+    },
+    "ZoneSoaConfig": {
+      "description": "Start of Authority (SOA) record settings for a primary zone (`zones[].soa`).",
+      "type": "object",
+      "properties": {
+        "expire": {
+          "description": "Secondary expire interval in seconds (default `604800`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 604800,
+          "minimum": 0
+        },
+        "minimum": {
+          "description": "Negative caching TTL (MINIMUM) in seconds (default `300`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 300,
+          "minimum": 0
+        },
+        "mname": {
+          "description": "Primary nameserver domain name (MNAME), e.g. `ns1.example.com.`.",
+          "type": "string"
+        },
+        "refresh": {
+          "description": "Secondary refresh interval in seconds (default `3600`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3600,
+          "minimum": 0
+        },
+        "retry": {
+          "description": "Secondary retry interval in seconds (default `600`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 600,
+          "minimum": 0
+        },
+        "rname": {
+          "description": "Responsible mailbox in DNS name form (RNAME), e.g. `hostmaster.example.com.`.",
+          "type": "string"
+        },
+        "serial": {
+          "description": "Initial zone serial number (default `1`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "ttl": {
+          "description": "Optional explicit SOA record TTL in seconds (defaults to zone `default_ttl`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mname",
+        "rname"
       ]
     }
   }

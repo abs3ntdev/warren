@@ -21,6 +21,8 @@ for (const [href, label, keywords] of [
 	['/trends', 'Trends', ['analytics', 'rollups', 'graphs', 'history']],
 	['/insights/new-domains', 'New domains', ['first seen', 'newly observed', 'insights']],
 	['/rewrites', 'Rewrites & views', ['dns', 'records', 'local']],
+	['/zones', 'Zones', ['authoritative', 'primary', 'secondary', 'stub', 'soa', 'axfr', 'ixfr', 'ddns', 'dnssec', 'tsig', 'bind', 'records']],
+	['/zones?tab=tsig', 'TSIG keys', ['tsig', 'hmac', 'zone transfer', 'ddns', 'keys']],
 	['/history', 'Config history', ['history', 'revisions', 'rollback']],
 	['/cache', 'Cache', ['dns', 'ttl', 'purge', 'negative', 'flush']],
 	['/upstreams', 'Upstreams', ['resolvers', 'forwarders', 'latency']],
@@ -140,6 +142,18 @@ registerSource({
 			subtitle: `${r.action === 'upstream' ? 'upstream' : r.answer.join(', ')} · ${r.source}`,
 			keywords: r.answer,
 			href: '/rewrites'
+		}))
+});
+registerSource({
+	id: 'zones',
+	group: 'Zones',
+	load: async () =>
+		(await api.zones()).zones.map((z) => ({
+			id: `zone:${z.name}`,
+			title: z.name,
+			subtitle: `${z.kind} · serial ${z.serial} · ${z.record_count} records${z.dnssec_signed ? ' · DNSSEC' : ''}`,
+			keywords: [z.kind, z.dnssec_enabled ? 'dnssec' : ''],
+			href: `/zones?zone=${enc(z.name)}`
 		}))
 });
 registerSource({

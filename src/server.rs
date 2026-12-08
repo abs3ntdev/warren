@@ -37,8 +37,34 @@ struct AclSnapshot {
 
 impl AclSnapshot {
     fn from_config(cfg: &Config) -> Self {
+        let mut allow = cfg.acl.allow.clone();
+        let mut push_unique = |net: IpNet| {
+            if !allow.contains(&net) {
+                allow.push(net);
+            }
+        };
+        for z in &cfg.zones {
+            if !z.enabled {
+                continue;
+            }
+            for p in &z.primaries {
+                if let Ok(sa) = crate::config::parse_addr_or_ip(p) {
+                    push_unique(IpNet::from(sa.ip()));
+                }
+            }
+            for entry in z.allow_update.iter().chain(&z.allow_transfer) {
+                if let Some(raw) = &entry.cidr {
+                    let trimmed = raw.trim();
+                    if let Ok(net) = trimmed.parse::<IpNet>() {
+                        push_unique(net);
+                    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                        push_unique(IpNet::from(ip));
+                    }
+                }
+            }
+        }
         Self {
-            allow: cfg.acl.allow.clone(),
+            allow,
             deny: cfg.acl.deny.clone(),
         }
     }
@@ -76,6 +102,8 @@ pub struct Server {
     shutdown: watch::Sender<bool>,
     /// Wake the persistence loop on reload so interval changes do not wait out the old timer.
     cache_reconfigured: tokio::sync::Notify,
+    /// Wake the authoritative zone daemon on config reload.
+    zones_reconfigured: Arc<tokio::sync::Notify>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
 
@@ -108,6 +136,9 @@ impl Server {
     pub async fn start(cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         cfg.apply_overrides()?;
         let resolver = Resolver::new(&cfg)?;
+        let (zone_tx, zone_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::pipeline::ZoneEvent>();
+        resolver.attach_zone_events(zone_tx);
         let acl = Arc::new(ArcSwap::from_pointee(AclSnapshot::from_config(&cfg)));
         if let Some(st) = crate::metrics::global().vrrp_state_restore(&Self::vrrp_file(&cfg)) {
             tracing::info!("restored last VRRP state {st}");
@@ -219,6 +250,7 @@ impl Server {
             reload_gen: AtomicU64::new(0),
             shutdown,
             cache_reconfigured: tokio::sync::Notify::new(),
+            zones_reconfigured: Arc::new(tokio::sync::Notify::new()),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
 
@@ -228,6 +260,7 @@ impl Server {
         let ctl = control::bind(&cfg.server.control_socket)?;
         tasks.spawn(control::serve(ctl, server.clone(), rx.clone()));
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
+        tasks.spawn(zone_daemon(server.clone(), zone_rx, rx.clone()));
         tasks.spawn(crate::cluster::run(server.clone(), rx.clone()));
         tasks.spawn(crate::config_sync::run(server.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
@@ -313,6 +346,7 @@ impl Server {
             cfg.cache.persist_interval_secs,
         );
         self.resolver.reload(&cfg)?;
+        self.zones_reconfigured.notify_one();
         if cfg.upstream.mode == crate::config::UpstreamMode::Recursive
             && cfg.upstream.recursor.prime
             && let Some(rec) = self.resolver.recursor()
@@ -922,6 +956,24 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+enum TcpOut {
+    Single(Vec<u8>),
+    Batch(Vec<Vec<u8>>),
+}
+
+async fn write_tcp_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, resp: &[u8]) -> bool {
+    let Ok(resp_len) = u16::try_from(resp.len()) else {
+        return false;
+    };
+    let hdr = resp_len.to_be_bytes();
+    let res = tokio::time::timeout(TCP_IO_TIMEOUT, async {
+        write_all_vectored(writer, &hdr, resp).await?;
+        writer.flush().await
+    })
+    .await;
+    matches!(res, Ok(Ok(())))
+}
+
 async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver<bool>) {
     let sem = Arc::new(Semaphore::new(MAX_TCP_CONNS));
     loop {
@@ -937,22 +989,25 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                 tokio::spawn(async move {
                     let _permit = permit;
                     // RFC 7766 §6.2.1.1: pipeline queries concurrently and write responses
-                    // out-of-order as soon as each query resolves.
+                    // out-of-order as soon as each query resolves. Multi-frame AXFR/IXFR
+                    // batches are written contiguously without interleaving.
                     let (mut reader, mut writer) = s.into_split();
-                    let (wtx, mut wrx) = tokio::sync::mpsc::channel::<Vec<u8>>(TCP_MAX_INFLIGHT);
+                    let (wtx, mut wrx) = tokio::sync::mpsc::channel::<TcpOut>(TCP_MAX_INFLIGHT);
                     let writer_task = tokio::spawn(async move {
-                        while let Some(resp) = wrx.recv().await {
-                            let Ok(resp_len) = u16::try_from(resp.len()) else {
-                                return;
-                            };
-                            let hdr = resp_len.to_be_bytes();
-                            let res = tokio::time::timeout(TCP_IO_TIMEOUT, async {
-                                write_all_vectored(&mut writer, &hdr, &resp).await?;
-                                writer.flush().await
-                            })
-                            .await;
-                            if !matches!(res, Ok(Ok(()))) {
-                                return;
+                        while let Some(out) = wrx.recv().await {
+                            match out {
+                                TcpOut::Single(resp) => {
+                                    if !write_tcp_frame(&mut writer, &resp).await {
+                                        return;
+                                    }
+                                }
+                                TcpOut::Batch(frames) => {
+                                    for resp in frames {
+                                        if !write_tcp_frame(&mut writer, &resp).await {
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                     });
@@ -982,13 +1037,19 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                         let wtx = wtx.clone();
                         tokio::spawn(async move {
                             let _q_permit = q_permit;
+                            if resolver.zones().is_active() && Resolver::is_transfer_query(&buf) {
+                                if let Some(frames) = resolver.handle_transfer(peer.ip(), &buf) {
+                                    let _ = wtx.send(TcpOut::Batch(frames)).await;
+                                }
+                                return;
+                            }
                             let resp = if resolver.ratelimit().enabled() {
                                 resolver.handle_bytes_limited(peer.ip(), &buf, true).await
                             } else {
                                 resolver.handle_bytes(peer.ip(), &buf).await
                             };
                             if let Some(resp) = resp {
-                                let _ = wtx.send(resp).await;
+                                let _ = wtx.send(TcpOut::Single(resp)).await;
                             }
                         });
                     }
@@ -1373,6 +1434,216 @@ async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
                 {
                     tracing::warn!("periodic cache persist failed: {e:#}");
                 }
+            }
+        }
+    }
+}
+
+/// Background authoritative zone daemon: secondary AXFR/IXFR pulls, primary NOTIFY fan-out,
+/// periodic SOA refresh scheduling, and automatic DNSSEC RRSIG re-signing.
+async fn zone_daemon(
+    server: Arc<Server>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<crate::pipeline::ZoneEvent>,
+    mut stop: watch::Receiver<bool>,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    use crate::config::ZoneKind;
+    use crate::pipeline::ZoneEvent;
+
+    let (pull_done_tx, mut pull_done_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, Result<u32, String>)>();
+    let mut in_flight: HashSet<String> = HashSet::new();
+    let mut pending_pull: HashSet<String> = HashSet::new();
+    let mut next_refresh: HashMap<String, u64> = HashMap::new();
+
+    let spawn_pull = |zone_name: String,
+                      in_flight: &mut HashSet<String>,
+                      pending_pull: &mut HashSet<String>| {
+        if !in_flight.insert(zone_name.clone()) {
+            pending_pull.insert(zone_name);
+            return;
+        }
+        let resolver = server.resolver.clone();
+        let done_tx = pull_done_tx.clone();
+        tokio::spawn(async move {
+            let state_dir = resolver.config().server.state_dir;
+            let tsig = resolver.tsig();
+            let res =
+                crate::zones::transfer::pull_zone(resolver.zones(), &tsig, &zone_name, &state_dir)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+            let _ = done_tx.send((zone_name, res));
+        });
+    };
+
+    let spawn_notify = |zone_name: String| {
+        let Some(zone) = server.resolver.zones().get_zone(&zone_name) else {
+            return;
+        };
+        if !zone.config.enabled || zone.config.also_notify.is_empty() {
+            return;
+        }
+        let tsig = server.resolver.tsig();
+        let resolver = server.resolver.clone();
+        tokio::spawn(async move {
+            let results = crate::zones::transfer::send_notify(&zone, &tsig).await;
+            resolver.record_zone_notify(&zone.apex.to_string(), now_unix());
+            for (addr, res) in results {
+                match res {
+                    Ok(()) => tracing::debug!(zone = %zone.apex, %addr, "NOTIFY acknowledged"),
+                    Err(e) => {
+                        tracing::warn!(zone = %zone.apex, %addr, error = %e, "NOTIFY failed")
+                    }
+                }
+            }
+        });
+    };
+
+    let check_dnssec_resign = |bump_serial: bool| {
+        let now = now_unix();
+        let state_dir = server.resolver.config().server.state_dir;
+        for zone in server.resolver.zones().list_zones() {
+            if !zone.config.enabled || zone.kind != ZoneKind::Primary || !zone.config.dnssec.enabled
+            {
+                continue;
+            }
+            if !crate::zones::dnssec::needs_resign(&zone, now) {
+                continue;
+            }
+            let zname = zone.apex.to_string();
+            if bump_serial && let Err(e) = server.resolver.zones().bump_serial(&zname) {
+                tracing::warn!(zone = %zname, error = %e, "failed to bump SOA serial before DNSSEC re-sign");
+                continue;
+            }
+            match crate::zones::dnssec::sign_and_apply(
+                server.resolver.zones(),
+                &zname,
+                &state_dir,
+                now,
+            ) {
+                Ok(_) => {
+                    tracing::info!(zone = %zname, "re-signed DNSSEC primary zone");
+                    if bump_serial {
+                        spawn_notify(zname);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(zone = %zname, error = %e, "DNSSEC zone re-sign failed");
+                }
+            }
+        }
+    };
+
+    let reconcile = |in_flight: &mut HashSet<String>,
+                     pending_pull: &mut HashSet<String>,
+                     next_refresh: &mut HashMap<String, u64>| {
+        let now = now_unix();
+        let zones = server.resolver.zones().list_zones();
+        let active_secondaries: HashSet<String> = zones
+            .iter()
+            .filter(|z| z.config.enabled && z.kind == ZoneKind::Secondary)
+            .map(|z| z.apex.to_string())
+            .collect();
+        next_refresh.retain(|k, _| active_secondaries.contains(k));
+
+        for zone in zones {
+            if !zone.config.enabled || zone.kind != ZoneKind::Secondary {
+                continue;
+            }
+            let zname = zone.apex.to_string();
+            match zone.last_refreshed_unix {
+                None => {
+                    spawn_pull(zname, in_flight, pending_pull);
+                }
+                Some(ts) => {
+                    let refresh = zone
+                        .soa()
+                        .map(|s| u64::try_from(s.refresh).unwrap_or(3600))
+                        .unwrap_or(3600)
+                        .max(10);
+                    if now.saturating_sub(ts) >= refresh {
+                        spawn_pull(zname, in_flight, pending_pull);
+                    } else {
+                        next_refresh
+                            .entry(zname)
+                            .or_insert_with(|| ts.saturating_add(refresh));
+                    }
+                }
+            }
+        }
+        check_dnssec_resign(false);
+    };
+
+    reconcile(&mut in_flight, &mut pending_pull, &mut next_refresh);
+
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // consume initial immediate tick
+
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = server.zones_reconfigured.notified() => {
+                reconcile(&mut in_flight, &mut pending_pull, &mut next_refresh);
+            }
+            maybe_ev = events.recv() => {
+                let Some(ev) = maybe_ev else { return };
+                match ev {
+                    ZoneEvent::PullSecondary(zname) => {
+                        spawn_pull(zname, &mut in_flight, &mut pending_pull);
+                    }
+                    ZoneEvent::NotifySecondaries(zname) => {
+                        spawn_notify(zname);
+                    }
+                }
+            }
+            maybe_done = pull_done_rx.recv() => {
+                let Some((zname, res)) = maybe_done else { return };
+                in_flight.remove(&zname);
+                let now = now_unix();
+                match res {
+                    Ok(serial) => {
+                        tracing::info!(zone = %zname, serial, "secondary zone synced");
+                        server.resolver.record_zone_sync(&zname, Some(now), None);
+                        let refresh = server
+                            .resolver
+                            .zones()
+                            .get_zone(&zname)
+                            .and_then(|z| z.soa().map(|s| u64::try_from(s.refresh).unwrap_or(3600)))
+                            .unwrap_or(3600)
+                            .max(10);
+                        next_refresh.insert(zname.clone(), now.saturating_add(refresh));
+                    }
+                    Err(err) => {
+                        tracing::warn!(zone = %zname, error = %err, "secondary zone pull failed");
+                        server.resolver.record_zone_sync(&zname, None, Some(err));
+                        let retry = server
+                            .resolver
+                            .zones()
+                            .get_zone(&zname)
+                            .and_then(|z| z.soa().map(|s| u64::try_from(s.retry).unwrap_or(600)))
+                            .unwrap_or(60)
+                            .max(5);
+                        next_refresh.insert(zname.clone(), now.saturating_add(retry));
+                    }
+                }
+                if pending_pull.remove(&zname) {
+                    spawn_pull(zname, &mut in_flight, &mut pending_pull);
+                }
+            }
+            _ = tick.tick() => {
+                let now = now_unix();
+                for zone in server.resolver.zones().list_zones() {
+                    if !zone.config.enabled || zone.kind != ZoneKind::Secondary {
+                        continue;
+                    }
+                    let zname = zone.apex.to_string();
+                    if next_refresh.get(&zname).copied().unwrap_or(0) <= now {
+                        spawn_pull(zname, &mut in_flight, &mut pending_pull);
+                    }
+                }
+                check_dnssec_resign(true);
             }
         }
     }

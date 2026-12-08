@@ -1176,6 +1176,9 @@ fn schema_lists_types() {
         "ConfigDoc",
         "TempRuleReq",
         "LoginResp",
+        "ZonesListResp",
+        "ZoneDetailResp",
+        "TsigListResp",
     ] {
         assert!(v["types"].get(t).is_some(), "{t}");
     }

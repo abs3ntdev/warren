@@ -48,7 +48,21 @@ import type {
 	RecentClient,
 	SearchLeaks,
 	ClientAttribution,
-	TriageResponse
+	TriageResponse,
+	ZonesListResp,
+	ZoneDetailResp,
+	ZoneMutationReq,
+	ZoneRecordConfig,
+	ZoneDeleteRecordReq,
+	ZoneExportResp,
+	ZoneTransferResp,
+	ZoneNotifyResp,
+	ZoneDnssecStatus,
+	DnssecKeyRole,
+	TsigKeysResp,
+	CreateTsigKeyReq,
+	CreateTsigKeyResp,
+	OkHashResp
 } from './types';
 import type { RewritesDocument } from './rewrites';
 
@@ -213,6 +227,27 @@ export const api = {
 	rewriteConfig: () => request<RewritesDocument>('GET', '/rewrites/config'),
 	saveRewrites: (document: RewritesDocument) => request<RewritesDocument>('PUT', '/rewrites', { body: document }),
 	views: () => request<View[]>('GET', '/views'),
+
+	// authoritative zones & TSIG keys
+	zones: () => request<ZonesListResp>('GET', '/zones'),
+	zone: (name: string) => request<ZoneDetailResp>('GET', `/zones/${enc(name)}`),
+	createZone: (req: ZoneMutationReq) => request<ZoneDetailResp>('POST', '/zones', { body: req }),
+	updateZone: (name: string, req: ZoneMutationReq) => request<ZoneDetailResp>('PUT', `/zones/${enc(name)}`, { body: req }),
+	deleteZone: (name: string) => request<OkHashResp>('DELETE', `/zones/${enc(name)}`),
+	addZoneRecord: (name: string, record: ZoneRecordConfig) => request<ZoneDetailResp>('POST', `/zones/${enc(name)}/records`, { body: { record } }),
+	deleteZoneRecord: (name: string, req: ZoneDeleteRecordReq) => request<ZoneDetailResp>('DELETE', `/zones/${enc(name)}/records`, { body: req }),
+	exportZone: (name: string) => request<ZoneExportResp>('GET', `/zones/${enc(name)}/export`),
+	importZone: (name: string, bind: string, replace = false) =>
+		request<ZoneDetailResp>('POST', `/zones/${enc(name)}/import`, { body: { bind, replace } }),
+	transferZone: (name: string) => request<ZoneTransferResp>('POST', `/zones/${enc(name)}/transfer`),
+	notifyZone: (name: string) => request<ZoneNotifyResp>('POST', `/zones/${enc(name)}/notify`),
+	zoneDnssec: (name: string) => request<ZoneDnssecStatus>('GET', `/zones/${enc(name)}/dnssec`),
+	signZone: (name: string) => request<ZoneDnssecStatus>('POST', `/zones/${enc(name)}/dnssec/sign`),
+	rolloverZoneDnssec: (name: string, kind: DnssecKeyRole) =>
+		request<ZoneDnssecStatus>('POST', `/zones/${enc(name)}/dnssec/rollover`, { body: { kind } }),
+	tsigKeys: () => request<TsigKeysResp>('GET', '/tsig'),
+	createTsigKey: (req: CreateTsigKeyReq) => request<CreateTsigKeyResp>('POST', '/tsig', { body: req }),
+	deleteTsigKey: (name: string) => request<OkHashResp>('DELETE', `/tsig/${enc(name)}`),
 
 	config: () => request<ConfigDoc>('GET', '/config'),
 	diffConfig: (text: string, limit?: number) => request<ConfigDiff>('POST', '/config/diff', { body: limit ? { text, limit } : { text } }),

@@ -745,3 +745,206 @@ export interface TriageResponse {
 	since_secs: number;
 	candidates: TriageCandidate[];
 }
+
+// ---------------------------------------------------------------- authoritative zones & TSIG
+
+export type ZoneKind = 'primary' | 'secondary' | 'stub';
+export type DnssecAlgorithm = 'ecdsa-p256-sha256' | 'ecdsa-p384-sha384' | 'ed25519';
+export type DnssecKeyRole = 'ksk' | 'zsk';
+export type DnssecKeyState = 'active' | 'published' | 'retiring';
+export type TsigAlgorithm = 'hmac-sha256' | 'hmac-sha384' | 'hmac-sha512';
+
+export interface ZoneSummary {
+	name: string;
+	kind: ZoneKind;
+	enabled: boolean;
+	serial: number;
+	record_count: number;
+	default_ttl: number;
+	file: string | null;
+	primaries: string[];
+	dnssec_enabled: boolean;
+	dnssec_signed: boolean;
+	sig_expiration: number | null;
+	last_sync_unix: number | null;
+	last_error: string | null;
+	allow_transfer_count: number;
+	allow_update_count: number;
+	also_notify_count: number;
+}
+
+export interface ZonesListResp {
+	hash: string;
+	zones: ZoneSummary[];
+}
+
+export interface ZoneRecordView {
+	name: string;
+	rtype: string;
+	ttl: number;
+	value: string;
+}
+
+export interface ZoneSoaConfig {
+	mname: string;
+	rname: string;
+	serial: number;
+	refresh: number;
+	retry: number;
+	expire: number;
+	minimum: number;
+	ttl?: number | null;
+}
+
+export interface ZoneRecordConfig {
+	name: string;
+	rtype: string;
+	ttl?: number | null;
+	value: string;
+}
+
+export interface ZoneAclEntry {
+	cidr?: string | null;
+	tsig_key?: string | null;
+}
+
+export interface ZoneNotifyTarget {
+	addr: string;
+	tsig_key?: string | null;
+}
+
+export interface ZoneDnssecConfig {
+	enabled: boolean;
+	algorithm: DnssecAlgorithm;
+	nsec3: boolean;
+	nsec3_iterations: number;
+	nsec3_salt_len: number;
+	sig_validity_days: number;
+	resign_before_days: number;
+	key_dir?: string | null;
+}
+
+export interface ZoneConfig {
+	name: string;
+	kind: ZoneKind;
+	enabled: boolean;
+	default_ttl: number;
+	file?: string | null;
+	soa?: ZoneSoaConfig | null;
+	records: ZoneRecordConfig[];
+	primaries: string[];
+	primary_tsig?: string | null;
+	allow_transfer: ZoneAclEntry[];
+	also_notify: ZoneNotifyTarget[];
+	allow_update: ZoneAclEntry[];
+	dnssec: ZoneDnssecConfig;
+}
+
+export interface DnssecKeyInfo {
+	key_tag: number;
+	role: DnssecKeyRole;
+	state: DnssecKeyState;
+	algorithm: number | string;
+	flags: number;
+	created_at_unix: number;
+	dnskey_rdata: string;
+}
+
+export interface DsRecordInfo {
+	key_tag: number;
+	algorithm: number | string;
+	digest_type: number | string;
+	digest_hex: string;
+	bind_record: string;
+}
+
+export interface ZoneDnssecStatus {
+	enabled: boolean;
+	algorithm: DnssecAlgorithm | string;
+	nsec3: boolean;
+	keys: DnssecKeyInfo[];
+	ds_records: DsRecordInfo[];
+	sig_inception: number | null;
+	sig_expiration: number | null;
+	needs_resign: boolean;
+}
+
+export interface ZoneSyncStatus {
+	last_sync_unix?: number | null;
+	last_error?: string | null;
+	last_notify_unix?: number | null;
+}
+
+export interface ZoneDetailResp {
+	hash: string;
+	config: ZoneConfig;
+	serial: number;
+	record_count: number;
+	live_records: ZoneRecordView[];
+	dnssec: ZoneDnssecStatus | null;
+	sync: ZoneSyncStatus | null;
+}
+
+export interface ZoneMutationReq {
+	hash?: string;
+	zone: ZoneConfig;
+}
+
+export interface ZoneDeleteRecordReq {
+	name: string;
+	rtype: string;
+	value?: string;
+}
+
+export interface ZoneExportResp {
+	zone: string;
+	serial: number;
+	bind: string;
+}
+
+export interface ZoneTransferResp {
+	ok: boolean;
+	serial: number;
+}
+
+export interface ZoneNotifyResult {
+	addr: string;
+	ok: boolean;
+	error?: string | null;
+}
+
+export interface ZoneNotifyResp {
+	sent: ZoneNotifyResult[];
+}
+
+export interface TsigKeyMeta {
+	name: string;
+	algorithm: TsigAlgorithm;
+	source: string;
+}
+
+export interface TsigKeysResp {
+	hash: string;
+	keys: TsigKeyMeta[];
+}
+
+export interface CreateTsigKeyReq {
+	hash?: string;
+	name: string;
+	algorithm: TsigAlgorithm;
+	secret?: string;
+	secret_env?: string;
+	secret_file?: string;
+	generate?: boolean;
+}
+
+export interface CreateTsigKeyResp {
+	hash: string;
+	key: TsigKeyMeta;
+	generated_secret?: string | null;
+}
+
+export interface OkHashResp {
+	ok: boolean;
+	hash: string;
+}

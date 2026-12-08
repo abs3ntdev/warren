@@ -798,6 +798,11 @@ export async function handle(req: Request): Promise<Response> {
 		const bumpHash = () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0'));
 		return rewritesMock({ rewrites: () => rewritesState, setRewrites: (r) => (rewritesState = r), hash: () => cfgHash, bumpHash, json, err }, m, path, req);
 	}
+	if (path === '/zones' || path.startsWith('/zones/') || path === '/tsig' || path.startsWith('/tsig/')) {
+		const { zonesMock } = await import('./zones');
+		const bumpHash = () => (cfgHash = Math.floor(rnd() * 0xffffffff).toString(16).padStart(8, '0'));
+		return zonesMock({ hash: () => cfgHash, bumpHash, json, err }, m, path, req);
+	}
 
 	if (path === '/cache' || path.startsWith('/cache/')) {
 		const { cacheMock } = await import('./cache');

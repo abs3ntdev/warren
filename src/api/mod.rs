@@ -25,6 +25,7 @@ pub mod rewrites;
 pub mod settings;
 pub mod stale;
 pub mod topology;
+pub mod zones;
 
 pub use rewrites::Rewrite;
 
@@ -805,6 +806,27 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             rewrites::put(state, document).await
         }
         ("GET", ["views"]) => ok(rewrites::views(state)),
+        ("GET", ["zones"]) => ok(zones::list(state)),
+        ("POST", ["zones"]) => zones::create(state, from_body(b)?).await,
+        ("GET", ["zones", name]) => zones::get(state, name),
+        ("PUT", ["zones", name]) => zones::update(state, name, from_body(b)?).await,
+        ("DELETE", ["zones", name]) => zones::delete(state, name, &query_map(q)).await,
+        ("POST", ["zones", name, "records"]) => zones::add_record(state, name, from_body(b)?).await,
+        ("DELETE", ["zones", name, "records"]) => {
+            zones::delete_record(state, name, from_body(b)?).await
+        }
+        ("GET", ["zones", name, "export"]) => zones::export(state, name),
+        ("POST", ["zones", name, "import"]) => zones::import(state, name, from_body(b)?).await,
+        ("POST", ["zones", name, "transfer"]) => zones::transfer(state, name).await,
+        ("POST", ["zones", name, "notify"]) => zones::notify(state, name).await,
+        ("GET", ["zones", name, "dnssec"]) => zones::dnssec_status(state, name),
+        ("POST", ["zones", name, "dnssec", "sign"]) => zones::dnssec_sign(state, name),
+        ("POST", ["zones", name, "dnssec", "rollover"]) => {
+            zones::dnssec_rollover(state, name, from_body(b)?)
+        }
+        ("GET", ["tsig"]) => ok(zones::tsig_list(state)),
+        ("POST", ["tsig"]) => zones::tsig_create(state, from_body(b)?).await,
+        ("DELETE", ["tsig", name]) => zones::tsig_delete(state, name, &query_map(q)).await,
         ("GET", ["config"]) => ok(config_doc_for(state, is_admin)?),
         ("PUT", ["config"]) => config_put(state, from_body(b)?).await,
         ("POST", ["config", "apply"]) => config_apply(state, from_body(b)?).await,
@@ -952,6 +974,8 @@ fn known_path(p: &[&str]) -> bool {
                 | "lists"
                 | "rewrites"
                 | "views"
+                | "zones"
+                | "tsig"
                 | "config"
                 | "snapshots"
                 | "history"
@@ -2875,6 +2899,45 @@ pub fn schema_json() -> String {
         plugins::PeerPlugin,
         crate::metrics::PluginCallStats
     );
+    {
+        use crate::zones::ZoneSyncStatus;
+        use crate::zones::dnssec::{
+            DnssecKeyInfo, DsRecordInfo, KeyRole, KeyState, ZoneDnssecStatus,
+        };
+        use crate::zones::tsig::TsigKeyMeta;
+        use zones::{
+            DnssecRolloverReq, NotifyTargetResult, TsigCreateReq, TsigCreateResp, TsigListResp,
+            ZoneDetailResp, ZoneExportResp, ZoneImportReq, ZoneNotifyResp, ZoneOkResp,
+            ZoneRecordAddReq, ZoneRecordDeleteReq, ZoneRecordView, ZoneSummary, ZoneTransferResp,
+            ZoneWriteReq, ZonesListResp,
+        };
+        add!(
+            ZonesListResp,
+            ZoneSummary,
+            ZoneDetailResp,
+            ZoneRecordView,
+            ZoneWriteReq,
+            ZoneOkResp,
+            ZoneRecordAddReq,
+            ZoneRecordDeleteReq,
+            ZoneExportResp,
+            ZoneImportReq,
+            ZoneTransferResp,
+            ZoneNotifyResp,
+            NotifyTargetResult,
+            DnssecRolloverReq,
+            TsigListResp,
+            TsigCreateReq,
+            TsigCreateResp,
+            ZoneSyncStatus,
+            ZoneDnssecStatus,
+            DnssecKeyInfo,
+            DsRecordInfo,
+            KeyRole,
+            KeyState,
+            TsigKeyMeta
+        );
+    }
     let defs = g.take_definitions(true);
     let mut s = serde_json::to_string_pretty(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",

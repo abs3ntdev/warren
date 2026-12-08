@@ -29,3 +29,4 @@ pub mod temp_rules;
 pub mod tls_listen;
 pub mod ui;
 pub mod upstream;
+pub mod zones;

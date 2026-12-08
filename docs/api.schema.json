@@ -1473,6 +1473,26 @@
       ],
       "type": "object"
     },
+    "DnssecAlgorithm": {
+      "description": "DNSSEC signing algorithm for authoritative zones (`zones[].dnssec.algorithm`).",
+      "oneOf": [
+        {
+          "const": "ecdsa-p256-sha256",
+          "description": "ECDSA Curve P-256 with SHA-256 (algorithm 13, default).",
+          "type": "string"
+        },
+        {
+          "const": "ecdsa-p384-sha384",
+          "description": "ECDSA Curve P-384 with SHA-384 (algorithm 14).",
+          "type": "string"
+        },
+        {
+          "const": "ed25519",
+          "description": "Ed25519 (algorithm 15).",
+          "type": "string"
+        }
+      ]
+    },
     "DnssecCheckConfig": {
       "additionalProperties": false,
       "properties": {
@@ -1533,6 +1553,63 @@
           "type": "integer"
         }
       },
+      "type": "object"
+    },
+    "DnssecKeyInfo": {
+      "description": "Public metadata for one DNSSEC key (never contains private key material).",
+      "properties": {
+        "algorithm": {
+          "$ref": "#/$defs/DnssecAlgorithm"
+        },
+        "created_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnskey_rdata": {
+          "type": "string"
+        },
+        "flags": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "key_tag": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "$ref": "#/$defs/KeyRole"
+        },
+        "state": {
+          "$ref": "#/$defs/KeyState"
+        }
+      },
+      "required": [
+        "key_tag",
+        "role",
+        "state",
+        "algorithm",
+        "flags",
+        "created_at_unix",
+        "dnskey_rdata"
+      ],
+      "type": "object"
+    },
+    "DnssecRolloverReq": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "description": "`\"zsk\"` or `\"ksk\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
       "type": "object"
     },
     "DomainCount": {
@@ -1671,6 +1748,43 @@
       "required": [
         "peer",
         "kind"
+      ],
+      "type": "object"
+    },
+    "DsRecordInfo": {
+      "description": "Public Delegation Signer (`DS`) record export for parent zone submission.",
+      "properties": {
+        "algorithm": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bind_record": {
+          "type": "string"
+        },
+        "digest_hex": {
+          "type": "string"
+        },
+        "digest_type": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "key_tag": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key_tag",
+        "algorithm",
+        "digest_type",
+        "digest_hex",
+        "bind_record"
       ],
       "type": "object"
     },
@@ -2707,6 +2821,41 @@
       ],
       "type": "string"
     },
+    "KeyRole": {
+      "description": "Role of a DNSSEC zone key.",
+      "oneOf": [
+        {
+          "const": "ksk",
+          "description": "Key Signing Key (flags `257`, SEP=1); signs the apex `DNSKEY` RRset and publishes `DS` records.",
+          "type": "string"
+        },
+        {
+          "const": "zsk",
+          "description": "Zone Signing Key (flags `256`); signs authoritative zone RRsets and denial-of-existence records.",
+          "type": "string"
+        }
+      ]
+    },
+    "KeyState": {
+      "description": "Lifecycle state of a DNSSEC zone key during normal operation and key rollovers.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Published in `DNSKEY` and actively generating `RRSIG` signatures.",
+          "type": "string"
+        },
+        {
+          "const": "published",
+          "description": "Published in `DNSKEY` (pre-published for rollover), not yet generating signatures.",
+          "type": "string"
+        },
+        {
+          "const": "retiring",
+          "description": "Still published in `DNSKEY` to validate cached signatures, no longer generating new signatures.",
+          "type": "string"
+        }
+      ]
+    },
     "LatencyPoint": {
       "description": "One sparkline point: queries answered during the `LATENCY_SAMPLE_SECS` window ending at `ts`.",
       "properties": {
@@ -3041,6 +3190,27 @@
       "required": [
         "preference",
         "exchange"
+      ],
+      "type": "object"
+    },
+    "NotifyTargetResult": {
+      "properties": {
+        "addr": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "addr",
+        "ok"
       ],
       "type": "object"
     },
@@ -6066,6 +6236,136 @@
       ],
       "type": "object"
     },
+    "TsigAlgorithm": {
+      "description": "HMAC algorithm for TSIG authentication (RFC 8945).",
+      "oneOf": [
+        {
+          "const": "hmac-sha256",
+          "description": "HMAC-SHA256 (default).",
+          "type": "string"
+        },
+        {
+          "const": "hmac-sha384",
+          "description": "HMAC-SHA384.",
+          "type": "string"
+        },
+        {
+          "const": "hmac-sha512",
+          "description": "HMAC-SHA512.",
+          "type": "string"
+        }
+      ]
+    },
+    "TsigCreateReq": {
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "$ref": "#/$defs/TsigAlgorithm",
+          "default": "hmac-sha256"
+        },
+        "generate": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "secret": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_env": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "TsigCreateResp": {
+      "properties": {
+        "generated_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/TsigKeyMeta"
+        }
+      },
+      "required": [
+        "hash",
+        "key"
+      ],
+      "type": "object"
+    },
+    "TsigKeyMeta": {
+      "description": "Safe public metadata for a configured TSIG key (never includes secret bytes).",
+      "properties": {
+        "algorithm": {
+          "$ref": "#/$defs/TsigAlgorithm"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "algorithm",
+        "source"
+      ],
+      "type": "object"
+    },
+    "TsigListResp": {
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "keys": {
+          "items": {
+            "$ref": "#/$defs/TsigKeyMeta"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hash",
+        "keys"
+      ],
+      "type": "object"
+    },
     "UpstreamConfig": {
       "additionalProperties": false,
       "properties": {
@@ -6377,6 +6677,738 @@
         "sun"
       ],
       "type": "string"
+    },
+    "ZoneAclEntry": {
+      "additionalProperties": false,
+      "description": "Access control entry for zone transfers (`allow_transfer`) or dynamic updates (`allow_update`).",
+      "properties": {
+        "cidr": {
+          "description": "Optional client IP CIDR (e.g. `192.168.0.0/24` or `10.0.0.2/32`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tsig_key": {
+          "description": "Optional TSIG key name (must exist in `tsig_keys`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ZoneConfig": {
+      "additionalProperties": false,
+      "description": "Authoritative DNS zone configuration (`zones`).",
+      "properties": {
+        "allow_transfer": {
+          "description": "Access control list for AXFR/IXFR transfers from this zone.",
+          "items": {
+            "$ref": "#/$defs/ZoneAclEntry"
+          },
+          "type": "array"
+        },
+        "allow_update": {
+          "description": "Access control list for RFC 2136 dynamic DNS updates to this primary zone.",
+          "items": {
+            "$ref": "#/$defs/ZoneAclEntry"
+          },
+          "type": "array"
+        },
+        "also_notify": {
+          "description": "Secondary servers to send DNS NOTIFY messages to on zone changes.",
+          "items": {
+            "$ref": "#/$defs/ZoneNotifyTarget"
+          },
+          "type": "array"
+        },
+        "default_ttl": {
+          "default": 3600,
+          "description": "Default TTL in seconds for records without an explicit TTL (default `3600`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnssec": {
+          "$ref": "#/$defs/ZoneDnssecConfig",
+          "description": "Online DNSSEC signing settings for this zone."
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether this zone is active (default `true`).",
+          "type": "boolean"
+        },
+        "file": {
+          "description": "Optional BIND master zone file path (relative to the config directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ZoneKind",
+          "default": "primary",
+          "description": "Zone role: `primary` (default), `secondary`, or `stub`."
+        },
+        "name": {
+          "description": "Zone apex domain name (e.g. `example.com` or `example.com.`).",
+          "type": "string"
+        },
+        "primaries": {
+          "description": "Upstream primary server addresses (`ip` or `ip:port`, default port `53`) for `secondary` or `stub` zones.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "primary_tsig": {
+          "description": "Optional TSIG key name used when transferring from `primaries` (must exist in `tsig_keys`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records": {
+          "description": "Inline resource records for a primary zone.",
+          "items": {
+            "$ref": "#/$defs/ZoneRecordConfig"
+          },
+          "type": "array"
+        },
+        "soa": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZoneSoaConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional SOA record settings for a primary zone."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "ZoneDetailResp": {
+      "properties": {
+        "config": {
+          "$ref": "#/$defs/ZoneConfig"
+        },
+        "dnssec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZoneDnssecStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hash": {
+          "type": "string"
+        },
+        "live_records": {
+          "items": {
+            "$ref": "#/$defs/ZoneRecordView"
+          },
+          "type": "array"
+        },
+        "record_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "serial": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sync": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZoneSyncStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "hash",
+        "config",
+        "serial",
+        "record_count",
+        "live_records"
+      ],
+      "type": "object"
+    },
+    "ZoneDnssecConfig": {
+      "additionalProperties": false,
+      "description": "Online DNSSEC signing settings for a primary zone (`zones[].dnssec`).",
+      "properties": {
+        "algorithm": {
+          "$ref": "#/$defs/DnssecAlgorithm",
+          "default": "ecdsa-p256-sha256",
+          "description": "DNSSEC signing algorithm (default `ecdsa-p256-sha256`)."
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable online DNSSEC signing for this zone (default `false`).",
+          "type": "boolean"
+        },
+        "key_dir": {
+          "description": "Optional directory holding DNSSEC key material (relative to the config directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nsec3": {
+          "default": true,
+          "description": "Use NSEC3 authenticated denial of existence instead of NSEC (default `true`).",
+          "type": "boolean"
+        },
+        "nsec3_iterations": {
+          "default": 0,
+          "description": "Additional NSEC3 hash iterations (default `0`, max `100`).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nsec3_salt_len": {
+          "default": 0,
+          "description": "NSEC3 salt length in bytes (default `0`, max `32`).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resign_before_days": {
+          "default": 3,
+          "description": "Re-sign RRSIGs when fewer than this many days remain before expiry (default `3`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sig_validity_days": {
+          "default": 14,
+          "description": "RRSIG validity period in days (default `14`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ZoneDnssecStatus": {
+      "description": "Public DNSSEC status summary for a zone (never contains private key material).",
+      "properties": {
+        "algorithm": {
+          "$ref": "#/$defs/DnssecAlgorithm"
+        },
+        "ds_records": {
+          "items": {
+            "$ref": "#/$defs/DsRecordInfo"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "keys": {
+          "items": {
+            "$ref": "#/$defs/DnssecKeyInfo"
+          },
+          "type": "array"
+        },
+        "needs_resign": {
+          "type": "boolean"
+        },
+        "nsec3": {
+          "type": "boolean"
+        },
+        "sig_expiration": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sig_inception": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "algorithm",
+        "nsec3",
+        "keys",
+        "ds_records",
+        "needs_resign"
+      ],
+      "type": "object"
+    },
+    "ZoneExportResp": {
+      "properties": {
+        "bind": {
+          "type": "string"
+        },
+        "serial": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "zone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone",
+        "serial",
+        "bind"
+      ],
+      "type": "object"
+    },
+    "ZoneImportReq": {
+      "additionalProperties": false,
+      "properties": {
+        "bind": {
+          "type": "string"
+        },
+        "replace": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "bind"
+      ],
+      "type": "object"
+    },
+    "ZoneKind": {
+      "description": "Role of an authoritative DNS zone (`zones[].kind`).",
+      "oneOf": [
+        {
+          "const": "primary",
+          "description": "Primary (master) authoritative zone loaded from config and/or a BIND zone file.",
+          "type": "string"
+        },
+        {
+          "const": "secondary",
+          "description": "Secondary (slave) zone replicated from `primaries` via AXFR/IXFR.",
+          "type": "string"
+        },
+        {
+          "const": "stub",
+          "description": "Stub zone that forwards matching queries to `primaries`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ZoneNotifyResp": {
+      "properties": {
+        "sent": {
+          "items": {
+            "$ref": "#/$defs/NotifyTargetResult"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sent"
+      ],
+      "type": "object"
+    },
+    "ZoneNotifyTarget": {
+      "additionalProperties": false,
+      "description": "Secondary server notified via DNS NOTIFY on zone changes (`zones[].also_notify`).",
+      "properties": {
+        "addr": {
+          "description": "Target IP address or `ip:port` (default port `53`).",
+          "type": "string"
+        },
+        "tsig_key": {
+          "description": "Optional TSIG key name used to sign NOTIFY messages (must exist in `tsig_keys`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "addr"
+      ],
+      "type": "object"
+    },
+    "ZoneOkResp": {
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "hash"
+      ],
+      "type": "object"
+    },
+    "ZoneRecordAddReq": {
+      "additionalProperties": false,
+      "properties": {
+        "record": {
+          "$ref": "#/$defs/ZoneRecordConfig"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "ZoneRecordConfig": {
+      "additionalProperties": false,
+      "description": "Inline resource record definition inside `zones[].records`.",
+      "properties": {
+        "name": {
+          "description": "Record owner name (`\"@\"` for the zone apex, relative label, or FQDN).",
+          "type": "string"
+        },
+        "rtype": {
+          "description": "DNS record type mnemonic (e.g. `A`, `AAAA`, `CNAME`, `NS`, `TXT`, `MX`, `SRV`, `PTR`, `CAA`, `HTTPS`, `SVCB`, `NAPTR`, `DS`, `SOA`).",
+          "type": "string"
+        },
+        "ttl": {
+          "description": "Optional TTL in seconds (defaults to the zone's `default_ttl`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "Record data in standard BIND presentation format.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "rtype",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ZoneRecordDeleteReq": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "rtype": {
+          "type": "string"
+        },
+        "value": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "rtype"
+      ],
+      "type": "object"
+    },
+    "ZoneRecordView": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "rtype": {
+          "type": "string"
+        },
+        "ttl": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "rtype",
+        "ttl",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ZoneSoaConfig": {
+      "additionalProperties": false,
+      "description": "Start of Authority (SOA) record settings for a primary zone (`zones[].soa`).",
+      "properties": {
+        "expire": {
+          "default": 604800,
+          "description": "Secondary expire interval in seconds (default `604800`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minimum": {
+          "default": 300,
+          "description": "Negative caching TTL (MINIMUM) in seconds (default `300`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mname": {
+          "description": "Primary nameserver domain name (MNAME), e.g. `ns1.example.com.`.",
+          "type": "string"
+        },
+        "refresh": {
+          "default": 3600,
+          "description": "Secondary refresh interval in seconds (default `3600`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retry": {
+          "default": 600,
+          "description": "Secondary retry interval in seconds (default `600`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rname": {
+          "description": "Responsible mailbox in DNS name form (RNAME), e.g. `hostmaster.example.com.`.",
+          "type": "string"
+        },
+        "serial": {
+          "default": 1,
+          "description": "Initial zone serial number (default `1`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl": {
+          "description": "Optional explicit SOA record TTL in seconds (defaults to zone `default_ttl`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mname",
+        "rname"
+      ],
+      "type": "object"
+    },
+    "ZoneSummary": {
+      "properties": {
+        "allow_transfer_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "allow_update_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "also_notify_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "default_ttl": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnssec_enabled": {
+          "type": "boolean"
+        },
+        "dnssec_signed": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ZoneKind"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_sync_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "primaries": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "record_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "serial": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sig_expiration": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "enabled",
+        "serial",
+        "record_count",
+        "default_ttl",
+        "primaries",
+        "dnssec_enabled",
+        "dnssec_signed",
+        "allow_transfer_count",
+        "allow_update_count",
+        "also_notify_count"
+      ],
+      "type": "object"
+    },
+    "ZoneSyncStatus": {
+      "description": "Runtime sync and notify status for an authoritative zone.",
+      "properties": {
+        "last_error": {
+          "description": "Error message from the most recent failed secondary transfer (cleared on success).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_notify_unix": {
+          "description": "Unix timestamp (seconds) of the last NOTIFY sent or received for this zone.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_sync_unix": {
+          "description": "Unix timestamp (seconds) of the last successful secondary transfer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ZoneTransferResp": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "serial": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "serial"
+      ],
+      "type": "object"
+    },
+    "ZoneWriteReq": {
+      "additionalProperties": false,
+      "properties": {
+        "hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone": {
+          "$ref": "#/$defs/ZoneConfig"
+        }
+      },
+      "required": [
+        "zone"
+      ],
+      "type": "object"
+    },
+    "ZonesListResp": {
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "zones": {
+          "items": {
+            "$ref": "#/$defs/ZoneSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hash",
+        "zones"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -6436,8 +7468,17 @@
     "DeviceCheck": {
       "$ref": "#/$defs/DeviceCheck"
     },
+    "DnssecKeyInfo": {
+      "$ref": "#/$defs/DnssecKeyInfo"
+    },
+    "DnssecRolloverReq": {
+      "$ref": "#/$defs/DnssecRolloverReq"
+    },
     "DownloadToken": {
       "$ref": "#/$defs/DownloadToken"
+    },
+    "DsRecordInfo": {
+      "$ref": "#/$defs/DsRecordInfo"
     },
     "Endpoints": {
       "$ref": "#/$defs/Endpoints"
@@ -6457,6 +7498,12 @@
     "ImpactReq": {
       "$ref": "#/$defs/ImpactReq"
     },
+    "KeyRole": {
+      "$ref": "#/$defs/KeyRole"
+    },
+    "KeyState": {
+      "$ref": "#/$defs/KeyState"
+    },
     "ListReq": {
       "$ref": "#/$defs/ListReq"
     },
@@ -6465,6 +7512,9 @@
     },
     "LoginResp": {
       "$ref": "#/$defs/LoginResp"
+    },
+    "NotifyTargetResult": {
+      "$ref": "#/$defs/NotifyTargetResult"
     },
     "OidcInfo": {
       "$ref": "#/$defs/OidcInfo"
@@ -6544,8 +7594,62 @@
     "Toggles": {
       "$ref": "#/$defs/Toggles"
     },
+    "TsigCreateReq": {
+      "$ref": "#/$defs/TsigCreateReq"
+    },
+    "TsigCreateResp": {
+      "$ref": "#/$defs/TsigCreateResp"
+    },
+    "TsigKeyMeta": {
+      "$ref": "#/$defs/TsigKeyMeta"
+    },
+    "TsigListResp": {
+      "$ref": "#/$defs/TsigListResp"
+    },
     "UpstreamFailures": {
       "$ref": "#/$defs/UpstreamFailures"
+    },
+    "ZoneDetailResp": {
+      "$ref": "#/$defs/ZoneDetailResp"
+    },
+    "ZoneDnssecStatus": {
+      "$ref": "#/$defs/ZoneDnssecStatus"
+    },
+    "ZoneExportResp": {
+      "$ref": "#/$defs/ZoneExportResp"
+    },
+    "ZoneImportReq": {
+      "$ref": "#/$defs/ZoneImportReq"
+    },
+    "ZoneNotifyResp": {
+      "$ref": "#/$defs/ZoneNotifyResp"
+    },
+    "ZoneOkResp": {
+      "$ref": "#/$defs/ZoneOkResp"
+    },
+    "ZoneRecordAddReq": {
+      "$ref": "#/$defs/ZoneRecordAddReq"
+    },
+    "ZoneRecordDeleteReq": {
+      "$ref": "#/$defs/ZoneRecordDeleteReq"
+    },
+    "ZoneRecordView": {
+      "$ref": "#/$defs/ZoneRecordView"
+    },
+    "ZoneSummary": {
+      "$ref": "#/$defs/ZoneSummary"
+    },
+    "ZoneSyncStatus": {
+      "$ref": "#/$defs/ZoneSyncStatus"
+    },
+    "ZoneTransferResp": {
+      "$ref": "#/$defs/ZoneTransferResp"
+    },
+    "ZoneWriteReq": {
+      "$ref": "#/$defs/ZoneWriteReq"
+    },
+    "ZonesListResp": {
+      "$ref": "#/$defs/ZonesListResp"
     },
     "backups::Backup": {
       "$ref": "#/$defs/Backup"

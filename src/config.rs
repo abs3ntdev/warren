@@ -83,6 +83,12 @@ pub struct Config {
     /// Built-in local query log ring buffer (no external database required).
     #[serde(default, skip_serializing_if = "is_default")]
     pub querylog: LocalQueryLogConfig,
+    /// Shared-secret TSIG keys for authenticating zone transfers, NOTIFY, and dynamic updates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tsig_keys: Vec<TsigKeyConfig>,
+    /// Authoritative DNS zones (`primary`, `secondary`, and `stub`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<ZoneConfig>,
     /// Deprecated top-level `unifi` key (pre vendor-neutral bypass). Accepted with a warning:
     /// `exclude` / `traffic` map into `bypass` when `bypass` is absent, the rest is ignored.
     #[serde(default, skip_serializing)]
@@ -200,6 +206,244 @@ impl Default for LocalQueryLogConfig {
             anonymize_client_ip: false,
         }
     }
+}
+
+/// HMAC algorithm for TSIG authentication (RFC 8945).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TsigAlgorithm {
+    /// HMAC-SHA256 (default).
+    #[default]
+    HmacSha256,
+    /// HMAC-SHA384.
+    HmacSha384,
+    /// HMAC-SHA512.
+    HmacSha512,
+}
+
+/// Shared-secret TSIG key definition (`tsig_keys`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TsigKeyConfig {
+    /// TSIG key name (e.g. `transfer-key.example.com.`).
+    pub name: String,
+    /// HMAC algorithm used to sign and verify messages (default `hmac-sha256`).
+    #[serde(default)]
+    pub algorithm: TsigAlgorithm,
+    /// Inline base64-encoded shared secret. Set exactly one of `secret`, `secret_env`, or `secret_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Name of the environment variable holding the base64-encoded shared secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
+    /// File path (relative to the config directory) containing the base64-encoded shared secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<PathBuf>,
+}
+
+/// Role of an authoritative DNS zone (`zones[].kind`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneKind {
+    /// Primary (master) authoritative zone loaded from config and/or a BIND zone file.
+    #[default]
+    Primary,
+    /// Secondary (slave) zone replicated from `primaries` via AXFR/IXFR.
+    Secondary,
+    /// Stub zone that forwards matching queries to `primaries`.
+    Stub,
+}
+
+fn default_soa_serial() -> u32 {
+    1
+}
+fn default_soa_refresh() -> u32 {
+    3600
+}
+fn default_soa_retry() -> u32 {
+    600
+}
+fn default_soa_expire() -> u32 {
+    604800
+}
+fn default_soa_minimum() -> u32 {
+    300
+}
+fn default_zone_ttl() -> u32 {
+    3600
+}
+
+/// Start of Authority (SOA) record settings for a primary zone (`zones[].soa`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneSoaConfig {
+    /// Primary nameserver domain name (MNAME), e.g. `ns1.example.com.`.
+    pub mname: String,
+    /// Responsible mailbox in DNS name form (RNAME), e.g. `hostmaster.example.com.`.
+    pub rname: String,
+    /// Initial zone serial number (default `1`).
+    #[serde(default = "default_soa_serial")]
+    pub serial: u32,
+    /// Secondary refresh interval in seconds (default `3600`).
+    #[serde(default = "default_soa_refresh")]
+    pub refresh: u32,
+    /// Secondary retry interval in seconds (default `600`).
+    #[serde(default = "default_soa_retry")]
+    pub retry: u32,
+    /// Secondary expire interval in seconds (default `604800`).
+    #[serde(default = "default_soa_expire")]
+    pub expire: u32,
+    /// Negative caching TTL (MINIMUM) in seconds (default `300`).
+    #[serde(default = "default_soa_minimum")]
+    pub minimum: u32,
+    /// Optional explicit SOA record TTL in seconds (defaults to zone `default_ttl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u32>,
+}
+
+/// Inline resource record definition inside `zones[].records`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneRecordConfig {
+    /// Record owner name (`"@"` for the zone apex, relative label, or FQDN).
+    pub name: String,
+    /// DNS record type mnemonic (e.g. `A`, `AAAA`, `CNAME`, `NS`, `TXT`, `MX`, `SRV`, `PTR`, `CAA`, `HTTPS`, `SVCB`, `NAPTR`, `DS`, `SOA`).
+    pub rtype: String,
+    /// Optional TTL in seconds (defaults to the zone's `default_ttl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u32>,
+    /// Record data in standard BIND presentation format.
+    pub value: String,
+}
+
+/// Access control entry for zone transfers (`allow_transfer`) or dynamic updates (`allow_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneAclEntry {
+    /// Optional client IP CIDR (e.g. `192.168.0.0/24` or `10.0.0.2/32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cidr: Option<String>,
+    /// Optional TSIG key name (must exist in `tsig_keys`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsig_key: Option<String>,
+}
+
+/// Secondary server notified via DNS NOTIFY on zone changes (`zones[].also_notify`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneNotifyTarget {
+    /// Target IP address or `ip:port` (default port `53`).
+    pub addr: String,
+    /// Optional TSIG key name used to sign NOTIFY messages (must exist in `tsig_keys`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsig_key: Option<String>,
+}
+
+/// DNSSEC signing algorithm for authoritative zones (`zones[].dnssec.algorithm`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DnssecAlgorithm {
+    /// ECDSA Curve P-256 with SHA-256 (algorithm 13, default).
+    #[default]
+    EcdsaP256Sha256,
+    /// ECDSA Curve P-384 with SHA-384 (algorithm 14).
+    EcdsaP384Sha384,
+    /// Ed25519 (algorithm 15).
+    Ed25519,
+}
+
+/// Online DNSSEC signing settings for a primary zone (`zones[].dnssec`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ZoneDnssecConfig {
+    /// Enable online DNSSEC signing for this zone (default `false`).
+    pub enabled: bool,
+    /// DNSSEC signing algorithm (default `ecdsa-p256-sha256`).
+    pub algorithm: DnssecAlgorithm,
+    /// Use NSEC3 authenticated denial of existence instead of NSEC (default `true`).
+    pub nsec3: bool,
+    /// Additional NSEC3 hash iterations (default `0`, max `100`).
+    pub nsec3_iterations: u16,
+    /// NSEC3 salt length in bytes (default `0`, max `32`).
+    pub nsec3_salt_len: u8,
+    /// RRSIG validity period in days (default `14`).
+    pub sig_validity_days: u32,
+    /// Re-sign RRSIGs when fewer than this many days remain before expiry (default `3`).
+    pub resign_before_days: u32,
+    /// Optional directory holding DNSSEC key material (relative to the config directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_dir: Option<PathBuf>,
+}
+
+impl Default for ZoneDnssecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            algorithm: DnssecAlgorithm::default(),
+            nsec3: true,
+            nsec3_iterations: 0,
+            nsec3_salt_len: 0,
+            sig_validity_days: 14,
+            resign_before_days: 3,
+            key_dir: None,
+        }
+    }
+}
+
+/// Authoritative DNS zone configuration (`zones`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneConfig {
+    /// Zone apex domain name (e.g. `example.com` or `example.com.`).
+    pub name: String,
+    /// Zone role: `primary` (default), `secondary`, or `stub`.
+    #[serde(default)]
+    pub kind: ZoneKind,
+    /// Whether this zone is active (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Default TTL in seconds for records without an explicit TTL (default `3600`).
+    #[serde(default = "default_zone_ttl")]
+    pub default_ttl: u32,
+    /// Optional BIND master zone file path (relative to the config directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+    /// Optional SOA record settings for a primary zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soa: Option<ZoneSoaConfig>,
+    /// Inline resource records for a primary zone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<ZoneRecordConfig>,
+    /// Upstream primary server addresses (`ip` or `ip:port`, default port `53`) for `secondary` or `stub` zones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primaries: Vec<String>,
+    /// Optional TSIG key name used when transferring from `primaries` (must exist in `tsig_keys`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_tsig: Option<String>,
+    /// Access control list for AXFR/IXFR transfers from this zone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_transfer: Vec<ZoneAclEntry>,
+    /// Secondary servers to send DNS NOTIFY messages to on zone changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_notify: Vec<ZoneNotifyTarget>,
+    /// Access control list for RFC 2136 dynamic DNS updates to this primary zone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_update: Vec<ZoneAclEntry>,
+    /// Online DNSSEC signing settings for this zone.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub dnssec: ZoneDnssecConfig,
+}
+
+/// Parse an `ip:port` or plain `ip` (defaulting to port 53) into a [`SocketAddr`].
+pub fn parse_addr_or_ip(s: &str) -> Result<SocketAddr> {
+    let trimmed = s.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    bail!("expected IP address or ip:port, got {s:?}")
 }
 
 /// Management API settings.
@@ -1610,6 +1854,25 @@ impl Config {
         {
             *f = base.join(&*f);
         }
+        for k in &mut cfg.tsig_keys {
+            if let Some(f) = k.secret_file.as_mut()
+                && f.is_relative()
+            {
+                *f = base.join(&*f);
+            }
+        }
+        for z in &mut cfg.zones {
+            if let Some(f) = z.file.as_mut()
+                && f.is_relative()
+            {
+                *f = base.join(&*f);
+            }
+            if let Some(d) = z.dnssec.key_dir.as_mut()
+                && d.is_relative()
+            {
+                *d = base.join(&*d);
+            }
+        }
         cfg.apply_overrides()?;
         Ok(cfg)
     }
@@ -2025,6 +2288,132 @@ impl Config {
                 );
             }
         }
+        self.validate_zones()?;
+        Ok(())
+    }
+
+    fn validate_zones(&self) -> Result<()> {
+        use base64::Engine as _;
+
+        let mut tsig_names = std::collections::HashSet::new();
+        for k in &self.tsig_keys {
+            if k.name.trim().is_empty() {
+                bail!("tsig_keys: key `name` must not be empty");
+            }
+            if !tsig_names.insert(k.name.as_str()) {
+                bail!("tsig_keys: duplicate key name {:?}", k.name);
+            }
+            let sources = usize::from(k.secret.is_some())
+                + usize::from(k.secret_env.is_some())
+                + usize::from(k.secret_file.is_some());
+            if sources != 1 {
+                bail!(
+                    "tsig_keys.{}: set exactly one of `secret`, `secret_env`, or `secret_file`",
+                    k.name
+                );
+            }
+            if let Some(sec) = &k.secret {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(sec.trim())
+                    .with_context(|| format!("tsig_keys.{}: invalid base64 `secret`", k.name))?;
+                if decoded.is_empty() {
+                    bail!("tsig_keys.{}: `secret` must not be empty", k.name);
+                }
+            }
+            if let Some(env_var) = &k.secret_env
+                && env_var.trim().is_empty()
+            {
+                bail!("tsig_keys.{}: `secret_env` must not be empty", k.name);
+            }
+        }
+
+        let mut zone_names = std::collections::HashSet::new();
+        for z in &self.zones {
+            let apex = crate::zones::parse_fqdn(&z.name)
+                .with_context(|| format!("zones: invalid zone name {:?}", z.name))?;
+            let key = crate::zones::canonical_name(&apex);
+            if !zone_names.insert(key) {
+                bail!("zones: duplicate zone name {:?}", z.name);
+            }
+
+            if matches!(z.kind, ZoneKind::Secondary | ZoneKind::Stub) && z.primaries.is_empty() {
+                bail!(
+                    "zones.{}: `primaries` must not be empty for {:?} zones",
+                    z.name,
+                    z.kind
+                );
+            }
+            for p in &z.primaries {
+                parse_addr_or_ip(p)
+                    .with_context(|| format!("zones.{}: invalid primary address {p:?}", z.name))?;
+            }
+            if let Some(k) = &z.primary_tsig
+                && !tsig_names.contains(k.as_str())
+            {
+                bail!("zones.{}: unknown `primary_tsig` key {k:?}", z.name);
+            }
+
+            let validate_acl = |field: &str, entries: &[ZoneAclEntry]| -> Result<()> {
+                for e in entries {
+                    if e.cidr.is_none() && e.tsig_key.is_none() {
+                        bail!(
+                            "zones.{}.{field}: entry must specify at least one of `cidr` or `tsig_key`",
+                            z.name
+                        );
+                    }
+                    if let Some(c) = &e.cidr {
+                        c.parse::<IpNet>().with_context(|| {
+                            format!("zones.{}.{field}: invalid CIDR {c:?}", z.name)
+                        })?;
+                    }
+                    if let Some(k) = &e.tsig_key
+                        && !tsig_names.contains(k.as_str())
+                    {
+                        bail!("zones.{}.{field}: unknown `tsig_key` {k:?}", z.name);
+                    }
+                }
+                Ok(())
+            };
+            validate_acl("allow_transfer", &z.allow_transfer)?;
+            validate_acl("allow_update", &z.allow_update)?;
+
+            for target in &z.also_notify {
+                parse_addr_or_ip(&target.addr).with_context(|| {
+                    format!(
+                        "zones.{}.also_notify: invalid address {:?}",
+                        z.name, target.addr
+                    )
+                })?;
+                if let Some(k) = &target.tsig_key
+                    && !tsig_names.contains(k.as_str())
+                {
+                    bail!("zones.{}.also_notify: unknown `tsig_key` {k:?}", z.name);
+                }
+            }
+
+            if z.dnssec.nsec3_salt_len > 32 {
+                bail!(
+                    "zones.{}.dnssec: `nsec3_salt_len` ({}) must be <= 32",
+                    z.name,
+                    z.dnssec.nsec3_salt_len
+                );
+            }
+            if z.dnssec.nsec3_iterations > 100 {
+                bail!(
+                    "zones.{}.dnssec: `nsec3_iterations` ({}) must be <= 100",
+                    z.name,
+                    z.dnssec.nsec3_iterations
+                );
+            }
+            if z.dnssec.enabled && z.dnssec.sig_validity_days <= z.dnssec.resign_before_days {
+                bail!(
+                    "zones.{}.dnssec: `sig_validity_days` ({}) must be > `resign_before_days` ({})",
+                    z.name,
+                    z.dnssec.sig_validity_days,
+                    z.dnssec.resign_before_days
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -2411,5 +2800,135 @@ mod bypass_migration_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod zone_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_empty_zones_and_tsig_keys() {
+        let cfg = Config::default();
+        assert!(cfg.zones.is_empty());
+        assert!(cfg.tsig_keys.is_empty());
+    }
+
+    #[test]
+    fn valid_zones_and_tsig_keys_parse_and_resolve_relative_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-zones-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("warren.jsonc");
+        std::fs::write(
+            &cfg_file,
+            r#"{
+              "tsig_keys": [
+                { "name": "xfer-key", "algorithm": "hmac-sha256", "secret": "dGVzdC1zZWNyZXQ=" },
+                { "name": "file-key", "algorithm": "hmac-sha512", "secret_file": "secrets/tsig.key" }
+              ],
+              "zones": [
+                {
+                  "name": "example.com",
+                  "kind": "primary",
+                  "file": "zones/example.com.zone",
+                  "allow_transfer": [{ "cidr": "192.0.2.0/24", "tsig_key": "xfer-key" }],
+                  "also_notify": [{ "addr": "192.0.2.2", "tsig_key": "xfer-key" }],
+                  "allow_update": [{ "tsig_key": "file-key" }],
+                  "dnssec": {
+                    "enabled": true,
+                    "algorithm": "ed25519",
+                    "nsec3": true,
+                    "nsec3_iterations": 10,
+                    "nsec3_salt_len": 8,
+                    "sig_validity_days": 14,
+                    "resign_before_days": 3,
+                    "key_dir": "keys/example.com"
+                  }
+                },
+                {
+                  "name": "sec.example.net",
+                  "kind": "secondary",
+                  "primaries": ["192.0.2.10", "192.0.2.11:5353"],
+                  "primary_tsig": "xfer-key"
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&cfg_file).unwrap();
+        assert_eq!(cfg.tsig_keys.len(), 2);
+        assert_eq!(cfg.tsig_keys[0].algorithm, TsigAlgorithm::HmacSha256);
+        assert_eq!(cfg.tsig_keys[1].algorithm, TsigAlgorithm::HmacSha512);
+        assert_eq!(
+            cfg.tsig_keys[1].secret_file.as_deref(),
+            Some(dir.join("secrets/tsig.key").as_path())
+        );
+        assert_eq!(cfg.zones.len(), 2);
+        assert_eq!(
+            cfg.zones[0].file.as_deref(),
+            Some(dir.join("zones/example.com.zone").as_path())
+        );
+        assert_eq!(
+            cfg.zones[0].dnssec.key_dir.as_deref(),
+            Some(dir.join("keys/example.com").as_path())
+        );
+        assert_eq!(cfg.zones[0].dnssec.algorithm, DnssecAlgorithm::Ed25519);
+        assert_eq!(cfg.zones[1].kind, ZoneKind::Secondary);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validates_tsig_and_zone_errors() {
+        let bad_cases = [
+            // Duplicate TSIG key
+            r#"{"tsig_keys":[{"name":"k","secret":"YWJj"},{"name":"k","secret":"ZGVm"}]}"#,
+            // Multiple secret sources
+            r#"{"tsig_keys":[{"name":"k","secret":"YWJj","secret_env":"VAR"}]}"#,
+            // No secret source
+            r#"{"tsig_keys":[{"name":"k"}]}"#,
+            // Invalid base64 secret
+            r#"{"tsig_keys":[{"name":"k","secret":"not!valid!base64"}]}"#,
+            // Duplicate normalized zone name
+            r#"{"zones":[{"name":"example.com"},{"name":"EXAMPLE.COM."}]}"#,
+            // Secondary without primaries
+            r#"{"zones":[{"name":"sec.example","kind":"secondary"}]}"#,
+            // Stub without primaries
+            r#"{"zones":[{"name":"stub.example","kind":"stub"}]}"#,
+            // Invalid primary IP
+            r#"{"zones":[{"name":"stub.example","kind":"stub","primaries":["not-an-ip"]}]}"#,
+            // Unknown primary_tsig
+            r#"{"zones":[{"name":"sec.example","kind":"secondary","primaries":["10.0.0.1"],"primary_tsig":"missing"}]}"#,
+            // Empty allow_transfer entry
+            r#"{"zones":[{"name":"a.example","allow_transfer":[{}]}]}"#,
+            // Bad allow_transfer CIDR
+            r#"{"zones":[{"name":"a.example","allow_transfer":[{"cidr":"999.0.0.0/24"}]}]}"#,
+            // Unknown allow_update tsig_key
+            r#"{"zones":[{"name":"a.example","allow_update":[{"tsig_key":"missing"}]}]}"#,
+            // Bad also_notify addr
+            r#"{"zones":[{"name":"a.example","also_notify":[{"addr":"bad-addr"}]}]}"#,
+            // Unknown also_notify tsig_key
+            r#"{"zones":[{"name":"a.example","also_notify":[{"addr":"10.0.0.1","tsig_key":"missing"}]}]}"#,
+            // DNSSEC sig_validity_days <= resign_before_days when enabled
+            r#"{"zones":[{"name":"a.example","dnssec":{"enabled":true,"sig_validity_days":3,"resign_before_days":3}}]}"#,
+            // DNSSEC salt len > 32
+            r#"{"zones":[{"name":"a.example","dnssec":{"nsec3_salt_len":33}}]}"#,
+            // DNSSEC iterations > 100
+            r#"{"zones":[{"name":"a.example","dnssec":{"nsec3_iterations":101}}]}"#,
+        ];
+
+        for case in bad_cases {
+            assert!(
+                Config::from_jsonc(case, "bad.jsonc").is_err(),
+                "expected error for: {case}"
+            );
+        }
     }
 }

@@ -197,6 +197,11 @@ pub enum Cmd {
         #[arg(value_parser = ["MASTER", "BACKUP", "FAULT", "STOP"], ignore_case = true)]
         state: String,
     },
+    /// Manage authoritative DNS zones (list, inspect, check, export, transfer, notify, DNSSEC).
+    Zone {
+        #[command(subcommand)]
+        cmd: ZoneCmd,
+    },
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -305,6 +310,51 @@ pub enum TempCmd {
     List,
     /// Remove a temporary rule by id.
     Remove { id: u64 },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ZoneCmd {
+    /// List configured authoritative zones on the running server.
+    List,
+    /// Show details and live records for one authoritative zone.
+    Show { name: String },
+    /// Validate a BIND master zone file offline.
+    Check {
+        /// Path to the BIND master zone file.
+        file: PathBuf,
+        /// Zone origin domain name (e.g. `example.com.`).
+        #[arg(long)]
+        origin: String,
+        /// Default TTL in seconds when `$TTL` is omitted in the zone file.
+        #[arg(long, default_value_t = 3600)]
+        default_ttl: u32,
+    },
+    /// Export an authoritative zone in BIND master format.
+    Export { name: String },
+    /// Trigger an immediate AXFR/IXFR transfer for a secondary zone.
+    Transfer { name: String },
+    /// Send RFC 1996 DNS NOTIFY messages to all `also_notify` targets of a zone.
+    Notify { name: String },
+    /// Inspect and manage online DNSSEC signing for a primary zone.
+    Dnssec {
+        #[command(subcommand)]
+        cmd: ZoneDnssecCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ZoneDnssecCmd {
+    /// Show registrar DS records and key status for a DNSSEC zone.
+    Ds { name: String },
+    /// Force an immediate DNSSEC re-sign of a primary zone.
+    Sign { name: String },
+    /// Advance a DNSSEC key rollover (`zsk` or `ksk`) and re-sign the zone.
+    Rollover {
+        name: String,
+        /// Key role to roll over (`zsk` or `ksk`).
+        #[arg(long, value_parser = ["zsk", "ksk"], ignore_case = true)]
+        kind: String,
+    },
 }
 
 fn human_temp(v: &Value) -> String {
@@ -1287,8 +1337,250 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let v = control::call(&socket_path(&cli), "stats", Value::Null).await?;
             print(true, &v, |_| String::new());
         }
+        Cmd::Zone { cmd } => zone_cmd(&cli, cmd).await?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn zone_cmd(cli: &Cli, cmd: &ZoneCmd) -> Result<()> {
+    match cmd {
+        ZoneCmd::List => {
+            let v = control::call(&socket_path(cli), "zones.list", Value::Null).await?;
+            print(cli.json, &v, human_zones_list);
+        }
+        ZoneCmd::Show { name } => {
+            let v = control::call(&socket_path(cli), "zones.show", json!({"name": name})).await?;
+            print(cli.json, &v, human_zone_show);
+        }
+        ZoneCmd::Check {
+            file,
+            origin,
+            default_ttl,
+        } => {
+            let apex = crate::zones::parse_fqdn(origin)
+                .with_context(|| format!("invalid origin {origin:?}"))?;
+            let records = crate::zones::bind::parse_bind_zone_file(file, &apex, *default_ttl)?;
+            let dummy_cfg = config::ZoneConfig {
+                name: apex.to_string(),
+                kind: config::ZoneKind::Primary,
+                enabled: true,
+                default_ttl: *default_ttl,
+                file: None,
+                soa: None,
+                records: Vec::new(),
+                primaries: Vec::new(),
+                primary_tsig: None,
+                allow_transfer: Vec::new(),
+                also_notify: Vec::new(),
+                allow_update: Vec::new(),
+                dnssec: config::ZoneDnssecConfig::default(),
+            };
+            let zone = crate::zones::ZoneData::from_records(
+                apex.clone(),
+                config::ZoneKind::Primary,
+                dummy_cfg,
+                Vec::new(),
+                records,
+                None,
+            )?;
+            let count = zone.record_count();
+            let serial = zone.serial;
+            let v = json!({
+                "ok": true,
+                "origin": apex.to_string(),
+                "file": file,
+                "records": count,
+                "serial": serial,
+            });
+            print(cli.json, &v, |_| {
+                format!("ok: {} ({count} records, serial {serial})", apex)
+            });
+        }
+        ZoneCmd::Export { name } => {
+            let v = control::call(&socket_path(cli), "zones.export", json!({"name": name})).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            } else {
+                print!("{}", v["bind"].as_str().unwrap_or(""));
+            }
+        }
+        ZoneCmd::Transfer { name } => {
+            let v =
+                control::call(&socket_path(cli), "zones.transfer", json!({"name": name})).await?;
+            print(cli.json, &v, |v| {
+                format!(
+                    "transferred {name} (serial {})",
+                    v["serial"].as_u64().unwrap_or(0)
+                )
+            });
+        }
+        ZoneCmd::Notify { name } => {
+            let v = control::call(&socket_path(cli), "zones.notify", json!({"name": name})).await?;
+            print(cli.json, &v, |v| {
+                let sent = v["sent"].as_array().cloned().unwrap_or_default();
+                if sent.is_empty() {
+                    return format!("no also_notify targets configured for {name}");
+                }
+                sent.iter()
+                    .map(|t| {
+                        let addr = t["addr"].as_str().unwrap_or("-");
+                        if t["ok"].as_bool().unwrap_or(false) {
+                            format!("{addr}: ok")
+                        } else {
+                            format!(
+                                "{addr}: error: {}",
+                                t["error"].as_str().unwrap_or("unknown")
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        }
+        ZoneCmd::Dnssec { cmd } => match cmd {
+            ZoneDnssecCmd::Ds { name } => {
+                let v = control::call(
+                    &socket_path(cli),
+                    "zones.dnssec.status",
+                    json!({"name": name}),
+                )
+                .await?;
+                print(cli.json, &v, |v| human_zone_dnssec_ds(name, v));
+            }
+            ZoneDnssecCmd::Sign { name } => {
+                let v = control::call(
+                    &socket_path(cli),
+                    "zones.dnssec.sign",
+                    json!({"name": name}),
+                )
+                .await?;
+                print(cli.json, &v, |v| {
+                    human_zone_dnssec_summary("signed", name, v)
+                });
+            }
+            ZoneDnssecCmd::Rollover { name, kind } => {
+                let k = kind.to_ascii_lowercase();
+                let v = control::call(
+                    &socket_path(cli),
+                    "zones.dnssec.rollover",
+                    json!({"name": name, "kind": k}),
+                )
+                .await?;
+                print(cli.json, &v, |v| {
+                    human_zone_dnssec_summary(&format!("rolled over {k} for"), name, v)
+                });
+            }
+        },
+    }
+    Ok(())
+}
+
+fn human_zones_list(v: &Value) -> String {
+    let rows = v.as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return "no zones configured".into();
+    }
+    let mut out = format!(
+        "{:<30} {:<10} {:<8} {:>12} {:>8} {:<8} {}\n",
+        "ZONE", "KIND", "ENABLED", "SERIAL", "RECORDS", "DNSSEC", "STATUS"
+    );
+    for z in rows {
+        let dnssec = if z["dnssec_signed"].as_bool().unwrap_or(false) {
+            "signed"
+        } else if z["dnssec_enabled"].as_bool().unwrap_or(false) {
+            "enabled"
+        } else {
+            "off"
+        };
+        let status = z["last_error"]
+            .as_str()
+            .map(|e| format!("error: {e}"))
+            .unwrap_or_else(|| "ok".into());
+        out.push_str(&format!(
+            "{:<30} {:<10} {:<8} {:>12} {:>8} {:<8} {}\n",
+            z["name"].as_str().unwrap_or("-"),
+            z["kind"].as_str().unwrap_or("-"),
+            if z["enabled"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            },
+            z["serial"].as_u64().unwrap_or(0),
+            z["record_count"].as_u64().unwrap_or(0),
+            dnssec,
+            status,
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn human_zone_show(v: &Value) -> String {
+    let cfg = &v["config"];
+    let mut out = format!(
+        "zone: {} ({})  enabled={}  serial={}  records={}\n",
+        cfg["name"].as_str().unwrap_or("-"),
+        cfg["kind"].as_str().unwrap_or("-"),
+        cfg["enabled"].as_bool().unwrap_or(false),
+        v["serial"].as_u64().unwrap_or(0),
+        v["record_count"].as_u64().unwrap_or(0),
+    );
+    if let Some(d) = v.get("dnssec").filter(|x| !x.is_null()) {
+        out.push_str(&format!(
+            "dnssec: enabled={} algorithm={} nsec3={} keys={} ds={}\n",
+            d["enabled"].as_bool().unwrap_or(false),
+            d["algorithm"].as_str().unwrap_or("-"),
+            d["nsec3"].as_bool().unwrap_or(false),
+            d["keys"].as_array().map_or(0, Vec::len),
+            d["ds_records"].as_array().map_or(0, Vec::len),
+        ));
+    }
+    if let Some(recs) = v["live_records"].as_array()
+        && !recs.is_empty()
+    {
+        out.push('\n');
+        for r in recs {
+            out.push_str(&format!(
+                "{:<32} {:>6} IN {:<8} {}\n",
+                r["name"].as_str().unwrap_or("-"),
+                r["ttl"].as_u64().unwrap_or(0),
+                r["rtype"].as_str().unwrap_or("-"),
+                r["value"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn human_zone_dnssec_ds(name: &str, v: &Value) -> String {
+    let ds = v["ds_records"].as_array().cloned().unwrap_or_default();
+    if ds.is_empty() {
+        return format!("no DS records for {name} (DNSSEC enabled={})", v["enabled"]);
+    }
+    ds.iter()
+        .filter_map(|r| r["bind_record"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn human_zone_dnssec_summary(verb: &str, name: &str, v: &Value) -> String {
+    let mut out = format!(
+        "{verb} {name}: algorithm={} keys={} ds={} expires={}",
+        v["algorithm"].as_str().unwrap_or("-"),
+        v["keys"].as_array().map_or(0, Vec::len),
+        v["ds_records"].as_array().map_or(0, Vec::len),
+        v["sig_expiration"]
+            .as_u64()
+            .map_or("-".to_string(), |e| e.to_string()),
+    );
+    for k in v["keys"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "\n  key_tag={} role={} state={}",
+            k["key_tag"].as_u64().unwrap_or(0),
+            k["role"].as_str().unwrap_or("-"),
+            k["state"].as_str().unwrap_or("-"),
+        ));
+    }
+    out
 }
 
 pub async fn main() -> ExitCode {
@@ -1726,5 +2018,103 @@ mod tests {
             out.contains("warren allow api.app.example --for 1h --group lan"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn zone_subcommands_parse() {
+        let cli = Cli::try_parse_from(["warren", "zone", "list", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.cmd, Cmd::Zone { cmd: ZoneCmd::List }));
+
+        let cli = Cli::try_parse_from(["warren", "zone", "show", "example.com", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(
+            matches!(cli.cmd, Cmd::Zone { cmd: ZoneCmd::Show { ref name } } if name == "example.com")
+        );
+
+        let cli = Cli::try_parse_from([
+            "warren",
+            "zone",
+            "check",
+            "/tmp/example.zone",
+            "--origin",
+            "example.com.",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Check {
+                    ref file,
+                    ref origin,
+                    default_ttl: 3600,
+                }
+            } if file == Path::new("/tmp/example.zone") && origin == "example.com."
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "zone", "export", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Export { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "zone", "transfer", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Transfer { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "zone", "notify", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Notify { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "zone", "dnssec", "ds", "example.com", "--json"])
+            .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Dnssec {
+                    cmd: ZoneDnssecCmd::Ds { ref name }
+                }
+            } if name == "example.com"
+        ));
+
+        let cli = Cli::try_parse_from(["warren", "zone", "dnssec", "sign", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Dnssec {
+                    cmd: ZoneDnssecCmd::Sign { .. }
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "warren",
+            "zone",
+            "dnssec",
+            "rollover",
+            "example.com",
+            "--kind",
+            "ksk",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Zone {
+                cmd: ZoneCmd::Dnssec {
+                    cmd: ZoneDnssecCmd::Rollover { ref name, ref kind }
+                }
+            } if name == "example.com" && kind == "ksk"
+        ));
     }
 }

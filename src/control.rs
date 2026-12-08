@@ -4,7 +4,10 @@
 //! `cache.flush`, `cache.save`, `lists.refresh`, `blocklist.stats`, `rewrites.lookup {name}`,
 //! `temp.add {domain, action, group?, ttl_secs, reason?}`, `temp.list`, `temp.remove {id}`,
 //! `snapshots.list`, `snapshots.rollback {id?}`, `top {limit?}`, `diff {config, limit?}`,
-//! `triage {client, since?, limit?}`, `plugins.list`, `plugins.info {name}`.
+//! `triage {client, since?, limit?}`, `plugins.list`, `plugins.info {name}`,
+//! `zones.list`, `zones.show {name}`, `zones.export {name}`, `zones.transfer {name}`,
+//! `zones.notify {name}`, `zones.dnssec.status {name}`, `zones.dnssec.sign {name}`,
+//! `zones.dnssec.rollover {name, kind}`.
 
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -394,6 +397,52 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
                 .context("candidate config invalid")?;
             let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
             serde_json::to_value(crate::snapshot::diff(r, &cand, limit).await?)?
+        }
+        "zones.list" => serde_json::to_value(crate::api::zones::zone_summaries(server))?,
+        "zones.show" => {
+            let name = param(&p, "name").context("missing name")?;
+            let detail = crate::api::zones::zone_detail_for_server(server, name)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(detail)?
+        }
+        "zones.export" => {
+            let name = param(&p, "name").context("missing name")?;
+            let exported = crate::api::zones::export_for_server(server, name)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(exported)?
+        }
+        "zones.transfer" => {
+            let name = param(&p, "name").context("missing name")?;
+            let res = crate::api::zones::transfer_for_server(server, name)
+                .await
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(res)?
+        }
+        "zones.notify" => {
+            let name = param(&p, "name").context("missing name")?;
+            let res = crate::api::zones::notify_for_server(server, name)
+                .await
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(res)?
+        }
+        "zones.dnssec.status" => {
+            let name = param(&p, "name").context("missing name")?;
+            let status = crate::api::zones::dnssec_status_for_server(server, name)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(status)?
+        }
+        "zones.dnssec.sign" => {
+            let name = param(&p, "name").context("missing name")?;
+            let status = crate::api::zones::dnssec_sign_for_server(server, name)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(status)?
+        }
+        "zones.dnssec.rollover" => {
+            let name = param(&p, "name").context("missing name")?;
+            let kind = param(&p, "kind").context("missing kind (zsk or ksk)")?;
+            let status = crate::api::zones::dnssec_rollover_for_server(server, name, kind)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            serde_json::to_value(status)?
         }
         _ => anyhow::bail!("unknown method {method}"),
     })

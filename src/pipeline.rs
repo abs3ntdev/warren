@@ -1,13 +1,14 @@
 //! The resolution pipeline. Each request flows through ordered stages; every
 //! stage appends a [`TraceStep`] so `explain` can show exactly who decided.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption, NSIDPayload};
 use hickory_proto::rr::rdata::svcb::{Alpn, IpHint, SvcParamKey, SvcParamValue, Unknown};
@@ -15,15 +16,21 @@ use hickory_proto::rr::rdata::{A, AAAA, CAA, CNAME, MX, PTR, SOA, SRV, SVCB, TXT
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use ipnet::IpNet;
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 use crate::blocking::{Blocker, Stage5Outcome};
 use crate::cache::{self, Cache, Freshness};
-use crate::config::{BlockResponseMode, Config, EcsConfig, UpstreamMode, UpstreamStrategy};
+use crate::config::{
+    BlockResponseMode, Config, EcsConfig, UpstreamMode, UpstreamStrategy, ZoneKind,
+};
 use crate::rewrite::{
     RewriteRule, RewriteStore, RewriteTarget, RichRecords, STATIC_PROVIDER, in_zone, normalize,
 };
 use crate::temp_rules::{TempAction, TempRules};
 use crate::upstream::{self, Upstream};
+use crate::zones::tsig::TsigStore;
+use crate::zones::{ZoneData, ZoneResolution, ZoneStore};
+pub use crate::zones::{ZoneEvent, ZoneSyncStatus};
 
 /// Query-log tag bit 3: query matched a shadow / audit-mode blocklist (would have been blocked).
 pub const TAG_WOULD_BLOCK: u32 = 1 << 2;
@@ -37,6 +44,7 @@ fn is_zero_u32(v: &u32) -> bool {
 pub enum Stage {
     Acl,
     TempRules,
+    Authoritative,
     Rewrite,
     Forwarder,
     Blocking,
@@ -155,6 +163,9 @@ pub enum Outcome {
     /// Cache hit for a request with this ID/RD. Kept as a handle so the server path can
     /// emit patched wire bytes without decoding or re-encoding.
     Cached(Box<CachedAnswer>),
+    /// Pre-encoded raw wire response (e.g. TSIG-signed `UPDATE`/`NOTIFY`) that must be
+    /// transmitted byte-for-byte without re-encoding.
+    Raw(Vec<u8>),
 }
 
 pub struct CachedAnswer {
@@ -212,13 +223,14 @@ impl Outcome {
             Outcome::Drop => None,
             Outcome::Respond(m) => Some(m),
             Outcome::Cached(c) => Some(c.message()),
+            Outcome::Raw(w) => Message::from_vec(&w).ok(),
         }
     }
 
     /// Response code and answer records without copying for cache hits (TTLs not clamped).
     pub fn view(&self) -> Option<&Message> {
         match self {
-            Outcome::Drop => None,
+            Outcome::Drop | Outcome::Raw(_) => None,
             Outcome::Respond(m) => Some(m),
             Outcome::Cached(c) => Some(c.hit.stored()),
         }
@@ -235,13 +247,14 @@ impl Outcome {
                         .to_wire_for(c.id, c.rd, c.cd, c.allow_ad, c.edns, c.dnssec_ok),
                 )
             }
+            Outcome::Raw(w) => Some(w.clone()),
         }
     }
 
     /// Effective minimum TTL without re-parsing wire bytes (`0` on errors/empty).
     pub fn min_ttl(&self) -> u32 {
         match self {
-            Outcome::Drop => 0,
+            Outcome::Drop | Outcome::Raw(_) => 0,
             Outcome::Respond(m) => message_min_ttl(m),
             Outcome::Cached(c) => c.hit.remaining,
         }
@@ -461,6 +474,14 @@ struct Inner {
     ratelimit: crate::ratelimit::RateLimiter,
     /// Adaptive blocked-answer TTL (`blocking.adaptive_ttl`; off for sandboxes).
     adaptive: Arc<crate::blocking::adaptive::Adaptive>,
+    /// Authoritative DNS zone store (primary, secondary, stub).
+    zones: ZoneStore,
+    /// Shared-secret TSIG key store (`tsig_keys`), swapped on reload.
+    tsig: ArcSwap<TsigStore>,
+    /// Background zone daemon event sender attached by `Server::start`.
+    zone_events: ArcSwapOption<mpsc::UnboundedSender<ZoneEvent>>,
+    /// Per-zone sync/notify runtime status keyed by canonical zone apex.
+    zone_status: Arc<Mutex<HashMap<String, ZoneSyncStatus>>>,
 }
 
 /// Cheaply clonable handle to the whole resolver.
@@ -570,9 +591,85 @@ pub fn response_for(req: &Message, rcode: ResponseCode) -> Message {
     m
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn canonical_zone_key(name: &str) -> String {
+    crate::zones::parse_fqdn(name)
+        .map(|n| crate::zones::canonical_name(&n).to_string())
+        .unwrap_or_else(|_| name.trim().to_ascii_lowercase())
+}
+
+/// Preload cached secondary BIND zone files and sign DNSSEC-enabled primary zones.
+fn init_zones_post_load(zones: &ZoneStore, state_dir: &Path) -> Result<()> {
+    let now = now_unix_secs();
+    for zone in zones.list_zones() {
+        if !zone.config.enabled {
+            continue;
+        }
+        match zone.kind {
+            ZoneKind::Secondary if zone.last_refreshed_unix.is_none() => {
+                let cache_path = crate::zones::transfer::secondary_cache_path(&zone, state_dir);
+                if cache_path.is_file() {
+                    match crate::zones::bind::parse_bind_zone_file(
+                        &cache_path,
+                        &zone.apex,
+                        zone.config.default_ttl,
+                    ) {
+                        Ok(recs) => {
+                            let mtime = std::fs::metadata(&cache_path)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(now);
+                            match ZoneData::from_records(
+                                zone.apex.clone(),
+                                ZoneKind::Secondary,
+                                zone.config.clone(),
+                                zone.primaries.clone(),
+                                recs,
+                                Some(mtime),
+                            ) {
+                                Ok(loaded) => zones.put_zone_data(loaded),
+                                Err(e) => tracing::warn!(
+                                    zone = %zone.apex,
+                                    path = %cache_path.display(),
+                                    error = %e,
+                                    "failed to load cached secondary zone"
+                                ),
+                            }
+                        }
+                        Err(e) => tracing::warn!(
+                            zone = %zone.apex,
+                            path = %cache_path.display(),
+                            error = %e,
+                            "failed to parse cached secondary BIND zone file"
+                        ),
+                    }
+                }
+            }
+            ZoneKind::Primary if zone.config.dnssec.enabled => {
+                let zname = zone.apex.to_string();
+                crate::zones::dnssec::sign_and_apply(zones, &zname, state_dir, now)
+                    .with_context(|| format!("DNSSEC signing primary zone `{zname}`"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Resolver {
     pub fn new(cfg: &Config) -> Result<Self> {
         let rewrites = RewriteStore::default();
+        let zones = ZoneStore::from_config(cfg)?;
+        let tsig = TsigStore::from_config(&cfg.tsig_keys)?;
+        init_zones_post_load(&zones, &cfg.server.state_dir)?;
         let me = Self {
             inner: Arc::new(Inner {
                 rt: ArcSwap::from_pointee(Runtime::new(
@@ -595,6 +692,10 @@ impl Resolver {
                 hot: Default::default(),
                 ratelimit: Default::default(),
                 adaptive: Default::default(),
+                zones,
+                tsig: ArcSwap::from_pointee(tsig),
+                zone_events: ArcSwapOption::empty(),
+                zone_status: Arc::new(Mutex::new(HashMap::new())),
             }),
         };
         me.inner
@@ -639,12 +740,21 @@ impl Resolver {
         let current = self.rt();
         let same_recursor = current.cfg.upstream.mode == cfg.upstream.mode
             && current.cfg.upstream.recursor == cfg.upstream.recursor;
+        let zones_changed =
+            current.cfg.zones != cfg.zones || current.cfg.server.state_dir != cfg.server.state_dir;
+        let tsig_changed = current.cfg.tsig_keys != cfg.tsig_keys;
+        let new_tsig = if tsig_changed || !cfg.tsig_keys.is_empty() {
+            Some(TsigStore::from_config(&cfg.tsig_keys)?)
+        } else {
+            None
+        };
         let cache = if current.cache.matches_policy(&cfg.cache)
             && same_forwarders(&current.cfg.forwarders, &cfg.forwarders)
             && same_rebinding(&current.cfg.rebinding, &cfg.rebinding)
             && current.cfg.upstream.pools == cfg.upstream.pools
             && current.cfg.upstream.ecs == cfg.upstream.ecs
             && same_recursor
+            && !zones_changed
         {
             current.cache.clone()
         } else {
@@ -656,6 +766,15 @@ impl Resolver {
             None
         };
         let rt = Runtime::new(cfg, cache, reuse_recursor)?;
+        if zones_changed {
+            self.inner.zones.reload(cfg)?;
+            if !self.inner.sandbox {
+                init_zones_post_load(&self.inner.zones, &cfg.server.state_dir)?;
+            }
+        }
+        if let Some(tsig) = new_tsig {
+            self.inner.tsig.store(Arc::new(tsig));
+        }
         self.publish_static(cfg);
         self.inner.blocker.configure(&cfg.blocking);
         self.inner
@@ -705,6 +824,127 @@ impl Resolver {
     pub fn top_names(&self) -> &crate::snapshot::TopNames {
         &self.inner.top
     }
+    /// Authoritative DNS zone store.
+    pub fn zones(&self) -> &ZoneStore {
+        &self.inner.zones
+    }
+    /// Snapshot of configured TSIG shared-secret keys.
+    pub fn tsig(&self) -> Arc<TsigStore> {
+        self.inner.tsig.load_full()
+    }
+    /// Fast check whether raw DNS wire bytes represent an `AXFR` or `IXFR` query (RFC 5936 / RFC 1995).
+    pub fn is_transfer_query(raw: &[u8]) -> bool {
+        if raw.len() < 12 {
+            return false;
+        }
+        // QR must be 0 (query) and OPCODE must be 0 (standard query).
+        if raw[2] & 0xf8 != 0 {
+            return false;
+        }
+        // QDCOUNT must be 1.
+        if u16::from_be_bytes([raw[4], raw[5]]) != 1 {
+            return false;
+        }
+        let mut i = 12usize;
+        while i < raw.len() {
+            let len = raw[i];
+            if len == 0 {
+                i += 1;
+                break;
+            }
+            if len & 0xc0 != 0 {
+                // Compression pointer in QNAME (unusual): fall back to full parser.
+                return Message::from_vec(raw).is_ok_and(|m| {
+                    m.metadata.message_type == MessageType::Query
+                        && m.metadata.op_code == OpCode::Query
+                        && m.queries.len() == 1
+                        && matches!(
+                            m.queries[0].query_type(),
+                            RecordType::AXFR | RecordType::IXFR
+                        )
+                });
+            }
+            i += 1 + usize::from(len);
+        }
+        if i + 2 > raw.len() {
+            return false;
+        }
+        let qtype = u16::from_be_bytes([raw[i], raw[i + 1]]);
+        qtype == u16::from(RecordType::AXFR) || qtype == u16::from(RecordType::IXFR)
+    }
+    /// Process a TCP `AXFR`/`IXFR` zone transfer query, returning one or more raw wire frames.
+    pub fn handle_transfer(&self, client: IpAddr, raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let client = match client {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(client),
+            c => c,
+        };
+        let rt = self.rt();
+        if !rt.deny.is_empty() && rt.deny.iter().any(|n| n.contains(&client)) {
+            return None;
+        }
+        let req = Message::from_vec(raw).ok()?;
+        if req.metadata.message_type != MessageType::Query
+            || req.metadata.op_code != OpCode::Query
+            || req.queries.len() != 1
+            || !matches!(
+                req.queries[0].query_type(),
+                RecordType::AXFR | RecordType::IXFR
+            )
+        {
+            return None;
+        }
+        let tsig = self.inner.tsig.load();
+        Some(crate::zones::transfer::handle_transfer(
+            &self.inner.zones,
+            &tsig,
+            client,
+            raw,
+            &req,
+        ))
+    }
+    /// Attach the background zone daemon event channel (called by `Server::start`).
+    pub fn attach_zone_events(&self, tx: mpsc::UnboundedSender<ZoneEvent>) {
+        self.inner.zone_events.store(Some(Arc::new(tx)));
+    }
+    /// Emit a [`ZoneEvent`] to the background zone daemon, if attached.
+    pub fn emit_zone_event(&self, ev: ZoneEvent) {
+        if let Some(tx) = self.inner.zone_events.load().as_deref() {
+            let _ = tx.send(ev);
+        }
+    }
+    /// Runtime sync/notify status for one zone (by apex name, case-insensitive, trailing dot optional).
+    pub fn zone_sync_status(&self, name: &str) -> Option<ZoneSyncStatus> {
+        let key = canonical_zone_key(name);
+        self.inner.zone_status.lock().unwrap().get(&key).cloned()
+    }
+    /// Snapshot of runtime sync/notify statuses for all tracked zones.
+    pub fn all_zone_sync_statuses(&self) -> HashMap<String, ZoneSyncStatus> {
+        self.inner.zone_status.lock().unwrap().clone()
+    }
+    /// Update secondary sync status (`last_sync_unix` clears `last_error`; error preserves prior `last_sync_unix`).
+    pub fn record_zone_sync(
+        &self,
+        name: &str,
+        last_sync_unix: Option<u64>,
+        last_error: Option<String>,
+    ) {
+        let key = canonical_zone_key(name);
+        let mut map = self.inner.zone_status.lock().unwrap();
+        let entry = map.entry(key).or_default();
+        if let Some(ts) = last_sync_unix {
+            entry.last_sync_unix = Some(ts);
+            entry.last_error = None;
+        }
+        if let Some(err) = last_error {
+            entry.last_error = Some(err);
+        }
+    }
+    /// Record the timestamp of the most recent NOTIFY sent or received for `name`.
+    pub fn record_zone_notify(&self, name: &str, ts: u64) {
+        let key = canonical_zone_key(name);
+        let mut map = self.inner.zone_status.lock().unwrap();
+        map.entry(key).or_default().last_notify_unix = Some(ts);
+    }
     /// Hot plugins consulted by the pipeline (managed by `PluginManager`).
     pub fn plugin_hot_set(&self) -> &crate::plugins::HotSet {
         &self.inner.hot
@@ -722,7 +962,7 @@ impl Resolver {
             Name::from_ascii(format!("{}.", normalize(name)))?,
             qtype,
         ));
-        self.handle_with::<false>(IpAddr::from([127, 0, 0, 1]), &req, false, None)
+        self.handle_with_raw::<false>(IpAddr::from([127, 0, 0, 1]), &req, None, false, None)
             .await
             .0
             .into_message()
@@ -737,6 +977,8 @@ impl Resolver {
         let rewrites = self.inner.rewrites.detached_copy();
         let blocker = Blocker::new(&cfg.blocking);
         blocker.copy_lists_from(&self.inner.blocker);
+        let zones = ZoneStore::from_config(cfg)?;
+        let tsig = TsigStore::from_config(&cfg.tsig_keys)?;
         let me = Self {
             inner: Arc::new(Inner {
                 // Read-only view of the live cache so both sides of a diff see the same upstream answers.
@@ -752,6 +994,10 @@ impl Resolver {
                 hot: Default::default(),
                 ratelimit: Default::default(),
                 adaptive: Default::default(),
+                zones,
+                tsig: ArcSwap::from_pointee(tsig),
+                zone_events: ArcSwapOption::empty(),
+                zone_status: Arc::new(Mutex::new(HashMap::new())),
             }),
         };
         me.publish_static(cfg);
@@ -866,7 +1112,7 @@ impl Resolver {
             .unwrap_or(512);
         let t0 = std::time::Instant::now();
         let (out, trace) = self
-            .handle_with::<false>(client, &req, true, client_id)
+            .handle_with_raw::<false>(client, &req, Some(bytes), true, client_id)
             .await;
         let elapsed = t0.elapsed();
         crate::metrics::global().query(&trace, elapsed);
@@ -895,7 +1141,8 @@ impl Resolver {
 
     /// Run the full pipeline for one request (with full trace steps recorded).
     pub async fn handle(&self, client: IpAddr, req: &Message) -> (Outcome, Trace) {
-        self.handle_with::<true>(client, req, true, None).await
+        self.handle_with_raw::<true>(client, req, None, true, None)
+            .await
     }
 
     /// Run the full pipeline for one request with an optional ClientID.
@@ -905,14 +1152,17 @@ impl Resolver {
         req: &Message,
         client_id: Option<&str>,
     ) -> (Outcome, Trace) {
-        self.handle_with::<true>(client, req, true, client_id).await
+        self.handle_with_raw::<true>(client, req, None, true, client_id)
+            .await
     }
 
-    /// Pipeline with plugins on or off (off for plugin `dns.resolve` lookups).
-    async fn handle_with<const TRACE: bool>(
+    /// Pipeline with plugins on or off (off for plugin `dns.resolve` lookups), carrying
+    /// optional original raw wire bytes for TSIG verification on `UPDATE`/`NOTIFY`.
+    async fn handle_with_raw<const TRACE: bool>(
         &self,
         client: IpAddr,
         req: &Message,
+        raw_wire: Option<&[u8]>,
         plugins: bool,
         client_id: Option<&str>,
     ) -> (Outcome, Trace) {
@@ -923,7 +1173,7 @@ impl Resolver {
             Arc::new(vec![])
         };
         let (out, mut trace, pq) = self
-            .handle_core::<TRACE>(&rt, client, req, &hot, client_id)
+            .handle_core::<TRACE>(&rt, client, req, raw_wire, &hot, client_id)
             .await;
         let out = match (out, pq) {
             (out @ (Outcome::Respond(_) | Outcome::Cached(_)), Some(pq)) if !hot.is_empty() => {
@@ -951,6 +1201,7 @@ impl Resolver {
         rt: &Arc<Runtime>,
         client: IpAddr,
         req: &Message,
+        raw_wire: Option<&[u8]>,
         hot: &[Arc<crate::plugins::runtime::Loaded>],
         client_id: Option<&str>,
     ) -> (Outcome, Trace, Option<PQuery>) {
@@ -971,26 +1222,103 @@ impl Resolver {
             tags: 0,
         };
 
-        // 1. ACL / ANY / malformed.
+        // 1. ACL / ANY / malformed (plus RFC 2136 UPDATE & RFC 1996 NOTIFY when zones are active).
         let client = match client {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(client),
             c => c,
         };
-        if !rt.acl.iter().any(|n| n.contains(&client)) {
-            trace.decide_if::<TRACE>(
-                Stage::Acl,
-                "drop",
-                || None,
-                || Some("client not in acl.allow".into()),
-            );
-            return (Outcome::Drop, trace, None);
-        }
         if !rt.deny.is_empty() && rt.deny.iter().any(|n| n.contains(&client)) {
             trace.decide_if::<TRACE>(
                 Stage::Acl,
                 "drop",
                 || None,
                 || Some("client in acl.deny".into()),
+            );
+            return (Outcome::Drop, trace, None);
+        }
+        let zones_active = self.inner.zones.is_active();
+        if zones_active
+            && req.metadata.message_type == MessageType::Query
+            && matches!(req.metadata.op_code, OpCode::Update | OpCode::Notify)
+        {
+            let owned_raw;
+            let wire_bytes = match raw_wire {
+                Some(b) => b,
+                None => {
+                    owned_raw = req.to_vec().unwrap_or_default();
+                    &owned_raw
+                }
+            };
+            let tsig = self.inner.tsig.load();
+            match req.metadata.op_code {
+                OpCode::Update => {
+                    let outcome = crate::zones::update::handle_update(
+                        &self.inner.zones,
+                        &tsig,
+                        client,
+                        wire_bytes,
+                        req,
+                    );
+                    if outcome.rcode == ResponseCode::NoError
+                        && let Some(ref zname) = outcome.zone
+                        && !self.inner.sandbox
+                    {
+                        if let Some(z) = self.inner.zones.get_zone(zname)
+                            && z.config.dnssec.enabled
+                            && let Err(e) = crate::zones::dnssec::sign_and_apply(
+                                &self.inner.zones,
+                                zname,
+                                &rt.cfg.server.state_dir,
+                                now_unix_secs(),
+                            )
+                        {
+                            tracing::error!(
+                                zone = %zname,
+                                error = %e,
+                                "failed to re-sign zone after dynamic UPDATE"
+                            );
+                        }
+                        self.emit_zone_event(ZoneEvent::NotifySecondaries(zname.clone()));
+                    }
+                    trace.decide_if::<TRACE>(
+                        Stage::Authoritative,
+                        &outcome.rcode.to_string().to_lowercase(),
+                        || outcome.zone.as_deref().map(|z| format!("update:{z}")),
+                        || outcome.new_serial.map(|s| format!("serial {s}")),
+                    );
+                    return (Outcome::Raw(outcome.wire), trace, None);
+                }
+                OpCode::Notify => {
+                    let outcome = crate::zones::transfer::handle_notify(
+                        &self.inner.zones,
+                        &tsig,
+                        client,
+                        wire_bytes,
+                        req,
+                    );
+                    if let Some(ref zname) = outcome.wake_zone
+                        && !self.inner.sandbox
+                    {
+                        self.record_zone_notify(zname, now_unix_secs());
+                        self.emit_zone_event(ZoneEvent::PullSecondary(zname.clone()));
+                    }
+                    trace.decide_if::<TRACE>(
+                        Stage::Authoritative,
+                        &outcome.rcode.to_string().to_lowercase(),
+                        || outcome.wake_zone.as_deref().map(|z| format!("notify:{z}")),
+                        || None,
+                    );
+                    return (Outcome::Raw(outcome.wire), trace, None);
+                }
+                _ => unreachable!(),
+            }
+        }
+        if !rt.acl.iter().any(|n| n.contains(&client)) {
+            trace.decide_if::<TRACE>(
+                Stage::Acl,
+                "drop",
+                || None,
+                || Some("client not in acl.allow".into()),
             );
             return (Outcome::Drop, trace, None);
         }
@@ -1009,6 +1337,19 @@ impl Resolver {
                 || Some("malformed or unsupported opcode".into()),
             );
             return (Outcome::Drop, trace, None);
+        }
+        if q.query_type == RecordType::AXFR {
+            trace.decide_if::<TRACE>(
+                Stage::Acl,
+                "refused",
+                || None,
+                || Some("AXFR requires TCP".into()),
+            );
+            return (
+                Outcome::Respond(response_for(req, ResponseCode::Refused)),
+                trace,
+                None,
+            );
         }
         if rt.cfg.acl.drop_any && q.query_type == RecordType::ANY {
             trace.decide_if::<TRACE>(Stage::Acl, "drop", || None, || Some("ANY query".into()));
@@ -1179,141 +1520,206 @@ impl Resolver {
             }
         }
 
-        // 3. Rewrites.
-        // Rewrite answers are never cached, so view-dependent answers need no cache-key change.
+        // 3. Authoritative zones (before rewrites).
         let mut local = false;
-        let view = rt.view_for(client).map(|v| crate::rewrite::ViewCtx {
-            name: &v.name,
-            providers: (!v.providers.is_empty()).then_some(v.providers.as_slice()),
-        });
-        if let Some(v) = view {
-            trace.step_if::<TRACE>(Stage::Rewrite, "view", || Some(v.name.to_string()), || None);
-        }
-        match self.inner.rewrites.lookup_view(&name, view) {
-            Some(m) => match &m.target {
-                RewriteTarget::Answer { ips, ttl } => {
-                    let resp = match self.inner.rewrites.rich_for(&m.provider, &m.rule.pattern) {
-                        Some(rich) => self.synth_rich(req, &q, ips, *ttl, &rich),
-                        None => self.synth(req, &q, ips, *ttl),
+        let mut stub_servers: Option<Vec<Upstream>> = None;
+        let mut stub_route: Option<String> = None;
+        if zones_active {
+            match self.inner.zones.resolve(&q, dnssec_ok(req)) {
+                Some(ZoneResolution::Authoritative { zone, mut message }) => {
+                    message.metadata.id = req.metadata.id;
+                    message.metadata.recursion_desired = req.metadata.recursion_desired;
+                    message.metadata.checking_disabled = req.metadata.checking_disabled;
+                    message.metadata.recursion_available = true;
+                    if req.edns.is_some() {
+                        let mut e = Edns::new();
+                        e.set_max_payload(1232);
+                        e.set_dnssec_ok(dnssec_ok(req));
+                        message.set_edns(e);
+                    }
+                    let decision_owned;
+                    let decision = match message.metadata.response_code {
+                        ResponseCode::NoError if !message.answers.is_empty() => "answer",
+                        ResponseCode::NoError if !message.metadata.authoritative => "referral",
+                        ResponseCode::NoError => "nodata",
+                        ResponseCode::NXDomain => "nxdomain",
+                        rc => {
+                            decision_owned = rc.to_string().to_lowercase();
+                            &decision_owned
+                        }
                     };
                     trace.decide_if::<TRACE>(
-                        Stage::Rewrite,
-                        "answer",
-                        || Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                        || {
-                            let mut detail = ips
-                                .iter()
-                                .map(|i| i.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            if let Some(v) = &m.view {
-                                detail.push_str(&format!(" (view {v})"));
-                            }
-                            Some(detail)
-                        },
+                        Stage::Authoritative,
+                        decision,
+                        || Some(format!("zone:{zone}")),
+                        || None,
                     );
-                    return (Outcome::Respond(resp), trace, pq);
+                    return (Outcome::Respond(message), trace, pq);
                 }
-                RewriteTarget::Upstream => {
-                    // PTR rules sit in the index as upstream placeholders (cold side table).
-                    if let Some(p) = self.inner.rewrites.ptr_for(&m.provider, &m.rule.pattern) {
-                        let resp = synth_ptr(req, &q, &p.name, p.ttl);
+                Some(ZoneResolution::StubForward { zone, servers }) => {
+                    let ups: Vec<Upstream> = servers
+                        .into_iter()
+                        .filter_map(|sa| Upstream::parse(&format!("udp://{sa}")).ok())
+                        .collect();
+                    trace.step_if::<TRACE>(
+                        Stage::Authoritative,
+                        "stub",
+                        || Some(format!("zone:{zone}")),
+                        || Some(ups.iter().map(|s| s.label()).collect::<Vec<_>>().join(",")),
+                    );
+                    stub_route = Some(format!("stub:{zone}"));
+                    stub_servers = Some(ups);
+                    local = true;
+                }
+                None => trace.step_if::<TRACE>(Stage::Authoritative, "pass", || None, || None),
+            }
+        }
+
+        // 3b. Rewrites.
+        // Rewrite answers are never cached, so view-dependent answers need no cache-key change.
+        if stub_servers.is_none() {
+            let view = rt.view_for(client).map(|v| crate::rewrite::ViewCtx {
+                name: &v.name,
+                providers: (!v.providers.is_empty()).then_some(v.providers.as_slice()),
+            });
+            if let Some(v) = view {
+                trace.step_if::<TRACE>(
+                    Stage::Rewrite,
+                    "view",
+                    || Some(v.name.to_string()),
+                    || None,
+                );
+            }
+            match self.inner.rewrites.lookup_view(&name, view) {
+                Some(m) => match &m.target {
+                    RewriteTarget::Answer { ips, ttl } => {
+                        let resp = match self.inner.rewrites.rich_for(&m.provider, &m.rule.pattern)
+                        {
+                            Some(rich) => self.synth_rich(req, &q, ips, *ttl, &rich),
+                            None => self.synth(req, &q, ips, *ttl),
+                        };
                         trace.decide_if::<TRACE>(
                             Stage::Rewrite,
                             "answer",
                             || Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                            || Some(format!("PTR {}", p.name)),
+                            || {
+                                let mut detail = ips
+                                    .iter()
+                                    .map(|i| i.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                if let Some(v) = &m.view {
+                                    detail.push_str(&format!(" (view {v})"));
+                                }
+                                Some(detail)
+                            },
                         );
                         return (Outcome::Respond(resp), trace, pq);
                     }
-                    trace.step_if::<TRACE>(
-                        Stage::Rewrite,
-                        "upstream",
-                        || Some(format!("{}:{}", m.provider, m.rule.pattern)),
-                        || None,
-                    );
-                }
-            },
-            None => trace.step_if::<TRACE>(Stage::Rewrite, "pass", || None, || None),
-        }
-
-        // 3b. request.resolve.
-        if let Some(pq) = &pq {
-            for p in hot.iter().filter_map(|l| l.hot()) {
-                use crate::plugins::hot::{Hot, ex::request_resolve::ResolveAction as R};
-                match p.resolve(&pq.0).await {
-                    Hot::Skipped => {}
-                    Hot::Ok(R::Pass) => trace.step_if::<TRACE>(
-                        Stage::Plugin,
-                        "pass",
-                        || Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
-                        || None,
-                    ),
-                    Hot::Ok(R::Answer(r)) => match from_plugin_response(req, &q, &r, &[]) {
-                        Ok(m) => {
+                    RewriteTarget::Upstream => {
+                        // PTR rules sit in the index as upstream placeholders (cold side table).
+                        if let Some(p) = self.inner.rewrites.ptr_for(&m.provider, &m.rule.pattern) {
+                            let resp = synth_ptr(req, &q, &p.name, p.ttl);
                             trace.decide_if::<TRACE>(
-                                Stage::Plugin,
+                                Stage::Rewrite,
                                 "answer",
-                                || Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
-                                || {
-                                    Some(
-                                        m.answers
-                                            .iter()
-                                            .map(|a| a.data.to_string())
-                                            .collect::<Vec<_>>()
-                                            .join(","),
-                                    )
-                                },
+                                || Some(format!("{}:{}", m.provider, m.rule.pattern)),
+                                || Some(format!("PTR {}", p.name)),
                             );
-                            return (Outcome::Respond(m), trace, Some(pq.clone()));
+                            return (Outcome::Respond(resp), trace, pq);
                         }
-                        Err(e) => {
+                        trace.step_if::<TRACE>(
+                            Stage::Rewrite,
+                            "upstream",
+                            || Some(format!("{}:{}", m.provider, m.rule.pattern)),
+                            || None,
+                        );
+                    }
+                },
+                None => trace.step_if::<TRACE>(Stage::Rewrite, "pass", || None, || None),
+            }
+
+            // 3c. request.resolve.
+            if let Some(pq) = &pq {
+                for p in hot.iter().filter_map(|l| l.hot()) {
+                    use crate::plugins::hot::{Hot, ex::request_resolve::ResolveAction as R};
+                    match p.resolve(&pq.0).await {
+                        Hot::Skipped => {}
+                        Hot::Ok(R::Pass) => trace.step_if::<TRACE>(
+                            Stage::Plugin,
+                            "pass",
+                            || Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
+                            || None,
+                        ),
+                        Hot::Ok(R::Answer(r)) => match from_plugin_response(req, &q, &r, &[]) {
+                            Ok(m) => {
+                                trace.decide_if::<TRACE>(
+                                    Stage::Plugin,
+                                    "answer",
+                                    || Some(plugin_rule(p.name(), crate::plugins::hot::RESOLVE)),
+                                    || {
+                                        Some(
+                                            m.answers
+                                                .iter()
+                                                .map(|a| a.data.to_string())
+                                                .collect::<Vec<_>>()
+                                                .join(","),
+                                        )
+                                    },
+                                );
+                                return (Outcome::Respond(m), trace, Some(pq.clone()));
+                            }
+                            Err(e) => {
+                                if let Some(r) = plugin_failed::<TRACE>(
+                                    &mut trace,
+                                    p.name(),
+                                    crate::plugins::hot::RESOLVE,
+                                    format!("bad answer: {e:#}"),
+                                    p.cfg.failure,
+                                    req,
+                                ) {
+                                    return (r, trace, None);
+                                }
+                            }
+                        },
+                        Hot::Failed { error, policy } => {
                             if let Some(r) = plugin_failed::<TRACE>(
                                 &mut trace,
                                 p.name(),
                                 crate::plugins::hot::RESOLVE,
-                                format!("bad answer: {e:#}"),
-                                p.cfg.failure,
+                                error,
+                                policy,
                                 req,
                             ) {
                                 return (r, trace, None);
                             }
                         }
-                    },
-                    Hot::Failed { error, policy } => {
-                        if let Some(r) = plugin_failed::<TRACE>(
-                            &mut trace,
-                            p.name(),
-                            crate::plugins::hot::RESOLVE,
-                            error,
-                            policy,
-                            req,
-                        ) {
-                            return (r, trace, None);
-                        }
                     }
                 }
             }
+
+            // 3d. Search-domain leaks (`search_leaks.answer`, opt-in).
+            if let Some(sfx) = &rt.leak_answer
+                && let Some(m) = self.leak_answer::<TRACE>(
+                    req,
+                    &q,
+                    &name,
+                    sfx,
+                    rt.cfg.search_leaks.negative_ttl,
+                    &mut trace,
+                )
+            {
+                return (Outcome::Respond(m), trace, pq);
+            }
         }
 
-        // 3c. Search-domain leaks (`search_leaks.answer`, opt-in).
-        if let Some(sfx) = &rt.leak_answer
-            && let Some(m) = self.leak_answer::<TRACE>(
-                req,
-                &q,
-                &name,
-                sfx,
-                rt.cfg.search_leaks.negative_ttl,
-                &mut trace,
-            )
-        {
-            return (Outcome::Respond(m), trace, pq);
-        }
-
-        // 4. Conditional forwarders.
+        // 4. Conditional forwarders (or stub zone primaries).
         let mut servers = &rt.upstreams;
         let mut route = "";
-        if let Some(f) = rt
+        if let Some(ref ups) = stub_servers {
+            servers = ups;
+            route = stub_route.as_deref().unwrap_or("");
+        } else if let Some(f) = rt
             .forwarders
             .iter()
             .find(|f| f.matches(&name, q.query_type))
@@ -2673,6 +3079,7 @@ fn apply_edns_response_options(
         Outcome::Respond(m) => m,
         Outcome::Cached(c) => c.message(),
         Outcome::Drop => return Outcome::Drop,
+        Outcome::Raw(w) => return Outcome::Raw(w),
     };
     if let Some(nsid) = want_nsid {
         attach_nsid(&mut m, nsid);

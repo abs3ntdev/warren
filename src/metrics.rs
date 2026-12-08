@@ -148,7 +148,7 @@ impl Source {
         use crate::pipeline::Stage::*;
         match stage {
             Some(Cache) => Self::Cache,
-            Some(Rewrite) => Self::Local,
+            Some(Authoritative | Rewrite) => Self::Local,
             Some(Blocking | TempRules) => Self::Blocked,
             Some(Upstream | Forwarder | Rebinding) => Self::Upstream,
             _ => Self::Other,
@@ -273,6 +273,7 @@ pub(crate) fn stage_name(s: crate::pipeline::Stage) -> &'static str {
     match s {
         Acl => "acl",
         TempRules => "temp_rules",
+        Authoritative => "authoritative",
         Rewrite => "rewrite",
         Forwarder => "forwarder",
         Blocking => "blocking",
@@ -1896,7 +1897,16 @@ mod tests {
     fn stage_names_match_serde() {
         use crate::pipeline::Stage::*;
         for s in [
-            Acl, TempRules, Rewrite, Forwarder, Blocking, Cache, Upstream, Rebinding, Plugin,
+            Acl,
+            TempRules,
+            Authoritative,
+            Rewrite,
+            Forwarder,
+            Blocking,
+            Cache,
+            Upstream,
+            Rebinding,
+            Plugin,
         ] {
             assert_eq!(
                 serde_json::to_value(s).unwrap().as_str().unwrap(),
