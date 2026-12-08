@@ -1,0 +1,25 @@
+[package]
+name = "warren-plugin-threat-intel"
+version = "0.1.0"
+edition = "2024"
+description = "warren threat heuristics plugin: DNS tunneling/DGA detection, IDN homograph & high-risk TLD checks, and NRD blocklist feeds"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+warren-plugin-sdk = { path = "../../sdk/rust" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wstd = "0.6"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

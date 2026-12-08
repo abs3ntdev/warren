@@ -9,6 +9,7 @@
     {"name": "devices", "bundle": true, "publish": true},
     {"name": "config-history", "bundle": true, "publish": true},
     {"name": "insights", "bundle": true, "publish": true},
+    {"name": "threat-intel", "bundle": true, "publish": true},
     {"name": "example-leases", "bundle": false, "publish": false}
   ],
   "rust_fixtures": ["tests/plugins/misbehave", "tests/plugins/hotprobe"],
