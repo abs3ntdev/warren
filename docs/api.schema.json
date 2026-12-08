@@ -4111,6 +4111,11 @@
           "description": "Enable local cryptographic DNSSEC validation via ring and the IANA root trust anchor.",
           "type": "boolean"
         },
+        "ipv4_only": {
+          "default": false,
+          "description": "Force IPv4-only outbound recursive queries (default false; when false, IPv6 availability\nis auto-detected from the host routing table and IPv6 nameservers are skipped if no IPv6\nroute exists).",
+          "type": "boolean"
+        },
         "max_recursion_depth": {
           "default": 24,
           "description": "Maximum recursion depth for iterative queries (default 24).",
@@ -4120,15 +4125,20 @@
           "type": "integer"
         },
         "ns_cache_size": {
-          "default": 1024,
-          "description": "Maximum nameserver delegation entries cached by the recursor (default 1024).",
+          "default": 4096,
+          "description": "Maximum nameserver delegation entries cached by the recursor (default 4096).",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
+        "prime": {
+          "default": true,
+          "description": "Warm root and common TLD nameserver caches in the background on startup and reload (default true).",
+          "type": "boolean"
+        },
         "record_cache_size": {
-          "default": 1024,
-          "description": "Maximum DNS response entries cached internally by the recursor (default 1024).",
+          "default": 65536,
+          "description": "Maximum DNS response entries cached internally by the recursor (default 65536).",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -4139,6 +4149,13 @@
             "string",
             "null"
           ]
+        },
+        "validation_cache_size": {
+          "default": 8192,
+          "description": "Maximum DNSSEC cryptographic validation entries cached by the recursor (default 8192).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
