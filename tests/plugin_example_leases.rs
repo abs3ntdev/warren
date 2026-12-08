@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hickory_proto::rr::RecordType;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use warren::config::Config;
 use warren::server::Server;
@@ -34,6 +34,9 @@ async fn mock_router() -> SocketAddr {
             };
             tokio::spawn(async move {
                 let head = read_request(&mut s).await;
+                if head.is_empty() {
+                    return;
+                }
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 let t = now_ms() - 60_000;
                 let body = match path.as_str() {
@@ -61,7 +64,15 @@ async fn mock_router() -> SocketAddr {
                 let _ = s
                     .write_all(http_resp(code, &body.to_string()).as_bytes())
                     .await;
+                let _ = s.flush().await;
                 let _ = s.shutdown().await;
+                // Wait briefly for the client to read the response and close its end so
+                // dropping the socket cannot emit a loopback TCP RST ("connection reset").
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    let mut drain = [0u8; 64];
+                    while matches!(s.read(&mut drain).await, Ok(n) if n > 0) {}
+                })
+                .await;
             });
         }
     });
