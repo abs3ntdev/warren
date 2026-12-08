@@ -4102,6 +4102,47 @@
       ],
       "type": "object"
     },
+    "RecursorConfig": {
+      "additionalProperties": false,
+      "description": "Settings for native iterative recursive resolution (`upstream.mode: \"recursive\"`).",
+      "properties": {
+        "dnssec": {
+          "default": true,
+          "description": "Enable local cryptographic DNSSEC validation via ring and the IANA root trust anchor.",
+          "type": "boolean"
+        },
+        "max_recursion_depth": {
+          "default": 24,
+          "description": "Maximum recursion depth for iterative queries (default 24).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ns_cache_size": {
+          "default": 1024,
+          "description": "Maximum nameserver delegation entries cached by the recursor (default 1024).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "record_cache_size": {
+          "default": 1024,
+          "description": "Maximum DNS response entries cached internally by the recursor (default 1024).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "root_hints_file": {
+          "description": "Optional path to a BIND-format root hints file (defaults to built-in IANA root hints).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RefreshResult": {
       "properties": {
         "entries": {
@@ -6097,12 +6138,20 @@
           "minimum": 0,
           "type": "integer"
         },
+        "mode": {
+          "$ref": "#/$defs/UpstreamMode",
+          "description": "Resolution mode: `forward` (default) or `recursive` (built-in root-hint iterative resolver)."
+        },
         "pools": {
           "additionalProperties": {
             "$ref": "#/$defs/UpstreamPoolConfig"
           },
           "description": "Named upstream routing pools assignable to client groups (`groups[].upstream`).",
           "type": "object"
+        },
+        "recursor": {
+          "$ref": "#/$defs/RecursorConfig",
+          "description": "Native recursive resolver settings (used when `mode` is `recursive`)."
         },
         "servers": {
           "default": [
@@ -6148,6 +6197,21 @@
         "failures"
       ],
       "type": "object"
+    },
+    "UpstreamMode": {
+      "description": "How warren resolves non-forwarded queries.",
+      "oneOf": [
+        {
+          "const": "forward",
+          "description": "Forward queries to configured `upstream.servers` (default).",
+          "type": "string"
+        },
+        {
+          "const": "recursive",
+          "description": "Resolve iteratively from the DNS root hints with optional local DNSSEC validation.",
+          "type": "string"
+        }
+      ]
     },
     "UpstreamPoolConfig": {
       "additionalProperties": false,

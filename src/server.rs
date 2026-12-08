@@ -10,18 +10,21 @@ use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::blocking;
 use crate::config::Config;
 use crate::control;
 use crate::pipeline::Resolver;
+pub use crate::plugins::bg::SseEvent;
 
 const MAX_UDP_INFLIGHT: usize = 4096;
 const MAX_TCP_CONNS: usize = 1024;
+const TCP_MAX_INFLIGHT: usize = 64;
 const MAX_HTTP_CONNS: usize = 512;
+const SSE_CHANNEL_CAPACITY: usize = 512;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,6 +69,8 @@ pub struct Server {
     pub sync: crate::config_sync::ConfigSync,
     /// Built-in local query log ring buffer (`querylog`).
     pub querylog: Arc<crate::querylog::LocalQueryLog>,
+    /// Broadcast channel for authenticated SSE live events (`GET /api/v1/events`).
+    pub events_tx: broadcast::Sender<SseEvent>,
     acl: Arc<ArcSwap<AclSnapshot>>,
     reload_gen: AtomicU64,
     shutdown: watch::Sender<bool>,
@@ -87,6 +92,16 @@ impl Server {
     /// Monotonic counter incremented on every successful config reload.
     pub fn reload_generation(&self) -> u64 {
         self.reload_gen.load(Ordering::Acquire)
+    }
+
+    /// Broadcast an SSE event (no-op when no SSE client is connected).
+    pub fn emit_sse(&self, event: &'static str, data: impl FnOnce() -> String) {
+        if self.events_tx.receiver_count() > 0 {
+            let _ = self.events_tx.send(SseEvent {
+                event,
+                data: data(),
+            });
+        }
     }
 
     /// Bind all listeners and start background jobs.
@@ -116,6 +131,7 @@ impl Server {
                 Err(e) => tracing::warn!("local querylog not restored: {e:#}"),
             }
         }
+        let (events_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
         resolver
             .plugin_hot_set()
             .logs
@@ -124,6 +140,7 @@ impl Server {
             .plugin_hot_set()
             .logs
             .set_local(Some(querylog.clone()));
+        resolver.plugin_hot_set().logs.set_sse(events_tx.clone());
         if cfg.cache.persist {
             match resolver.cache().load(&Self::cache_file(&cfg)) {
                 Ok(n) => tracing::info!("restored {n} cache entries"),
@@ -197,6 +214,7 @@ impl Server {
             ),
             sync: crate::config_sync::ConfigSync::new(config_path.clone()),
             querylog,
+            events_tx,
             acl,
             reload_gen: AtomicU64::new(0),
             shutdown,
@@ -306,6 +324,7 @@ impl Server {
         self.config_changed(&cfg, reason);
         self.snapshot(&cfg, reason);
         self.sync.note_reload(&cfg, reason);
+        self.emit_sse("status", || r#"{"kind":"reload"}"#.into());
         Ok(())
     }
 
@@ -448,7 +467,308 @@ async fn bind_pair(addr: SocketAddr) -> Result<(UdpSocket, TcpListener)> {
     anyhow::bail!("could not bind udp+tcp pair on {addr}")
 }
 
+#[cfg(target_os = "linux")]
+mod pktinfo {
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::os::fd::AsRawFd;
+
+    use tokio::io::Interest;
+    use tokio::net::UdpSocket;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum PktInfo {
+        V4(libc::in_pktinfo),
+        V6(libc::in6_pktinfo),
+    }
+
+    /// Enable `IP_PKTINFO` (IPv4) or `IPV6_RECVPKTINFO` (IPv6) on a wildcard UDP socket.
+    pub(super) fn enable(sock: &UdpSocket) -> io::Result<()> {
+        let local = sock.local_addr()?;
+        let fd = sock.as_raw_fd();
+        let on: libc::c_int = 1;
+        let ret = if local.is_ipv4() {
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTINFO,
+                    (&on as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            }
+        } else {
+            // Dual-stack IPv6 sockets may also receive IPv4-mapped packets; enable IP_PKTINFO
+            // best-effort alongside IPV6_RECVPKTINFO.
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTINFO,
+                    (&on as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_RECVPKTINFO,
+                    (&on as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            }
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn sockaddr_to_std(
+        src: &libc::sockaddr_storage,
+        len: libc::socklen_t,
+    ) -> io::Result<SocketAddr> {
+        let family = libc::c_int::from(src.ss_family);
+        if family == libc::AF_INET && (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() {
+            let sa = unsafe { *(src as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+            let port = u16::from_be(sa.sin_port);
+            Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        } else if family == libc::AF_INET6
+            && (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>()
+        {
+            let sa =
+                unsafe { *(src as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
+            let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+            let port = u16::from_be(sa.sin6_port);
+            Ok(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                port,
+                sa.sin6_flowinfo,
+                sa.sin6_scope_id,
+            )))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported peer address family {family}"),
+            ))
+        }
+    }
+
+    fn std_to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        match addr {
+            SocketAddr::V4(v4) => {
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from(*v4.ip()).to_be(),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    std::ptr::write(
+                        (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>(),
+                        sa,
+                    );
+                }
+                (
+                    storage,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+            SocketAddr::V6(v6) => {
+                let sa = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                unsafe {
+                    std::ptr::write(
+                        (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>(),
+                        sa,
+                    );
+                }
+                (
+                    storage,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    }
+
+    pub(super) async fn recv_with_pktinfo(
+        sock: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<PktInfo>)> {
+        sock.async_io(Interest::READABLE, || {
+            let mut src: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut cmsg_buf = [0u64; 16];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = (&mut src as *mut libc::sockaddr_storage).cast();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
+
+            let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let peer = sockaddr_to_std(&src, msg.msg_namelen)?;
+
+            let mut pktinfo = None;
+            let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+            while !cmsg.is_null() {
+                let hdr = unsafe { &*cmsg };
+                if hdr.cmsg_level == libc::IPPROTO_IP && hdr.cmsg_type == libc::IP_PKTINFO {
+                    let need =
+                        unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) }
+                            as usize;
+                    if (hdr.cmsg_len as usize) >= need {
+                        let mut info: libc::in_pktinfo = unsafe { std::mem::zeroed() };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                libc::CMSG_DATA(cmsg),
+                                (&mut info as *mut libc::in_pktinfo).cast(),
+                                std::mem::size_of::<libc::in_pktinfo>(),
+                            );
+                        }
+                        pktinfo = Some(PktInfo::V4(info));
+                    }
+                } else if hdr.cmsg_level == libc::IPPROTO_IPV6
+                    && hdr.cmsg_type == libc::IPV6_PKTINFO
+                {
+                    let need =
+                        unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as _) }
+                            as usize;
+                    if (hdr.cmsg_len as usize) >= need {
+                        let mut info: libc::in6_pktinfo = unsafe { std::mem::zeroed() };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                libc::CMSG_DATA(cmsg),
+                                (&mut info as *mut libc::in6_pktinfo).cast(),
+                                std::mem::size_of::<libc::in6_pktinfo>(),
+                            );
+                        }
+                        pktinfo = Some(PktInfo::V6(info));
+                    }
+                }
+                cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+            }
+            Ok((n as usize, peer, pktinfo))
+        })
+        .await
+    }
+
+    pub(super) async fn send_with_pktinfo(
+        sock: &UdpSocket,
+        buf: &[u8],
+        peer: SocketAddr,
+        pktinfo: Option<PktInfo>,
+    ) -> io::Result<usize> {
+        let Some(info) = pktinfo else {
+            return sock.send_to(buf, peer).await;
+        };
+        sock.async_io(Interest::WRITABLE, || {
+            let (mut dst, dst_len) = std_to_sockaddr(peer);
+            let mut iov = libc::iovec {
+                iov_base: buf.as_ptr().cast_mut().cast(),
+                iov_len: buf.len(),
+            };
+            let mut cmsg_buf = [0u64; 16];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = (&mut dst as *mut libc::sockaddr_storage).cast();
+            msg.msg_namelen = dst_len;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+
+            match info {
+                PktInfo::V4(mut v4) => {
+                    // Keep ipi_spec_dst (source IP) and ipi_ifindex; clear ipi_addr so the
+                    // destination stays `peer`.
+                    v4.ipi_addr = libc::in_addr { s_addr: 0 };
+                    let data_len = std::mem::size_of::<libc::in_pktinfo>() as _;
+                    msg.msg_controllen = unsafe { libc::CMSG_SPACE(data_len) } as _;
+                    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+                    if !cmsg.is_null() {
+                        unsafe {
+                            (*cmsg).cmsg_level = libc::IPPROTO_IP;
+                            (*cmsg).cmsg_type = libc::IP_PKTINFO;
+                            (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
+                            std::ptr::copy_nonoverlapping(
+                                (&v4 as *const libc::in_pktinfo).cast::<u8>(),
+                                libc::CMSG_DATA(cmsg),
+                                std::mem::size_of::<libc::in_pktinfo>(),
+                            );
+                        }
+                    }
+                }
+                PktInfo::V6(v6) => {
+                    let data_len = std::mem::size_of::<libc::in6_pktinfo>() as _;
+                    msg.msg_controllen = unsafe { libc::CMSG_SPACE(data_len) } as _;
+                    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+                    if !cmsg.is_null() {
+                        unsafe {
+                            (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
+                            (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
+                            (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
+                            std::ptr::copy_nonoverlapping(
+                                (&v6 as *const libc::in6_pktinfo).cast::<u8>(),
+                                libc::CMSG_DATA(cmsg),
+                                std::mem::size_of::<libc::in6_pktinfo>(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_DONTWAIT) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(n as usize)
+        })
+        .await
+    }
+}
+
 async fn serve_udp(
+    sock: Arc<UdpSocket>,
+    resolver: Resolver,
+    acl: Arc<ArcSwap<AclSnapshot>>,
+    stop: watch::Receiver<bool>,
+) {
+    #[cfg(target_os = "linux")]
+    if sock.local_addr().is_ok_and(|a| a.ip().is_unspecified()) {
+        match pktinfo::enable(&sock) {
+            Ok(()) => {
+                serve_udp_pktinfo(sock, resolver, acl, stop).await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "could not enable IP_PKTINFO/IPV6_RECVPKTINFO on wildcard UDP socket: {e}; falling back to plain send_to"
+                );
+            }
+        }
+    }
+    serve_udp_plain(sock, resolver, acl, stop).await;
+}
+
+async fn serve_udp_plain(
     sock: Arc<UdpSocket>,
     resolver: Resolver,
     acl: Arc<ArcSwap<AclSnapshot>>,
@@ -499,6 +819,58 @@ async fn serve_udp(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn serve_udp_pktinfo(
+    sock: Arc<UdpSocket>,
+    resolver: Resolver,
+    acl: Arc<ArcSwap<AclSnapshot>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_UDP_INFLIGHT));
+    let mut buf = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            r = pktinfo::recv_with_pktinfo(&sock, &mut buf) => {
+                let Ok((n, peer, info)) = r else { continue };
+                crate::metrics::global().transport(crate::metrics::Transport::Udp);
+                // Drop ACL-rejected and rate-limited packets before allocating or spawning.
+                if !acl.load().allows(peer.ip()) {
+                    continue;
+                }
+                if resolver.ratelimit().enabled()
+                    && let Some(action) = resolver.ratelimit().check(peer.ip())
+                {
+                    if let Some(resp) = crate::ratelimit::respond(action, &buf[..n], false) {
+                        let _ = pktinfo::send_with_pktinfo(&sock, &resp, peer, info).await;
+                    }
+                    continue;
+                }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let data = buf[..n].to_vec();
+                let sock = sock.clone();
+                let resolver = resolver.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(res) = resolver.handle_bytes_meta(&data, peer.ip()).await {
+                        let max = usize::from(res.client_udp_max).clamp(512, 1232);
+                        let resp = if res.bytes.len() > max {
+                            truncate(&res.bytes)
+                        } else {
+                            res.bytes
+                        };
+                        if !resp.is_empty() {
+                            let _ = pktinfo::send_with_pktinfo(&sock, &resp, peer, info).await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn truncate(resp: &[u8]) -> Vec<u8> {
     match hickory_proto::op::Message::from_vec(resp) {
         Ok(m) => m.truncate().to_vec().unwrap_or_default(),
@@ -506,7 +878,11 @@ fn truncate(resp: &[u8]) -> Vec<u8> {
     }
 }
 
-async fn write_all_vectored(s: &mut TcpStream, hdr: &[u8; 2], body: &[u8]) -> std::io::Result<()> {
+async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
+    s: &mut W,
+    hdr: &[u8; 2],
+    body: &[u8],
+) -> std::io::Result<()> {
     let mut written = 0usize;
     let total = hdr.len() + body.len();
     while written < total {
@@ -536,7 +912,7 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
-                let Ok((mut s, peer)) = r else { continue };
+                let Ok((s, peer)) = r else { continue };
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
                     drop(s);
                     continue;
@@ -544,38 +920,64 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    // RFC 7766 §6.2.1.1: pipeline queries concurrently and write responses
+                    // out-of-order as soon as each query resolves.
+                    let (mut reader, mut writer) = s.into_split();
+                    let (wtx, mut wrx) = tokio::sync::mpsc::channel::<Vec<u8>>(TCP_MAX_INFLIGHT);
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(resp) = wrx.recv().await {
+                            let Ok(resp_len) = u16::try_from(resp.len()) else {
+                                return;
+                            };
+                            let hdr = resp_len.to_be_bytes();
+                            let res = tokio::time::timeout(TCP_IO_TIMEOUT, async {
+                                write_all_vectored(&mut writer, &hdr, &resp).await?;
+                                writer.flush().await
+                            })
+                            .await;
+                            if !matches!(res, Ok(Ok(()))) {
+                                return;
+                            }
+                        }
+                    });
+                    let conn_sem = Arc::new(Semaphore::new(TCP_MAX_INFLIGHT));
                     loop {
-                        let Ok(Ok(len)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read_u16()).await else {
-                            return;
+                        if wtx.is_closed() {
+                            break;
+                        }
+                        let Ok(Ok(len)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_u16()).await else {
+                            break;
                         };
                         if len < 12 {
-                            return;
+                            break;
                         }
                         let mut buf = vec![0u8; len as usize];
                         if !matches!(
-                            tokio::time::timeout(TCP_IO_TIMEOUT, s.read_exact(&mut buf)).await,
+                            tokio::time::timeout(TCP_IO_TIMEOUT, reader.read_exact(&mut buf)).await,
                             Ok(Ok(_))
                         ) {
-                            return;
+                            break;
                         }
+                        let Ok(q_permit) = conn_sem.clone().acquire_owned().await else {
+                            break;
+                        };
                         crate::metrics::global().transport(crate::metrics::Transport::Tcp);
-                        let resp = if resolver.ratelimit().enabled() {
-                            resolver.handle_bytes_limited(peer.ip(), &buf, true).await
-                        } else {
-                            resolver.handle_bytes(peer.ip(), &buf).await
-                        };
-                        let Some(resp) = resp else { return };
-                        let Ok(resp_len) = u16::try_from(resp.len()) else {
-                            return;
-                        };
-                        let hdr = resp_len.to_be_bytes();
-                        if !matches!(
-                            tokio::time::timeout(TCP_IO_TIMEOUT, write_all_vectored(&mut s, &hdr, &resp)).await,
-                            Ok(Ok(()))
-                        ) {
-                            return;
-                        }
+                        let resolver = resolver.clone();
+                        let wtx = wtx.clone();
+                        tokio::spawn(async move {
+                            let _q_permit = q_permit;
+                            let resp = if resolver.ratelimit().enabled() {
+                                resolver.handle_bytes_limited(peer.ip(), &buf, true).await
+                            } else {
+                                resolver.handle_bytes(peer.ip(), &buf).await
+                            };
+                            if let Some(resp) = resp {
+                                let _ = wtx.send(resp).await;
+                            }
+                        });
                     }
+                    drop(wtx);
+                    let _ = writer_task.await;
                 });
             }
         }
@@ -807,6 +1209,7 @@ async fn serve_http_with(
                     let activity = Arc::new(Notify::new());
                     let svc_in_flight = in_flight.clone();
                     let svc_activity = activity.clone();
+                    let svc_stop = conn_stop.clone();
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                         svc_in_flight.fetch_add(1, Ordering::Acquire);
                         svc_activity.notify_one();
@@ -815,9 +1218,11 @@ async fn serve_http_with(
                             activity: svc_activity.clone(),
                         };
                         let path = req.uri().path();
+                        let is_sse = api.is_some() && crate::api::http::is_events_path(path);
                         // Web UI: any non-reserved path when the API state is present and `api.ui` is on.
                         let ui = api.as_ref().is_some_and(|a| !crate::ui::reserved(path) && a.ui_enabled());
                         let api = api.clone().filter(|_| path.starts_with(crate::api::PREFIX));
+                        let sse_stop = svc_stop.clone();
                         let auth_hdr = req
                             .headers()
                             .get(http::header::AUTHORIZATION)
@@ -825,6 +1230,15 @@ async fn serve_http_with(
                         let fixed = (api.is_none() && !ui)
                             .then(|| handler(req.method(), path, req.uri().query(), auth_hdr));
                         async move {
+                            if is_sse
+                                && let Some(api) = api
+                            {
+                                // Move `guard` into the SSE body so `in_flight` stays > 0 and
+                                // HTTP_IDLE_TIMEOUT does not close long-lived SSE streams.
+                                return Ok::<hyper::Response<crate::api::http::HttpBody>, std::convert::Infallible>(
+                                    crate::api::http::serve_events(&api, req, sse_stop, guard),
+                                );
+                            }
                             let _guard = guard;
                             if ui {
                                 let inm = req
@@ -835,15 +1249,17 @@ async fn serve_http_with(
                                     .headers()
                                     .get(http::header::ACCEPT_ENCODING)
                                     .and_then(|v| v.to_str().ok());
-                                return Ok::<_, std::convert::Infallible>(crate::ui::serve(
-                                    req.method(),
-                                    req.uri().path(),
-                                    inm,
-                                    ae,
-                                ));
+                                return Ok::<_, std::convert::Infallible>(
+                                    crate::ui::serve(req.method(), req.uri().path(), inm, ae)
+                                        .map(http_body_util::Either::Left),
+                                );
                             }
                             if let Some(api) = api {
-                                return Ok::<_, std::convert::Infallible>(crate::api::http::serve(&api, req, Some(peer.ip())).await);
+                                return Ok::<_, std::convert::Infallible>(
+                                    crate::api::http::serve(&api, req, Some(peer.ip()))
+                                        .await
+                                        .map(http_body_util::Either::Left),
+                                );
                             }
                             let (status, ctype, body) = fixed.expect("set when not api").await;
                             let mut b = hyper::Response::builder()
@@ -853,7 +1269,8 @@ async fn serve_http_with(
                             if status == http::StatusCode::METHOD_NOT_ALLOWED {
                                 b = b.header(http::header::ALLOW, "GET");
                             }
-                            Ok(b.body(Full::new(Bytes::from(body))).expect("valid response"))
+                            Ok(b.body(http_body_util::Either::Left(Full::new(Bytes::from(body))))
+                                .expect("valid response"))
                         }
                     });
                     let conn = hyper::server::conn::http1::Builder::new()
@@ -1275,6 +1692,275 @@ mod tests {
         .await;
         assert_eq!(st, http::StatusCode::METHOD_NOT_ALLOWED);
 
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn udp_wildcard_pktinfo_loopback_preserves_egress_ip() {
+        let srv = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        pktinfo::enable(&srv).unwrap();
+        let port = srv.local_addr().unwrap().port();
+        // Linux routes all of 127.0.0.0/8 on loopback; sending to 127.0.0.2 tests that a
+        // wildcard 0.0.0.0 socket replies from the exact destination IP (127.0.0.2), not 127.0.0.1.
+        let target: SocketAddr = format!("127.0.0.2:{port}").parse().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"ping", target).await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, peer, info) = tokio::time::timeout(
+            Duration::from_secs(2),
+            pktinfo::recv_with_pktinfo(&srv, &mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        let Some(pktinfo::PktInfo::V4(v4)) = info else {
+            panic!("expected IPv4 PktInfo on wildcard socket");
+        };
+        assert_eq!(
+            std::net::Ipv4Addr::from(u32::from_be(v4.ipi_spec_dst.s_addr)),
+            std::net::Ipv4Addr::new(127, 0, 0, 2)
+        );
+
+        pktinfo::send_with_pktinfo(&srv, b"pong", peer, info)
+            .await
+            .unwrap();
+
+        let mut rbuf = [0u8; 64];
+        let (rn, from) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..rn], b"pong");
+        assert_eq!(from, target);
+    }
+
+    fn make_dns_query(id: u16, name: &str) -> Vec<u8> {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        use hickory_proto::rr::{Name, RecordType};
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        msg.to_vec().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tcp_pipelining_returns_out_of_order_responses() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record};
+
+        // Slow fake UDP upstream: waits 150 ms before answering `slow.example.`.
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = up.recv_from(&mut buf).await {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Ok(req) = Message::from_vec(&buf[..n]) {
+                    let mut resp =
+                        Message::new(req.id, MessageType::Response, req.metadata.op_code);
+                    resp.metadata.recursion_desired = true;
+                    resp.metadata.recursion_available = true;
+                    if let Some(q) = req.queries.first() {
+                        resp.add_query(q.clone());
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(std::net::Ipv4Addr::new(198, 51, 100, 1).into()),
+                        ));
+                    }
+                    let _ = up.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            }
+        });
+
+        let d = std::env::temp_dir().join(format!(
+            "warren-tcp-pipe-{}-{}",
+            std::process::id(),
+            crate::api::auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cfg_path = d.join("warren.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": null, "control_socket": "{d}/c.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://{up_addr}"], "timeout_ms": 2000, "dnssec_check": {{ "enabled": false }} }},
+  "cache": {{ "enabled": false }},
+  "rewrites": [{{ "name": "fast.example", "answer": ["192.0.2.1"] }}]
+}}"#,
+                d = d.display()
+            ),
+        )
+        .unwrap();
+
+        let server = Server::start(Config::load(&cfg_path).unwrap(), Some(cfg_path))
+            .await
+            .unwrap();
+        let dns_addr = server.dns_addrs[0];
+
+        let mut stream = tokio::net::TcpStream::connect(dns_addr).await.unwrap();
+        let q_slow = make_dns_query(0x1111, "slow.example.");
+        let q_fast = make_dns_query(0x2222, "fast.example.");
+
+        // Write both queries back-to-back on the same TCP stream (pipelining).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(q_slow.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&q_slow);
+        payload.extend_from_slice(&(q_fast.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&q_fast);
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+
+        async fn read_msg(s: &mut tokio::net::TcpStream) -> Message {
+            let len = tokio::time::timeout(Duration::from_secs(2), s.read_u16())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut buf = vec![0u8; len as usize];
+            tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            Message::from_vec(&buf).unwrap()
+        }
+
+        let first = read_msg(&mut stream).await;
+        let second = read_msg(&mut stream).await;
+
+        assert_eq!(first.id, 0x2222, "fast query must arrive before slow query");
+        assert_eq!(second.id, 0x1111, "slow query must arrive second");
+
+        drop(stream);
+        up_task.abort();
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sse_events_require_auth_and_stream_filtered_queries() {
+        let d = std::env::temp_dir().join(format!(
+            "warren-sse-test-{}-{}",
+            std::process::id(),
+            crate::api::auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("tok"), "sse-secret-tok\n").unwrap();
+        let cfg_path = d.join("warren.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/c.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://127.0.0.1:9"], "timeout_ms": 200, "dnssec_check": {{ "enabled": false }} }},
+  "cache": {{ "enabled": false }},
+  "querylog": {{ "enabled": false }},
+  "rewrites": [{{ "name": "allowed.test", "answer": ["192.0.2.9"] }}],
+  "blocking": {{
+    "groups": [{{ "name": "lan", "clients": ["127.0.0.1/32"], "block": ["blocked.test"] }}]
+  }},
+  "api": {{
+    "tokens": [{{ "name": "reader", "secret": {{ "file": "tok" }} }}]
+  }}
+}}"#,
+                d = d.display()
+            ),
+        )
+        .unwrap();
+
+        let server = Server::start(Config::load(&cfg_path).unwrap(), Some(cfg_path))
+            .await
+            .unwrap();
+        let http_addr = server.http_addr.unwrap();
+        let dns_addr = server.dns_addrs[0];
+
+        // With no SSE client and querylog disabled, the hot-path log flag must be inactive.
+        assert!(!server.resolver.plugin_hot_set().logs.is_active());
+
+        // 1. Unauthenticated request is rejected with 401 before upgrading.
+        let unauth = roundtrip(
+            http_addr,
+            &["GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"],
+        )
+        .await;
+        assert!(unauth.starts_with("HTTP/1.1 401 "), "{unauth}");
+
+        // 2. Authenticated SSE stream with ?client=127.0.0.1&blocked=1 upgrades cleanly.
+        let mut sse = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        sse.write_all(
+            b"GET /api/v1/events?client=127.0.0.1&blocked=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sse-secret-tok\r\nAccept: text/event-stream\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut received = String::new();
+        let mut chunk = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !received.contains(": ping\n\n") && tokio::time::Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "unexpected EOF waiting for SSE headers");
+            received.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+        assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received}");
+        assert!(
+            received
+                .to_ascii_lowercase()
+                .contains("content-type: text/event-stream"),
+            "{received}"
+        );
+        assert!(server.resolver.plugin_hot_set().logs.is_active());
+
+        // 3. Send one allowed query (filtered out by blocked=1) and one blocked query.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut reply = [0u8; 512];
+        client
+            .send_to(&make_dns_query(1, "allowed.test."), dns_addr)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .send_to(&make_dns_query(2, "blocked.test."), dns_addr)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 4. Trigger reload status event as well.
+        server.reload().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(received.contains("blocked.test") && received.contains("\"kind\":\"reload\""))
+            && tokio::time::Instant::now() < deadline
+        {
+            let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "unexpected EOF waiting for SSE events");
+            received.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+        assert!(received.contains("event: query"), "{received}");
+        assert!(received.contains("blocked.test"), "{received}");
+        assert!(!received.contains("allowed.test"), "{received}");
+        assert!(received.contains("event: status"), "{received}");
+        assert!(received.contains("\"kind\":\"reload\""), "{received}");
+
+        drop(sse);
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&d);
     }

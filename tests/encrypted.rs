@@ -205,11 +205,18 @@ async fn dot_doh_doq_round_trips() {
     let b = t.server.tls_addrs.clone();
 
     let r = dot(&t.roots, b.dot[0], &["a.example.", "blocked.test."]).await;
-    assert_eq!(a_records(&r[0]), vec!["203.0.113.7"]);
+    // RFC 7858 §3.3 allows out-of-order pipelined responses; match by question name.
+    let by_name = |want: &str| {
+        r.iter()
+            .find(|m| m.queries[0].name.to_ascii() == want)
+            .unwrap_or_else(|| panic!("missing DoT response for {want}"))
+    };
+    assert_eq!(a_records(by_name("a.example.")), vec!["203.0.113.7"]);
     // Blocking group chosen by the real peer IP (127.0.0.1 -> lan).
+    let blocked = by_name("blocked.test.");
     assert!(
-        a_records(&r[1]).iter().all(|ip| ip == "0.0.0.0")
-            || r[1].metadata.response_code == ResponseCode::NXDomain
+        a_records(blocked).iter().all(|ip| ip == "0.0.0.0")
+            || blocked.metadata.response_code == ResponseCode::NXDomain
     );
 
     let (status, cc, m) = doh_h2_post(&t.roots, b.doh[0], "b.example.").await;

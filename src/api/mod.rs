@@ -967,6 +967,7 @@ fn known_path(p: &[&str]) -> bool {
                 | "settings"
                 | "diagnostics"
                 | "backups"
+                | "events"
         )
     )
 }
@@ -1512,12 +1513,24 @@ async fn clients_route(
         ("GET", ["clients", ip]) => ok(c::client_info(state, ip)?),
         ("PUT", ["clients", ip, "group"]) => c::client_group(state, ip, from_body(b)?).await,
         ("PUT", ["clients", ip, "blocked"]) => c::client_block(state, ip, from_body(b)?).await,
-        ("POST", ["clients", ip, "pause"]) => c::client_pause(
-            state,
-            ip,
-            from_body::<Option<c::PauseReq>>(b)?.unwrap_or_default(),
-        ),
-        ("DELETE", ["clients", ip, "pause"]) => c::client_resume(state, ip),
+        ("POST", ["clients", ip, "pause"]) => {
+            let res = c::client_pause(
+                state,
+                ip,
+                from_body::<Option<c::PauseReq>>(b)?.unwrap_or_default(),
+            )?;
+            state
+                .server
+                .emit_sse("status", || r#"{"kind":"pause"}"#.into());
+            Ok(res)
+        }
+        ("DELETE", ["clients", ip, "pause"]) => {
+            let res = c::client_resume(state, ip)?;
+            state
+                .server
+                .emit_sse("status", || r#"{"kind":"pause"}"#.into());
+            Ok(res)
+        }
         ("GET", ["pause"]) => ok(c::PauseState {
             pause: c::global_pause(state),
             peers: vec![],
@@ -1529,7 +1542,11 @@ async fn clients_route(
             } else {
                 None
             };
-            c::pause_set(state, body, req.authorization.as_deref(), from_peer).await
+            let res = c::pause_set(state, body, req.authorization.as_deref(), from_peer).await?;
+            state
+                .server
+                .emit_sse("status", || r#"{"kind":"pause"}"#.into());
+            Ok(res)
         }
         ("POST", ["rules"]) => c::rule_add(state, from_body(b)?).await,
         ("POST", ["rules", "remove"]) => c::rule_remove(state, from_body(b)?).await,
@@ -1697,6 +1714,9 @@ pub fn temp_add(state: &AppState, r: TempRuleReq) -> ApiResult<ApiResponse> {
         r.reason,
     );
     state.server.sync.push_temp_rules(temps.list());
+    state
+        .server
+        .emit_sse("status", || r#"{"kind":"pause"}"#.into());
     created(rule)
 }
 
@@ -1707,6 +1727,9 @@ pub fn temp_remove(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
         return Err(ApiError::not_found(format!("no temporary rule {id}")));
     }
     state.server.sync.push_temp_rules(temps.list());
+    state
+        .server
+        .emit_sse("status", || r#"{"kind":"pause"}"#.into());
     ok(Removed { removed: true })
 }
 

@@ -40,6 +40,13 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Lightweight event broadcast over the authenticated `GET /api/v1/events` SSE stream.
+#[derive(Clone, Debug)]
+pub struct SseEvent {
+    pub event: &'static str,
+    pub data: String,
+}
+
 /// Senders for every plugin exporting `query-log` (swapped on reload).
 ///
 /// Query path: one relaxed atomic load when no plugin exports `query-log`. Otherwise a
@@ -61,6 +68,7 @@ impl Default for LogSinks {
             tagger: Default::default(),
             local: Default::default(),
             privacy: Default::default(),
+            sse: Default::default(),
         }))
     }
 }
@@ -75,6 +83,8 @@ struct LogShared {
     local: arc_swap::ArcSwap<Option<Arc<crate::querylog::LocalQueryLog>>>,
     /// Privacy filter applied on the drain thread before dispatching to local or plugin logs.
     privacy: arc_swap::ArcSwap<crate::querylog::PrivacyFilter>,
+    /// Optional SSE broadcast sender (`GET /api/v1/events`), serialized only when subscribed.
+    sse: arc_swap::ArcSwap<Option<broadcast::Sender<SseEvent>>>,
 }
 
 impl LogShared {
@@ -86,6 +96,12 @@ impl LogShared {
                 .as_ref()
                 .as_ref()
                 .is_some_and(|l| l.enabled())
+            || self
+                .sse
+                .load()
+                .as_ref()
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() > 0)
     }
 }
 
@@ -330,6 +346,12 @@ impl LogSinks {
         self.refresh_active();
     }
 
+    /// Attach the SSE broadcast sender (`GET /api/v1/events`).
+    pub fn set_sse(&self, tx: broadcast::Sender<SseEvent>) {
+        self.0.sse.store(Arc::new(Some(tx)));
+        self.refresh_active();
+    }
+
     /// Replace the privacy filter (applied on the drain thread before local or plugin logging).
     pub fn set_privacy(&self, p: crate::querylog::PrivacyFilter) {
         self.0.privacy.store(Arc::new(p));
@@ -392,11 +414,14 @@ struct DrainTarget {
     tagger: Arc<Tagger>,
     local: Option<Arc<crate::querylog::LocalQueryLog>>,
     privacy: Arc<crate::querylog::PrivacyFilter>,
+    sse: Option<broadcast::Sender<SseEvent>>,
 }
 
 impl DrainTarget {
     fn is_consuming(&self) -> bool {
-        !self.sinks.is_empty() || self.local.as_ref().is_some_and(|l| l.enabled())
+        !self.sinks.is_empty()
+            || self.local.as_ref().is_some_and(|l| l.enabled())
+            || self.sse.as_ref().is_some_and(|tx| tx.receiver_count() > 0)
     }
 }
 
@@ -428,11 +453,13 @@ fn drain_loop() {
     }
     let mut sinks: std::collections::HashMap<u32, DrainTarget> = Default::default();
     let mut idle_passes: u32 = 0;
+    let mut next_sse_id: u64 = 1;
     loop {
         sinks.clear();
         for (id, w) in registry().lock().unwrap().iter() {
             if let Some(sh) = w.upgrade() {
                 let local = sh.local.load_full().as_ref().clone();
+                let sse = sh.sse.load_full().as_ref().clone();
                 sinks.insert(
                     *id,
                     DrainTarget {
@@ -440,6 +467,7 @@ fn drain_loop() {
                         tagger: sh.tagger.load_full(),
                         local,
                         privacy: sh.privacy.load_full(),
+                        sse,
                     },
                 );
             }
@@ -473,6 +501,16 @@ fn drain_loop() {
                     local.record(crate::querylog::LocalQueryEvent::from_log_record(
                         &rec, tags,
                     ));
+                }
+                if let Some(tx) = &target.sse
+                    && tx.receiver_count() > 0
+                {
+                    let id = next_sse_id;
+                    next_sse_id = next_sse_id.wrapping_add(1);
+                    let _ = tx.send(SseEvent {
+                        event: "query",
+                        data: to_sse_query_json(&rec, tags, id),
+                    });
                 }
                 if !target.sinks.is_empty() {
                     let mut ev = Some(to_event(&rec));
@@ -523,6 +561,54 @@ fn drain_loop() {
             }
         }
     }
+}
+
+fn to_sse_query_json(r: &LogRecord, tags: u32, id: u64) -> String {
+    let stage = r
+        .stage
+        .map(crate::pipeline::Stage::as_str)
+        .unwrap_or("none");
+    let action = r.decision.as_str();
+    let decision = format!("{stage}:{action}");
+    let (_, _, result) = crate::querylog::classify(&decision, r.rcode);
+    let qname = crate::rewrite::normalize(r.name.as_str());
+    let upstream = if stage == "upstream" {
+        r.rule.as_ref().map(Inline::as_str)
+    } else {
+        None
+    };
+    let answers: Vec<String> = r.answers[..r.answers_n as usize]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    let ts = jiff::Timestamp::from_millisecond(r.timestamp_ms as i64)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+    let rule = r.rule.as_ref().map(Inline::as_str);
+    let group = r.group.as_ref().map(Inline::as_str);
+    serde_json::json!({
+        "id": id,
+        "ts": ts,
+        "client": r.client.to_string(),
+        "name": qname,
+        "qname": qname,
+        "qtype": r.qtype,
+        "rcode": r.rcode,
+        "stage": stage,
+        "action": action,
+        "decision": decision,
+        "result": result,
+        "rule": rule,
+        "group": group,
+        "upstream": upstream,
+        "answer": answers,
+        "answers": answers,
+        "duration_us": r.latency_us,
+        "latency_us": r.latency_us,
+        "system": (tags & TAG_SYSTEM) != 0,
+        "tags": tags,
+    })
+    .to_string()
 }
 
 fn to_event(r: &LogRecord) -> QueryEvent {

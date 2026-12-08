@@ -53,8 +53,33 @@ pub use bindings::exports::warren::plugin::request_block::BlockAction;
 pub use bindings::exports::warren::plugin::request_filter::FilterAction;
 pub use bindings::exports::warren::plugin::request_resolve::ResolveAction;
 pub use bindings::warren::plugin::types::{Answer, DnsRecord, Filters, Query, Response, Rule, Target};
-/// Host imports: `host::log`, `host::secret`, `host::alert`, `host::node`, `host::counter`, `net::resolve`, ...
+/// Host imports: `host::log`, `host::secret`, `host::alert`, `host::node`, `host::counter`, `net::resolve`, `tls::connect`, ...
 pub use bindings::warren::plugin::{dns, host, kv, net};
+
+/// Optional host TLS TCP client sockets for background hooks (e.g. PostgreSQL `SSLRequest`).
+/// Governed by `capabilities.allow_net` and `capabilities.tls_pins` / `insecure_tls`.
+pub mod tls {
+    #[cfg(target_arch = "wasm32")]
+    pub use crate::bindings::warren::plugin::tls::{close, connect, read, write};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect(_host: &str, _port: u16, _sni: Option<&str>, _verify: &str, _pg_ssl_request: bool) -> Result<u32, String> {
+        Err("warren:plugin/tls is only available on wasm32".into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write(_handle: u32, _data: &[u8]) -> Result<(), String> {
+        Err("warren:plugin/tls is only available on wasm32".into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read(_handle: u32, _max_bytes: u32) -> Result<Vec<u8>, String> {
+        Err("warren:plugin/tls is only available on wasm32".into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close(_handle: u32) {}
+}
 
 #[allow(clippy::derivable_impls)]
 impl Default for ListData {
@@ -300,8 +325,8 @@ pub mod log {
 
 pub mod prelude {
     pub use crate::{
-        Answer, BlockAction, EntryKind, ListData, ListEntry, MatchKind, RawList, DnsRecord, Event, EventKind, FilterAction, Filters, Hook, Plugin, Query, QueryEvent, ResolveAction, Response, Rule,
-        TAG_SEARCH_LEAK, TAG_SYSTEM, TaggedEvent, Target, call_json, dns, host, in_zone, kv, norm, parse_config,
+        Answer, BlockAction, DnsRecord, EntryKind, Event, EventKind, FilterAction, Filters, Hook, ListData, ListEntry, MatchKind, Plugin, Query, QueryEvent, RawList, ResolveAction, Response, Rule,
+        TAG_SEARCH_LEAK, TAG_SYSTEM, TaggedEvent, Target, call_json, dns, host, in_zone, kv, norm, parse_config, tls,
     };
 }
 

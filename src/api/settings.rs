@@ -13,6 +13,8 @@ const FIELDS: &[&str] = &[
     "blocking.response_ip",
     "blocking.ede",
     "blocking.icloud_private_relay",
+    "upstream.mode",
+    "upstream.recursor",
     "upstream.servers",
     "upstream.bootstrap_servers",
     "upstream.fallback_servers",
@@ -25,11 +27,14 @@ const FIELDS: &[&str] = &[
     "server.listen",
     "server.http_listen",
     "server.nsid",
+    "server.dns_cookies",
     "server.tls",
     "server.tls.dot_listen",
     "server.tls.doh_listen",
+    "server.tls.doh3_listen",
     "server.tls.doq_listen",
     "server.tls.doh_path",
+    "server.tls.pad_responses",
     "server.tls.cert_file",
     "server.tls.key_file",
     "server.tls.acl",
@@ -61,7 +66,7 @@ pub struct DnsSettingsChange {
 }
 
 fn is_restart_field(field: &str) -> bool {
-    field != "server.nsid" && field.starts_with("server.")
+    !matches!(field, "server.nsid" | "server.dns_cookies") && field.starts_with("server.")
 }
 
 fn value_at(config: &Value, field: &str) -> Value {
@@ -79,9 +84,27 @@ fn field_value(cfg: &Config, root: &Value, field: &str) -> ApiResult<Value> {
         "blocking.response_ip" => ser(serde_json::to_value(&cfg.blocking.response_ip)),
         "blocking.ede" => Ok(Value::Bool(cfg.blocking.ede)),
         "blocking.icloud_private_relay" => Ok(Value::Bool(cfg.blocking.icloud_private_relay)),
+        "upstream.mode" => ser(serde_json::to_value(cfg.upstream.mode)),
+        "upstream.recursor" => {
+            let mut v = ser(serde_json::to_value(&cfg.upstream.recursor))?;
+            if let Some(o) = v.as_object_mut() {
+                o.entry("root_hints_file").or_insert(Value::Null);
+            }
+            Ok(v)
+        }
         "upstream.pools" => ser(serde_json::to_value(&cfg.upstream.pools)),
         "upstream.ecs" => ser(serde_json::to_value(&cfg.upstream.ecs)),
         "server.nsid" => ser(serde_json::to_value(&cfg.server.nsid)),
+        "server.dns_cookies" => Ok(Value::Bool(cfg.server.dns_cookies)),
+        "server.tls.doh3_listen" => match &cfg.server.tls {
+            Some(t) => ser(serde_json::to_value(&t.doh3_listen)),
+            None => Ok(Value::Null),
+        },
+        "server.tls.pad_responses" => Ok(cfg
+            .server
+            .tls
+            .as_ref()
+            .map_or(Value::Null, |t| Value::Bool(t.pad_responses))),
         "server.tls.trusted_proxies" => match &cfg.server.tls {
             Some(t) => ser(serde_json::to_value(&t.trusted_proxies)),
             None => Ok(Value::Null),

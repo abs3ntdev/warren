@@ -1,6 +1,6 @@
 //! Query log to PostgreSQL. Receives `query-log.batch` events from warren and inserts them
-//! with one multi-row INSERT per batch over the simple-query protocol (plain TCP via
-//! `capabilities.allow_net`; no TLS, so keep the database on a trusted network).
+//! with one multi-row INSERT per batch over plain TCP (`wasi:sockets` via `capabilities.allow_net`)
+//! or PostgreSQL TLS (`SSLRequest` via `warren:plugin/tls`, configured with `sslmode`).
 //!
 //! Retention: `rules.refresh` (hooks.rules.interval_secs, e.g. 3600) deletes rows older than
 //! `retention_days`. The table is created on first use when `create_table` is true.
@@ -50,7 +50,18 @@ const SCHEMA: &str = r#"{
     "retention_days": { "type": "integer", "minimum": 0, "default": 30, "description": "Rows older than this are deleted on each rules.refresh tick. 0 = keep forever." },
     "rollup_retention_days": { "type": "integer", "minimum": 0, "default": 400, "description": "Hourly/daily rollups, first-seen pairs and upstream events older than this are deleted. Keep it longer than retention_days. 0 = keep forever." },
     "create_table": { "type": "boolean", "default": true },
-    "connect_timeout_ms": { "type": "integer", "minimum": 100, "default": 3000 }
+    "connect_timeout_ms": { "type": "integer", "minimum": 100, "default": 3000 },
+    "sslmode": {
+      "type": "string",
+      "enum": ["disable", "prefer", "require", "verify-ca", "verify-full"],
+      "default": "disable",
+      "description": "PostgreSQL TLS mode (SSLRequest). disable = plain TCP; prefer = try TLS then fall back to plain TCP if the server rejects SSL; require = TLS without certificate verification (or pinned via capabilities.tls_pins); verify-ca = verify WebPKI CA chain (or tls_pins); verify-full = verify WebPKI CA chain and hostname (or tls_pins)."
+    },
+    "ssl_sni": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional TLS SNI / hostname override (useful with sslmode=verify-full when connecting by IP or internal service name)."
+    }
   }
 }"#;
 
@@ -91,6 +102,10 @@ struct Cfg {
     create_table: bool,
     #[serde(default = "d_to")]
     connect_timeout_ms: u64,
+    #[serde(default)]
+    sslmode: pg::SslMode,
+    #[serde(default)]
+    ssl_sni: Option<String>,
 }
 
 #[derive(Default)]
@@ -163,22 +178,17 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
         if st.conn.is_none() {
             let pw = host::secret("password").unwrap_or_default();
             let pw = pw.trim_end_matches(['\n', '\r']);
-            // Resolve on every (re)connect so a database container that comes back with a
-            // new IP is followed (IP literals skip the host call).
-            let addrs = warren_plugin_sdk::resolve_addrs(&cfg.host, cfg.port)?;
             let timeout = Duration::from_millis(cfg.connect_timeout_ms);
-            let mut last = String::new();
-            let mut conn = None;
-            for addr in addrs {
-                match pg::Conn::connect(addr, &cfg.user, pw, &cfg.db, timeout) {
-                    Ok(c) => {
-                        conn = Some(c);
-                        break;
-                    }
-                    Err(e) => last = e,
-                }
-            }
-            let mut c = conn.ok_or(last)?;
+            let mut c = pg::Conn::connect(
+                &cfg.host,
+                cfg.port,
+                &cfg.user,
+                pw,
+                &cfg.db,
+                timeout,
+                cfg.sslmode,
+                cfg.ssl_sni.as_deref(),
+            )?;
             if cfg.create_table && !st.table_ready {
                 ensure_table(&mut c, &cfg.table)?;
             }
@@ -258,6 +268,9 @@ impl Plugin for P {
         let h = cfg.host.trim_start_matches('[').trim_end_matches(']');
         if h.parse::<IpAddr>().is_err() && !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_') {
             return Err(format!("host must be an IP literal or a host name, got {:?}", cfg.host));
+        }
+        if cfg.ssl_sni.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("ssl_sni must not be empty".into());
         }
         ST.with(|s| {
             let mut s = s.borrow_mut();
@@ -394,4 +407,65 @@ warren_plugin_sdk::export!(P);
 
 fn host_now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_declares_sslmode_and_ssl_sni() {
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA).expect("valid JSON schema");
+        let props = schema["properties"].as_object().expect("properties object");
+        let sslmode = &props["sslmode"];
+        assert_eq!(sslmode["type"], "string");
+        assert_eq!(sslmode["default"], "disable");
+        assert_eq!(
+            sslmode["enum"],
+            serde_json::json!(["disable", "prefer", "require", "verify-ca", "verify-full"])
+        );
+        let ssl_sni = &props["ssl_sni"];
+        assert_eq!(ssl_sni["type"], "string");
+        assert_eq!(ssl_sni["minLength"], 1);
+    }
+
+    #[test]
+    fn cfg_parses_sslmode_and_validates_init() {
+        // Default sslmode is disable and ssl_sni is None.
+        let base = r#"{"host":"127.0.0.1","db":"warren","user":"warren"}"#;
+        let cfg: Cfg = parse_config(base).unwrap();
+        assert_eq!(cfg.sslmode, pg::SslMode::Disable);
+        assert_eq!(cfg.ssl_sni, None);
+        assert!(P::init(base.into()).is_ok());
+
+        for (mode, expected) in [
+            ("disable", pg::SslMode::Disable),
+            ("prefer", pg::SslMode::Prefer),
+            ("require", pg::SslMode::Require),
+            ("verify-ca", pg::SslMode::VerifyCa),
+            ("verify-full", pg::SslMode::VerifyFull),
+        ] {
+            let j = serde_json::json!({
+                "host": "db.internal",
+                "port": 5432,
+                "db": "warren",
+                "user": "warren",
+                "sslmode": mode,
+                "ssl_sni": "pg.example.com"
+            })
+            .to_string();
+            let cfg: Cfg = parse_config(&j).unwrap();
+            assert_eq!(cfg.sslmode, expected);
+            assert_eq!(cfg.ssl_sni.as_deref(), Some("pg.example.com"));
+            assert!(P::init(j).is_ok());
+        }
+
+        // Invalid sslmode rejected.
+        let bad_mode = r#"{"host":"127.0.0.1","db":"warren","user":"warren","sslmode":"bogus"}"#;
+        assert!(P::init(bad_mode.into()).is_err());
+
+        // Blank ssl_sni rejected.
+        let bad_sni = r#"{"host":"127.0.0.1","db":"warren","user":"warren","ssl_sni":"   "}"#;
+        assert!(P::init(bad_sni.into()).is_err());
+    }
 }

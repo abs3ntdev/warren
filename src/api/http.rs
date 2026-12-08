@@ -1,16 +1,218 @@
 //! hyper glue: `/api/v1/*` requests to [`super::handle`]. Body capped at 4 MiB.
 
+use std::convert::Infallible;
 use std::io::Write;
 use std::net::IpAddr;
+use std::pin::Pin;
+use std::time::Duration;
 
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::{BodyExt, Either, Full, Limited, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::{Request, Response};
 
 use super::{ApiRequest, AppState, RESPONSE_HEADERS, cors_headers, handle, is_preflight, pre_auth};
 
 const MAX_BODY: usize = 4 << 20;
 const GZIP_MIN_BYTES: usize = 4096;
+const SSE_HEARTBEAT_SECS: u64 = 15;
+
+pub type SseStream = Pin<Box<dyn futures::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send>>;
+pub type HttpBody = Either<Full<Bytes>, StreamBody<SseStream>>;
+
+pub fn is_events_path(path: &str) -> bool {
+    path == "/api/v1/events" || path == "/api/v1/events/"
+}
+
+/// Authenticated Server-Sent Events stream (`GET /api/v1/events`).
+/// Supports optional query parameters `client=<ip>` and `blocked=1`.
+/// Rejects disabled API (`503`) and unauthenticated callers (`401`) before upgrading.
+pub fn serve_events<G: Send + 'static>(
+    state: &AppState,
+    req: Request<Incoming>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    guard: G,
+) -> Response<HttpBody> {
+    let hdr = |n: http::header::HeaderName| {
+        req.headers()
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from)
+    };
+    let cors = cors_headers(state, hdr(http::header::ORIGIN).as_deref());
+    let mut b = Response::builder();
+    for (k, v) in &cors {
+        b = b.header(*k, v);
+    }
+    if is_preflight(req.method().as_str()) {
+        return b
+            .status(204)
+            .header("x-content-type-options", "nosniff")
+            .body(Either::Left(Full::default()))
+            .expect("valid response");
+    }
+    if req.method() != http::Method::GET {
+        for (k, v) in RESPONSE_HEADERS {
+            b = b.header(*k, *v);
+        }
+        return b
+            .status(405)
+            .header(http::header::ALLOW, "GET")
+            .body(Either::Left(Full::new(Bytes::from_static(
+                br#"{"error":{"code":"method_not_allowed","message":"use GET"}}"#,
+            ))))
+            .expect("valid response");
+    }
+    let auth = state.auth();
+    if auth.is_empty() {
+        for (k, v) in RESPONSE_HEADERS {
+            b = b.header(*k, *v);
+        }
+        return b
+            .status(503)
+            .body(Either::Left(Full::new(Bytes::from_static(
+                br#"{"error":{"code":"service_unavailable","message":"management API disabled"}}"#,
+            ))))
+            .expect("valid response");
+    }
+    let authorization = hdr(http::header::AUTHORIZATION);
+    if auth.authenticate(authorization.as_deref()).is_none() {
+        for (k, v) in RESPONSE_HEADERS {
+            b = b.header(*k, *v);
+        }
+        return b
+            .status(401)
+            .body(Either::Left(Full::new(Bytes::from_static(
+                br#"{"error":{"code":"unauthorized","message":"missing or invalid bearer token"}}"#,
+            ))))
+            .expect("valid response");
+    }
+
+    let mut client_filter: Option<String> = None;
+    let mut blocked_only = false;
+    for (k, v) in form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()) {
+        match k.as_ref() {
+            "client" => {
+                let s = v.trim();
+                if !s.is_empty() {
+                    client_filter = Some(
+                        s.parse::<IpAddr>()
+                            .map(|ip| ip.to_string())
+                            .unwrap_or_else(|_| s.to_string()),
+                    );
+                }
+            }
+            "blocked" => {
+                blocked_only = matches!(v.trim(), "1" | "true" | "yes");
+            }
+            _ => {}
+        }
+    }
+
+    let rx = state.server.events_tx.subscribe();
+    let logs = state.server.resolver.plugin_hot_set().logs.clone();
+    logs.refresh_active();
+
+    struct SseState<G> {
+        rx: Option<tokio::sync::broadcast::Receiver<crate::plugins::bg::SseEvent>>,
+        logs: crate::plugins::bg::LogSinks,
+        stop: tokio::sync::watch::Receiver<bool>,
+        heartbeat: tokio::time::Interval,
+        client_filter: Option<String>,
+        blocked_only: bool,
+        initial_sent: bool,
+        _guard: G,
+    }
+
+    impl<G> Drop for SseState<G> {
+        fn drop(&mut self) {
+            self.rx.take();
+            self.logs.refresh_active();
+        }
+    }
+
+    let period = Duration::from_secs(SSE_HEARTBEAT_SECS);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let sse_state = SseState {
+        rx: Some(rx),
+        logs,
+        stop,
+        heartbeat,
+        client_filter,
+        blocked_only,
+        initial_sent: false,
+        _guard: guard,
+    };
+
+    let stream: SseStream = Box::pin(futures::stream::unfold(sse_state, |mut st| async move {
+        if !st.initial_sent {
+            st.initial_sent = true;
+            if *st.stop.borrow() {
+                return None;
+            }
+            return Some((Ok(Frame::data(Bytes::from_static(b": ping\n\n"))), st));
+        }
+        loop {
+            let rx = st.rx.as_mut()?;
+            tokio::select! {
+                res = st.stop.changed() => {
+                    if res.is_err() || *st.stop.borrow() {
+                        return None;
+                    }
+                }
+                _ = st.heartbeat.tick() => {
+                    return Some((Ok(Frame::data(Bytes::from_static(b": ping\n\n"))), st));
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(ev) => {
+                            if !sse_matches(&ev, st.client_filter.as_deref(), st.blocked_only) {
+                                continue;
+                            }
+                            let frame = format!("event: {}\ndata: {}\n\n", ev.event, ev.data);
+                            return Some((Ok(Frame::data(Bytes::from(frame))), st));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        }
+    }));
+
+    b.status(200)
+        .header(http::header::CONTENT_TYPE, "text/event-stream")
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .header("x-content-type-options", "nosniff")
+        .body(Either::Right(StreamBody::new(stream)))
+        .expect("valid response")
+}
+
+fn sse_matches(
+    ev: &crate::plugins::bg::SseEvent,
+    client_filter: Option<&str>,
+    blocked_only: bool,
+) -> bool {
+    if ev.event != "query" || (client_filter.is_none() && !blocked_only) {
+        return true;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.data) else {
+        return false;
+    };
+    if let Some(target) = client_filter {
+        let ev_client = v.get("client").and_then(|c| c.as_str()).unwrap_or("");
+        let norm = ev_client
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| ev_client.to_string());
+        if norm != target {
+            return false;
+        }
+    }
+    !blocked_only || v.get("result").and_then(|r| r.as_str()) == Some("blocked")
+}
 
 pub async fn serve(
     state: &AppState,

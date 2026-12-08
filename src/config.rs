@@ -379,12 +379,15 @@ pub struct ServerConfig {
     pub http_listen: Option<SocketAddr>,
     /// Directory for persisted cache and downloaded lists.
     pub state_dir: PathBuf,
-    /// Encrypted client-facing DNS: DoT, DoH (RFC 8484), DoQ (RFC 9250). Off when absent.
+    /// Encrypted client-facing DNS: DoT, DoH (RFC 8484), DoQ (RFC 9250), DoH3. Off when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<crate::tls_listen::TlsConfig>,
     /// RFC 5001 DNS Name Server Identifier (NSID) returned when a client sends EDNS0 option 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nsid: Option<String>,
+    /// RFC 7873 DNS Cookies (EDNS0 option 10). Active only when a client sends a Cookie option.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub dns_cookies: bool,
 }
 
 impl Default for ServerConfig {
@@ -396,6 +399,7 @@ impl Default for ServerConfig {
             state_dir: "/var/lib/warren".into(),
             tls: None,
             nsid: None,
+            dns_cookies: true,
         }
     }
 }
@@ -427,9 +431,83 @@ impl Default for AclConfig {
     }
 }
 
+/// How warren resolves non-forwarded queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamMode {
+    /// Forward queries to configured `upstream.servers` (default).
+    #[default]
+    Forward,
+    /// Resolve iteratively from the DNS root hints with optional local DNSSEC validation.
+    Recursive,
+}
+
+impl UpstreamMode {
+    pub fn is_forward(&self) -> bool {
+        matches!(self, Self::Forward)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_recursor_cache() -> usize {
+    1024
+}
+
+fn default_recursion_limit() -> u8 {
+    24
+}
+
+/// Settings for native iterative recursive resolution (`upstream.mode: "recursive"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecursorConfig {
+    /// Enable local cryptographic DNSSEC validation via ring and the IANA root trust anchor.
+    #[serde(default = "default_true")]
+    pub dnssec: bool,
+    /// Maximum nameserver delegation entries cached by the recursor (default 1024).
+    #[serde(default = "default_recursor_cache")]
+    pub ns_cache_size: usize,
+    /// Maximum DNS response entries cached internally by the recursor (default 1024).
+    #[serde(default = "default_recursor_cache")]
+    pub record_cache_size: usize,
+    /// Maximum recursion depth for iterative queries (default 24).
+    #[serde(default = "default_recursion_limit")]
+    pub max_recursion_depth: u8,
+    /// Optional path to a BIND-format root hints file (defaults to built-in IANA root hints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_hints_file: Option<PathBuf>,
+}
+
+impl Default for RecursorConfig {
+    fn default() -> Self {
+        Self {
+            dnssec: true,
+            ns_cache_size: default_recursor_cache(),
+            record_cache_size: default_recursor_cache(),
+            max_recursion_depth: default_recursion_limit(),
+            root_hints_file: None,
+        }
+    }
+}
+
+impl RecursorConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct UpstreamConfig {
+    /// Resolution mode: `forward` (default) or `recursive` (built-in root-hint iterative resolver).
+    #[serde(default, skip_serializing_if = "UpstreamMode::is_forward")]
+    pub mode: UpstreamMode,
+    /// Native recursive resolver settings (used when `mode` is `recursive`).
+    #[serde(default, skip_serializing_if = "RecursorConfig::is_default")]
+    pub recursor: RecursorConfig,
     /// Literal DNS resolver IPs (optional port, optional `udp://`) used exclusively to bootstrap hostname upstreams. Empty disables hostname endpoints; no system DNS fallback.
     pub bootstrap_servers: Vec<String>,
     /// Primary upstream endpoints: UDP (bare IP or `udp://`), `tcp://`, `tls://`, `https://`, `h3://`, `quic://` or a supported `sdns://` stamp. Hostname endpoints need bootstrap servers.
@@ -536,6 +614,8 @@ pub enum UpstreamStrategy {
 impl Default for UpstreamConfig {
     fn default() -> Self {
         Self {
+            mode: UpstreamMode::Forward,
+            recursor: RecursorConfig::default(),
             bootstrap_servers: Vec::new(),
             servers: vec![
                 "tls://1.1.1.1:853#cloudflare-dns.com".into(),
@@ -1503,6 +1583,11 @@ impl Config {
         {
             *f = base.join(&*f);
         }
+        if let Some(f) = cfg.upstream.recursor.root_hints_file.as_mut()
+            && f.is_relative()
+        {
+            *f = base.join(&*f);
+        }
         cfg.apply_overrides()?;
         Ok(cfg)
     }
@@ -1740,6 +1825,17 @@ impl Config {
             }
         }
         let u = &self.upstream;
+        if u.mode == UpstreamMode::Forward && u.servers.is_empty() {
+            bail!("upstream: `servers` must not be empty when `mode` is `forward`");
+        }
+        if u.recursor.ns_cache_size == 0
+            || u.recursor.record_cache_size == 0
+            || u.recursor.max_recursion_depth == 0
+        {
+            bail!(
+                "upstream.recursor: `ns_cache_size`, `record_cache_size` and `max_recursion_depth` must be > 0"
+            );
+        }
         for s in &u.bootstrap_servers {
             let a = crate::upstream::bootstrap::server(s)?;
             let local = self.server.listen.iter().any(|l| {

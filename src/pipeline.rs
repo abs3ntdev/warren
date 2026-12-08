@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::blocking::{Blocker, Stage5Outcome};
 use crate::cache::{self, Cache, Freshness};
-use crate::config::{BlockResponseMode, Config, EcsConfig, UpstreamStrategy};
+use crate::config::{BlockResponseMode, Config, EcsConfig, UpstreamMode, UpstreamStrategy};
 use crate::rewrite::{
     RewriteRule, RewriteStore, RewriteTarget, RichRecords, STATIC_PROVIDER, in_zone, normalize,
 };
@@ -319,6 +319,8 @@ struct Runtime {
     leak_answer: Option<Box<[String]>>,
     /// RFC 9462 DDR (`_dns.resolver.arpa` SVCB synthesis) active.
     ddr_enabled: bool,
+    /// Native iterative recursive resolver (`None` in forward mode — zero cost).
+    recursor: Option<Arc<crate::upstream::recursor::LocalRecursor>>,
 }
 
 impl Runtime {
@@ -329,9 +331,22 @@ impl Runtime {
             .find(|v| v.clients.is_empty() || v.clients.iter().any(|n| n.contains(&client)))
     }
 
-    fn new(cfg: &Config, cache: Arc<Cache>) -> Result<Self> {
+    fn new(
+        cfg: &Config,
+        cache: Arc<Cache>,
+        reuse_recursor: Option<Arc<crate::upstream::recursor::LocalRecursor>>,
+    ) -> Result<Self> {
         upstream::set_idle_timeout(Duration::from_millis(cfg.upstream.idle_timeout_ms));
         upstream::score::configure(&cfg.upstream);
+        let recursor = match cfg.upstream.mode {
+            UpstreamMode::Forward => None,
+            UpstreamMode::Recursive => match reuse_recursor {
+                Some(r) => Some(r),
+                None => Some(Arc::new(crate::upstream::recursor::LocalRecursor::new(
+                    &cfg.upstream.recursor,
+                )?)),
+            },
+        };
         let parse = |v: &[String]| {
             v.iter()
                 .map(|s| Upstream::parse_with_bootstrap(s, &cfg.upstream.bootstrap_servers))
@@ -420,6 +435,7 @@ impl Runtime {
                 },
             ),
             ddr_enabled: cfg.server.tls.as_ref().is_some_and(|t| t.ddr.enabled),
+            recursor,
         })
     }
 }
@@ -559,7 +575,11 @@ impl Resolver {
         let rewrites = RewriteStore::default();
         let me = Self {
             inner: Arc::new(Inner {
-                rt: ArcSwap::from_pointee(Runtime::new(cfg, Arc::new(Cache::new(&cfg.cache)))?),
+                rt: ArcSwap::from_pointee(Runtime::new(
+                    cfg,
+                    Arc::new(Cache::new(&cfg.cache)),
+                    None,
+                )?),
                 blocker: {
                     let b = Blocker::new(&cfg.blocking);
                     b.spawn_schedule_ticker();
@@ -617,17 +637,25 @@ impl Resolver {
     /// populate the new generation.
     pub fn reload(&self, cfg: &Config) -> Result<()> {
         let current = self.rt();
+        let same_recursor = current.cfg.upstream.mode == cfg.upstream.mode
+            && current.cfg.upstream.recursor == cfg.upstream.recursor;
         let cache = if current.cache.matches_policy(&cfg.cache)
             && same_forwarders(&current.cfg.forwarders, &cfg.forwarders)
             && same_rebinding(&current.cfg.rebinding, &cfg.rebinding)
             && current.cfg.upstream.pools == cfg.upstream.pools
             && current.cfg.upstream.ecs == cfg.upstream.ecs
+            && same_recursor
         {
             current.cache.clone()
         } else {
             Arc::new(Cache::new(&cfg.cache))
         };
-        let rt = Runtime::new(cfg, cache)?;
+        let reuse_recursor = if same_recursor {
+            current.recursor.clone()
+        } else {
+            None
+        };
+        let rt = Runtime::new(cfg, cache, reuse_recursor)?;
         self.publish_static(cfg);
         self.inner.blocker.configure(&cfg.blocking);
         self.inner
@@ -708,7 +736,7 @@ impl Resolver {
         let me = Self {
             inner: Arc::new(Inner {
                 // Read-only view of the live cache so both sides of a diff see the same upstream answers.
-                rt: ArcSwap::from_pointee(Runtime::new(cfg, self.cache())?),
+                rt: ArcSwap::from_pointee(Runtime::new(cfg, self.cache(), None)?),
                 blocker,
                 temp: self.inner.temp.detached_copy(),
                 flights: Default::default(),
@@ -901,22 +929,15 @@ impl Resolver {
             }
             (out, _) => out,
         };
-        // RFC 5001 NSID: only when configured and client requested EDNS0 option 3.
-        if let Some(nsid) = rt.cfg.server.nsid.as_deref()
-            && req_wants_nsid(req)
+        // Cold-path EDNS0 response options (RFC 5001 NSID, RFC 7873 DNS Cookies):
+        // zero work when the client sent no EDNS0 options.
+        if req
+            .edns
+            .as_ref()
+            .is_some_and(|e| !e.options().as_ref().is_empty())
         {
-            match out {
-                Outcome::Respond(mut m) => {
-                    attach_nsid(&mut m, nsid);
-                    return (Outcome::Respond(m), trace);
-                }
-                Outcome::Cached(c) => {
-                    let mut m = c.message();
-                    attach_nsid(&mut m, nsid);
-                    return (Outcome::Respond(m), trace);
-                }
-                Outcome::Drop => return (Outcome::Drop, trace),
-            }
+            let out = apply_edns_response_options(&rt, client, req, out);
+            return (out, trace);
         }
         (out, trace)
     }
@@ -988,6 +1009,27 @@ impl Resolver {
         if rt.cfg.acl.drop_any && q.query_type == RecordType::ANY {
             trace.decide_if::<TRACE>(Stage::Acl, "drop", || None, || Some("ANY query".into()));
             return (Outcome::Drop, trace, None);
+        }
+        // RFC 7873 §5.2.2: reject malformed DNS Cookie option lengths with FORMERR.
+        // Fast path skips completely when no EDNS0 options are present.
+        if rt.cfg.server.dns_cookies
+            && req
+                .edns
+                .as_ref()
+                .is_some_and(|e| !e.options().as_ref().is_empty())
+            && matches!(parse_request_cookie(req), CookieState::Malformed)
+        {
+            trace.decide_if::<TRACE>(
+                Stage::Acl,
+                "formerr",
+                || None,
+                || Some("malformed DNS cookie option length".into()),
+            );
+            return (
+                Outcome::Respond(response_for(req, ResponseCode::FormErr)),
+                trace,
+                None,
+            );
         }
         trace.step_if::<TRACE>(Stage::Acl, "pass", || None, || None);
         let group_info = self
@@ -1694,32 +1736,34 @@ impl Resolver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch(
         &self,
+        rt: &Runtime,
         q: &Query,
         dnssec: bool,
         cd: bool,
         servers: &[Upstream],
+        default_route: bool,
         opts: &FetchOpts,
     ) -> Result<(Message, String)> {
-        let mut up_req = Message::query();
-        up_req.metadata.recursion_desired = true;
-        up_req.metadata.checking_disabled = cd;
-        // Request AD from validating upstreams so cached responses can report AD to clients
-        // that ask with AD=1/DO=1 (RFC 6840 §5.7 strips AD for clients that set neither).
-        up_req.metadata.authentic_data = true;
-        up_req.add_query(q.clone());
-        let mut e = Edns::new();
-        e.set_max_payload(1232);
-        e.set_dnssec_ok(dnssec);
-        if let Some(net) = opts.ecs {
-            e.options_mut().insert(EdnsOption::Subnet(ClientSubnet::new(
-                net.network(),
-                net.prefix_len(),
-                0,
-            )));
+        if default_route && let Some(rec) = rt.recursor.as_ref() {
+            return match rec.query(q, dnssec, cd, opts.timeout).await {
+                Ok(msg) => Ok((msg, "recursive".into())),
+                Err(_) if !opts.fallbacks.is_empty() => {
+                    let up_req = build_upstream_query(q, dnssec, cd, opts.ecs);
+                    upstream::race_with_strategy(
+                        &opts.fallbacks,
+                        &up_req,
+                        opts.timeout,
+                        opts.strategy,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
         }
-        up_req.set_edns(e);
+        let up_req = build_upstream_query(q, dnssec, cd, opts.ecs);
         match upstream::race_with_strategy(servers, &up_req, opts.timeout, opts.strategy).await {
             Err(_) if !opts.fallbacks.is_empty() => {
                 upstream::race_with_strategy(&opts.fallbacks, &up_req, opts.timeout, opts.strategy)
@@ -1763,13 +1807,14 @@ impl Resolver {
         predicted: bool,
     ) -> (Flight, bool) {
         let me = self.clone();
+        let default_route = !local && route.is_empty();
         let fkey = format!("{key}@{route}");
         let (res, joined) = self
             .inner
             .flights
             .run(fkey, move || async move {
                 let (mut up, label) = me
-                    .fetch(&q, dnssec, cd, &servers, &opts)
+                    .fetch(&rt, &q, dnssec, cd, &servers, default_route, &opts)
                     .await
                     .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                 let name = normalize(&q.name.to_ascii());
@@ -2499,6 +2544,88 @@ fn attach_ede(req: &Message, resp: &mut Message, info_code: u16, extra: Option<&
     edns.options_mut().insert(EdnsOption::Unknown(15, data));
 }
 
+fn build_upstream_query(q: &Query, dnssec: bool, cd: bool, ecs: Option<IpNet>) -> Message {
+    let mut up_req = Message::query();
+    up_req.metadata.recursion_desired = true;
+    up_req.metadata.checking_disabled = cd;
+    // Request AD from validating upstreams so cached responses can report AD to clients
+    // that ask with AD=1/DO=1 (RFC 6840 §5.7 strips AD for clients that set neither).
+    up_req.metadata.authentic_data = true;
+    up_req.add_query(q.clone());
+    let mut e = Edns::new();
+    e.set_max_payload(1232);
+    e.set_dnssec_ok(dnssec);
+    if let Some(net) = ecs {
+        e.options_mut().insert(EdnsOption::Subnet(ClientSubnet::new(
+            net.network(),
+            net.prefix_len(),
+            0,
+        )));
+    }
+    up_req.set_edns(e);
+    up_req
+}
+
+static COOKIE_KEY: std::sync::LazyLock<ring::hmac::Key> = std::sync::LazyLock::new(|| {
+    let mut secret = [0u8; 16];
+    getrandom::fill(&mut secret).expect("OS CSPRNG for DNS cookies");
+    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret)
+});
+
+/// Compute an RFC 7873 8-byte Server Cookie keyed by a per-process 128-bit secret.
+fn server_cookie(client_cookie: &[u8; 8], client_ip: IpAddr) -> [u8; 8] {
+    let client_ip = match client_ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(client_ip),
+        c => c,
+    };
+    let mut ctx = ring::hmac::Context::with_key(&COOKIE_KEY);
+    ctx.update(client_cookie);
+    match client_ip {
+        IpAddr::V4(v4) => ctx.update(&v4.octets()),
+        IpAddr::V6(v6) => ctx.update(&v6.octets()),
+    }
+    let tag = ctx.sign();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&tag.as_ref()[..8]);
+    out
+}
+
+enum CookieState {
+    None,
+    Valid([u8; 8]),
+    Malformed,
+}
+
+fn parse_request_cookie(req: &Message) -> CookieState {
+    let Some(edns) = req.edns.as_ref() else {
+        return CookieState::None;
+    };
+    let Some(opt) = edns.options().get(EdnsCode::Cookie) else {
+        return CookieState::None;
+    };
+    let EdnsOption::Unknown(_, data) = opt else {
+        return CookieState::Malformed;
+    };
+    let len = data.len();
+    if len == 8 || (16..=40).contains(&len) {
+        let mut cc = [0u8; 8];
+        cc.copy_from_slice(&data[..8]);
+        CookieState::Valid(cc)
+    } else {
+        CookieState::Malformed
+    }
+}
+
+fn attach_cookie(resp: &mut Message, client_cookie: &[u8; 8], client_ip: IpAddr) {
+    if let Some(edns) = resp.edns.as_mut() {
+        let sc = server_cookie(client_cookie, client_ip);
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(client_cookie);
+        payload.extend_from_slice(&sc);
+        edns.options_mut().insert(EdnsOption::Unknown(10, payload));
+    }
+}
+
 fn req_wants_nsid(req: &Message) -> bool {
     req.edns
         .as_ref()
@@ -2511,6 +2638,45 @@ fn attach_nsid(resp: &mut Message, nsid: &str) {
     {
         edns.options_mut().insert(EdnsOption::NSID(payload));
     }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_edns_response_options(
+    rt: &Runtime,
+    client: IpAddr,
+    req: &Message,
+    out: Outcome,
+) -> Outcome {
+    let want_nsid = rt
+        .cfg
+        .server
+        .nsid
+        .as_deref()
+        .filter(|_| req_wants_nsid(req));
+    let want_cookie = if rt.cfg.server.dns_cookies {
+        match parse_request_cookie(req) {
+            CookieState::Valid(cc) => Some(cc),
+            CookieState::None | CookieState::Malformed => None,
+        }
+    } else {
+        None
+    };
+    if want_nsid.is_none() && want_cookie.is_none() {
+        return out;
+    }
+    let mut m = match out {
+        Outcome::Respond(m) => m,
+        Outcome::Cached(c) => c.message(),
+        Outcome::Drop => return Outcome::Drop,
+    };
+    if let Some(nsid) = want_nsid {
+        attach_nsid(&mut m, nsid);
+    }
+    if let Some(cc) = want_cookie {
+        attach_cookie(&mut m, &cc, client);
+    }
+    Outcome::Respond(m)
 }
 
 /// Compute the RFC 7871 Client Subnet `(truncated_net, is_client_derived)` for upstream queries.
@@ -2594,6 +2760,36 @@ fn synth_ddr(req: &Message, q: &Query, tls: &crate::tls_listen::TlsConfig) -> Me
         let mut params = vec![(
             SvcParamKey::Alpn,
             SvcParamValue::Alpn(Alpn(vec!["h2".into()])),
+        )];
+        params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
+        push_hints(&mut params);
+        // RFC 9461 SvcParamKey 7 = dohpath
+        params.push((
+            SvcParamKey::Unknown(7),
+            SvcParamValue::Unknown(Unknown(dohpath.into_bytes())),
+        ));
+        m.add_answer(Record::from_rdata(
+            q.name.clone(),
+            ttl,
+            RData::SVCB(SVCB::new(prio, target.clone(), params)),
+        ));
+        prio += 1;
+    }
+    // DoH3 (alpn="h3", dohpath)
+    if !tls.doh3_listen.is_empty() {
+        let port = ddr
+            .doh_port
+            .or_else(|| tls.doh3_listen.first().map(|a| a.port()))
+            .unwrap_or(443);
+        let raw_path = ddr.doh_path.as_deref().unwrap_or(&tls.doh_path);
+        let dohpath = if raw_path.contains("{?dns}") {
+            raw_path.to_string()
+        } else {
+            format!("{raw_path}{{?dns}}")
+        };
+        let mut params = vec![(
+            SvcParamKey::Alpn,
+            SvcParamValue::Alpn(Alpn(vec!["h3".into()])),
         )];
         params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
         push_hints(&mut params);
@@ -3794,5 +3990,188 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dns_cookies_valid_malformed_and_cache_hit() {
+        let (up, _) = counting_upstream().await;
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![up];
+        cfg.blocking.enabled = false;
+        let r = Resolver::new(&cfg).unwrap();
+        let client: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let make_cookie_q = |name: &str, id: u16, cookie: Vec<u8>| {
+            let mut m = a_query(name, id);
+            let mut e = Edns::new();
+            e.set_max_payload(1232);
+            e.options_mut().insert(EdnsOption::Unknown(10, cookie));
+            m.set_edns(e);
+            m
+        };
+
+        // 1. Valid 8-byte client cookie on cache miss -> 16-byte [client_cookie, server_cookie].
+        let cc = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let resp1 = r
+            .handle(client, &make_cookie_q("cookie.test.", 1, cc.to_vec()))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(resp1.metadata.response_code, ResponseCode::NoError);
+        let EdnsOption::Unknown(10, c1) = resp1
+            .edns
+            .as_ref()
+            .unwrap()
+            .options()
+            .get(EdnsCode::Cookie)
+            .unwrap()
+        else {
+            panic!("expected cookie option");
+        };
+        assert_eq!(c1.len(), 16);
+        assert_eq!(&c1[..8], &cc);
+        let expected_sc = server_cookie(&cc, client);
+        assert_eq!(&c1[8..16], &expected_sc);
+
+        // 2. Cache hit with same cookie returns the same 16-byte cookie, while plain query has no cookie.
+        let (out_hit, tr_hit) = r
+            .handle(client, &make_cookie_q("cookie.test.", 2, c1.clone()))
+            .await;
+        assert_eq!(tr_hit.decided_by, Some(Stage::Cache));
+        let resp2 = out_hit.into_message().unwrap();
+        let EdnsOption::Unknown(10, c2) = resp2
+            .edns
+            .as_ref()
+            .unwrap()
+            .options()
+            .get(EdnsCode::Cookie)
+            .unwrap()
+        else {
+            panic!("expected cookie option on cache hit");
+        };
+        assert_eq!(c2, c1);
+
+        let plain = r
+            .handle(client, &a_query("cookie.test.", 3))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert!(plain.edns.is_none());
+
+        // 3. Malformed cookie lengths (< 8, 9..=15, > 40) MUST return FORMERR without cookie.
+        for bad_len in [0usize, 4, 7, 9, 15, 41] {
+            let bad_resp = r
+                .handle(
+                    client,
+                    &make_cookie_q("cookie.test.", 10, vec![0xAB; bad_len]),
+                )
+                .await
+                .0
+                .into_message()
+                .unwrap();
+            assert_eq!(
+                bad_resp.metadata.response_code,
+                ResponseCode::FormErr,
+                "len {bad_len} should return FORMERR"
+            );
+            assert!(
+                bad_resp
+                    .edns
+                    .as_ref()
+                    .and_then(|e| e.options().get(EdnsCode::Cookie))
+                    .is_none()
+            );
+        }
+
+        // 4. Disabled dns_cookies ignores Cookie option completely.
+        let mut off_cfg = cfg.clone();
+        off_cfg.server.dns_cookies = false;
+        let r_off = Resolver::new(&off_cfg).unwrap();
+        let off_resp = r_off
+            .handle(client, &make_cookie_q("cookie.test.", 20, vec![1; 4]))
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        assert_eq!(off_resp.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            off_resp
+                .edns
+                .as_ref()
+                .and_then(|e| e.options().get(EdnsCode::Cookie))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn recursive_mode_config_validation_and_ddr_h3() {
+        // Forward mode with empty servers is rejected.
+        assert!(
+            Config::from_jsonc(
+                r#"{"upstream": {"mode": "forward", "servers": []}}"#,
+                "t.jsonc"
+            )
+            .is_err()
+        );
+        // Recursive mode allows empty servers and initializes LocalRecursor.
+        let rec_cfg = Config::from_jsonc(
+            r#"{
+              "server": {
+                "tls": {
+                  "cert_file": "c.pem",
+                  "key_file": "k.pem",
+                  "doh3_listen": ["0.0.0.0:443"],
+                  "ddr": { "enabled": true, "hostname": "dns.example.test" }
+                }
+              },
+              "upstream": {
+                "mode": "recursive",
+                "servers": [],
+                "recursor": { "dnssec": true, "ns_cache_size": 512, "record_cache_size": 512, "max_recursion_depth": 16 }
+              }
+            }"#,
+            "rec.jsonc",
+        )
+        .unwrap();
+        assert_eq!(rec_cfg.upstream.mode, UpstreamMode::Recursive);
+        let r = Resolver::new(&rec_cfg).unwrap();
+        assert!(r.rt().recursor.is_some());
+
+        // DDR advertises alpn="h3" when doh3_listen is configured.
+        let mut svcb_q = Message::query();
+        svcb_q.metadata.recursion_desired = true;
+        svcb_q.add_query(Query::query(
+            Name::from_ascii("_dns.resolver.arpa.").unwrap(),
+            RecordType::SVCB,
+        ));
+        let ddr_resp = r
+            .handle("127.0.0.1".parse().unwrap(), &svcb_q)
+            .await
+            .0
+            .into_message()
+            .unwrap();
+        let alpns: Vec<String> = ddr_resp
+            .answers
+            .iter()
+            .filter_map(|rec| match &rec.data {
+                RData::SVCB(svcb) => svcb.svc_params.iter().find_map(|(_, v)| match v {
+                    SvcParamValue::Alpn(alpn) => alpn.0.first().cloned(),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alpns, vec!["h3"]);
+
+        // Invalid recursor bounds rejected.
+        assert!(
+            Config::from_jsonc(
+                r#"{"upstream": {"mode": "recursive", "servers": [], "recursor": {"ns_cache_size": 0}}}"#,
+                "bad.jsonc"
+            )
+            .is_err()
+        );
     }
 }

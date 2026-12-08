@@ -534,3 +534,207 @@ async fn wave4_and_wave5_settings_normalize_defaults_preview_save_and_clear() {
     state.server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn wave7_tls_fields_defaults_edit_and_parent_conflict() {
+    let files = BTreeMap::from([(
+        "dns.jsonc".into(),
+        r#"{
+      // keep wave7 tls comment
+      "server": {
+        "tls": {
+          "doh_listen": ["127.0.0.1:443"],
+          "cert_file": "cert.pem",
+          "key_file": "key.pem"
+        }
+      }
+    }"#
+        .into(),
+    )]);
+    let cfg = edit::validate(&files).unwrap();
+    let root = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(
+        field_value(&cfg, &root, "server.tls.doh3_listen").unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        field_value(&cfg, &root, "server.tls.pad_responses").unwrap(),
+        json!(true)
+    );
+    assert!(is_restart_field("server.tls.doh3_listen"));
+    assert!(is_restart_field("server.tls.pad_responses"));
+    assert!(!is_restart_field("server.dns_cookies"));
+
+    let req = DnsSettingsChange {
+        hash: files_hash(&files),
+        changes: BTreeMap::from([
+            ("server.tls.doh3_listen".into(), json!(["127.0.0.1:8443"])),
+            ("server.tls.pad_responses".into(), json!(false)),
+        ]),
+        preview_hash: None,
+    };
+    let out = candidate(&files, &req).unwrap();
+    assert!(out["dns.jsonc"].contains("// keep wave7 tls comment"));
+    let updated = edit::validate(&out).unwrap();
+    let tls = updated.server.tls.as_ref().unwrap();
+    assert_eq!(tls.doh3_listen, vec!["127.0.0.1:8443".parse().unwrap()]);
+    assert!(!tls.pad_responses);
+
+    for child in ["server.tls.doh3_listen", "server.tls.pad_responses"] {
+        let conflict = DnsSettingsChange {
+            hash: files_hash(&files),
+            changes: BTreeMap::from([
+                ("server.tls".into(), Value::Null),
+                (child.into(), json!(false)),
+            ]),
+            preview_hash: None,
+        };
+        assert!(
+            candidate(&files, &conflict)
+                .unwrap_err()
+                .message
+                .contains("parent and its child"),
+            "expected parent/child conflict for {child}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
+    use crate::{
+        api::{ApiRequest, handle},
+        config::Config,
+        server::Server,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    async fn call(state: &AppState, method: &str, path: &str, body: Value) -> ApiResponse {
+        handle(
+            state,
+            ApiRequest::new(method, &format!("/api/v1{path}"))
+                .bearer("w7-admin")
+                .json(body),
+        )
+        .await
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "warren-settings-w7-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("admin.token"), "w7-admin").unwrap();
+    let path = dir.join("config.jsonc");
+    let initial = format!(
+        r#"// keep wave7 comment
+{{"server":{{"listen":["127.0.0.1:0"],"http_listen":null,"state_dir":{},"control_socket":{}}},"upstream":{{"servers":["udp://127.0.0.1:9"],"dnssec_check":{{"enabled":false}}}},"api":{{"tokens":[{{"name":"admin","role":"admin","secret":{{"file":"admin.token"}}}}]}}}}"#,
+        json!(dir.join("state")),
+        json!(dir.join("control.sock"))
+    );
+    std::fs::write(&path, &initial).unwrap();
+
+    let state = AppState::new(
+        Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap(),
+    );
+
+    let got = call(&state, "GET", "/settings/dns", Value::Null).await;
+    assert_eq!(got.status, 200, "{:?}", got.body);
+    let body = got.body.unwrap();
+    let vals = &body["values"];
+    assert_eq!(vals["upstream.mode"], "forward");
+    assert_eq!(
+        vals["upstream.recursor"],
+        json!({
+            "dnssec": true,
+            "ns_cache_size": 1024,
+            "record_cache_size": 1024,
+            "max_recursion_depth": 24,
+            "root_hints_file": null
+        })
+    );
+    assert_eq!(vals["server.dns_cookies"], true);
+    assert!(vals["server.tls.doh3_listen"].is_null());
+    assert!(vals["server.tls.pad_responses"].is_null());
+
+    let restart_fields: Vec<&str> = body["restart_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!restart_fields.contains(&"server.dns_cookies"));
+    assert!(!restart_fields.contains(&"upstream.mode"));
+    assert!(!restart_fields.contains(&"upstream.recursor"));
+    assert!(restart_fields.contains(&"server.tls.doh3_listen"));
+    assert!(restart_fields.contains(&"server.tls.pad_responses"));
+
+    let hash = body["hash"].as_str().unwrap().to_string();
+    let changes = json!({
+        "upstream.mode": "recursive",
+        "upstream.recursor": {
+            "dnssec": false,
+            "ns_cache_size": 2048,
+            "record_cache_size": 4096,
+            "max_recursion_depth": 16,
+            "root_hints_file": null
+        },
+        "server.dns_cookies": false
+    });
+
+    let prev = call(
+        &state,
+        "POST",
+        "/settings/dns/preview",
+        json!({"hash": hash, "changes": changes}),
+    )
+    .await;
+    assert_eq!(prev.status, 200, "{:?}", prev.body);
+    let prev_body = prev.body.unwrap();
+    let diff = prev_body["changes"].as_array().unwrap();
+    assert_eq!(diff.len(), 3, "{diff:?}");
+    for entry in diff {
+        assert_eq!(
+            entry["restart_required"], false,
+            "expected reload-only for {}",
+            entry["field"]
+        );
+    }
+
+    let put = call(
+        &state,
+        "PUT",
+        "/settings/dns",
+        json!({
+            "hash": hash,
+            "changes": changes,
+            "preview_hash": prev_body["preview_hash"]
+        }),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{:?}", put.body);
+
+    let live = state.cfg();
+    assert_eq!(
+        serde_json::to_value(live.upstream.mode).unwrap(),
+        json!("recursive")
+    );
+    assert!(!live.upstream.recursor.dnssec);
+    assert_eq!(live.upstream.recursor.ns_cache_size, 2048);
+    assert_eq!(live.upstream.recursor.record_cache_size, 4096);
+    assert_eq!(live.upstream.recursor.max_recursion_depth, 16);
+    assert!(live.upstream.recursor.root_hints_file.is_none());
+    assert!(!live.server.dns_cookies);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("// keep wave7 comment")
+    );
+
+    state.server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

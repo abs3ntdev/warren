@@ -36,8 +36,12 @@ pub mod acme;
 
 /// Maximum concurrent client connections per encrypted listener (DoT, DoH, DoQ).
 const MAX_TLS_CONNS: usize = 1024;
-/// Maximum concurrent bidirectional streams per DoQ connection.
+/// Maximum concurrent bidirectional streams per DoQ / DoH3 connection.
 const MAX_DOQ_STREAMS_PER_CONN: u32 = 100;
+/// Maximum concurrent pipelined queries per DoT connection (RFC 7858 §3.3).
+const MAX_DOT_INFLIGHT_PER_CONN: usize = 64;
+/// RFC 8467 §4.1 response padding block length for encrypted transports.
+const EDNS_PADDING_BLOCK: usize = 468;
 /// Handshake deadline for DoT, DoH and DoQ.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// RFC 7858 idle timeout between DoT queries on an open connection.
@@ -121,6 +125,12 @@ pub struct TlsConfig {
     /// DNS-over-QUIC listen addresses (UDP), e.g. `["0.0.0.0:853"]`. Optional.
     #[serde(default)]
     pub doq_listen: Vec<SocketAddr>,
+    /// DNS-over-HTTP/3 listen addresses (QUIC/UDP, ALPN `h3`), e.g. `["0.0.0.0:443"]`. Optional.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doh3_listen: Vec<SocketAddr>,
+    /// Pad EDNS0 responses on encrypted transports to a multiple of 468 bytes (RFC 7830 / RFC 8467).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub pad_responses: bool,
     /// PEM certificate chain. Polled every 10 s, swapped in on change. Exclusive with `acme`.
     #[serde(default)]
     pub cert_file: Option<PathBuf>,
@@ -151,7 +161,23 @@ fn default_doh_path() -> String {
     "/dns-query".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 impl TlsConfig {
+    /// True when at least one encrypted listener (DoT, DoH, DoQ, or DoH3) is configured.
+    pub fn any_listener(&self) -> bool {
+        !self.dot_listen.is_empty()
+            || !self.doh_listen.is_empty()
+            || !self.doq_listen.is_empty()
+            || !self.doh3_listen.is_empty()
+    }
+
     pub fn validate(&self) -> Result<()> {
         match (&self.cert_file, &self.key_file, &self.acme) {
             (Some(_), Some(_), None) | (None, None, Some(_)) => {}
@@ -307,6 +333,7 @@ pub struct Bound {
     pub dot: Vec<SocketAddr>,
     pub doh: Vec<SocketAddr>,
     pub doq: Vec<SocketAddr>,
+    pub doh3: Vec<SocketAddr>,
 }
 
 /// Current certificate, swapped atomically on reload/renewal.
@@ -532,7 +559,152 @@ pub async fn start(
             ));
         }
     }
+    if !cfg.doh3_listen.is_empty() {
+        let tls = server_config(store.clone(), &[b"h3"], true)?;
+        let quic =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).context("doh3 tls config")?;
+        let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        let mut tc = quinn::TransportConfig::default();
+        tc.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+        tc.max_concurrent_bidi_streams(quinn::VarInt::from_u32(MAX_DOQ_STREAMS_PER_CONN));
+        // HTTP/3 requires unidirectional control + QPACK encoder/decoder streams.
+        tc.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+        sc.transport_config(Arc::new(tc));
+        for a in &cfg.doh3_listen {
+            let ep = quinn::Endpoint::server(sc.clone(), *a)
+                .with_context(|| format!("binding doh3 {a}"))?;
+            let local = ep.local_addr()?;
+            tracing::info!("doh3 listening on https://{local}{}", cfg.doh_path);
+            bound.doh3.push(local);
+            tasks.spawn(serve_doh3(ep, resolver.clone(), cfg.clone(), stop.clone()));
+        }
+    }
     Ok((bound, store))
+}
+
+/// Skip a DNS wire-format domain name (handling compression pointers).
+fn skip_dns_name(wire: &[u8], mut pos: usize) -> Option<usize> {
+    let mut jumps = 0u8;
+    loop {
+        let b = *wire.get(pos)?;
+        if b == 0 {
+            return Some(pos + 1);
+        }
+        if b & 0xC0 == 0xC0 {
+            return (pos + 2 <= wire.len()).then_some(pos + 2);
+        }
+        if b & 0xC0 != 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + b as usize)?;
+        if pos > wire.len() {
+            return None;
+        }
+        jumps += 1;
+        if jumps > 128 {
+            return None;
+        }
+    }
+}
+
+/// RFC 7830 / RFC 8467 §4.1: pad an encrypted DNS wire response that already contains a
+/// trailing EDNS0 OPT pseudo-RR to the next multiple of 468 bytes by appending EDNS0 Option 12
+/// (`Padding`) zero bytes and updating the OPT `RDLENGTH` in place.
+///
+/// Leaves responses without an OPT record, already padded to a multiple of 468 bytes, already
+/// carrying Option 12, or near `u16::MAX` untouched.
+pub fn pad_edns_response(wire: &mut Vec<u8>) {
+    let len = wire.len();
+    if len < MIN_DNS_MSG_LEN || len.is_multiple_of(EDNS_PADDING_BLOCK) {
+        return;
+    }
+    let qdcount = u16::from_be_bytes([wire[4], wire[5]]);
+    let ancount = u16::from_be_bytes([wire[6], wire[7]]);
+    let nscount = u16::from_be_bytes([wire[8], wire[9]]);
+    let arcount = u16::from_be_bytes([wire[10], wire[11]]);
+    if arcount == 0 {
+        return;
+    }
+    let mut pos = MIN_DNS_MSG_LEN;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(wire, pos) else {
+            return;
+        };
+        pos = next + 4;
+        if pos > len {
+            return;
+        }
+    }
+    for _ in 0..(ancount as usize + nscount as usize) {
+        let Some(after_name) = skip_dns_name(wire, pos) else {
+            return;
+        };
+        if after_name + 10 > len {
+            return;
+        }
+        let rdlen = u16::from_be_bytes([wire[after_name + 8], wire[after_name + 9]]) as usize;
+        pos = after_name + 10 + rdlen;
+        if pos > len {
+            return;
+        }
+    }
+    for i in 0..arcount {
+        let name_start = pos;
+        let Some(after_name) = skip_dns_name(wire, pos) else {
+            return;
+        };
+        if after_name + 10 > len {
+            return;
+        }
+        let rtype = u16::from_be_bytes([wire[after_name], wire[after_name + 1]]);
+        let rdlen_pos = after_name + 8;
+        let rdlen = u16::from_be_bytes([wire[rdlen_pos], wire[rdlen_pos + 1]]) as usize;
+        let rdata_start = after_name + 10;
+        let rr_end = rdata_start + rdlen;
+        if rr_end > len {
+            return;
+        }
+        // Only patch OPT when it is the final RR so earlier compression pointers stay valid.
+        if rtype == 41
+            && wire[name_start] == 0
+            && after_name == name_start + 1
+            && i + 1 == arcount
+            && rr_end == len
+        {
+            // Verify existing OPT options and skip if Padding (code 12) is already present.
+            let mut opt_pos = rdata_start;
+            while opt_pos < rr_end {
+                if opt_pos + 4 > rr_end {
+                    return;
+                }
+                let code = u16::from_be_bytes([wire[opt_pos], wire[opt_pos + 1]]);
+                let opt_len = u16::from_be_bytes([wire[opt_pos + 2], wire[opt_pos + 3]]) as usize;
+                opt_pos += 4 + opt_len;
+                if opt_pos > rr_end || code == 12 {
+                    return;
+                }
+            }
+            let min_padded = len + 4;
+            let target = min_padded.div_ceil(EDNS_PADDING_BLOCK) * EDNS_PADDING_BLOCK;
+            if target > u16::MAX as usize {
+                return;
+            }
+            let pad_data_len = target - min_padded;
+            let Ok(new_rdlen) = u16::try_from(rdlen + 4 + pad_data_len) else {
+                return;
+            };
+            let Ok(pad_len_u16) = u16::try_from(pad_data_len) else {
+                return;
+            };
+            wire[rdlen_pos..rdlen_pos + 2].copy_from_slice(&new_rdlen.to_be_bytes());
+            wire.reserve(target - len);
+            wire.extend_from_slice(&12u16.to_be_bytes());
+            wire.extend_from_slice(&pad_len_u16.to_be_bytes());
+            wire.resize(target, 0);
+            return;
+        }
+        pos = rr_end;
+    }
 }
 
 /// Write a 2-byte length-prefixed DNS frame via vectored I/O to avoid copying `payload`.
@@ -592,69 +764,134 @@ async fn serve_dot(
                     continue;
                 };
                 crate::api::onboarding::seen(peer.ip(), Transport::Dot);
-                let (acceptor, resolver, cfg_c, store_c) = (
+                let (acceptor, resolver, cfg_c, store_c, stop_conn) = (
                     acceptor.clone(),
                     resolver.clone(),
                     cfg.clone(),
                     store.clone(),
+                    stop.clone(),
                 );
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let Ok(Ok(mut s)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else { return };
-                    let client_id = if cfg_c.client_id {
+                    let Ok(Ok(s)) =
+                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
+                    else {
+                        return;
+                    };
+                    let client_id: Option<Arc<str>> = if cfg_c.client_id {
                         s.get_ref()
                             .1
                             .server_name()
-                            .and_then(|sni| extract_sni_client_id(sni, &sni_base_domains(&cfg_c, &store_c)))
+                            .and_then(|sni| {
+                                extract_sni_client_id(sni, &sni_base_domains(&cfg_c, &store_c))
+                            })
+                            .map(Arc::from)
                     } else {
                         None
                     };
-                    loop {
-                        // RFC 7858 idle timeout: close after 30 s without a query.
-                        let Ok(Ok(len)) = tokio::time::timeout(DOT_IDLE_TIMEOUT, s.read_u16()).await else { break };
-                        if (len as usize) < MIN_DNS_MSG_LEN {
-                            break;
-                        }
-                        let mut buf = vec![0u8; len as usize];
-                        if !matches!(
-                            tokio::time::timeout(DOT_IO_TIMEOUT, s.read_exact(&mut buf)).await,
-                            Ok(Ok(_))
-                        ) {
-                            break;
-                        }
-                        crate::metrics::global().transport(Transport::Dot);
-                        let resp = if resolver.ratelimit().enabled() {
-                            resolver
-                                .handle_bytes_limited_with_client_id(
-                                    peer.ip(),
-                                    &buf,
-                                    true,
-                                    client_id.as_deref(),
-                                )
-                                .await
-                        } else {
-                            resolver
-                                .handle_bytes_with_client_id(peer.ip(), &buf, client_id.as_deref())
-                                .await
-                        };
-                        let Some(resp) = resp else { break };
-                        if u16::try_from(resp.len()).is_err() {
-                            break;
-                        }
-                        let write_res = tokio::time::timeout(DOT_IO_TIMEOUT, async {
-                            write_frame(&mut s, &resp).await?;
-                            s.flush().await
-                        })
-                        .await;
-                        if !matches!(write_res, Ok(Ok(()))) {
-                            break;
-                        }
-                    }
-                    let _ = tokio::time::timeout(Duration::from_secs(2), s.shutdown()).await;
+                    dot_conn(s, peer.ip(), resolver, cfg_c, client_id, stop_conn).await;
                 });
             }
         }
     }
+}
+
+/// Handle one DoT stream with RFC 7858 §3.3 request pipelining and out-of-order responses.
+async fn dot_conn<S>(
+    tls: S,
+    peer_ip: IpAddr,
+    resolver: Resolver,
+    cfg: Arc<TlsConfig>,
+    client_id: Option<Arc<str>>,
+    mut stop: watch::Receiver<bool>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(tls);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_DOT_INFLIGHT_PER_CONN);
+    let writer_task = tokio::spawn(async move {
+        while let Some(resp) = rx.recv().await {
+            let write_res = tokio::time::timeout(DOT_IO_TIMEOUT, async {
+                write_frame(&mut writer, &resp).await?;
+                writer.flush().await
+            })
+            .await;
+            if !matches!(write_res, Ok(Ok(()))) {
+                break;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
+    });
+
+    let inflight = Arc::new(Semaphore::new(MAX_DOT_INFLIGHT_PER_CONN));
+    let mut query_tasks = JoinSet::new();
+    let pad = cfg.pad_responses;
+    loop {
+        let permit = tokio::select! {
+            _ = stop.changed() => break,
+            p = inflight.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+        // RFC 7858 idle timeout: close after 30 s without a query.
+        let len = tokio::select! {
+            _ = stop.changed() => break,
+            r = tokio::time::timeout(DOT_IDLE_TIMEOUT, reader.read_u16()) => match r {
+                Ok(Ok(len)) => len,
+                _ => break,
+            },
+        };
+        if (len as usize) < MIN_DNS_MSG_LEN {
+            break;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let read_res = tokio::select! {
+            _ = stop.changed() => break,
+            r = tokio::time::timeout(DOT_IO_TIMEOUT, reader.read_exact(&mut buf)) => r,
+        };
+        if !matches!(read_res, Ok(Ok(_))) || tx.is_closed() {
+            break;
+        }
+        let (resolver_q, tx_q, client_id_q) = (resolver.clone(), tx.clone(), client_id.clone());
+        query_tasks.spawn(async move {
+            let _permit = permit;
+            crate::metrics::global().transport(Transport::Dot);
+            let resp = if resolver_q.ratelimit().enabled() {
+                resolver_q
+                    .handle_bytes_limited_with_client_id(
+                        peer_ip,
+                        &buf,
+                        true,
+                        client_id_q.as_deref(),
+                    )
+                    .await
+            } else {
+                resolver_q
+                    .handle_bytes_with_client_id(peer_ip, &buf, client_id_q.as_deref())
+                    .await
+            };
+            let Some(mut resp) = resp else { return };
+            if pad {
+                pad_edns_response(&mut resp);
+            }
+            if u16::try_from(resp.len()).is_err() {
+                return;
+            }
+            let _ = tx_q.send(resp).await;
+        });
+        while query_tasks.try_join_next().is_some() {}
+    }
+    drop(tx);
+    if *stop.borrow() {
+        query_tasks.abort_all();
+    } else {
+        let _ = tokio::time::timeout(DOT_IO_TIMEOUT, async {
+            while query_tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    let _ = writer_task.await;
 }
 
 /// RFC 8484 media type check: ignore parameters after `;`, compare ASCII case-insensitively.
@@ -788,12 +1025,17 @@ async fn doh_handle(
             .await
     };
     match resp {
-        Some(resp) => doh_resp(
-            http::StatusCode::OK,
-            "application/dns-message",
-            resp.bytes,
-            Some(resp.min_ttl),
-        ),
+        Some(mut resp) => {
+            if cfg.pad_responses {
+                pad_edns_response(&mut resp.bytes);
+            }
+            doh_resp(
+                http::StatusCode::OK,
+                "application/dns-message",
+                resp.bytes,
+                Some(resp.min_ttl),
+            )
+        }
         // Dropped by ACL / malformed: DoH has no silent drop, answer 400/403.
         None if hickory_proto::op::Message::from_vec(&query).is_err() => {
             bad("malformed dns message")
@@ -977,6 +1219,7 @@ async fn serve_doq(
                     };
                     crate::api::onboarding::seen(peer, Transport::Doq);
                     // RFC 9250: one query per client-initiated bidirectional stream.
+                    let pad = cfg_c.pad_responses;
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         let (resolver, client_id) = (resolver.clone(), client_id.clone());
                         tokio::spawn(async move {
@@ -1011,10 +1254,13 @@ async fn serve_doq(
                                     .handle_bytes_with_client_id(peer, &buf, client_id.as_deref())
                                     .await
                             };
-                            let Some(resp) = resp else {
+                            let Some(mut resp) = resp else {
                                 let _ = send.reset(0x2u32.into()); // DOQ_PROTOCOL_ERROR-ish refusal
                                 return;
                             };
+                            if pad {
+                                pad_edns_response(&mut resp);
+                            }
                             let Ok(resp_len) = u16::try_from(resp.len()) else {
                                 let _ = send.reset(0x2u32.into());
                                 return;
@@ -1039,6 +1285,305 @@ async fn serve_doq(
     }
 }
 
+/// Client-facing DNS-over-HTTP/3 (RFC 8484 over RFC 9114 HTTP/3 / QUIC).
+async fn serve_doh3(
+    ep: quinn::Endpoint,
+    resolver: Resolver,
+    cfg: Arc<TlsConfig>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_TLS_CONNS));
+    loop {
+        tokio::select! {
+            _ = stop.changed() => {
+                ep.close(0u32.into(), b"shutdown");
+                return;
+            }
+            inc = ep.accept() => {
+                let Some(inc) = inc else { return };
+                if !client_allowed(&cfg, &resolver, inc.remote_address().ip()) {
+                    inc.ignore();
+                    continue;
+                }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::debug!("doh3 connection limit ({MAX_TLS_CONNS}) reached, ignoring {}", inc.remote_address().ip());
+                    inc.ignore();
+                    continue;
+                };
+                let (resolver, cfg_c, mut stop_conn) = (resolver.clone(), cfg.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, async move { inc.await }).await
+                    else {
+                        return;
+                    };
+                    let peer = conn.remote_address().ip();
+                    crate::api::onboarding::seen(peer, Transport::Doh);
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+                    loop {
+                        let next = tokio::select! {
+                            _ = stop_conn.changed() => {
+                                let _ = h3_conn.shutdown(0).await;
+                                break;
+                            }
+                            r = h3_conn.accept() => r,
+                        };
+                        let Ok(Some(req_resolver)) = next else {
+                            break;
+                        };
+                        let (resolver_q, cfg_q) = (resolver.clone(), cfg_c.clone());
+                        tokio::spawn(async move {
+                            let Ok(Ok((req, mut stream))) = tokio::time::timeout(
+                                DOH_BODY_TIMEOUT,
+                                req_resolver.resolve_request(),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            doh3_handle(req, &mut stream, peer, resolver_q, cfg_q).await;
+                        });
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn doh3_send(
+    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
+    status: http::StatusCode,
+    ctype: &str,
+    body: Vec<u8>,
+    ttl: Option<u32>,
+) {
+    let mut b = http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, ctype);
+    if let Some(t) = ttl {
+        b = b.header(http::header::CACHE_CONTROL, format!("max-age={t}"));
+    }
+    let resp = b.body(()).expect("valid response");
+    let _ = tokio::time::timeout(DOH_BODY_TIMEOUT, async {
+        if stream.send_response(resp).await.is_ok() {
+            if !body.is_empty() {
+                let _ = stream.send_data(bytes::Bytes::from(body)).await;
+            }
+            let _ = stream.finish().await;
+        }
+    })
+    .await;
+}
+
+async fn doh3_handle(
+    req: http::Request<()>,
+    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
+    peer: IpAddr,
+    resolver: Resolver,
+    cfg: Arc<TlsConfig>,
+) {
+    use base64::Engine;
+    use bytes::Buf;
+    const MAX: usize = 65535;
+
+    let Some(client_id) = parse_doh_path(req.uri().path(), &cfg.doh_path, cfg.client_id) else {
+        doh3_send(
+            stream,
+            http::StatusCode::NOT_FOUND,
+            "text/plain",
+            b"not found".to_vec(),
+            None,
+        )
+        .await;
+        return;
+    };
+    let client_ip = extract_xff_client(peer, req.headers(), &cfg.trusted_proxies);
+    let query = match *req.method() {
+        http::Method::GET => {
+            let Some(q) = req
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("dns=")))
+            else {
+                doh3_send(
+                    stream,
+                    http::StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    b"missing dns parameter".to_vec(),
+                    None,
+                )
+                .await;
+                return;
+            };
+            match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(q.trim_end_matches('=')) {
+                Ok(b) if b.len() <= MAX => b,
+                _ => {
+                    doh3_send(
+                        stream,
+                        http::StatusCode::BAD_REQUEST,
+                        "text/plain",
+                        b"bad dns parameter".to_vec(),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        http::Method::POST => {
+            let ct = req
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !is_dns_message_content_type(ct) {
+                doh3_send(
+                    stream,
+                    http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "text/plain",
+                    b"expected application/dns-message".to_vec(),
+                    None,
+                )
+                .await;
+                return;
+            }
+            let read_res = tokio::time::timeout(DOH_BODY_TIMEOUT, async {
+                let mut body = Vec::new();
+                while let Some(mut chunk) = stream
+                    .recv_data()
+                    .await
+                    .map_err(|_| http::StatusCode::BAD_REQUEST)?
+                {
+                    if body.len().saturating_add(chunk.remaining()) > MAX {
+                        return Err(http::StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    while chunk.has_remaining() {
+                        let s = chunk.chunk();
+                        body.extend_from_slice(s);
+                        let n = s.len();
+                        chunk.advance(n);
+                    }
+                }
+                Ok(body)
+            })
+            .await;
+            match read_res {
+                Ok(Ok(b)) => b,
+                Ok(Err(http::StatusCode::PAYLOAD_TOO_LARGE)) => {
+                    doh3_send(
+                        stream,
+                        http::StatusCode::PAYLOAD_TOO_LARGE,
+                        "text/plain",
+                        b"too large".to_vec(),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+                Ok(Err(_)) => {
+                    doh3_send(
+                        stream,
+                        http::StatusCode::BAD_REQUEST,
+                        "text/plain",
+                        b"bad request body".to_vec(),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+                Err(_) => {
+                    doh3_send(
+                        stream,
+                        http::StatusCode::REQUEST_TIMEOUT,
+                        "text/plain",
+                        b"request body timeout".to_vec(),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        _ => {
+            doh3_send(
+                stream,
+                http::StatusCode::METHOD_NOT_ALLOWED,
+                "text/plain",
+                b"GET or POST".to_vec(),
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+    if query.len() < MIN_DNS_MSG_LEN {
+        doh3_send(
+            stream,
+            http::StatusCode::BAD_REQUEST,
+            "text/plain",
+            b"malformed dns message".to_vec(),
+            None,
+        )
+        .await;
+        return;
+    }
+    crate::metrics::global().transport(Transport::Doh);
+    let resp = if resolver.ratelimit().enabled() {
+        resolver
+            .handle_bytes_meta_limited_with_client_id(
+                &query,
+                client_ip,
+                false,
+                client_id.as_deref(),
+            )
+            .await
+    } else {
+        resolver
+            .handle_bytes_meta_with_client_id(&query, client_ip, client_id.as_deref())
+            .await
+    };
+    match resp {
+        Some(mut resp) => {
+            if cfg.pad_responses {
+                pad_edns_response(&mut resp.bytes);
+            }
+            doh3_send(
+                stream,
+                http::StatusCode::OK,
+                "application/dns-message",
+                resp.bytes,
+                Some(resp.min_ttl),
+            )
+            .await;
+        }
+        None if hickory_proto::op::Message::from_vec(&query).is_err() => {
+            doh3_send(
+                stream,
+                http::StatusCode::BAD_REQUEST,
+                "text/plain",
+                b"malformed dns message".to_vec(),
+                None,
+            )
+            .await;
+        }
+        None => {
+            doh3_send(
+                stream,
+                http::StatusCode::FORBIDDEN,
+                "text/plain",
+                b"refused".to_vec(),
+                None,
+            )
+            .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,6 +1600,8 @@ mod tests {
             doh_listen: vec![],
             doh_path: default_doh_path(),
             doq_listen: vec![],
+            doh3_listen: vec![],
+            pad_responses: true,
             cert_file: None,
             key_file: None,
             acme: None,
@@ -1063,6 +1610,14 @@ mod tests {
             client_id: false,
             ddr: DdrConfig::default(),
         };
+        assert!(!base.any_listener());
+        assert!(
+            TlsConfig {
+                doh3_listen: vec!["127.0.0.1:443".parse().unwrap()],
+                ..base.clone()
+            }
+            .any_listener()
+        );
         assert!(base.validate().is_err());
         let files = TlsConfig {
             cert_file: Some("c".into()),
@@ -1151,6 +1706,8 @@ mod tests {
             doh_listen: vec![],
             doh_path: default_doh_path(),
             doq_listen: vec![],
+            doh3_listen: vec![],
+            pad_responses: true,
             cert_file: None,
             key_file: None,
             acme: None,
@@ -1298,6 +1855,8 @@ mod tests {
             doh_listen: vec![],
             doh_path: default_doh_path(),
             doq_listen: vec![],
+            doh3_listen: vec![],
+            pad_responses: true,
             cert_file: None,
             key_file: None,
             acme: None,
@@ -1382,5 +1941,353 @@ mod tests {
             "multi-label prefix rejected"
         );
         assert_eq!(extract_sni_client_id("dns.example.com", &bases), None);
+    }
+
+    #[test]
+    fn edns_response_padding_round_trip() {
+        use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption, NSIDPayload};
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+        let make_resp = |with_edns: bool, extra_nsid: Option<&str>| {
+            let mut m = Message::response(42, OpCode::Query);
+            m.metadata.response_code = ResponseCode::NoError;
+            let qname = Name::from_ascii("pad.example.").unwrap();
+            m.add_query(Query::query(qname.clone(), RecordType::A));
+            m.add_answer(Record::from_rdata(
+                qname,
+                60,
+                RData::A(A("203.0.113.1".parse().unwrap())),
+            ));
+            if with_edns {
+                let mut e = Edns::new();
+                e.set_max_payload(1232);
+                if let Some(nsid) = extra_nsid {
+                    e.options_mut().insert(EdnsOption::NSID(
+                        NSIDPayload::new(nsid.as_bytes().to_vec()).unwrap(),
+                    ));
+                }
+                m.set_edns(e);
+            }
+            m
+        };
+
+        // 1. Response without EDNS0 is untouched.
+        let mut no_edns = make_resp(false, None).to_vec().unwrap();
+        let orig_len = no_edns.len();
+        pad_edns_response(&mut no_edns);
+        assert_eq!(no_edns.len(), orig_len);
+
+        // 2. Response with EDNS0 is padded to 468 bytes and decodes cleanly.
+        let mut wire = make_resp(true, Some("node-a")).to_vec().unwrap();
+        assert!(wire.len() < EDNS_PADDING_BLOCK);
+        pad_edns_response(&mut wire);
+        assert_eq!(wire.len(), EDNS_PADDING_BLOCK);
+        let decoded = Message::from_vec(&wire).unwrap();
+        let edns = decoded.edns.as_ref().unwrap();
+        assert!(edns.options().get(EdnsCode::NSID).is_some());
+        let EdnsOption::Unknown(12, pad_bytes) = edns.options().get(EdnsCode::Padding).unwrap()
+        else {
+            panic!("expected Padding option");
+        };
+        assert!(pad_bytes.iter().all(|&b| b == 0));
+
+        // 3. Re-padding an already-padded response is a no-op.
+        let before = wire.clone();
+        pad_edns_response(&mut wire);
+        assert_eq!(wire, before);
+
+        // 4. Boundary lengths: 464 bytes -> 468 (0-byte pad data); 465 bytes -> 936.
+        for target_base in [464usize, 465, 466] {
+            let mut m = make_resp(true, None);
+            let base_len = m.to_vec().unwrap().len();
+            let filler = target_base - base_len - 4;
+            m.edns
+                .as_mut()
+                .unwrap()
+                .options_mut()
+                .insert(EdnsOption::Unknown(65001, vec![0x55; filler]));
+            let mut w = m.to_vec().unwrap();
+            assert_eq!(w.len(), target_base);
+            pad_edns_response(&mut w);
+            assert_eq!(w.len() % EDNS_PADDING_BLOCK, 0);
+            let expected = if target_base == 464 { 468 } else { 936 };
+            assert_eq!(w.len(), expected);
+            assert!(Message::from_vec(&w).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn dot_pipelining_returns_out_of_order() {
+        use hickory_proto::op::{Edns, Message, Query};
+        use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
+
+        // Slow UDP upstream (120 ms) for slow.test.
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            if let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                let q = req.queries[0].clone();
+                resp.add_query(q.clone());
+                resp.add_answer(Record::from_rdata(
+                    q.name,
+                    60,
+                    RData::A(A("203.0.113.55".parse().unwrap())),
+                ));
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let cfg = crate::config::Config::from_jsonc(
+            &format!(
+                r#"{{
+                  "acl": {{ "allow": ["127.0.0.0/8"] }},
+                  "upstream": {{ "servers": ["udp://{up_addr}"], "timeout_ms": 2000 }},
+                  "rewrites": [{{ "name": "fast.test", "answer": "192.0.2.1" }}],
+                  "blocking": {{ "enabled": false }}
+                }}"#
+            ),
+            "dot.jsonc",
+        )
+        .unwrap();
+        let resolver = Resolver::new(&cfg).unwrap();
+        let tls_cfg = Arc::new(TlsConfig {
+            dot_listen: vec![],
+            doh_listen: vec![],
+            doh_path: default_doh_path(),
+            doq_listen: vec![],
+            doh3_listen: vec![],
+            pad_responses: true,
+            cert_file: None,
+            key_file: None,
+            acme: None,
+            acl: vec![],
+            trusted_proxies: vec![],
+            client_id: false,
+            ddr: DdrConfig::default(),
+        });
+
+        let (mut client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv = tokio::spawn(dot_conn(
+            server_io,
+            "127.0.0.1".parse().unwrap(),
+            resolver,
+            tls_cfg,
+            None,
+            stop_rx,
+        ));
+
+        let make_q = |name: &str, id: u16| {
+            let mut m = Message::query();
+            m.metadata.id = id;
+            m.metadata.recursion_desired = true;
+            m.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            let mut e = Edns::new();
+            e.set_max_payload(1232);
+            m.set_edns(e);
+            m.to_vec().unwrap()
+        };
+
+        // Pipeline slow (id=1) then fast (id=2) back-to-back.
+        write_frame(&mut client_io, &make_q("slow.test.", 1))
+            .await
+            .unwrap();
+        write_frame(&mut client_io, &make_q("fast.test.", 2))
+            .await
+            .unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let len = tokio::time::timeout(Duration::from_secs(3), client_io.read_u16())
+                .await
+                .unwrap()
+                .unwrap() as usize;
+            assert_eq!(
+                len % EDNS_PADDING_BLOCK,
+                0,
+                "DoT EDNS response must be padded"
+            );
+            let mut buf = vec![0u8; len];
+            client_io.read_exact(&mut buf).await.unwrap();
+            received.push(Message::from_vec(&buf).unwrap());
+        }
+        // Fast query (id=2) must arrive BEFORE slow query (id=1).
+        assert_eq!(received[0].metadata.id, 2);
+        assert_eq!(received[1].metadata.id, 1);
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn doh3_self_signed_round_trip() {
+        use base64::Engine;
+        use bytes::Buf;
+        use hickory_proto::op::{Edns, Message, Query};
+        use hickory_proto::rr::{Name, RecordType};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "warren-doh3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
+        let cp = dir.join("cert.pem");
+        let kp = dir.join("key.pem");
+        std::fs::write(&cp, ck.cert.pem()).unwrap();
+        std::fs::write(&kp, ck.signing_key.serialize_pem()).unwrap();
+
+        let cfg = crate::config::Config::from_jsonc(
+            r#"{
+              "acl": { "allow": ["127.0.0.0/8"] },
+              "rewrites": [{ "name": "h3.test", "answer": "198.51.100.9", "ttl": 120 }],
+              "blocking": { "enabled": false }
+            }"#,
+            "h3.jsonc",
+        )
+        .unwrap();
+        let resolver = Resolver::new(&cfg).unwrap();
+        let tls_cfg = TlsConfig {
+            dot_listen: vec![],
+            doh_listen: vec![],
+            doh_path: default_doh_path(),
+            doq_listen: vec![],
+            doh3_listen: vec!["127.0.0.1:0".parse().unwrap()],
+            pad_responses: true,
+            cert_file: Some(cp),
+            key_file: Some(kp),
+            acme: None,
+            acl: vec![],
+            trusted_proxies: vec![],
+            client_id: false,
+            ddr: DdrConfig::default(),
+        };
+
+        let mut tasks = JoinSet::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (bound, _store) = start(&tls_cfg, resolver, &dir, &mut tasks, stop_rx)
+            .await
+            .unwrap();
+        assert_eq!(bound.doh3.len(), 1);
+        let addr = bound.doh3[0];
+
+        // Build QUIC + HTTP/3 client trusting our self-signed cert.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qc = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qc)));
+        let conn = ep.connect(addr, "dns.test").unwrap().await.unwrap();
+        let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        let mut q = Message::query();
+        q.metadata.id = 77;
+        q.metadata.recursion_desired = true;
+        q.add_query(Query::query(
+            Name::from_ascii("h3.test.").unwrap(),
+            RecordType::A,
+        ));
+        let mut e = Edns::new();
+        e.set_max_payload(1232);
+        q.set_edns(e);
+        let q_wire = q.to_vec().unwrap();
+
+        // 1. POST /dns-query
+        let req = http::Request::post("https://dns.test/dns-query")
+            .header(http::header::CONTENT_TYPE, "application/dns-message")
+            .body(())
+            .unwrap();
+        let mut stream = send_req.send_request(req).await.unwrap();
+        stream
+            .send_data(bytes::Bytes::from(q_wire.clone()))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let resp = stream.recv_response().await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=120")
+        );
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            while chunk.has_remaining() {
+                let s = chunk.chunk();
+                body.extend_from_slice(s);
+                let n = s.len();
+                chunk.advance(n);
+            }
+        }
+        assert_eq!(
+            body.len() % EDNS_PADDING_BLOCK,
+            0,
+            "DoH3 response must be padded"
+        );
+        let parsed = Message::from_vec(&body).unwrap();
+        assert_eq!(
+            parsed.answers[0].data.ip_addr(),
+            Some("198.51.100.9".parse().unwrap())
+        );
+
+        // 2. GET /dns-query?dns=<base64url>
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&q_wire);
+        let req_get = http::Request::get(format!("https://dns.test/dns-query?dns={b64}"))
+            .body(())
+            .unwrap();
+        let mut stream_get = send_req.send_request(req_get).await.unwrap();
+        stream_get.finish().await.unwrap();
+        let resp_get = stream_get.recv_response().await.unwrap();
+        assert_eq!(resp_get.status(), http::StatusCode::OK);
+        let mut body_get = Vec::new();
+        while let Some(mut chunk) = stream_get.recv_data().await.unwrap() {
+            while chunk.has_remaining() {
+                let s = chunk.chunk();
+                body_get.extend_from_slice(s);
+                let n = s.len();
+                chunk.advance(n);
+            }
+        }
+        assert_eq!(body_get.len() % EDNS_PADDING_BLOCK, 0);
+        let parsed_get = Message::from_vec(&body_get).unwrap();
+        assert_eq!(
+            parsed_get.answers[0].data.ip_addr(),
+            Some("198.51.100.9".parse().unwrap())
+        );
+
+        drop(send_req);
+        driver_task.abort();
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,8 @@
 //! - A circuit breaker opens after `limits.breaker_failures` consecutive failures and
 //!   skips the plugin (applying the `failure` policy) for `limits.breaker_secs`.
 
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
+use rustls::DigitallySignedStruct;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wasmtime::component::{HasSelf, InstancePre, Linker, ResourceTable};
 
 use wasmtime::{Store, StoreLimitsBuilder};
@@ -40,6 +46,9 @@ pub(crate) mod bindings {
         imports: {
             "warren:plugin/dns.resolve": async | trappable,
             "warren:plugin/net.resolve": async | trappable,
+            "warren:plugin/tls.connect": async | trappable,
+            "warren:plugin/tls.write": async | trappable,
+            "warren:plugin/tls.read": async | trappable,
             "warren:plugin/host.call-plugin": async | trappable,
             default: trappable,
         },
@@ -48,7 +57,7 @@ pub(crate) mod bindings {
 }
 
 pub(crate) use bindings::exports::warren::plugin as ex;
-use bindings::warren::plugin::{dns, host, kv, net, types};
+use bindings::warren::plugin::{dns, host, kv, net, tls, types};
 
 pub use host::NodeInfo;
 pub use types::{DnsRecord, Query, Response};
@@ -175,6 +184,10 @@ pub(crate) struct State2 {
     bg: bool,
     /// The current call is itself a `host.call-plugin` target (no further calls).
     nested: bool,
+    /// Open host-managed TLS TCP client streams for `warren:plugin/tls@0.2.0`.
+    /// Bounded per store and automatically closed when the store drops.
+    tls_conns: HashMap<u32, tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    next_tls_id: u32,
 }
 
 impl WasiView for State2 {
@@ -388,6 +401,291 @@ impl net::Host for State2 {
     }
 }
 
+/// Per-store limit on concurrent `warren:plugin/tls` sockets.
+const TLS_MAX_CONNS: usize = 16;
+/// Bounded timeout for TCP connect + optional PG SSLRequest + TLS handshake.
+const TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded timeout for a single `tls.read` / `tls.write` call.
+const TLS_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum bytes per `tls.read` or `tls.write` call.
+const TLS_MAX_CHUNK: usize = 1024 * 1024;
+/// PostgreSQL 8-byte SSLRequest startup packet (length = 8, code = 80877103).
+const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+/// WebPKI CA chain verifier without hostname checking (PostgreSQL `sslmode=verify-ca`).
+#[derive(Debug)]
+struct CaOnlyVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for CaOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let map = |e: webpki::Error| {
+            rustls::Error::General(format!("certificate CA verification failed: {e}"))
+        };
+        let cert = webpki::EndEntityCert::try_from(end_entity).map_err(map)?;
+        cert.verify_for_usage(
+            self.provider.signature_verification_algorithms.all,
+            webpki_roots::TLS_SERVER_ROOTS,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(map)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn parse_server_name(s: &str) -> Result<ServerName<'static>, String> {
+    let clean = s
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if clean.is_empty() {
+        return Err(format!("invalid tls server name {s:?}"));
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ServerName::from(ip));
+    }
+    ServerName::try_from(clean.to_string())
+        .map_err(|e| format!("invalid tls server name {s:?}: {e}"))
+}
+
+fn build_tls_client_config(
+    verify: &str,
+    cap_mode: Option<super::tls_pin::TlsMode>,
+) -> rustls::ClientConfig {
+    use super::tls_pin::TlsMode;
+    match cap_mode {
+        Some(TlsMode::Pin(pin)) => super::tls_pin::client_config(TlsMode::Pin(pin)),
+        Some(TlsMode::Insecure) => super::tls_pin::client_config(TlsMode::Insecure),
+        None => match verify {
+            "none" => super::tls_pin::client_config(TlsMode::Insecure),
+            "ca" => {
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .expect("ring supports default versions")
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(CaOnlyVerifier { provider }))
+                    .with_no_client_auth()
+            }
+            _ => {
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let roots = rustls::RootCertStore {
+                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                };
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("ring supports default versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+            }
+        },
+    }
+}
+
+async fn connect_tls_stream(
+    addrs: &[SocketAddr],
+    server_name: ServerName<'static>,
+    tls_cfg: rustls::ClientConfig,
+    pg_ssl_request: bool,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let connect = async {
+        let mut last_err = String::new();
+        let mut tcp = None;
+        for &addr in addrs {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(s) => {
+                    tcp = Some(s);
+                    break;
+                }
+                Err(e) => last_err = format!("connect {addr}: {e}"),
+            }
+        }
+        let mut tcp = tcp.ok_or(last_err)?;
+        let _ = tcp.set_nodelay(true);
+        if pg_ssl_request {
+            tcp.write_all(&PG_SSL_REQUEST)
+                .await
+                .map_err(|e| format!("pg SSLRequest write: {e}"))?;
+            tcp.flush()
+                .await
+                .map_err(|e| format!("pg SSLRequest flush: {e}"))?;
+            let mut reply = [0u8; 1];
+            tcp.read_exact(&mut reply)
+                .await
+                .map_err(|e| format!("pg SSLRequest read: {e}"))?;
+            match reply[0] {
+                b'S' => {}
+                b'N' => return Err("server_no_ssl".into()),
+                other => {
+                    return Err(format!(
+                        "unexpected PostgreSQL SSLRequest reply: 0x{other:02x}"
+                    ));
+                }
+            }
+        }
+        tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("tls handshake: {e}"))
+    };
+    tokio::time::timeout(TLS_CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| {
+            format!(
+                "tls connect timed out after {}s",
+                TLS_CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+}
+
+impl State2 {
+    fn alloc_tls_id(&mut self) -> u32 {
+        loop {
+            self.next_tls_id = self.next_tls_id.wrapping_add(1);
+            if self.next_tls_id != 0 && !self.tls_conns.contains_key(&self.next_tls_id) {
+                return self.next_tls_id;
+            }
+        }
+    }
+}
+
+impl tls::Host for State2 {
+    async fn connect(
+        &mut self,
+        host: String,
+        port: u16,
+        sni: Option<String>,
+        verify: String,
+        pg_ssl_request: bool,
+    ) -> wasmtime::Result<Result<u32, String>> {
+        if !self.bg {
+            return Ok(Err("tls.connect is only available in background hooks (rules, query-log, events, control, blocklist-source)".into()));
+        }
+        if self.tls_conns.len() >= TLS_MAX_CONNS {
+            return Ok(Err(format!(
+                "too many open tls connections (max {TLS_MAX_CONNS})"
+            )));
+        }
+        if !matches!(verify.as_str(), "full" | "ca" | "none") {
+            return Ok(Err(format!(
+                "invalid tls verify mode {verify:?} (expected \"full\", \"ca\", or \"none\")"
+            )));
+        }
+        let Some(net) = self.net.clone() else {
+            return Ok(Err("tls.connect unavailable".into()));
+        };
+        let addrs = match net.resolve(&host, port).await {
+            Ok(a) if !a.is_empty() => a,
+            Ok(_) => return Ok(Err(format!("{host}:{port}: no addresses"))),
+            Err(e) => return Ok(Err(e)),
+        };
+        let sni_raw = sni.as_deref().filter(|s| !s.is_empty()).unwrap_or(&host);
+        let server_name = match parse_server_name(sni_raw) {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(e)),
+        };
+        let tls_cfg = build_tls_client_config(&verify, self.hooks.tls_mode_for(&host, port));
+        let stream = match connect_tls_stream(&addrs, server_name, tls_cfg, pg_ssl_request).await {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        let id = self.alloc_tls_id();
+        self.tls_conns.insert(id, stream);
+        Ok(Ok(id))
+    }
+
+    async fn write(&mut self, handle: u32, data: Vec<u8>) -> wasmtime::Result<Result<(), String>> {
+        if !self.bg {
+            return Ok(Err("tls.write is only available in background hooks (rules, query-log, events, control, blocklist-source)".into()));
+        }
+        if data.len() > TLS_MAX_CHUNK {
+            return Ok(Err(format!(
+                "tls.write exceeds max chunk size ({TLS_MAX_CHUNK} bytes)"
+            )));
+        }
+        let Some(stream) = self.tls_conns.get_mut(&handle) else {
+            return Ok(Err(format!("unknown tls handle {handle}")));
+        };
+        let fut = async {
+            stream.write_all(&data).await?;
+            stream.flush().await
+        };
+        match tokio::time::timeout(TLS_IO_TIMEOUT, fut).await {
+            Ok(Ok(())) => Ok(Ok(())),
+            Ok(Err(e)) => Ok(Err(format!("tls write: {e}"))),
+            Err(_) => Ok(Err("tls write timed out".into())),
+        }
+    }
+
+    async fn read(
+        &mut self,
+        handle: u32,
+        max_bytes: u32,
+    ) -> wasmtime::Result<Result<Vec<u8>, String>> {
+        if !self.bg {
+            return Ok(Err("tls.read is only available in background hooks (rules, query-log, events, control, blocklist-source)".into()));
+        }
+        let Some(stream) = self.tls_conns.get_mut(&handle) else {
+            return Ok(Err(format!("unknown tls handle {handle}")));
+        };
+        let cap = (max_bytes as usize).min(TLS_MAX_CHUNK);
+        if cap == 0 {
+            return Ok(Ok(vec![]));
+        }
+        let mut buf = vec![0u8; cap];
+        match tokio::time::timeout(TLS_IO_TIMEOUT, stream.read(&mut buf)).await {
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                Ok(Ok(buf))
+            }
+            Ok(Err(e)) => Ok(Err(format!("tls read: {e}"))),
+            Err(_) => Ok(Err("tls read timed out".into())),
+        }
+    }
+
+    fn close(&mut self, handle: u32) -> wasmtime::Result<()> {
+        self.tls_conns.remove(&handle);
+        Ok(())
+    }
+}
+
 fn linker() -> Result<Linker<State2>> {
     let mut l = Linker::new(engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut l)?;
@@ -566,6 +864,8 @@ impl HotPlugin {
             call_plugins: self.call_plugins.clone(),
             bg: false,
             nested: false,
+            tls_conns: HashMap::new(),
+            next_tls_id: 0,
         };
         let mut store = Store::new(engine(), state);
         store.limiter(|s| &mut s.limits);
@@ -1332,6 +1632,8 @@ fn placeholder_state(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> S
         call_plugins: Default::default(),
         bg: false,
         nested: false,
+        tls_conns: HashMap::new(),
+        next_tls_id: 0,
     }
 }
 
@@ -1688,5 +1990,405 @@ mod view_rule_tests {
                 .view
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn make_state(caps: super::super::config::CapabilitiesConfig, bg: bool) -> State2 {
+        let cfg: PluginConfig = serde_json::from_value(serde_json::json!({
+            "name": "tls-test",
+            "path": "tls-test.wasm",
+            "capabilities": caps,
+        }))
+        .unwrap();
+        let tmp = std::env::temp_dir();
+        let mut st = placeholder_state(&cfg, &tmp, &tmp);
+        st.hooks = AllowList::from_caps(&cfg.capabilities);
+        st.net = Some(Arc::new(NetAllow::new(
+            &cfg.name,
+            &cfg.capabilities.allow_net,
+        )));
+        st.bg = bg;
+        st
+    }
+
+    fn make_self_signed() -> (Arc<rustls::ServerConfig>, String) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .unwrap();
+        let der = cert.cert.der().clone();
+        let pin = hex::encode(Sha256::digest(der.as_ref()));
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der], key)
+            .unwrap();
+        (Arc::new(srv_cfg), pin)
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_hot_hooks_disallowed_hosts_and_bad_verify() {
+        let caps = super::super::config::CapabilitiesConfig {
+            allow_net: vec!["127.0.0.1:5432".into()],
+            ..Default::default()
+        };
+
+        let mut hot_st = make_state(caps.clone(), false);
+        let err = tls::Host::connect(
+            &mut hot_st,
+            "127.0.0.1".into(),
+            5432,
+            None,
+            "full".into(),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("background hooks"), "{err}");
+        assert!(
+            tls::Host::write(&mut hot_st, 1, b"hi".to_vec())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("background hooks")
+        );
+        assert!(
+            tls::Host::read(&mut hot_st, 1, 16)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("background hooks")
+        );
+
+        let mut bg_st = make_state(caps, true);
+        let err = tls::Host::connect(
+            &mut bg_st,
+            "127.0.0.1".into(),
+            5433,
+            None,
+            "full".into(),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("allow_net"), "{err}");
+
+        let err = tls::Host::connect(
+            &mut bg_st,
+            "127.0.0.1".into(),
+            5432,
+            None,
+            "bogus".into(),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("invalid tls verify mode"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tls_pg_ssl_request_accept_pin_verify_and_roundtrip() {
+        let (srv_cfg, pin) = make_self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(srv_cfg);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 8];
+                    if tcp.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(req, PG_SSL_REQUEST);
+                    if tcp.write_all(b"S").await.is_err() {
+                        return;
+                    }
+                    let Ok(mut tls_s) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = tls_s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let mut reply = b"pong:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = tls_s.write_all(&reply).await;
+                        let _ = tls_s.flush().await;
+                    }
+                });
+            }
+        });
+
+        let allow = vec![format!("127.0.0.1:{port}")];
+
+        // 1. Matching tls_pins succeeds with verify="full", round-trips, and closes cleanly.
+        let mut caps = super::super::config::CapabilitiesConfig {
+            allow_net: allow.clone(),
+            ..Default::default()
+        };
+        caps.tls_pins
+            .insert(format!("127.0.0.1:{port}"), pin.clone());
+        let mut st = make_state(caps, true);
+        let h = tls::Host::connect(
+            &mut st,
+            "127.0.0.1".into(),
+            port,
+            Some("localhost".into()),
+            "full".into(),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("pinned TLS connect should succeed");
+        tls::Host::write(&mut st, h, b"hello".to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+        let got = tls::Host::read(&mut st, h, 64).await.unwrap().unwrap();
+        assert_eq!(got, b"pong:hello");
+        tls::Host::close(&mut st, h).unwrap();
+        assert!(
+            tls::Host::read(&mut st, h, 64)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("unknown tls handle")
+        );
+
+        // 2. Wrong pin fails handshake.
+        let mut bad_caps = super::super::config::CapabilitiesConfig {
+            allow_net: allow.clone(),
+            ..Default::default()
+        };
+        bad_caps
+            .tls_pins
+            .insert(format!("127.0.0.1:{port}"), "00".repeat(32));
+        let mut bad_st = make_state(bad_caps, true);
+        assert!(
+            tls::Host::connect(
+                &mut bad_st,
+                "127.0.0.1".into(),
+                port,
+                Some("localhost".into()),
+                "full".into(),
+                true,
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+
+        // 3. Without pin: verify="full" and verify="ca" reject self-signed, verify="none" accepts.
+        let plain_caps = super::super::config::CapabilitiesConfig {
+            allow_net: allow.clone(),
+            ..Default::default()
+        };
+        let mut plain_st = make_state(plain_caps, true);
+        assert!(
+            tls::Host::connect(
+                &mut plain_st,
+                "127.0.0.1".into(),
+                port,
+                Some("localhost".into()),
+                "full".into(),
+                true,
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            tls::Host::connect(
+                &mut plain_st,
+                "127.0.0.1".into(),
+                port,
+                Some("localhost".into()),
+                "ca".into(),
+                true,
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        let h_none = tls::Host::connect(
+            &mut plain_st,
+            "127.0.0.1".into(),
+            port,
+            None,
+            "none".into(),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("verify=none should accept self-signed");
+        tls::Host::write(&mut plain_st, h_none, b"ok".to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tls::Host::read(&mut plain_st, h_none, 64)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"pong:ok"
+        );
+        tls::Host::close(&mut plain_st, h_none).unwrap();
+
+        // 4. capabilities.insecure_tls allows verify="full" against self-signed.
+        let insec_caps = super::super::config::CapabilitiesConfig {
+            allow_net: allow,
+            insecure_tls: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let mut insec_st = make_state(insec_caps, true);
+        let h_insec = tls::Host::connect(
+            &mut insec_st,
+            "127.0.0.1".into(),
+            port,
+            None,
+            "full".into(),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("insecure_tls should accept self-signed");
+        tls::Host::close(&mut insec_st, h_insec).unwrap();
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_pg_ssl_request_refused_returns_server_no_ssl() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            // First connection: refuse with 'N'.
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 8];
+            tcp.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, PG_SSL_REQUEST);
+            tcp.write_all(b"N").await.unwrap();
+
+            // Second connection: unexpected byte 'E'.
+            let (mut tcp2, _) = listener.accept().await.unwrap();
+            tcp2.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, PG_SSL_REQUEST);
+            tcp2.write_all(b"E").await.unwrap();
+        });
+
+        let caps = super::super::config::CapabilitiesConfig {
+            allow_net: vec![format!("127.0.0.1:{port}")],
+            ..Default::default()
+        };
+        let mut st = make_state(caps, true);
+
+        let err = tls::Host::connect(&mut st, "127.0.0.1".into(), port, None, "none".into(), true)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "server_no_ssl");
+
+        let err2 = tls::Host::connect(&mut st, "127.0.0.1".into(), port, None, "none".into(), true)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err2.contains("unexpected PostgreSQL SSLRequest reply"),
+            "{err2}"
+        );
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_direct_connect_and_max_conns_cap() {
+        let (srv_cfg, pin) = make_self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(srv_cfg);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls_s) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 16];
+                        let _ = tls_s.read(&mut buf).await;
+                    }
+                });
+            }
+        });
+
+        let mut caps = super::super::config::CapabilitiesConfig {
+            allow_net: vec![format!("127.0.0.1:{port}")],
+            ..Default::default()
+        };
+        caps.tls_pins.insert("127.0.0.1".into(), pin);
+        let mut st = make_state(caps, true);
+
+        let mut handles = Vec::new();
+        for _ in 0..TLS_MAX_CONNS {
+            let h = tls::Host::connect(
+                &mut st,
+                "127.0.0.1".into(),
+                port,
+                None,
+                "full".into(),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            handles.push(h);
+        }
+        let err = tls::Host::connect(
+            &mut st,
+            "127.0.0.1".into(),
+            port,
+            None,
+            "full".into(),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("too many open tls connections"), "{err}");
+
+        // Closing one frees a slot.
+        tls::Host::close(&mut st, handles.pop().unwrap()).unwrap();
+        let h = tls::Host::connect(
+            &mut st,
+            "127.0.0.1".into(),
+            port,
+            None,
+            "full".into(),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tls::Host::close(&mut st, h).unwrap();
+        for h in handles {
+            tls::Host::close(&mut st, h).unwrap();
+        }
+        srv.abort();
     }
 }

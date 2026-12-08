@@ -7,6 +7,7 @@ mod doh;
 mod doh_tests;
 pub mod failures;
 mod quic_client;
+pub mod recursor;
 pub mod score;
 mod stamp;
 

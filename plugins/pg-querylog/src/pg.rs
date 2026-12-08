@@ -1,9 +1,10 @@
-//! Minimal PostgreSQL frontend over WASI sockets: startup, auth (trust, cleartext, MD5,
-//! SCRAM-SHA-256) and the simple-query protocol. Message framing, parsing and SCRAM are
-//! delegated to `postgres-protocol`.
+//! Minimal PostgreSQL frontend over WASI sockets or host-managed TLS (`warren:plugin/tls`):
+//! startup, auth (trust, cleartext, MD5, SCRAM-SHA-256) and the simple/extended query protocol.
+//! Message framing, parsing and SCRAM are delegated to `postgres-protocol`.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
+use std::str::FromStr;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -12,9 +13,147 @@ use postgres_protocol::authentication::md5_hash;
 use postgres_protocol::authentication::sasl::{ChannelBinding, SCRAM_SHA_256, ScramSha256};
 use postgres_protocol::message::backend::{ErrorResponseBody, Message};
 use postgres_protocol::message::frontend;
+use serde::Deserialize;
+use warren_plugin_sdk::tls;
+
+/// PostgreSQL TLS mode (`SSLRequest` negotiation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SslMode {
+    /// Plain TCP (`wasi:sockets`).
+    #[default]
+    Disable,
+    /// Try TLS (`SSLRequest`, no cert verification); fall back to plain TCP on `server_no_ssl`.
+    Prefer,
+    /// Require TLS (`SSLRequest`); encrypted transport without cert verification (unless pinned via `capabilities.tls_pins`).
+    Require,
+    /// Require TLS and verify the WebPKI CA chain (or `capabilities.tls_pins`), without hostname check.
+    VerifyCa,
+    /// Require TLS and verify both the WebPKI CA chain and hostname/SNI (or `capabilities.tls_pins`).
+    VerifyFull,
+}
+
+impl SslMode {
+    /// Corresponding `warren:plugin/tls.connect` `verify` mode, or `None` for `Disable`.
+    pub fn verify_mode(self) -> Option<&'static str> {
+        match self {
+            SslMode::Disable => None,
+            SslMode::Prefer | SslMode::Require => Some("none"),
+            SslMode::VerifyCa => Some("ca"),
+            SslMode::VerifyFull => Some("full"),
+        }
+    }
+}
+
+impl FromStr for SslMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "disable" => Ok(SslMode::Disable),
+            "prefer" => Ok(SslMode::Prefer),
+            "require" => Ok(SslMode::Require),
+            "verify-ca" => Ok(SslMode::VerifyCa),
+            "verify-full" => Ok(SslMode::VerifyFull),
+            other => Err(format!(
+                "invalid sslmode {other:?} (expected disable, prefer, require, verify-ca, or verify-full)"
+            )),
+        }
+    }
+}
+
+type PlainTcp = TcpStream;
+
+const TLS_WRITE_CHUNK: usize = 256 * 1024;
+
+enum Transport {
+    Plain(PlainTcp),
+    Tls(u32),
+}
+
+impl Transport {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        match self {
+            Transport::Plain(s) => s.read(buf).map_err(ioe("read")),
+            Transport::Tls(h) => {
+                if *h == 0 {
+                    return Err("read: tls connection closed".into());
+                }
+                let max = buf.len().min(u32::MAX as usize) as u32;
+                let chunk = tls::read(*h, max).map_err(|e| format!("read: {e}"))?;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<(), String> {
+        while !buf.is_empty() {
+            let n = self.read(buf)?;
+            if n == 0 {
+                return Err("read: connection closed".into());
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), String> {
+        match self {
+            Transport::Plain(s) => s.write_all(buf).map_err(ioe("write")),
+            Transport::Tls(h) => {
+                if *h == 0 {
+                    return Err("write: tls connection closed".into());
+                }
+                while !buf.is_empty() {
+                    let (head, tail) = buf.split_at(buf.len().min(TLS_WRITE_CHUNK));
+                    tls::write(*h, head).map_err(|e| format!("write: {e}"))?;
+                    buf = tail;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        if let Transport::Tls(h) = self
+            && *h != 0
+        {
+            tls::close(*h);
+            *h = 0;
+        }
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn connect_plain(host: &str, port: u16, timeout: Duration) -> Result<Transport, String> {
+    // Resolve on every (re)connect so a database container that comes back with a
+    // new IP is followed (IP literals skip the host call).
+    let addrs = warren_plugin_sdk::resolve_addrs(host, port)?;
+    let mut last = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
+                let _ = s.set_nodelay(true);
+                return Ok(Transport::Plain(s));
+            }
+            Err(e) => last = format!("connect {addr}: {e}"),
+        }
+    }
+    Err(last)
+}
 
 pub struct Conn {
-    s: TcpStream,
+    s: Transport,
     rbuf: BytesMut,
     broken: bool,
     retryable: bool,
@@ -66,11 +205,34 @@ impl Conn {
         Err(err)
     }
 
-    pub fn connect(addr: SocketAddr, user: &str, password: &str, db: &str, timeout: Duration) -> Result<Self, String> {
-        let s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
-        let _ = s.set_read_timeout(Some(timeout));
-        let _ = s.set_write_timeout(Some(timeout));
-        let _ = s.set_nodelay(true);
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        db: &str,
+        timeout: Duration,
+        sslmode: SslMode,
+        ssl_sni: Option<&str>,
+    ) -> Result<Self, String> {
+        let s = match sslmode {
+            SslMode::Disable => connect_plain(host, port, timeout)?,
+            SslMode::Prefer => {
+                let verify = sslmode.verify_mode().expect("prefer has verify mode");
+                match tls::connect(host, port, ssl_sni, verify, true) {
+                    Ok(h) => Transport::Tls(h),
+                    Err(e) if e == "server_no_ssl" => connect_plain(host, port, timeout)?,
+                    Err(e) => return Err(format!("tls connect {host}:{port}: {e}")),
+                }
+            }
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                let verify = sslmode.verify_mode().expect("tls mode has verify mode");
+                let h = tls::connect(host, port, ssl_sni, verify, true)
+                    .map_err(|e| format!("tls connect {host}:{port}: {e}"))?;
+                Transport::Tls(h)
+            }
+        };
         let mut c = Conn { s, rbuf: BytesMut::new(), broken: false, retryable: false };
         let mut buf = BytesMut::new();
         frontend::startup_message(
@@ -91,7 +253,7 @@ impl Conn {
     }
 
     fn send(&mut self, b: &[u8]) -> Result<(), String> {
-        if let Err(e) = self.s.write_all(b).map_err(ioe("write")) {
+        if let Err(e) = self.s.write_all(b) {
             return self.fail(true, e);
         }
         Ok(())
@@ -112,7 +274,7 @@ impl Conn {
                 Err(e) => return self.fail(true, e),
             }
             let mut tmp = [0u8; 8192];
-            let n = match self.s.read(&mut tmp).map_err(ioe("read")) {
+            let n = match self.s.read(&mut tmp) {
                 Ok(n) => n,
                 Err(e) => return self.fail(true, e),
             };
@@ -271,5 +433,60 @@ impl Conn {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn sslmode_parse_and_verify_mapping() {
+        let cases = [
+            ("disable", SslMode::Disable, None),
+            ("prefer", SslMode::Prefer, Some("none")),
+            ("require", SslMode::Require, Some("none")),
+            ("verify-ca", SslMode::VerifyCa, Some("ca")),
+            ("verify-full", SslMode::VerifyFull, Some("full")),
+        ];
+        for (raw, want, verify) in cases {
+            assert_eq!(raw.parse::<SslMode>().unwrap(), want);
+            let de: SslMode = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+            assert_eq!(de, want);
+            assert_eq!(want.verify_mode(), verify);
+        }
+        assert_eq!(SslMode::default(), SslMode::Disable);
+        assert!("allow".parse::<SslMode>().is_err());
+        assert!("invalid".parse::<SslMode>().is_err());
+        assert!(serde_json::from_str::<SslMode>("\"verify_full\"").is_err());
+    }
+
+    #[test]
+    fn transport_plain_roundtrip_and_tls_close_idempotent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 5];
+            s.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hello");
+            s.write_all(b"world").unwrap();
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut t = Transport::Plain(tcp);
+        t.write_all(b"hello").unwrap();
+        let mut out = [0u8; 5];
+        t.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"world");
+        t.close();
+        srv.join().unwrap();
+
+        let mut tls_t = Transport::Tls(42);
+        tls_t.close();
+        assert!(tls_t.write_all(b"x").unwrap_err().contains("closed"));
+        let mut b = [0u8; 1];
+        assert!(tls_t.read(&mut b).unwrap_err().contains("closed"));
     }
 }

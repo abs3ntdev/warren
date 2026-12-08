@@ -2333,6 +2333,47 @@
       },
       "additionalProperties": false
     },
+    "RecursorConfig": {
+      "description": "Settings for native iterative recursive resolution (`upstream.mode: \"recursive\"`).",
+      "type": "object",
+      "properties": {
+        "dnssec": {
+          "description": "Enable local cryptographic DNSSEC validation via ring and the IANA root trust anchor.",
+          "type": "boolean",
+          "default": true
+        },
+        "max_recursion_depth": {
+          "description": "Maximum recursion depth for iterative queries (default 24).",
+          "type": "integer",
+          "format": "uint8",
+          "default": 24,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "ns_cache_size": {
+          "description": "Maximum nameserver delegation entries cached by the recursor (default 1024).",
+          "type": "integer",
+          "format": "uint",
+          "default": 1024,
+          "minimum": 0
+        },
+        "record_cache_size": {
+          "description": "Maximum DNS response entries cached internally by the recursor (default 1024).",
+          "type": "integer",
+          "format": "uint",
+          "default": 1024,
+          "minimum": 0
+        },
+        "root_hints_file": {
+          "description": "Optional path to a BIND-format root hints file (defaults to built-in IANA root hints).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "RewriteAction": {
       "oneOf": [
         {
@@ -2661,6 +2702,10 @@
           "type": "string",
           "default": "/var/lib/warren/control.sock"
         },
+        "dns_cookies": {
+          "description": "RFC 7873 DNS Cookies (EDNS0 option 10). Active only when a client sends a Cookie option.",
+          "type": "boolean"
+        },
         "http_listen": {
           "description": "HTTP listener for /health (and /metrics later). Empty disables.",
           "type": [
@@ -2692,7 +2737,7 @@
           "default": "/var/lib/warren"
         },
         "tls": {
-          "description": "Encrypted client-facing DNS: DoT, DoH (RFC 8484), DoQ (RFC 9250). Off when absent.",
+          "description": "Encrypted client-facing DNS: DoT, DoH (RFC 8484), DoQ (RFC 9250), DoH3. Off when absent.",
           "anyOf": [
             {
               "$ref": "#/$defs/TlsConfig"
@@ -2858,6 +2903,13 @@
           "description": "RFC 9462 Discovery of Designated Resolvers (`_dns.resolver.arpa` SVCB responses).",
           "$ref": "#/$defs/DdrConfig"
         },
+        "doh3_listen": {
+          "description": "DNS-over-HTTP/3 listen addresses (QUIC/UDP, ALPN `h3`), e.g. `[\"0.0.0.0:443\"]`. Optional.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "doh_listen": {
           "description": "DNS-over-HTTPS listen addresses (HTTP/1.1 and HTTP/2 over TLS), e.g. `[\"0.0.0.0:443\"]`.",
           "type": "array",
@@ -2894,6 +2946,10 @@
             "null"
           ],
           "default": null
+        },
+        "pad_responses": {
+          "description": "Pad EDNS0 responses on encrypted transports to a multiple of 468 bytes (RFC 7830 / RFC 8467).",
+          "type": "boolean"
         },
         "trusted_proxies": {
           "description": "Reverse proxies whose `X-Forwarded-For` header is trusted on DoH requests (right-to-left).",
@@ -3048,12 +3104,20 @@
           "default": 30000,
           "minimum": 0
         },
+        "mode": {
+          "description": "Resolution mode: `forward` (default) or `recursive` (built-in root-hint iterative resolver).",
+          "$ref": "#/$defs/UpstreamMode"
+        },
         "pools": {
           "description": "Named upstream routing pools assignable to client groups (`groups[].upstream`).",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/UpstreamPoolConfig"
           }
+        },
+        "recursor": {
+          "description": "Native recursive resolver settings (used when `mode` is `recursive`).",
+          "$ref": "#/$defs/RecursorConfig"
         },
         "servers": {
           "description": "Primary upstream endpoints: UDP (bare IP or `udp://`), `tcp://`, `tls://`, `https://`, `h3://`, `quic://` or a supported `sdns://` stamp. Hostname endpoints need bootstrap servers.",
@@ -3079,6 +3143,21 @@
         }
       },
       "additionalProperties": false
+    },
+    "UpstreamMode": {
+      "description": "How warren resolves non-forwarded queries.",
+      "oneOf": [
+        {
+          "description": "Forward queries to configured `upstream.servers` (default).",
+          "type": "string",
+          "const": "forward"
+        },
+        {
+          "description": "Resolve iteratively from the DNS root hints with optional local DNSSEC validation.",
+          "type": "string",
+          "const": "recursive"
+        }
+      ]
     },
     "UpstreamPoolConfig": {
       "description": "Named upstream routing pool (`upstream.pools.<name>`).",

@@ -125,6 +125,21 @@ interface net {
   resolve: func(host: string, port: u16) -> result<list<string>, string>;
 }
 
+/// Optional, additive TLS TCP client sockets for background hooks (e.g. Postgres SSLRequest).
+/// Governed by `capabilities.allow_net` and `capabilities.tls_pins` / `insecure_tls`.
+/// Background hooks only; hot hooks and `init` get an error.
+interface tls {
+  /// Connect to `host:port` (must be allowed by `allow_net`) and perform a TLS handshake.
+  /// If `pg-ssl-request` is true, sends the 8-byte PostgreSQL SSLRequest first and checks the
+  /// 1-byte reply (`'S'` proceeds to TLS; `'N'` returns `Err("server_no_ssl")`).
+  /// `verify`: `"full"` (WebPKI or pinned SHA-256 + hostname), `"ca"` (WebPKI/pin without hostname),
+  /// or `"none"` (encrypted without certificate verification).
+  connect: func(host: string, port: u16, sni: option<string>, verify: string, pg-ssl-request: bool) -> result<u32, string>;
+  write: func(handle: u32, data: list<u8>) -> result<_, string>;
+  read: func(handle: u32, max-bytes: u32) -> result<list<u8>, string>;
+  close: func(handle: u32);
+}
+
 /// Always exported.
 interface lifecycle {
   use types.{filters};
@@ -327,6 +342,7 @@ world imports {
   import kv;
   import dns;
   import net;
+  import tls;
 }
 
 /// Guest worlds: pick the one matching the hooks you implement.

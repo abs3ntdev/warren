@@ -208,9 +208,9 @@ fn parse_host_port(entry: &str) -> Option<(String, Option<u16>)> {
 
 fn tls_key(entry: &str) -> String {
     match parse_host_port(entry) {
-        Some((h, Some(p))) => format!("{h}:{p}"),
-        Some((h, None)) => h,
-        None => entry.to_ascii_lowercase(),
+        Some((h, Some(p))) => format!("{}:{p}", h.trim_end_matches('.')),
+        Some((h, None)) => h.trim_end_matches('.').to_string(),
+        None => entry.trim().trim_end_matches('.').to_ascii_lowercase(),
     }
 }
 
@@ -280,21 +280,30 @@ impl AllowList {
         }
     }
 
+    /// Look up `tls_pins` / `insecure_tls` override for `host:port` or bare `host`.
+    pub(crate) fn tls_mode_for(&self, host: &str, port: u16) -> Option<super::tls_pin::TlsMode> {
+        if self.tls.is_empty() {
+            return None;
+        }
+        let h = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let with_port = format!("{h}:{port}");
+        self.tls
+            .get(&with_port)
+            .or_else(|| self.tls.get(&h))
+            .cloned()
+    }
+
     fn tls_mode(&self, uri: &http::Uri) -> Option<super::tls_pin::TlsMode> {
         if uri.scheme() != Some(&http::uri::Scheme::HTTPS) || self.tls.is_empty() {
             return None;
         }
         let a = uri.authority()?;
-        let host = a
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
-        let with_port = format!("{host}:{}", a.port_u16().unwrap_or(443));
-        self.tls
-            .get(&with_port)
-            .or_else(|| self.tls.get(&host))
-            .cloned()
+        self.tls_mode_for(a.host(), a.port_u16().unwrap_or(443))
     }
 }
 
@@ -1049,5 +1058,39 @@ mod tests {
         assert!(!out.contains("plugin=\"p_rm_a\""), "{out}");
         assert!(out.contains("plugin=\"p_rm_b\""), "{out}");
         remove_metrics("p_rm_b");
+    }
+
+    #[test]
+    fn tls_mode_for_matches_host_port_ipv6_and_pin_precedence() {
+        use super::super::config::CapabilitiesConfig;
+        use super::super::tls_pin::TlsMode;
+
+        let pin_a = "aa".repeat(32);
+        let pin_b = "bb".repeat(32);
+        let mut caps = CapabilitiesConfig {
+            insecure_tls: vec!["db.internal".into(), "[::1]:5432".into()],
+            ..Default::default()
+        };
+        caps.tls_pins
+            .insert("db.internal:5432".into(), pin_a.to_uppercase());
+        caps.tls_pins.insert("pinned.local.".into(), pin_b.clone());
+
+        let al = AllowList::from_caps(&caps);
+        assert_eq!(
+            al.tls_mode_for("DB.INTERNAL.", 5432),
+            Some(TlsMode::Pin(pin_a))
+        );
+        assert_eq!(
+            al.tls_mode_for("db.internal", 5433),
+            Some(TlsMode::Insecure)
+        );
+        assert_eq!(al.tls_mode_for("[::1]", 5432), Some(TlsMode::Insecure));
+        assert_eq!(al.tls_mode_for("::1", 5432), Some(TlsMode::Insecure));
+        assert_eq!(al.tls_mode_for("::1", 5433), None);
+        assert_eq!(
+            al.tls_mode_for("pinned.local", 5432),
+            Some(TlsMode::Pin(pin_b))
+        );
+        assert_eq!(al.tls_mode_for("other.local", 5432), None);
     }
 }
