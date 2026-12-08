@@ -236,3 +236,301 @@ async fn preview_never_probes_or_writes_and_router_guards_confirmation_roles_and
     state.server.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn tls_extended_fields_edit_and_reject_parent_conflict() {
+    let files = BTreeMap::from([(
+        "dns.jsonc".into(),
+        r#"{
+      // keep top comment
+      "server": {
+        "tls": {
+          "doh_listen": ["127.0.0.1:443"],
+          "cert_file": "cert.pem",
+          "key_file": "key.pem"
+        }
+      }
+    }"#
+        .into(),
+    )]);
+    let cfg = edit::validate(&files).unwrap();
+    let root = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(
+        field_value(&cfg, &root, "server.tls.trusted_proxies").unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        field_value(&cfg, &root, "server.tls.client_id").unwrap(),
+        json!(false)
+    );
+    assert_eq!(
+        field_value(&cfg, &root, "server.tls.ddr").unwrap(),
+        json!({"enabled": false, "ipv4": [], "ipv6": [], "ttl": 3600})
+    );
+
+    let req = DnsSettingsChange {
+        hash: files_hash(&files),
+        changes: BTreeMap::from([
+            (
+                "server.tls.trusted_proxies".into(),
+                json!(["127.0.0.1/32", "10.0.0.0/8"]),
+            ),
+            ("server.tls.client_id".into(), json!(true)),
+            (
+                "server.tls.ddr".into(),
+                json!({
+                    "enabled": true,
+                    "hostname": "dns.example.com",
+                    "ipv4": ["192.0.2.1"],
+                    "ipv6": [],
+                    "ttl": 1800
+                }),
+            ),
+        ]),
+        preview_hash: None,
+    };
+    let out = candidate(&files, &req).unwrap();
+    assert!(out["dns.jsonc"].contains("// keep top comment"));
+    let updated = edit::validate(&out).unwrap();
+    let tls = updated.server.tls.as_ref().unwrap();
+    assert_eq!(tls.trusted_proxies.len(), 2);
+    assert!(tls.client_id);
+    assert!(tls.ddr.enabled);
+    assert_eq!(tls.ddr.hostname.as_deref(), Some("dns.example.com"));
+    assert_eq!(tls.ddr.ttl, 1800);
+
+    for child in [
+        "server.tls.trusted_proxies",
+        "server.tls.client_id",
+        "server.tls.ddr",
+    ] {
+        let conflict = DnsSettingsChange {
+            hash: files_hash(&files),
+            changes: BTreeMap::from([
+                ("server.tls".into(), Value::Null),
+                (child.into(), json!(false)),
+            ]),
+            preview_hash: None,
+        };
+        assert!(
+            candidate(&files, &conflict)
+                .unwrap_err()
+                .message
+                .contains("parent and its child"),
+            "expected parent/child conflict for {child}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wave4_and_wave5_settings_normalize_defaults_preview_save_and_clear() {
+    use crate::{
+        api::{ApiRequest, handle},
+        config::{BlockResponseMode, Config},
+        server::Server,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    async fn call(state: &AppState, method: &str, path: &str, body: Value) -> ApiResponse {
+        handle(
+            state,
+            ApiRequest::new(method, &format!("/api/v1{path}"))
+                .bearer("w45-admin")
+                .json(body),
+        )
+        .await
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "warren-settings-w45-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("admin.token"), "w45-admin").unwrap();
+    let path = dir.join("config.jsonc");
+    let initial = format!(
+        r#"// keep settings comment
+{{"server":{{"listen":["127.0.0.1:0"],"http_listen":null,"state_dir":{},"control_socket":{}}},"upstream":{{"servers":["udp://127.0.0.1:9"],"dnssec_check":{{"enabled":false}}}},"api":{{"tokens":[{{"name":"admin","role":"admin","secret":{{"file":"admin.token"}}}}]}}}}"#,
+        json!(dir.join("state")),
+        json!(dir.join("control.sock"))
+    );
+    std::fs::write(&path, &initial).unwrap();
+
+    let state = AppState::new(
+        Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap(),
+    );
+
+    // 1. GET /settings/dns normalizes all Wave 4/5 defaults (never null where a default exists)
+    //    and excludes server.nsid from restart_fields.
+    let got = call(&state, "GET", "/settings/dns", Value::Null).await;
+    assert_eq!(got.status, 200, "{:?}", got.body);
+    let body = got.body.unwrap();
+    let vals = &body["values"];
+    assert_eq!(vals["blocking.response_mode"], "nxdomain");
+    assert_eq!(vals["blocking.response_ip"], json!([]));
+    assert_eq!(vals["blocking.ede"], false);
+    assert_eq!(vals["blocking.icloud_private_relay"], false);
+    assert_eq!(vals["upstream.pools"], json!({}));
+    assert!(vals["upstream.ecs"].is_null());
+    assert!(vals["server.nsid"].is_null());
+    assert!(vals["server.tls.trusted_proxies"].is_null());
+    assert!(vals["server.tls.client_id"].is_null());
+    assert!(vals["server.tls.ddr"].is_null());
+    assert_eq!(vals["querylog.enabled"], false);
+    assert_eq!(vals["querylog.max_entries"], 50_000);
+    assert_eq!(vals["querylog.persist"], false);
+    assert_eq!(vals["querylog.exclude_clients"], json!([]));
+    assert_eq!(vals["querylog.exclude_domains"], json!([]));
+    assert_eq!(vals["querylog.anonymize_client_ip"], false);
+    assert_eq!(vals["alerts.webhooks"], json!([]));
+    assert_eq!(vals["cluster.sync.sync_temp_rules"], true);
+
+    let restart_fields: Vec<&str> = body["restart_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!restart_fields.contains(&"server.nsid"));
+    assert!(restart_fields.contains(&"server.listen"));
+    assert!(restart_fields.contains(&"server.tls.ddr"));
+    assert!(restart_fields.contains(&"server.tls.client_id"));
+    assert!(restart_fields.contains(&"server.tls.trusted_proxies"));
+
+    // 2. Preview + PUT all new non-TLS settings in one edit and verify live reload + comment preservation.
+    let hash = body["hash"].as_str().unwrap().to_string();
+    let changes = json!({
+        "blocking.response_mode": "custom_ip",
+        "blocking.response_ip": ["192.0.2.10"],
+        "blocking.ede": true,
+        "blocking.icloud_private_relay": true,
+        "upstream.pools": {
+            "kids": {"servers": ["udp://127.0.0.1:9"], "strategy": "strict_order", "timeout_ms": 1500}
+        },
+        "upstream.ecs": {
+            "enabled": true,
+            "ipv4_prefix": 24,
+            "ipv6_prefix": 56,
+            "custom_ip": "198.51.100.5"
+        },
+        "server.nsid": "warren-edge-1",
+        "querylog.enabled": true,
+        "querylog.max_entries": 2500,
+        "querylog.persist": true,
+        "querylog.exclude_clients": ["127.0.0.1/32"],
+        "querylog.exclude_domains": ["local.test"],
+        "querylog.anonymize_client_ip": true,
+        "alerts.webhooks": [
+            {"url": "https://hooks.example.com/alert", "format": "discord", "token_env": "HOOK_SECRET"}
+        ],
+        "cluster.sync.sync_temp_rules": false
+    });
+
+    let prev = call(
+        &state,
+        "POST",
+        "/settings/dns/preview",
+        json!({"hash": hash, "changes": changes}),
+    )
+    .await;
+    assert_eq!(prev.status, 200, "{:?}", prev.body);
+    let prev_body = prev.body.unwrap();
+    let diff = prev_body["changes"].as_array().unwrap();
+    assert_eq!(diff.len(), 15, "{diff:?}");
+    for entry in diff {
+        assert_eq!(
+            entry["restart_required"], false,
+            "expected no restart for {}",
+            entry["field"]
+        );
+    }
+    let nsid_diff = diff.iter().find(|e| e["field"] == "server.nsid").unwrap();
+    assert!(nsid_diff["before"].is_null());
+    assert_eq!(nsid_diff["after"], "warren-edge-1");
+    assert_eq!(nsid_diff["restart_required"], false);
+
+    let preview_hash = prev_body["preview_hash"].as_str().unwrap().to_string();
+    let put = call(
+        &state,
+        "PUT",
+        "/settings/dns",
+        json!({"hash": hash, "changes": changes, "preview_hash": preview_hash}),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{:?}", put.body);
+    let saved_body = put.body.unwrap();
+
+    let live = state.cfg();
+    assert_eq!(live.blocking.response_mode, BlockResponseMode::CustomIp);
+    assert_eq!(live.blocking.response_ip.len(), 1);
+    assert!(live.blocking.ede);
+    assert!(live.blocking.icloud_private_relay);
+    assert!(live.upstream.pools.contains_key("kids"));
+    assert_eq!(
+        live.upstream.ecs.as_ref().and_then(|e| e.custom_ip),
+        Some("198.51.100.5".parse().unwrap())
+    );
+    assert_eq!(live.server.nsid.as_deref(), Some("warren-edge-1"));
+    assert!(live.querylog.enabled);
+    assert_eq!(live.querylog.max_entries, 2500);
+    assert!(live.querylog.persist);
+    assert_eq!(live.querylog.exclude_clients.len(), 1);
+    assert_eq!(live.querylog.exclude_domains, vec!["local.test"]);
+    assert!(live.querylog.anonymize_client_ip);
+    assert_eq!(live.alerts.webhooks.len(), 1);
+    assert!(!live.cluster.sync.sync_temp_rules);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("// keep settings comment")
+    );
+
+    // 3. GET /upstreams exposes configured pool names.
+    let ups = call(&state, "GET", "/upstreams", Value::Null).await;
+    assert_eq!(ups.status, 200, "{:?}", ups.body);
+    assert_eq!(ups.body.unwrap()["pools"], json!(["kids"]));
+
+    // 4. Clearing nullable fields (server.nsid, upstream.ecs) to null works cleanly.
+    let hash2 = saved_body["hash"].as_str().unwrap().to_string();
+    let clear_changes = json!({
+        "server.nsid": null,
+        "upstream.ecs": null
+    });
+    let prev2 = call(
+        &state,
+        "POST",
+        "/settings/dns/preview",
+        json!({"hash": hash2, "changes": clear_changes}),
+    )
+    .await;
+    assert_eq!(prev2.status, 200, "{:?}", prev2.body);
+    let prev2_body = prev2.body.unwrap();
+    let diff2 = prev2_body["changes"].as_array().unwrap();
+    assert_eq!(diff2.len(), 2, "{diff2:?}");
+    for entry in diff2 {
+        assert!(entry["after"].is_null());
+        assert_eq!(entry["restart_required"], false);
+    }
+    let put2 = call(
+        &state,
+        "PUT",
+        "/settings/dns",
+        json!({
+            "hash": hash2,
+            "changes": clear_changes,
+            "preview_hash": prev2_body["preview_hash"]
+        }),
+    )
+    .await;
+    assert_eq!(put2.status, 200, "{:?}", put2.body);
+    assert!(state.cfg().server.nsid.is_none());
+    assert!(state.cfg().upstream.ecs.is_none());
+
+    state.server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

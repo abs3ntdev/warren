@@ -1383,7 +1383,8 @@ pub fn upstreams(state: &AppState) -> Value {
         let dnssec = crate::upstream::dnssec::status(r["upstream"].as_str().unwrap_or_default());
         r["dnssec"] = serde_json::to_value(dnssec).unwrap_or_default();
     }
-    json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "dnssec_check": cfg.upstream.dnssec_check.enabled, "upstreams": rows})
+    let pools: Vec<String> = cfg.upstream.pools.keys().cloned().collect();
+    json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "dnssec_check": cfg.upstream.dnssec_check.enabled, "upstreams": rows, "pools": pools})
 }
 
 /// Most recent failures (newest first, at most 50) of a configured upstream, by its label.

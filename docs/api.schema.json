@@ -4235,11 +4235,29 @@
             "null"
           ]
         },
+        "caa": {
+          "items": {
+            "$ref": "#/$defs/CaaRecordConfig"
+          },
+          "type": "array"
+        },
+        "cname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "covered_by": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "mx": {
+          "items": {
+            "$ref": "#/$defs/MxRecordConfig"
+          },
+          "type": "array"
         },
         "name": {
           "type": "string"
@@ -4259,6 +4277,12 @@
         "source": {
           "type": "string"
         },
+        "srv": {
+          "items": {
+            "$ref": "#/$defs/SrvRecordConfig"
+          },
+          "type": "array"
+        },
         "ttl": {
           "format": "uint32",
           "minimum": 0,
@@ -4266,6 +4290,12 @@
             "integer",
             "null"
           ]
+        },
+        "txt": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "views": {
           "items": {

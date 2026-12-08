@@ -6,17 +6,25 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ApiError, ApiResponse, ApiResult, AppState, edit, files_hash, modify, ok};
+use crate::config::Config;
 
 const FIELDS: &[&str] = &[
+    "blocking.response_mode",
+    "blocking.response_ip",
+    "blocking.ede",
+    "blocking.icloud_private_relay",
     "upstream.servers",
     "upstream.bootstrap_servers",
     "upstream.fallback_servers",
     "upstream.timeout_ms",
     "upstream.strategy",
     "upstream.fastest_n",
+    "upstream.pools",
+    "upstream.ecs",
     "forwarders",
     "server.listen",
     "server.http_listen",
+    "server.nsid",
     "server.tls",
     "server.tls.dot_listen",
     "server.tls.doh_listen",
@@ -25,9 +33,20 @@ const FIELDS: &[&str] = &[
     "server.tls.cert_file",
     "server.tls.key_file",
     "server.tls.acl",
+    "server.tls.trusted_proxies",
+    "server.tls.client_id",
+    "server.tls.ddr",
     "server.tls.acme",
     "server.tls.acme.domains",
     "server.tls.acme.cloudflare.api_token_env",
+    "querylog.enabled",
+    "querylog.max_entries",
+    "querylog.persist",
+    "querylog.exclude_clients",
+    "querylog.exclude_domains",
+    "querylog.anonymize_client_ip",
+    "alerts.webhooks",
+    "cluster.sync.sync_temp_rules",
 ];
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -41,12 +60,58 @@ pub struct DnsSettingsChange {
     pub preview_hash: Option<String>,
 }
 
+fn is_restart_field(field: &str) -> bool {
+    field != "server.nsid" && field.starts_with("server.")
+}
+
 fn value_at(config: &Value, field: &str) -> Value {
     field
         .split('.')
         .try_fold(config, |v, key| v.get(key))
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+fn field_value(cfg: &Config, root: &Value, field: &str) -> ApiResult<Value> {
+    let ser = |v: Result<Value, serde_json::Error>| v.map_err(|e| ApiError::internal(e.into()));
+    match field {
+        "blocking.response_mode" => ser(serde_json::to_value(cfg.blocking.response_mode)),
+        "blocking.response_ip" => ser(serde_json::to_value(&cfg.blocking.response_ip)),
+        "blocking.ede" => Ok(Value::Bool(cfg.blocking.ede)),
+        "blocking.icloud_private_relay" => Ok(Value::Bool(cfg.blocking.icloud_private_relay)),
+        "upstream.pools" => ser(serde_json::to_value(&cfg.upstream.pools)),
+        "upstream.ecs" => ser(serde_json::to_value(&cfg.upstream.ecs)),
+        "server.nsid" => ser(serde_json::to_value(&cfg.server.nsid)),
+        "server.tls.trusted_proxies" => match &cfg.server.tls {
+            Some(t) => ser(serde_json::to_value(&t.trusted_proxies)),
+            None => Ok(Value::Null),
+        },
+        "server.tls.client_id" => Ok(cfg
+            .server
+            .tls
+            .as_ref()
+            .map_or(Value::Null, |t| Value::Bool(t.client_id))),
+        "server.tls.ddr" => match &cfg.server.tls {
+            Some(t) => {
+                let mut v = ser(serde_json::to_value(&t.ddr))?;
+                if let Some(o) = v.as_object_mut() {
+                    o.entry("ipv4").or_insert_with(|| json!([]));
+                    o.entry("ipv6").or_insert_with(|| json!([]));
+                }
+                Ok(v)
+            }
+            None => Ok(Value::Null),
+        },
+        "querylog.enabled" => Ok(Value::Bool(cfg.querylog.enabled)),
+        "querylog.max_entries" => Ok(json!(cfg.querylog.max_entries)),
+        "querylog.persist" => Ok(Value::Bool(cfg.querylog.persist)),
+        "querylog.exclude_clients" => ser(serde_json::to_value(&cfg.querylog.exclude_clients)),
+        "querylog.exclude_domains" => ser(serde_json::to_value(&cfg.querylog.exclude_domains)),
+        "querylog.anonymize_client_ip" => Ok(Value::Bool(cfg.querylog.anonymize_client_ip)),
+        "alerts.webhooks" => ser(serde_json::to_value(&cfg.alerts.webhooks)),
+        "cluster.sync.sync_temp_rules" => Ok(Value::Bool(cfg.cluster.sync.sync_temp_rules)),
+        _ => Ok(value_at(root, field)),
+    }
 }
 
 fn sources(state: &AppState) -> ApiResult<BTreeMap<String, String>> {
@@ -77,17 +142,22 @@ pub fn get(state: &AppState) -> ApiResult<ApiResponse> {
     let cfg = edit::validate(&files)
         .map_err(|e| ApiError::conflict(format!("config on disk is invalid: {e:#}")))?;
     let sync_mode = cfg.cluster.sync.mode;
-    let config = serde_json::to_value(cfg).map_err(|e| ApiError::internal(e.into()))?;
-    let values: BTreeMap<_, _> = FIELDS
-        .iter()
-        .filter(|f| **f != "server.tls")
-        .map(|f| (*f, value_at(&config, f)))
-        .collect();
-    ok(
-        json!({"hash": files_hash(&files), "values": values, "sync_mode": sync_mode,
-        "tls_enabled": !value_at(&config, "server.tls").is_null(),
-        "restart_fields": FIELDS.iter().filter(|f| f.starts_with("server.")).collect::<Vec<_>>() }),
-    )
+    let config = serde_json::to_value(&cfg).map_err(|e| ApiError::internal(e.into()))?;
+    let mut values = BTreeMap::new();
+    for &f in FIELDS.iter().filter(|f| **f != "server.tls") {
+        values.insert(f, field_value(&cfg, &config, f)?);
+    }
+    ok(json!({
+        "hash": files_hash(&files),
+        "values": values,
+        "sync_mode": sync_mode,
+        "tls_enabled": cfg.server.tls.is_some(),
+        "restart_fields": FIELDS
+            .iter()
+            .copied()
+            .filter(|f| is_restart_field(f))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 fn candidate(
@@ -134,15 +204,23 @@ fn candidate(
 pub async fn preview(state: &AppState, r: DnsSettingsChange) -> ApiResult<ApiResponse> {
     let files = sources(state)?;
     let new = candidate(&files, &r)?;
-    let old_config =
-        serde_json::to_value(edit::validate(&files)?).map_err(|e| ApiError::internal(e.into()))?;
-    let cfg = edit::validate(&new)?;
-    let new_config = serde_json::to_value(&cfg).map_err(|e| ApiError::internal(e.into()))?;
-    let changes: Vec<_> = r.changes.keys().filter_map(|field| {
-        let before = value_at(&old_config, field);
-        let after = value_at(&new_config, field);
-        (before != after).then(|| json!({"field": field, "before": before, "after": after, "restart_required": field.starts_with("server.")}))
-    }).collect();
+    let old_cfg = edit::validate(&files)?;
+    let old_config = serde_json::to_value(&old_cfg).map_err(|e| ApiError::internal(e.into()))?;
+    let new_cfg = edit::validate(&new)?;
+    let new_config = serde_json::to_value(&new_cfg).map_err(|e| ApiError::internal(e.into()))?;
+    let mut changes = Vec::new();
+    for field in r.changes.keys() {
+        let before = field_value(&old_cfg, &old_config, field)?;
+        let after = field_value(&new_cfg, &new_config, field)?;
+        if before != after {
+            changes.push(json!({
+                "field": field,
+                "before": before,
+                "after": after,
+                "restart_required": is_restart_field(field),
+            }));
+        }
+    }
     // A settings review must never resolve historical names against newly entered servers.
     // This is deliberately structural validation only, with no upstream/certificate I/O.
     ok(json!({"hash": r.hash, "preview_hash": files_hash(&new), "changes": changes}))
