@@ -9,8 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use hickory_proto::dnssec::Nsec3HashAlgorithm;
+use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC3};
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Name, Record, RecordType};
+use hickory_proto::rr::domain::Label;
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::recursor::{
@@ -338,14 +341,26 @@ impl LocalRecursor {
         .map_err(|_| anyhow!("recursive query timed out after {} ms", timeout.as_millis()))?;
 
         match res {
-            Ok(mut msg) => Ok(finalize_positive(&query, &mut msg, validating, cd)),
+            Ok(mut msg) => {
+                let out = finalize_positive(&query, &mut msg, validating, cd);
+                if validating
+                    && out.metadata.response_code == ResponseCode::ServFail
+                    && let Some(unchecked) = &self.unchecked
+                    && let Some(fallback) =
+                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
+                            .await
+                {
+                    return Ok(fallback);
+                }
+                Ok(out)
+            }
             Err(RecursorError::Negative(auth)) => {
                 let rcode = if auth.is_nx_domain() {
                     ResponseCode::NXDomain
                 } else {
                     ResponseCode::NoError
                 };
-                Ok(build_negative_response(
+                let out = build_negative_response(
                     &query,
                     rcode,
                     auth.soa.map(|s| s.into_record_of_rdata()),
@@ -353,10 +368,20 @@ impl LocalRecursor {
                     validating,
                     dnssec_ok,
                     cd,
-                ))
+                );
+                if validating
+                    && out.metadata.response_code == ResponseCode::ServFail
+                    && let Some(unchecked) = &self.unchecked
+                    && let Some(fallback) =
+                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
+                            .await
+                {
+                    return Ok(fallback);
+                }
+                Ok(out)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(nr)))) => {
-                Ok(build_negative_response(
+                let out = build_negative_response(
                     &query,
                     nr.response_code,
                     nr.soa.map(|s| s.into_record_of_rdata()),
@@ -364,7 +389,17 @@ impl LocalRecursor {
                     validating,
                     dnssec_ok,
                     cd,
-                ))
+                );
+                if validating
+                    && out.metadata.response_code == ResponseCode::ServFail
+                    && let Some(unchecked) = &self.unchecked
+                    && let Some(fallback) =
+                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
+                            .await
+                {
+                    return Ok(fallback);
+                }
+                Ok(out)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::Nsec {
                 response, proof, ..
@@ -377,6 +412,14 @@ impl LocalRecursor {
                                 .await
                     {
                         return Ok(msg);
+                    }
+                    if let Some(unchecked) = &self.unchecked
+                        && let Some(fallback) = retry_if_provably_insecure(
+                            rec, unchecked, &query, dnssec_ok, cd, deadline,
+                        )
+                        .await
+                    {
+                        return Ok(fallback);
                     }
                     return Ok(empty_response(&query, ResponseCode::ServFail, cd));
                 }
@@ -394,6 +437,14 @@ impl LocalRecursor {
                 Ok(msg)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::DnssecBogus))) => {
+                if validating
+                    && let Some(unchecked) = &self.unchecked
+                    && let Some(fallback) =
+                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
+                            .await
+                {
+                    return Ok(fallback);
+                }
                 Ok(empty_response(&query, ResponseCode::ServFail, cd))
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::ResponseCode(rc))))
@@ -404,6 +455,400 @@ impl LocalRecursor {
             Err(e) => Err(anyhow!("recursive resolution failed: {e}")),
         }
     }
+}
+
+/// Maximum number of ancestor labels checked during the provably-insecure `DS` fallback.
+const MAX_DS_ANCESTOR_CHECKS: usize = 10;
+
+/// Classification of a validating `DS` lookup for a candidate ancestor zone cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsCheck {
+    /// A `DS` RRset exists at this ancestor, so the delegation is signed (or bogus).
+    /// Stop walking immediately and preserve `SERVFAIL`.
+    Present,
+    /// A cryptographically `Secure` (`AD=1`) NODATA proof from a signed parent zone proves
+    /// per RFC 4035 / RFC 6840 §4.4 that this ancestor is an unsigned (provably insecure)
+    /// delegation.
+    ProvablyInsecure,
+    /// Neither a `DS` record nor a cryptographically `Secure` insecure-delegation proof was
+    /// obtained (e.g. `Bogus`, `Insecure`, `NXDomain`, non-delegation NODATA inside a signed
+    /// zone, or lookup error). Continue walking to parent ancestors.
+    Inconclusive,
+}
+
+/// Candidate ancestor names to probe for a `DS` proof, from `qname` up to 2-label names
+/// (stopping before TLD and root), capped at [`MAX_DS_ANCESTOR_CHECKS`] names.
+fn ds_check_ancestors(qname: &Name) -> Vec<Name> {
+    let mut cur = qname.clone();
+    if !cur.is_fqdn() {
+        cur.set_fqdn(true);
+    }
+    let mut out = Vec::new();
+    while cur.num_labels() >= 2 && out.len() < MAX_DS_ANCESTOR_CHECKS {
+        out.push(cur.clone());
+        cur = cur.base_name();
+    }
+    out
+}
+
+/// Encode `bytes` in RFC 4648 base32hex without padding (`BASE32_DNSSEC`, RFC 5155).
+fn base32hex_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in bytes {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buf >> bits) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buf << (5 - bits)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+fn hash_name_to_nsec3_label(
+    alg: Nsec3HashAlgorithm,
+    salt: &[u8],
+    iterations: u16,
+    name: &Name,
+) -> Result<Label> {
+    let digest = alg
+        .hash(salt, name, iterations)
+        .map_err(|e| anyhow!("hashing NSEC3 owner {name}: {e}"))?;
+    let encoded = base32hex_encode(digest.as_ref());
+    Label::from_ascii(&encoded).map_err(|e| anyhow!("building NSEC3 label: {e}"))
+}
+
+fn nsec3_record_covers(record: &Record, nsec3: &NSEC3, target_label: &Label) -> bool {
+    let Some(owner_bytes) = record.name.iter().next() else {
+        return false;
+    };
+    let Ok(owner_label) = Label::from_raw_bytes(owner_bytes) else {
+        return false;
+    };
+    let Some(next_label) = nsec3.next_hashed_owner_name_base32() else {
+        return false;
+    };
+    if owner_label == *target_label {
+        return false;
+    }
+    if owner_label < *next_label {
+        owner_label < *target_label && *target_label < *next_label
+    } else {
+        *target_label > owner_label || *target_label < *next_label
+    }
+}
+
+/// True when a `NOERROR` NODATA response to `DS` for `ancestor` carries a cryptographically
+/// `Secure` (`Proof::Secure`) RFC 4035 / RFC 6840 §4.4 proof that `ancestor` is an unsigned
+/// delegation from a signed parent zone (and not a non-delegation owner name inside a signed
+/// zone).
+fn has_secure_insecure_delegation_proof(
+    ancestor: &Name,
+    soa: Option<&Record>,
+    authorities: &[Record],
+) -> bool {
+    let mut auths: Vec<&Record> =
+        Vec::with_capacity(authorities.len() + usize::from(soa.is_some()));
+    let has_soa_in_auth = authorities
+        .iter()
+        .any(|r| r.record_type() == RecordType::SOA);
+    if let Some(s) = soa
+        && !has_soa_in_auth
+    {
+        auths.push(s);
+    }
+    auths.extend(authorities.iter());
+
+    if auths.is_empty() || !auths.iter().all(|r| r.proof.is_secure()) {
+        return false;
+    }
+
+    // Any SOA present must belong to a strict parent zone of `ancestor`.
+    for r in &auths {
+        if r.record_type() == RecordType::SOA && (r.name == *ancestor || !r.name.zone_of(ancestor))
+        {
+            return false;
+        }
+    }
+
+    // Case 1 (RFC 6840 §4.4): matching NSEC at `ancestor` with NS set and DS/SOA unset.
+    if auths.iter().any(|r| {
+        let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &r.data else {
+            return false;
+        };
+        r.name == *ancestor
+            && nsec.type_set().contains(RecordType::NS)
+            && !nsec.type_set().contains(RecordType::DS)
+            && !nsec.type_set().contains(RecordType::SOA)
+    }) {
+        return true;
+    }
+
+    // Cases 2 & 3 (RFC 6840 §4.4 / RFC 5155): NSEC3 records from a strict parent zone.
+    let nsec3s: Vec<(&Record, &NSEC3)> = auths
+        .iter()
+        .filter_map(|r| {
+            let RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) = &r.data else {
+                return None;
+            };
+            let zone = r.name.base_name();
+            if zone == *ancestor || !zone.zone_of(ancestor) {
+                return None;
+            }
+            Some((*r, nsec3))
+        })
+        .collect();
+
+    if nsec3s.is_empty() {
+        return false;
+    }
+
+    let first_nsec3 = nsec3s[0].1;
+    let alg = first_nsec3.hash_algorithm();
+    let salt = first_nsec3.salt();
+    let iterations = first_nsec3.iterations();
+    let parent_zone = nsec3s[0].0.name.base_name();
+    if nsec3s.iter().any(|(r, n)| {
+        n.hash_algorithm() != alg
+            || n.salt() != salt
+            || n.iterations() != iterations
+            || r.name.base_name() != parent_zone
+    }) {
+        return false;
+    }
+
+    // If an NSEC3 record directly matches `ancestor`, it proves an insecure delegation iff NS is
+    // set and DS/SOA are unset. A non-delegation host inside a signed opt-out zone matches here
+    // without NS and is rejected so it can never be downgraded.
+    let Ok(ancestor_label) = hash_name_to_nsec3_label(alg, salt, iterations, ancestor) else {
+        return false;
+    };
+    if let Some((_, matched)) = nsec3s.iter().find(|(r, _)| {
+        r.name
+            .iter()
+            .next()
+            .and_then(|l| Label::from_raw_bytes(l).ok())
+            .is_some_and(|l| l == ancestor_label)
+    }) {
+        let ts = matched.type_set();
+        return ts.contains(RecordType::NS)
+            && !ts.contains(RecordType::DS)
+            && !ts.contains(RecordType::SOA);
+    }
+
+    // Otherwise check for a covering opt-out NSEC3 for `ancestor` or a next-closer ancestor
+    // strictly below `parent_zone` (RFC 5155 §8.6).
+    let mut candidate = ancestor.clone();
+    while candidate != parent_zone && parent_zone.zone_of(&candidate) {
+        let Ok(target_label) = hash_name_to_nsec3_label(alg, salt, iterations, &candidate) else {
+            return false;
+        };
+        if nsec3s
+            .iter()
+            .any(|(r, n)| n.opt_out() && nsec3_record_covers(r, n, &target_label))
+        {
+            return true;
+        }
+        candidate = candidate.base_name();
+    }
+
+    false
+}
+
+/// Classify the validating `Recursor::resolve` result of a `DS` probe for `ancestor`.
+fn classify_ds_result(
+    ancestor: &Name,
+    res: &std::result::Result<Message, RecursorError>,
+) -> DsCheck {
+    match res {
+        Ok(msg) => {
+            if msg
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::DS)
+            {
+                DsCheck::Present
+            } else if msg.metadata.response_code == ResponseCode::NoError
+                && msg.answers.is_empty()
+                && has_secure_insecure_delegation_proof(ancestor, None, &msg.authorities)
+            {
+                DsCheck::ProvablyInsecure
+            } else {
+                DsCheck::Inconclusive
+            }
+        }
+        Err(RecursorError::Negative(auth)) => {
+            if auth.is_nx_domain() {
+                return DsCheck::Inconclusive;
+            }
+            let soa = auth.soa.as_ref().map(|s| s.clone().into_record_of_rdata());
+            let auths = auth.authorities.as_deref().unwrap_or(&[]);
+            if has_secure_insecure_delegation_proof(ancestor, soa.as_ref(), auths) {
+                DsCheck::ProvablyInsecure
+            } else {
+                DsCheck::Inconclusive
+            }
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(nr)))) => {
+            if nr.response_code != ResponseCode::NoError {
+                return DsCheck::Inconclusive;
+            }
+            let soa = nr.soa.as_ref().map(|s| s.clone().into_record_of_rdata());
+            let auths = nr.authorities.as_deref().unwrap_or(&[]);
+            if has_secure_insecure_delegation_proof(ancestor, soa.as_ref(), auths) {
+                DsCheck::ProvablyInsecure
+            } else {
+                DsCheck::Inconclusive
+            }
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::Nsec {
+            response, proof, ..
+        }))) => {
+            if proof.is_secure()
+                && response.metadata.response_code == ResponseCode::NoError
+                && response.answers.is_empty()
+                && has_secure_insecure_delegation_proof(ancestor, None, &response.authorities)
+            {
+                DsCheck::ProvablyInsecure
+            } else {
+                DsCheck::Inconclusive
+            }
+        }
+        Err(_) => DsCheck::Inconclusive,
+    }
+}
+
+fn format_unchecked_result(
+    query: &Query,
+    res: std::result::Result<Message, RecursorError>,
+    dnssec_ok: bool,
+    cd: bool,
+) -> Option<Message> {
+    match res {
+        Ok(mut msg) => Some(finalize_positive(query, &mut msg, false, cd)),
+        Err(RecursorError::Negative(auth)) => {
+            let rcode = if auth.is_nx_domain() {
+                ResponseCode::NXDomain
+            } else {
+                ResponseCode::NoError
+            };
+            Some(build_negative_response(
+                query,
+                rcode,
+                auth.soa.map(|s| s.into_record_of_rdata()),
+                auth.authorities.as_deref(),
+                false,
+                dnssec_ok,
+                cd,
+            ))
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(nr)))) => {
+            Some(build_negative_response(
+                query,
+                nr.response_code,
+                nr.soa.map(|s| s.into_record_of_rdata()),
+                nr.authorities.as_deref(),
+                false,
+                dnssec_ok,
+                cd,
+            ))
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::Nsec { response, .. }))) => {
+            let mut msg = response.into_message();
+            if msg.queries.is_empty() {
+                msg.add_query(query.clone());
+            }
+            msg.metadata.authoritative = false;
+            msg.metadata.recursion_available = true;
+            msg.metadata.checking_disabled = cd;
+            msg.metadata.authentic_data = false;
+            if !dnssec_ok {
+                strip_dnssec_records(&mut msg.authorities);
+            }
+            Some(msg)
+        }
+        Err(RecursorError::Net(NetError::Dns(DnsError::ResponseCode(rc))))
+            if rc != ResponseCode::ServFail =>
+        {
+            Some(empty_response(query, rc, cd))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Work around `hickory-net 0.26.4`'s `find_ds_records` walking past an unsigned zone whose
+/// authoritative server omits apex `NS` records (returning NODATA + child SOA for `zone NS`).
+///
+/// When strict DNSSEC validation produces `Bogus`/`SERVFAIL`, walk ancestor names from
+/// `query.name` up to 2-label names (stopping before TLD and root) and query the strictly
+/// validating recursor (`rec`) for `DS`:
+/// - If any ancestor returns an actual `DS` record, stop immediately and return `None` so
+///   `SERVFAIL` is preserved.
+/// - If an ancestor returns a cryptographically `Secure` (`AD=1`) NODATA proof from a signed
+///   parent zone proving an insecure delegation (RFC 4035 / RFC 6840 §4.4), retry `query`
+///   through `unchecked` (`validating = false`, `AD = 0`) within the remaining `deadline`.
+/// - Otherwise return `None` so `SERVFAIL` is preserved.
+async fn retry_if_provably_insecure(
+    rec: &Recursor<TokioRuntimeProvider>,
+    unchecked: &Recursor<TokioRuntimeProvider>,
+    query: &Query,
+    dnssec_ok: bool,
+    cd: bool,
+    deadline: Instant,
+) -> Option<Message> {
+    let mut provably_insecure = false;
+
+    for ancestor in ds_check_ancestors(&query.name) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let ds_query = Query::query(ancestor.clone(), RecordType::DS);
+        let Ok(res) = tokio::time::timeout(rem, rec.resolve(ds_query, Instant::now(), true)).await
+        else {
+            return None;
+        };
+
+        match classify_ds_result(&ancestor, &res) {
+            DsCheck::Present => return None,
+            DsCheck::ProvablyInsecure => {
+                tracing::debug!(
+                    qname = %query.name,
+                    qtype = %query.query_type,
+                    zone = %ancestor,
+                    "DS non-existence cryptographically proven by signed parent; retrying via unchecked recursor"
+                );
+                provably_insecure = true;
+                break;
+            }
+            DsCheck::Inconclusive => continue,
+        }
+    }
+
+    if !provably_insecure {
+        return None;
+    }
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    let res = tokio::time::timeout(
+        rem,
+        unchecked.resolve(query.clone(), Instant::now(), dnssec_ok),
+    )
+    .await
+    .ok()?;
+
+    format_unchecked_result(query, res, dnssec_ok, cd)
 }
 
 /// True when `authorities` has a SOA whose owner is NOT an ancestor of `qname`.
@@ -866,5 +1311,306 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         let qname = Name::from_ascii("auth.clickhouse.cloud.").unwrap();
         assert!(has_foreign_soa(&[cf_soa], &qname));
         assert!(!has_foreign_soa(&[same_soa], &qname));
+    }
+
+    #[test]
+    fn ds_check_ancestors_walks_to_two_labels_and_caps_depth() {
+        assert!(ds_check_ancestors(&Name::root()).is_empty());
+        assert!(ds_check_ancestors(&Name::from_ascii("example.").unwrap()).is_empty());
+
+        let two = Name::from_ascii("unsigned.example.").unwrap();
+        assert_eq!(ds_check_ancestors(&two), vec![two.clone()]);
+
+        // Non-FQDN input is normalized to FQDN.
+        let non_fqdn = Name::from_ascii("sub.unsigned.example").unwrap();
+        assert_eq!(
+            ds_check_ancestors(&non_fqdn),
+            vec![
+                Name::from_ascii("sub.unsigned.example.").unwrap(),
+                Name::from_ascii("unsigned.example.").unwrap(),
+            ]
+        );
+
+        // Deep names are bounded by MAX_DS_ANCESTOR_CHECKS.
+        let deep =
+            Name::from_ascii("l1.l2.l3.l4.l5.l6.l7.l8.l9.l10.l11.unsigned.example.").unwrap();
+        let ancestors = ds_check_ancestors(&deep);
+        assert_eq!(ancestors.len(), MAX_DS_ANCESTOR_CHECKS);
+        assert_eq!(ancestors[0], deep);
+        assert!(ancestors.iter().all(|n| n.num_labels() >= 2));
+    }
+
+    #[test]
+    fn base32hex_matches_rfc5155_vector() {
+        // RFC 5155 Appendix A: H("example.", salt=0xaabbccdd, iterations=12)
+        let name = Name::from_ascii("example.").unwrap();
+        let label = hash_name_to_nsec3_label(
+            Nsec3HashAlgorithm::SHA1,
+            &[0xaa, 0xbb, 0xcc, 0xdd],
+            12,
+            &name,
+        )
+        .unwrap();
+        assert_eq!(
+            label,
+            Label::from_ascii("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom").unwrap()
+        );
+    }
+
+    #[test]
+    fn classify_ds_result_enforces_secure_insecure_delegation_proof() {
+        use hickory_proto::dnssec::rdata::{DS, NSEC};
+        use hickory_proto::dnssec::{Algorithm, DigestType};
+        use hickory_resolver::net::NoRecords;
+
+        let zone = Name::from_ascii("no-apex-ns.example.").unwrap();
+        let parent = Name::from_ascii("example.").unwrap();
+        let ds_query = Query::query(zone.clone(), RecordType::DS);
+
+        let make_soa = |owner: &Name, proof: Proof| {
+            let mut r = Record::from_rdata(
+                owner.clone(),
+                300,
+                hickory_proto::rr::rdata::SOA::new(
+                    Name::from_ascii("ns1.example.").unwrap(),
+                    Name::from_ascii("hostmaster.example.").unwrap(),
+                    1,
+                    3600,
+                    600,
+                    86400,
+                    300,
+                ),
+            );
+            r.proof = proof;
+            r
+        };
+
+        // 1. Present DS record -> DsCheck::Present (even if Bogus or Insecure; never downgrade).
+        for proof in [Proof::Secure, Proof::Bogus, Proof::Insecure] {
+            let mut ds_rec = Record::from_rdata(
+                zone.clone(),
+                300,
+                RData::DNSSEC(DNSSECRData::DS(DS::new(
+                    12345,
+                    Algorithm::ECDSAP256SHA256,
+                    DigestType::SHA256,
+                    vec![0xab; 32],
+                ))),
+            );
+            ds_rec.proof = proof;
+            let mut msg = Message::response(1, OpCode::Query);
+            msg.add_answer(ds_rec);
+            assert_eq!(classify_ds_result(&zone, &Ok(msg)), DsCheck::Present);
+        }
+
+        // 2. Secure NSEC matching `zone` with NS present and DS/SOA absent -> ProvablyInsecure.
+        let mut nsec_deleg = Record::from_rdata(
+            zone.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("other.example.").unwrap(),
+                [RecordType::NS],
+            ))),
+        );
+        nsec_deleg.proof = Proof::Secure;
+        let mut nr_nsec = NoRecords::new(ds_query.clone(), ResponseCode::NoError);
+        nr_nsec.soa = Some(Box::new(make_soa(&parent, Proof::Secure)));
+        nr_nsec.authorities = Some(vec![nsec_deleg.clone()].into());
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(
+                    nr_nsec
+                ))))
+            ),
+            DsCheck::ProvablyInsecure
+        );
+
+        // 3. Secure NSEC matching `zone` WITHOUT NS (normal host inside signed zone) -> Inconclusive.
+        let mut nsec_host = Record::from_rdata(
+            zone.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("other.example.").unwrap(),
+                [RecordType::A, RecordType::RRSIG, RecordType::NSEC],
+            ))),
+        );
+        nsec_host.proof = Proof::Secure;
+        let mut nr_host = NoRecords::new(ds_query.clone(), ResponseCode::NoError);
+        nr_host.soa = Some(Box::new(make_soa(&parent, Proof::Secure)));
+        nr_host.authorities = Some(vec![nsec_host].into());
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(
+                    nr_host
+                ))))
+            ),
+            DsCheck::Inconclusive
+        );
+
+        // 4. Secure NSEC3 covering `zone` with opt-out -> ProvablyInsecure; without opt-out -> Inconclusive.
+        let zone_hash = Nsec3HashAlgorithm::SHA1.hash(&[], &zone, 0).unwrap();
+        let mut owner_bytes = zone_hash.as_ref().to_vec();
+        let mut next_bytes = zone_hash.as_ref().to_vec();
+        // Construct a single-step span strictly bracketing `zone_hash` (wrapping if needed).
+        owner_bytes[0] = owner_bytes[0].wrapping_sub(1);
+        next_bytes[0] = next_bytes[0].wrapping_add(1);
+        let owner_name =
+            Name::from_ascii(format!("{}.{}", base32hex_encode(&owner_bytes), parent)).unwrap();
+
+        let make_nsec3_nr =
+            |owner: Name, next: Vec<u8>, opt_out: bool, types: &[RecordType], proof: Proof| {
+                let mut nsec3_rec = Record::from_rdata(
+                    owner,
+                    300,
+                    RData::DNSSEC(DNSSECRData::NSEC3(
+                        NSEC3::try_new(
+                            Nsec3HashAlgorithm::SHA1,
+                            opt_out,
+                            0,
+                            vec![],
+                            next,
+                            types.iter().copied(),
+                        )
+                        .unwrap(),
+                    )),
+                );
+                nsec3_rec.proof = proof;
+                let mut nr = NoRecords::new(ds_query.clone(), ResponseCode::NoError);
+                nr.soa = Some(Box::new(make_soa(&parent, proof)));
+                nr.authorities = Some(vec![nsec3_rec].into());
+                Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(
+                    nr,
+                ))))
+            };
+
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &make_nsec3_nr(
+                    owner_name.clone(),
+                    next_bytes.clone(),
+                    true,
+                    &[],
+                    Proof::Secure
+                )
+            ),
+            DsCheck::ProvablyInsecure
+        );
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &make_nsec3_nr(
+                    owner_name.clone(),
+                    next_bytes.clone(),
+                    false,
+                    &[],
+                    Proof::Secure
+                )
+            ),
+            DsCheck::Inconclusive
+        );
+        // Insecure or Bogus proof on the same NSEC3 must NOT trigger ProvablyInsecure.
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &make_nsec3_nr(
+                    owner_name.clone(),
+                    next_bytes.clone(),
+                    true,
+                    &[],
+                    Proof::Insecure
+                )
+            ),
+            DsCheck::Inconclusive
+        );
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &make_nsec3_nr(owner_name, next_bytes.clone(), true, &[], Proof::Bogus)
+            ),
+            DsCheck::Inconclusive
+        );
+
+        // 5. Matching NSEC3 at `zone` with NS -> ProvablyInsecure; without NS (even opt-out=true) -> Inconclusive.
+        let matching_owner = Name::from_ascii(format!(
+            "{}.{}",
+            base32hex_encode(zone_hash.as_ref()),
+            parent
+        ))
+        .unwrap();
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &make_nsec3_nr(
+                    matching_owner.clone(),
+                    next_bytes.clone(),
+                    false,
+                    &[RecordType::NS],
+                    Proof::Secure
+                )
+            ),
+            DsCheck::ProvablyInsecure
+        );
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &make_nsec3_nr(
+                    matching_owner,
+                    next_bytes,
+                    true,
+                    &[RecordType::A, RecordType::RRSIG],
+                    Proof::Secure
+                )
+            ),
+            DsCheck::Inconclusive
+        );
+
+        // 6. NXDomain, child-owned SOA, DnssecBogus, and non-Secure Ok NODATA -> Inconclusive.
+        let mut nr_nx = NoRecords::new(ds_query.clone(), ResponseCode::NXDomain);
+        nr_nx.soa = Some(Box::new(make_soa(&parent, Proof::Secure)));
+        nr_nx.authorities = Some(vec![nsec_deleg.clone()].into());
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(
+                    nr_nx
+                ))))
+            ),
+            DsCheck::Inconclusive
+        );
+
+        let mut nr_self_soa = NoRecords::new(ds_query, ResponseCode::NoError);
+        nr_self_soa.soa = Some(Box::new(make_soa(&zone, Proof::Secure)));
+        nr_self_soa.authorities = Some(vec![nsec_deleg.clone()].into());
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(
+                    nr_self_soa
+                ))))
+            ),
+            DsCheck::Inconclusive
+        );
+
+        assert_eq!(
+            classify_ds_result(
+                &zone,
+                &Err(RecursorError::Net(NetError::Dns(DnsError::DnssecBogus)))
+            ),
+            DsCheck::Inconclusive
+        );
+
+        for proof in [Proof::Bogus, Proof::Insecure] {
+            let mut rec = nsec_deleg.clone();
+            rec.proof = proof;
+            let mut ok_nodata = Message::response(1, OpCode::Query);
+            ok_nodata.add_authority(rec);
+            assert_eq!(
+                classify_ds_result(&zone, &Ok(ok_nodata)),
+                DsCheck::Inconclusive
+            );
+        }
     }
 }
