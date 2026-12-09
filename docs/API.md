@@ -185,6 +185,7 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 | GET | `/triage?client=IP&since=5m&limit=10` | `{client, since_secs, candidates: [{domain, count, last_seen, rule, group, cname_chain, score, suggestion}]}`: ranks recent blocked domains for `client` within `since` (`limit` 1..100, default 10), filtering common telemetry/ad noise and enriching top candidates via `explain`. Uses the query-log plugin or built-in `querylog` (`404` when neither is configured). |
 | GET | `/upstreams` | `{strategy, divergence_total, dnssec_check, upstreams: [{upstream, state, score, latency_ms, error_rate, timeout_rate, divergence_rate, queries, failures, consecutive_failures, ejections, divergences, dnssec: {validates: true\|false\|null, checked_at, detail, regressed}}]}`. `dnssec` comes from the background `upstream.dnssec_check` (`validates: null` = unknown / not checked yet, `regressed` = validated before, does not now). |
 | GET | `/upstreams/{label}/failures` | `{upstream, failures: [{ts, qname, qtype, client, kind, message, rcode, elapsed_ms}]}`: last 50 failures of a configured upstream, newest first. `label` is the URL-encoded `upstream` from `/upstreams` (e.g. `udp%3A%2F%2F9.9.9.9%3A53`); unknown -> 404. `kind`: `error` (transport), `timeout`, `servfail`, `refused` (`rcode` set for the last two). `ts` is unix ms. In memory only, recorded on the failure path only. `client` is `null` (not tracked at the upstream layer yet). |
+| GET | `/recursor` | `RecursorApiResp`: `{enabled, mode: forward\|recursive, snapshot: RecursorSnapshot \| null, cache_hit_ratio: number \| null}` (read role). `snapshot` is `null` in `forward` mode and otherwise reports lock-free `LocalRecursor` configuration and counters: `{dnssec, ipv4_only_mode: configured\|auto-detected\|off, roots, ns_cache_size, record_cache_size, validation_cache_size, queries_total, dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_ds_fallback, cname_revalidated, timeouts, errors, primed, primed_at_unix, prime_ok, prime_failed, prime_elapsed_ms}`. `cache_hit_ratio` is `hits / (hits + misses)` (`null` before any cache lookup). Prometheus: `warren_recursor_*` (emitted only in `recursive` mode). |
 | GET | `/ratelimit` | `{enabled, qps, burst, action, limit_private, exempt, limited_total, tracked_clients, evicted_total, clients: [{client, limited, tokens, limiting}]}`: per-client rate limit (`ratelimit`, off by default), top 50 limited clients (most limited first). `limiting` = limited within the last 2 s. |
 | GET | `/cache` | `{scope: "node", enabled, total, negative, stale, matched, entries: [{domain, record_type, variant, status, answers, answers_truncated, remaining_ttl, stale, stale_servable}], next_cursor}` (read role). |
 | POST | `/cache/purge` | Body `{domain}` → `{domain, removed, scope: "node"}` (admin). Exact hostname, all cached types, classes, DNSSEC and other key variants. |
@@ -436,6 +437,47 @@ that decided). Block rules match on the logged rule, so a list entry with the sa
 | GET | `/rules/stale?days=30&all=false` | none | `{days, querylog_plugin, retention_days, history_start_ms, history_shorter_than_window, checked, rules: [StaleRule], hash}`. Default: unused only, oldest last hit first; `all=true` adds active rules |
 | POST | `/rules/stale/remove` (admin) | `{rules: [{kind, name, group?, schedule?}], hash?}` | `{removed: [{kind, name, group?, schedule?, file}], config_hash}`. Removes each element in place in the file that defines it (comment-preserving), all or nothing, one reload + snapshot. `404` if a rule is not in the config, `409` on a stale `hash` |
 
+## Authoritative zones & TSIG
+
+Hosted `primary`, `secondary`, and `stub` DNS zones (`zones[]`) and RFC 8945 TSIG keys (`tsig_keys[]`, implementation: `src/api/zones.rs`).
+
+- **RBAC:** `read` tokens may call the `GET` endpoints (`/zones`, `/zones/{name}`, `/zones/{name}/export`, `/zones/{name}/dnssec`, `/tsig`). Every `POST`, `PUT`, and `DELETE` endpoint requires `admin`.
+- **Split-horizon scoping:** zones may set `views` (top-level `views[]` names) and/or `clients` (CIDRs), allowing multiple zones to share the same apex name. When disambiguating scoped variants on `/zones/{name}*`, pass `?key=<canonical-key>` (or a pipe selector `<apex>|<views>|<clients>`, `<apex>|<view>`, `<apex>|<cidr>`, or `<apex>|` for the unscoped default).
+- **`ANAME` / `ALIAS` flattening:** primary zones accept `rtype: "ANAME"` (or `"ALIAS"`) inline, via `/records`, and in BIND import/export to synthesize `A`/`AAAA` answers at the zone apex (or any owner) by resolving the target FQDN through the pipeline.
+- **Secondary / Stub primaries:** `primaries[]` accepts `ip`, `ip:port`, `tcp://ip[:port]`, or `tls://ip[:853][#sni]` for RFC 9103 XFR-over-TLS (XoT) on secondary zones.
+
+`ZoneSummary = {name, kind: primary|secondary|stub, enabled, serial, record_count, default_ttl, file?, primaries, dnssec_enabled, dnssec_signed, sig_expiration?, last_sync_unix?, last_error?, allow_transfer_count, allow_update_count, also_notify_count, views, clients}`.
+`ZoneDetailResp = {hash, config: ZoneConfig, serial, record_count, live_records: [{name, rtype, ttl, value}], dnssec: ZoneDnssecStatus | null, sync: {last_sync_unix?, last_error?, last_notify_unix?} | null}`.
+`ZoneDnssecStatus = {enabled, algorithm: ecdsa-p256-sha256|ecdsa-p384-sha384|ed25519, nsec3, keys: [{key_tag, role: ksk|zsk, state: active|published|retiring, algorithm, flags, created_at_unix, dnskey_rdata}], ds_records: [{key_tag, algorithm, digest_type, digest_hex, bind_record}], sig_inception?, sig_expiration?, needs_resign}` (public metadata only; private keys are never returned).
+
+| method | path | body / query | response |
+|---|---|---|---|
+| GET | `/zones` | none (read) | `ZonesListResp`: `{hash, zones: [ZoneSummary]}` |
+| POST | `/zones` | `ZoneWriteReq` `{hash?, zone: ZoneConfig}` (admin) | `ZoneDetailResp` (`400` invalid records/config, `409` duplicate zone or stale `hash`) |
+| GET | `/zones/{name}` | `?key?` (read) | `ZoneDetailResp` (`404` unknown zone) |
+| PUT | `/zones/{name}` | `ZoneWriteReq` `{hash?, zone: ZoneConfig}`, `?key?` (admin) | `ZoneDetailResp` (`404` unknown, `409` duplicate key or stale `hash`) |
+| DELETE | `/zones/{name}` | `?hash?&key?` (admin) | `ZoneOkResp`: `{ok: true, hash}` (`404` unknown, `409` stale `hash`) |
+| POST | `/zones/{name}/records` | `ZoneRecordAddReq` `{record: {name, rtype, ttl?, value}}`, `?key?` (admin) | `ZoneDetailResp`. Primary zones only; supports `ANAME`/`ALIAS`, bumps SOA serial, updates file or inline config, re-signs if DNSSEC is enabled, and emits `NOTIFY` |
+| DELETE | `/zones/{name}/records` | `ZoneRecordDeleteReq` `{name, rtype, value?}`, `?key?` (admin) | `ZoneDetailResp`. Primary zones only (refuses apex `SOA`); omitting `value` removes the whole RRset at `(name, rtype)` (`404` if no matching record) |
+| GET | `/zones/{name}/export` | `?key?` (read) | `ZoneExportResp`: `{zone, serial, bind}` (BIND master format including `ANAME` records) |
+| POST | `/zones/{name}/import` | `ZoneImportReq` `{bind, replace?: true}`, `?key?` (admin) | `ZoneDetailResp`. Primary zones only; parses BIND master text (including `ANAME`), replaces (`replace: true`, default) or merges (`replace: false`), re-signs if DNSSEC is enabled, and emits `NOTIFY` |
+| POST | `/zones/{name}/transfer` | `?key?` (admin) | `ZoneTransferResp`: `{ok: true, serial}`. Secondary zones only; triggers an immediate AXFR/IXFR (including `tls://` XoT) from `primaries` (`502 transfer_failed` on error) |
+| POST | `/zones/{name}/notify` | `?key?` (admin) | `ZoneNotifyResp`: `{sent: [{addr, ok, error?}]}`. Sends RFC 1996 `NOTIFY` to every configured `also_notify` target |
+| POST | `/zones/{name}/replicate-peer` | `ReplicatePeerReq` `{peer?, use_tls?, primary_addr?}` (body optional), `?key?` (admin) | `ReplicatePeerResp`: `{ok, peer, tsig_key, primary_addr, secondary_created, notified}`. Primary zones only; one-click HA setup that ensures a shared `ha-zone-sync` TSIG key on both nodes, adds `allow_transfer` + `also_notify` locally, creates/updates a matching `secondary` zone on the peer (`tls://<ip>:853` when `use_tls: true`, preserving `views`/`clients`), and sends an immediate `NOTIFY` (`502 peer_error` on peer failure) |
+| GET | `/zones/{name}/dnssec` | `?key?` (read) | `ZoneDnssecStatus` (`404` unknown zone) |
+| POST | `/zones/{name}/dnssec/sign` | `?key?` (admin) | `ZoneDnssecStatus`. Primary zones only; forces immediate signing and emits `NOTIFY` |
+| POST | `/zones/{name}/dnssec/rollover` | `DnssecRolloverReq` `{kind: "zsk"\|"ksk"}`, `?key?` (admin) | `ZoneDnssecStatus`. Primary zones only; advances a ZSK or KSK rollover, re-signs, and emits `NOTIFY` |
+
+### TSIG keys
+
+`TsigKeyMeta = {name, algorithm: hmac-sha256|hmac-sha384|hmac-sha512, source}` where `source` is `inline`, `env:VAR`, or `file:PATH`. **Secret material is never returned by `GET /tsig`.**
+
+| method | path | body / query | response |
+|---|---|---|---|
+| GET | `/tsig` | none (read) | `TsigListResp`: `{hash, keys: [TsigKeyMeta]}` (metadata only; secrets are never returned) |
+| POST | `/tsig` | `TsigCreateReq` `{hash?, name, algorithm?, secret?, secret_env?, secret_file?, generate?}` (admin) | `TsigCreateResp`: `{hash, key: TsigKeyMeta, generated_secret: string \| null}`. Set exactly one of `secret`, `secret_env`, or `secret_file`, or set `generate: true` to generate a random 32-byte base64 key returned **once** in `generated_secret` (`null` otherwise). `409` duplicate name or stale `hash` |
+| DELETE | `/tsig/{name}` | `?hash?` (admin) | `ZoneOkResp`: `{ok: true, hash}` (`400` if still referenced by any zone's `primary_tsig`, `allow_transfer`, `allow_update`, or `also_notify`; `404` unknown; `409` stale `hash`) |
+
 ## Config, snapshots, history
 
 | method | path | body | response |
@@ -539,13 +581,13 @@ config keyed as `config.jsonc`), also exposed as `sync_hash` on `GET /health`.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/cluster/sync` | none | `SyncStatus`: `{mode, node, hash, pending, token_configured, last_push, last_receive, peers: [{url, node, hash, status: unknown\|in_sync\|conflict\|error, error, last_ok}], conflicts: [{peer, ours, theirs, direction: push\|receive, at}]}` |
+| GET | `/cluster/sync` (alias `/sync/status`) | none | `SyncStatus`: `{mode, node, hash, pending, token_configured, sync_dnssec_keys, last_push, last_receive, peers: [{url, node, hash, status: unknown\|in_sync\|conflict\|error, error, last_ok}], conflicts: [{peer, ours, theirs, direction: push\|receive, at}]}` |
 | POST | `/cluster/sync` | `{force?}` (body optional) | push now: `{results: [{peer, result: applied\|in_sync\|conflict\|error, hash, error}], status}`. `force` overwrites peers that diverged. `409` if mode is `off` or no `cluster.peer_token_file` |
 | POST | `/cluster/sync/pull` | `{peer?}` (default first peer) | fetch the peer's shared files and apply them here (overwrites local divergence): `{applied, hash, peer, status}` |
-| PUT | `/cluster/sync/mode` | `{mode: auto\|manual\|off}` | sets `cluster.sync.mode` in this node's `local.jsonc` (comments kept), reloads, returns `SyncStatus` |
-| POST | `/cluster/sync/receive` | `SyncPayload` `{node, dir, files, hash, history, force}` | peer endpoint (admin = the peer token). `{applied, hash, node}`; `409 sync_conflict` with `error.theirs` (receiver hash) when the receiver's hash is not in `history`; `400` if the files do not validate with the receiver's `local.jsonc` |
+| PUT | `/cluster/sync/mode` (alias `/sync/mode`) | `{mode?: auto\|manual\|off, sync_dnssec_keys?: bool}` (at least one required) | updates `cluster.sync.mode` and/or `cluster.sync.sync_dnssec_keys` in this node's `local.jsonc` (comments kept), reloads, returns `SyncStatus` |
+| POST | `/cluster/sync/receive` | `SyncPayload` `{node, dir, files, hash, history, force, dnssec_keys?}` | peer endpoint (admin = the peer token). `{applied, hash, node}`; `409 sync_conflict` with `error.theirs` (receiver hash) when the receiver's hash is not in `history`; `400` if the files do not validate with the receiver's `local.jsonc`. When `cluster.sync.sync_dnssec_keys` is `true`, `dnssec_keys` (`{ "<zone>/<file>": "<base64>" }`) is included in the payload and shared hash and written atomically (`0700`/`0600`) to `state_dir/dnssec/` so HA primary nodes sign with identical KSK/ZSK keys |
 | POST | `/cluster/sync/temp-rules` | `TempRulesPayload` `{node, rules: [TempRule]}` | peer endpoint (admin = the peer token). Applies peer temporary rules idempotently: `{applied: true, added, removed, count}`; `409` if `cluster.sync.mode == off` or `cluster.sync.sync_temp_rules` is `false` |
-| GET | `/cluster/sync/export` | none (admin) | `SyncPayload` of this node (used by `pull`) |
+| GET | `/cluster/sync/export` | none (admin) | `SyncPayload` of this node (used by `pull`; includes `dnssec_keys` when `sync_dnssec_keys` is `true`) |
 
 Times are unix seconds. A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
 snapshots and the config-history plugin record it, and the `config-reloaded` event carries `origin: "peer"`.
