@@ -1179,6 +1179,9 @@ fn schema_lists_types() {
         "ZonesListResp",
         "ZoneDetailResp",
         "TsigListResp",
+        "RecursorApiResp",
+        "ReplicatePeerReq",
+        "ReplicatePeerResp",
     ] {
         assert!(v["types"].get(t).is_some(), "{t}");
     }

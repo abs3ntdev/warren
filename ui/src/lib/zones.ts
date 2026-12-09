@@ -11,6 +11,7 @@ export const RECORD_TYPES: RecordTypeSpec[] = [
 	{ type: 'A', placeholder: '192.168.1.10', hint: 'IPv4 address' },
 	{ type: 'AAAA', placeholder: '2001:db8::10', hint: 'IPv6 address' },
 	{ type: 'CNAME', placeholder: 'target.example.com.', hint: 'Canonical target hostname' },
+	{ type: 'ANAME', placeholder: 'ingress.example.com.', hint: 'Apex alias / CNAME flattening (A/AAAA)' },
 	{ type: 'NS', placeholder: 'ns1.example.com.', hint: 'Authoritative nameserver hostname' },
 	{ type: 'TXT', placeholder: '"v=spf1 -all"', hint: 'Text string(s), quote spaces' },
 	{ type: 'MX', placeholder: '10 mail.example.com.', hint: 'Preference and mail exchange host' },
@@ -23,6 +24,7 @@ export const RECORD_TYPES: RecordTypeSpec[] = [
 	{ type: 'NAPTR', placeholder: '100 10 "u" "E2U+sip" "!^.*$!sip:info@example.com!" .', hint: 'Order, pref, flags, service, regexp, replacement' }
 ];
 
+export const ZONE_RECORD_TYPES = RECORD_TYPES;
 export const RECORD_TYPE_MAP: Record<string, RecordTypeSpec> = Object.fromEntries(RECORD_TYPES.map((r) => [r.type, r]));
 
 export const DNSSEC_ALGORITHMS: { value: DnssecAlgorithm; label: string; rfc: string }[] = [
@@ -96,7 +98,9 @@ export function defaultZoneConfig(name = '', kind: ZoneKind = 'primary'): ZoneCo
 		allow_transfer: [],
 		also_notify: [],
 		allow_update: [],
-		dnssec: defaultDnssecConfig()
+		dnssec: defaultDnssecConfig(),
+		views: [],
+		clients: []
 	};
 }
 

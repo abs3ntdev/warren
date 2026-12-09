@@ -3,6 +3,7 @@
 	import { fmtAgo, fmtDateTime } from '#lib/format.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type {
+		ReplicatePeerResp,
 		TsigKeyMeta,
 		ZoneAclEntry,
 		ZoneConfig,
@@ -37,6 +38,8 @@
 	let allowTransfer = $state<{ cidr: string; tsig_key: string }[]>([]);
 	let allowUpdate = $state<{ cidr: string; tsig_key: string }[]>([]);
 	let alsoNotify = $state<{ addr: string; tsig_key: string }[]>([]);
+	let viewsText = $state('');
+	let clientsText = $state('');
 
 	let saving = $state(false);
 	let transferring = $state(false);
@@ -45,6 +48,13 @@
 	let saveError = $state('');
 	let conflict = $state(false);
 	let dirty = $state(false);
+
+	// Replicate to HA peer state (Primary zones)
+	let repUseTls = $state(false);
+	let repPrimaryAddr = $state('');
+	let replicating = $state(false);
+	let replicateResult = $state<ReplicatePeerResp | null>(null);
+	let replicateError = $state('');
 
 	const isPrimary = $derived(detail.config.kind === 'primary');
 	const isSecondary = $derived(detail.config.kind === 'secondary');
@@ -63,20 +73,46 @@
 		allowTransfer = c.allow_transfer.map((e) => ({ cidr: e.cidr ?? '', tsig_key: e.tsig_key ?? '' }));
 		allowUpdate = c.allow_update.map((e) => ({ cidr: e.cidr ?? '', tsig_key: e.tsig_key ?? '' }));
 		alsoNotify = c.also_notify.map((t) => ({ addr: t.addr, tsig_key: t.tsig_key ?? '' }));
+		viewsText = (c.views ?? []).join(', ');
+		clientsText = (c.clients ?? []).join(', ');
 		saveError = '';
 		conflict = false;
 		dirty = false;
 	}
 
 	let syncedKey = $state('');
+	let syncedZoneName = $state('');
 	$effect(() => {
 		const key = `${detail.config.name}|${detail.hash}|${detail.serial}`;
 		if (key !== syncedKey) {
+			const zoneChanged = detail.config.name !== syncedZoneName;
 			syncedKey = key;
+			syncedZoneName = detail.config.name;
 			notifyResults = null;
+			if (zoneChanged) {
+				replicateResult = null;
+				replicateError = '';
+				repUseTls = false;
+				repPrimaryAddr = '';
+			}
 			hydrate(detail);
 		}
 	});
+
+	function parseCsvList(raw: string): string[] {
+		const seen = new Set<string>();
+		const out: string[] = [];
+		for (const item of raw.split(/[,\r\n]+/)) {
+			const trimmed = item.trim();
+			if (!trimmed || seen.has(trimmed)) continue;
+			seen.add(trimmed);
+			out.push(trimmed);
+		}
+		return out;
+	}
+
+	const parsedViews = $derived(parseCsvList(viewsText));
+	const parsedClients = $derived(parseCsvList(clientsText));
 
 	function markDirty() {
 		dirty = true;
@@ -147,7 +183,9 @@
 			primary_tsig: isSecondary ? primaryTsig.trim() || null : null,
 			allow_transfer: isPrimary || isSecondary ? cleanAcl(allowTransfer) : [],
 			allow_update: isPrimary ? cleanAcl(allowUpdate) : [],
-			also_notify: isPrimary ? cleanNotify(alsoNotify) : []
+			also_notify: isPrimary ? cleanNotify(alsoNotify) : [],
+			views: parseCsvList(viewsText),
+			clients: parseCsvList(clientsText)
 		};
 
 		saving = true;
@@ -206,6 +244,28 @@
 			notifying = false;
 		}
 	}
+
+	async function replicateToPeer() {
+		if (!canWrite || !isPrimary) return;
+		replicating = true;
+		replicateError = '';
+		replicateResult = null;
+		try {
+			const primaryAddr = repPrimaryAddr.trim();
+			const res = await api.replicateZoneToPeer(detail.config.name, {
+				use_tls: repUseTls,
+				...(primaryAddr ? { primary_addr: primaryAddr } : {})
+			});
+			replicateResult = res;
+			app.notify(`Replicated ${detail.config.name} to ${res.peer}`);
+			await onreload();
+		} catch (err) {
+			replicateError = errText(err);
+			app.notify(replicateError, 'err');
+		} finally {
+			replicating = false;
+		}
+	}
 </script>
 
 <form class="space-y-5" onsubmit={save}>
@@ -237,6 +297,50 @@
 				<input class="input w-full font-mono text-xs" placeholder="/etc/warren/zones/example.zone" bind:value={filePath} oninput={markDirty} {disabled} />
 			</label>
 		</div>
+	</section>
+
+	<!-- Split-Horizon Scope (Views & Client CIDRs) -->
+	<section class="space-y-3 border-t border-line pt-4" data-testid="zone-scope">
+		<div>
+			<h3 class="label">Split-horizon scope (Views &amp; Client CIDRs)</h3>
+			<p class="text-xs text-muted">
+				Limit this zone to specific DNS views or client subnets (e.g. LAN vs VPN). Leave both empty to serve all clients.
+			</p>
+		</div>
+		<div class="grid gap-3 sm:grid-cols-2">
+			<label class="block space-y-1">
+				<span class="label">Views (comma-separated)</span>
+				<input
+					class="input w-full font-mono text-xs"
+					placeholder="lan, vpn"
+					aria-label="Zone views"
+					bind:value={viewsText}
+					oninput={markDirty}
+					{disabled}
+				/>
+			</label>
+			<label class="block space-y-1">
+				<span class="label">Client CIDRs (comma-separated)</span>
+				<input
+					class="input w-full font-mono text-xs"
+					placeholder="192.168.0.0/16, 10.8.0.0/24"
+					aria-label="Zone client CIDRs"
+					bind:value={clientsText}
+					oninput={markDirty}
+					{disabled}
+				/>
+			</label>
+		</div>
+		{#if parsedViews.length || parsedClients.length}
+			<div class="flex flex-wrap items-center gap-1.5">
+				{#each parsedViews as v (v)}
+					<span class="chip bg-purple-500/15 text-purple-400">view:{v}</span>
+				{/each}
+				{#each parsedClients as cidr (cidr)}
+					<span class="chip font-mono bg-cache/15 text-cache">{cidr}</span>
+				{/each}
+			</div>
+		{/if}
 	</section>
 
 	{#if isPrimary}
@@ -290,10 +394,11 @@
 				<div>
 					<h3 class="label">Primary servers</h3>
 					<p class="text-xs text-muted">
+						Supports <span class="font-mono">ip[:53]</span>, <span class="font-mono">tcp://ip[:53]</span>, or RFC 9103 XoT <span class="font-mono">tls://ip[:853][#sni]</span>.
 						{#if detail.sync?.last_sync_unix}
-							Last synced {fmtAgo(detail.sync.last_sync_unix)} ({fmtDateTime(detail.sync.last_sync_unix)})
+							· Last synced {fmtAgo(detail.sync.last_sync_unix)} ({fmtDateTime(detail.sync.last_sync_unix)})
 						{:else}
-							Not synced yet
+							· Not synced yet
 						{/if}
 					</p>
 				</div>
@@ -315,7 +420,7 @@
 					<div class="flex gap-2">
 						<input
 							class="input flex-1 font-mono text-xs"
-							placeholder="192.168.0.53:53"
+							placeholder="192.168.0.10:53 or tls://192.168.0.10:853#ns1.example.com (XoT)"
 							aria-label="Primary server {i + 1}"
 							bind:value={primaries[i]}
 							oninput={markDirty}
@@ -602,3 +707,64 @@
 		</div>
 	{/if}
 </form>
+
+{#if isPrimary}
+	<section class="mt-5 rounded-xl border border-line bg-panel2/40 p-4 space-y-3" data-testid="zone-replicate-peer">
+		<div class="flex flex-wrap items-start justify-between gap-2">
+			<div>
+				<h3 class="label">Replicate to HA peer</h3>
+				<p class="text-xs text-muted">
+					Provisions a secondary copy of <span class="font-mono text-fg">{detail.config.name}</span> on your HA cluster peer using a shared <span class="font-mono">ha-zone-sync</span> TSIG key, updates transfer ACLs, and triggers NOTIFY.
+				</p>
+			</div>
+			{#if canWrite}
+				<button type="button" class="btn-primary text-xs shrink-0" disabled={replicating || saving} onclick={replicateToPeer}>
+					{replicating ? 'Replicating…' : 'Replicate to HA peer'}
+				</button>
+			{/if}
+		</div>
+
+		{#if canWrite}
+			<div class="grid gap-3 sm:grid-cols-[auto_1fr] sm:items-end">
+				<label class="flex items-center gap-2 rounded-lg border border-line bg-panel px-3 py-2 text-xs">
+					<input type="checkbox" bind:checked={repUseTls} disabled={replicating} />
+					<span>Use TLS (XoT port 853)</span>
+				</label>
+				<label class="block space-y-1">
+					<span class="label">Primary address override (optional)</span>
+					<input
+						class="input w-full font-mono text-xs"
+						placeholder={repUseTls ? `tls://192.168.0.10:853#ns1.${detail.config.name}` : '192.168.0.10:53'}
+						aria-label="Replicate primary address override"
+						bind:value={repPrimaryAddr}
+						disabled={replicating}
+					/>
+				</label>
+			</div>
+		{/if}
+
+		{#if replicateError}
+			<p class="rounded-lg border border-block/50 bg-block/10 px-3 py-2 text-xs text-block" role="alert">
+				{replicateError}
+			</p>
+		{/if}
+
+		{#if replicateResult}
+			<div class="rounded-lg border border-accent/40 bg-accent/5 p-3 text-xs space-y-1.5" data-testid="replicate-peer-result">
+				<div class="flex flex-wrap items-center gap-2">
+					<span class="font-medium text-fg">Replicated to <span class="font-mono">{replicateResult.peer}</span></span>
+					<span class="chip bg-accent/15 text-accent">TSIG: {replicateResult.tsig_key}</span>
+					<span class="chip {replicateResult.secondary_created ? 'bg-cache/15 text-cache' : 'bg-panel2 text-muted'}">
+						{replicateResult.secondary_created ? 'Secondary created' : 'Secondary updated'}
+					</span>
+					<span class="chip {replicateResult.notified ? 'bg-accent/15 text-accent' : 'bg-warn/15 text-warn'}">
+						{replicateResult.notified ? 'Notified' : 'Notify pending'}
+					</span>
+				</div>
+				<div class="text-muted">
+					Primary address: <span class="font-mono text-fg">{replicateResult.primary_addr}</span>
+				</div>
+			</div>
+		{/if}
+	</section>
+{/if}

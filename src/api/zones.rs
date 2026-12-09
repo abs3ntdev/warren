@@ -1,31 +1,36 @@
 //! Authoritative DNS zone and TSIG management endpoints (`/api/v1/zones`, `/api/v1/tsig`).
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
+use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::edit::{self, Sel};
 use super::{ApiError, ApiResponse, ApiResult, AppState, files_hash, modify, ok};
 use crate::config::{
-    TsigAlgorithm, TsigKeyConfig, ZoneConfig, ZoneKind, ZoneRecordConfig, ZoneSoaConfig,
+    TsigAlgorithm, TsigKeyConfig, ZoneAclEntry, ZoneConfig, ZoneKind, ZoneNotifyTarget,
+    ZoneRecordConfig, ZoneSoaConfig,
 };
 use crate::server::Server;
 use crate::zones::bind::{
-    format_bind_zone, format_owner, format_rdata, parse_bind_zone, parse_record_config,
+    format_bind_zone_with_anames, format_owner, format_rdata, parse_aname_config,
+    parse_bind_zone_extended, parse_record_config,
 };
 use crate::zones::dnssec::{self, ZoneDnssecStatus};
 use crate::zones::tsig::TsigKeyMeta;
-use crate::zones::update::write_zone_file_atomic;
+use crate::zones::update::write_zone_file_with_anames_atomic;
 use crate::zones::{
-    CanonicalName, ZoneData, ZoneEvent, ZoneSyncStatus, canonical_name, next_serial, parse_fqdn,
+    AnameTarget, CanonicalName, ZoneData, ZoneEvent, ZoneStore, ZoneSyncStatus, canonical_name,
+    next_serial, parse_fqdn, zone_key,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,6 +60,8 @@ pub struct ZoneSummary {
     pub allow_transfer_count: usize,
     pub allow_update_count: usize,
     pub also_notify_count: usize,
+    pub views: Vec<String>,
+    pub clients: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -176,6 +183,30 @@ pub struct TsigCreateResp {
     pub generated_secret: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicatePeerReq {
+    /// Target peer base URL from `cluster.peers` (default: first configured peer).
+    #[serde(default)]
+    pub peer: Option<String>,
+    /// Configure the peer secondary to pull via RFC 9103 XFR-over-TLS (`tls://<ip>:853`).
+    #[serde(default)]
+    pub use_tls: Option<bool>,
+    /// Explicit primary address for the peer secondary to pull from (e.g. `192.168.0.2:53` or `tls://192.168.0.2:853#dns.lan`).
+    #[serde(default)]
+    pub primary_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ReplicatePeerResp {
+    pub ok: bool,
+    pub peer: String,
+    pub tsig_key: String,
+    pub primary_addr: String,
+    pub secondary_created: bool,
+    pub notified: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers (also used by `src/control.rs`)
 
@@ -200,6 +231,132 @@ fn same_dns_name(a: &str, b: &str) -> bool {
         (Ok(na), Ok(nb)) => canonical_name(&na) == canonical_name(&nb),
         _ => a.trim().eq_ignore_ascii_case(b.trim()),
     }
+}
+
+fn effective_selector<'a>(name: &'a str, query: &'a BTreeMap<String, String>) -> &'a str {
+    query
+        .get("key")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
+fn sorted_unique_views(views: &[String]) -> Vec<String> {
+    let mut out = views.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn sorted_unique_clients(clients: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = clients
+        .iter()
+        .map(|c| {
+            c.parse::<IpNet>()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| c.trim().to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Match a `|`-delimited scoped zone selector such as `<apex>|<views>|<clients>`,
+/// `<apex>|<view>`, `<apex>|<cidr>`, or `<apex>|` (unscoped).
+fn matches_pipe_selector(z: &ZoneConfig, selector: &str) -> bool {
+    let Some((zname, rest)) = selector.split_once('|') else {
+        return false;
+    };
+    if !same_dns_name(&z.name, zname) {
+        return false;
+    }
+    let views = sorted_unique_views(&z.views);
+    let clients = sorted_unique_clients(&z.clients);
+    if rest.is_empty() {
+        return views.is_empty() && clients.is_empty();
+    }
+    if let Some((v_part, c_part)) = rest.split_once('|') {
+        let mut req_v: Vec<String> = v_part
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        req_v.sort();
+        req_v.dedup();
+        let req_c = sorted_unique_clients(
+            &c_part
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        );
+        return views == req_v && clients == req_c;
+    }
+    let mut tokens: Vec<String> = rest
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    let norm_clients = sorted_unique_clients(&tokens);
+    (views == tokens && clients.is_empty())
+        || (clients == norm_clients && views.is_empty())
+        || rest == format!("views={};clients={}", views.join(","), clients.join(","))
+}
+
+fn find_zone_index(zones: &[ZoneConfig], selector: &str) -> Option<usize> {
+    if let Some(pos) = zones.iter().position(|z| zone_key(z) == selector) {
+        return Some(pos);
+    }
+    if selector.contains('|')
+        && let Some(pos) = zones
+            .iter()
+            .position(|z| matches_pipe_selector(z, selector))
+    {
+        return Some(pos);
+    }
+    if let Some(pos) = zones.iter().position(|z| {
+        z.views.is_empty() && z.clients.is_empty() && same_dns_name(&z.name, selector)
+    }) {
+        return Some(pos);
+    }
+    zones.iter().position(|z| same_dns_name(&z.name, selector))
+}
+
+fn resolve_zone_from_store(store: &ZoneStore, selector: &str) -> Option<std::sync::Arc<ZoneData>> {
+    if selector.contains('|')
+        && let Some(z) = store
+            .list_zones()
+            .into_iter()
+            .find(|z| zone_key(&z.config) == selector || matches_pipe_selector(&z.config, selector))
+    {
+        return Some(z);
+    }
+    store.get_zone(selector)
+}
+
+fn is_aname_type(rtype: &str) -> bool {
+    let trimmed = rtype.trim();
+    trimmed.eq_ignore_ascii_case("ANAME") || trimmed.eq_ignore_ascii_case("ALIAS")
+}
+
+fn resolve_aname_target_fqdn(apex: &Name, raw: &str) -> Option<CanonicalName> {
+    let probe = ZoneRecordConfig {
+        name: "@".into(),
+        rtype: "ANAME".into(),
+        ttl: None,
+        value: raw.to_string(),
+    };
+    parse_aname_config(apex, 300, &probe)
+        .ok()
+        .flatten()
+        .map(|(_, target, _)| canonical_name(&target))
 }
 
 fn is_dnssec_overlay(rt: RecordType) -> bool {
@@ -243,7 +400,8 @@ fn resolve_owner(apex: &Name, raw: &str) -> Result<CanonicalName> {
 }
 
 fn live_record_views(zone: &ZoneData) -> Vec<ZoneRecordView> {
-    zone.all_records()
+    let mut out: Vec<ZoneRecordView> = zone
+        .all_records()
         .into_iter()
         .filter(|rec| !is_dnssec_overlay(rec.record_type()))
         .map(|rec| ZoneRecordView {
@@ -252,7 +410,19 @@ fn live_record_views(zone: &ZoneData) -> Vec<ZoneRecordView> {
             ttl: rec.ttl,
             value: format_rdata(&rec.data),
         })
-        .collect()
+        .collect();
+    for (owner, targets) in &zone.anames {
+        let owner_name = Name::from(owner.clone());
+        for t in targets {
+            out.push(ZoneRecordView {
+                name: format_owner(&owner_name, &zone.apex),
+                rtype: "ANAME".into(),
+                ttl: t.ttl,
+                value: t.target.to_string(),
+            });
+        }
+    }
+    out
 }
 
 fn soa_to_config(soa: &SOA, ttl: Option<u32>, default_ttl: u32) -> ZoneSoaConfig {
@@ -287,6 +457,17 @@ fn validate_inline_records(z: &ZoneConfig) -> ApiResult<()> {
         parse_fqdn(&z.name).map_err(|e| ApiError::bad_request(format!("zone name: {e:#}")))?;
     let apex_key = canonical_name(&apex);
     for rec in &z.records {
+        if let Some((owner_name, _, _)) = parse_aname_config(&apex, z.default_ttl, rec)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?
+        {
+            let owner = canonical_name(&owner_name);
+            if !apex_key.zone_of(&owner) {
+                return Err(ApiError::bad_request(format!(
+                    "ANAME owner `{owner}` is outside zone `{apex_key}`"
+                )));
+            }
+            continue;
+        }
         let parsed = parse_record_config(&apex, z.default_ttl, rec)
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
         let owner = canonical_name(&parsed.name);
@@ -335,6 +516,8 @@ pub fn zone_summaries(server: &Server) -> Vec<ZoneSummary> {
                 allow_transfer_count: z.config.allow_transfer.len(),
                 allow_update_count: z.config.allow_update.len(),
                 also_notify_count: z.config.also_notify.len(),
+                views: z.config.views.clone(),
+                clients: z.config.clients.clone(),
             }
         })
         .collect()
@@ -343,9 +526,7 @@ pub fn zone_summaries(server: &Server) -> Vec<ZoneSummary> {
 /// Build [`ZoneDetailResp`] for one zone (used by REST API and control socket).
 pub fn zone_detail_for_server(server: &Server, name: &str) -> ApiResult<ZoneDetailResp> {
     let resolver = &server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
     let cfg = resolver.config();
     let dnssec = if zone.kind == ZoneKind::Primary
@@ -383,12 +564,9 @@ pub fn zone_detail_for_server(server: &Server, name: &str) -> ApiResult<ZoneDeta
 
 /// Export one zone in BIND master format (used by REST API and control socket).
 pub fn export_for_server(server: &Server, name: &str) -> ApiResult<ZoneExportResp> {
-    let zone = server
-        .resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(server.resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
-    let bind = format_bind_zone(&zone.apex, &zone.all_records());
+    let bind = format_bind_zone_with_anames(&zone.apex, &zone.all_records(), &zone.anames);
     Ok(ZoneExportResp {
         zone: zone.apex.to_string(),
         serial: zone.serial,
@@ -399,9 +577,7 @@ pub fn export_for_server(server: &Server, name: &str) -> ApiResult<ZoneExportRes
 /// Trigger an immediate AXFR/IXFR transfer for a secondary zone (used by REST API and control socket).
 pub async fn transfer_for_server(server: &Server, name: &str) -> ApiResult<ZoneTransferResp> {
     let resolver = &server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
     if zone.kind != ZoneKind::Secondary {
         return Err(ApiError::bad_request(format!(
@@ -409,10 +585,11 @@ pub async fn transfer_for_server(server: &Server, name: &str) -> ApiResult<ZoneT
             zone.apex, zone.kind
         )));
     }
+    let zkey = zone_key(&zone.config);
     let zname = zone.apex.to_string();
     let state_dir = resolver.config().server.state_dir;
     let tsig = resolver.tsig();
-    match crate::zones::transfer::pull_zone(resolver.zones(), &tsig, &zname, &state_dir).await {
+    match crate::zones::transfer::pull_zone(resolver.zones(), &tsig, &zkey, &state_dir).await {
         Ok(serial) => {
             resolver.record_zone_sync(&zname, Some(now_unix()), None);
             Ok(ZoneTransferResp { ok: true, serial })
@@ -428,9 +605,7 @@ pub async fn transfer_for_server(server: &Server, name: &str) -> ApiResult<ZoneT
 /// Send RFC 1996 NOTIFY messages to all `also_notify` targets (used by REST API and control socket).
 pub async fn notify_for_server(server: &Server, name: &str) -> ApiResult<ZoneNotifyResp> {
     let resolver = &server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
     let tsig = resolver.tsig();
     let results = crate::zones::transfer::send_notify(&zone, &tsig).await;
@@ -458,9 +633,7 @@ pub async fn notify_for_server(server: &Server, name: &str) -> ApiResult<ZoneNot
 /// Read-only DNSSEC status for one zone (used by REST API and control socket).
 pub fn dnssec_status_for_server(server: &Server, name: &str) -> ApiResult<ZoneDnssecStatus> {
     let resolver = &server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
     let state_dir = resolver.config().server.state_dir;
     dnssec::zone_status(&zone, &state_dir, now_unix()).map_err(ApiError::internal)
@@ -469,9 +642,7 @@ pub fn dnssec_status_for_server(server: &Server, name: &str) -> ApiResult<ZoneDn
 /// Force immediate DNSSEC signing for a primary zone (used by REST API and control socket).
 pub fn dnssec_sign_for_server(server: &Server, name: &str) -> ApiResult<ZoneDnssecStatus> {
     let resolver = &server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
     if zone.kind != ZoneKind::Primary {
         return Err(ApiError::bad_request(format!(
@@ -479,9 +650,10 @@ pub fn dnssec_sign_for_server(server: &Server, name: &str) -> ApiResult<ZoneDnss
             zone.apex, zone.kind
         )));
     }
+    let zkey = zone_key(&zone.config);
     let zname = zone.apex.to_string();
     let state_dir = resolver.config().server.state_dir;
-    let status = dnssec::sign_and_apply(resolver.zones(), &zname, &state_dir, now_unix())
+    let status = dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
     Ok(status)
@@ -494,9 +666,7 @@ pub fn dnssec_rollover_for_server(
     kind: &str,
 ) -> ApiResult<ZoneDnssecStatus> {
     let resolver = &server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
+    let zone = resolve_zone_from_store(resolver.zones(), name)
         .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
     if zone.kind != ZoneKind::Primary {
         return Err(ApiError::bad_request(format!(
@@ -520,8 +690,9 @@ pub fn dnssec_rollover_for_server(
             )));
         }
     }
+    let zkey = zone_key(&zone.config);
     let zname = zone.apex.to_string();
-    let status = dnssec::sign_and_apply(resolver.zones(), &zname, &state_dir, now_unix())
+    let status = dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
     Ok(status)
@@ -537,51 +708,62 @@ pub fn list(state: &AppState) -> ZonesListResp {
     }
 }
 
-pub fn get(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
-    ok(zone_detail_for_server(&state.server, name)?)
+pub fn get(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
+    ok(zone_detail_for_server(&state.server, selector)?)
 }
 
 pub async fn create(state: &AppState, req: ZoneWriteReq) -> ApiResult<ApiResponse> {
     validate_inline_records(&req.zone)?;
     let zone_val = serde_json::to_value(&req.zone).map_err(|e| ApiError::internal(e.into()))?;
     let name = req.zone.name.clone();
+    let new_key = zone_key(&req.zone);
     modify(
         state,
         req.hash.as_deref(),
         &format!("api: zone {name} created"),
         |cur, files, _| {
-            if cur.zones.iter().any(|z| same_dns_name(&z.name, &name)) {
-                return Err(ApiError::conflict(format!("zone `{name}` already exists")));
+            if cur.zones.iter().any(|z| zone_key(z) == new_key) {
+                return Err(ApiError::conflict(format!(
+                    "zone `{new_key}` already exists"
+                )));
             }
             edit::append_element(files, &[], "zones", &zone_val)
                 .map_err(|e| ApiError::bad_request(format!("{e:#}")))
         },
     )
     .await?;
-    ok(zone_detail_for_server(&state.server, &name)?)
+    ok(zone_detail_for_server(&state.server, &new_key)?)
 }
 
-pub async fn update(state: &AppState, name: &str, req: ZoneWriteReq) -> ApiResult<ApiResponse> {
+pub async fn update(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+    req: ZoneWriteReq,
+) -> ApiResult<ApiResponse> {
     validate_inline_records(&req.zone)?;
-    let new_name = req.zone.name.clone();
+    let selector = effective_selector(name, query).to_string();
+    let new_key = zone_key(&req.zone);
     modify(
         state,
         req.hash.as_deref(),
-        &format!("api: zone {name} updated"),
+        &format!("api: zone {selector} updated"),
         |cur, files, _| {
             let mut zones = cur.zones.clone();
-            let pos = zones
+            let pos = find_zone_index(&zones, &selector)
+                .ok_or_else(|| ApiError::not_found(format!("no zone {selector}")))?;
+            if zones
                 .iter()
-                .position(|z| same_dns_name(&z.name, name))
-                .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
-            if !same_dns_name(&new_name, name)
-                && zones
-                    .iter()
-                    .enumerate()
-                    .any(|(i, z)| i != pos && same_dns_name(&z.name, &new_name))
+                .enumerate()
+                .any(|(i, z)| i != pos && zone_key(z) == new_key)
             {
                 return Err(ApiError::conflict(format!(
-                    "zone `{new_name}` already exists"
+                    "zone `{new_key}` already exists"
                 )));
             }
             zones[pos] = req.zone.clone();
@@ -591,7 +773,7 @@ pub async fn update(state: &AppState, name: &str, req: ZoneWriteReq) -> ApiResul
         },
     )
     .await?;
-    ok(zone_detail_for_server(&state.server, &new_name)?)
+    ok(zone_detail_for_server(&state.server, &new_key)?)
 }
 
 pub async fn delete(
@@ -600,28 +782,30 @@ pub async fn delete(
     query: &BTreeMap<String, String>,
 ) -> ApiResult<ApiResponse> {
     let expect_hash = query.get("hash").map(String::as_str);
+    let selector = effective_selector(name, query).to_string();
     modify(
         state,
         expect_hash,
-        &format!("api: zone {name} deleted"),
+        &format!("api: zone {selector} deleted"),
         |cur, files, _| {
-            let matched = cur
+            let pos = find_zone_index(&cur.zones, &selector)
+                .ok_or_else(|| ApiError::not_found(format!("no zone {selector}")))?;
+            let matched = &cur.zones[pos];
+            let same_name_count = cur
                 .zones
                 .iter()
-                .find(|z| same_dns_name(&z.name, name))
-                .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
-            if let Ok((out, _)) = edit::remove_element(
-                files,
-                &[Sel::Key("zones"), Sel::Named("name", &matched.name)],
-            ) {
+                .filter(|z| same_dns_name(&z.name, &matched.name))
+                .count();
+            if same_name_count == 1
+                && let Ok((out, _)) = edit::remove_element(
+                    files,
+                    &[Sel::Key("zones"), Sel::Named("name", &matched.name)],
+                )
+            {
                 return Ok(out);
             }
-            let remaining: Vec<ZoneConfig> = cur
-                .zones
-                .iter()
-                .filter(|z| !same_dns_name(&z.name, name))
-                .cloned()
-                .collect();
+            let mut remaining = cur.zones.clone();
+            remaining.remove(pos);
             let val = serde_json::to_value(&remaining).map_err(|e| ApiError::internal(e.into()))?;
             edit::set_section(files, &[], "zones", &val)
                 .map_err(|e| ApiError::bad_request(format!("{e:#}")))
@@ -637,19 +821,116 @@ pub async fn delete(
 pub async fn add_record(
     state: &AppState,
     name: &str,
+    query: &BTreeMap<String, String>,
     req: ZoneRecordAddReq,
 ) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
     let resolver = &state.server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
-        .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
+    let zone = resolve_zone_from_store(resolver.zones(), selector)
+        .ok_or_else(|| ApiError::not_found(format!("no zone {selector}")))?;
     if zone.kind != ZoneKind::Primary {
         return Err(ApiError::bad_request(format!(
             "zone `{}` is {:?} and cannot be mutated locally",
             zone.apex, zone.kind
         )));
     }
+    let zkey = zone_key(&zone.config);
+    let zname = zone.apex.to_string();
+
+    if let Some((owner_name, target_name, ttl)) =
+        parse_aname_config(&zone.apex, zone.config.default_ttl, &req.record)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?
+    {
+        let owner = canonical_name(&owner_name);
+        if !zone.apex_key.zone_of(&owner) {
+            return Err(ApiError::bad_request(format!(
+                "ANAME owner `{owner}` is outside zone `{}`",
+                zone.apex_key
+            )));
+        }
+
+        if let Some(file_path) = zone.config.file.clone() {
+            let new_serial = {
+                let _guard = state.server.sync.write_lock.lock().await;
+                let bumped = resolver
+                    .zones()
+                    .bump_serial(&zkey)
+                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+                let mut updated = (*bumped).clone();
+                let entry = AnameTarget {
+                    target: target_name,
+                    ttl,
+                };
+                let list = updated.anames.entry(owner).or_default();
+                if !list.contains(&entry) {
+                    list.push(entry);
+                }
+                write_zone_file_with_anames_atomic(
+                    &file_path,
+                    &updated.apex,
+                    &updated.all_records(),
+                    &updated.anames,
+                )
+                .map_err(ApiError::internal)?;
+                let serial = updated.serial;
+                let dnssec_on = updated.config.dnssec.enabled;
+                resolver.zones().put_zone_data(updated);
+                if dnssec_on {
+                    let state_dir = resolver.config().server.state_dir;
+                    dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                        .map_err(ApiError::internal)?;
+                }
+                serial
+            };
+            if zone.config.soa.is_some() && state.server.config_path.is_some() {
+                let zkey_for_edit = zkey.clone();
+                modify(
+                    state,
+                    None,
+                    &format!("api: zone {zkey} serial bumped to {new_serial}"),
+                    |cur, files, _| {
+                        let mut zones = cur.zones.clone();
+                        if let Some(pos) = find_zone_index(&zones, &zkey_for_edit)
+                            && let Some(soa) = zones[pos].soa.as_mut()
+                        {
+                            soa.serial = new_serial;
+                        }
+                        let val = serde_json::to_value(&zones)
+                            .map_err(|e| ApiError::internal(e.into()))?;
+                        edit::set_section(files, &[], "zones", &val)
+                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+                    },
+                )
+                .await?;
+            }
+            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+            return ok(zone_detail_for_server(&state.server, &zkey)?);
+        }
+
+        let new_serial = next_serial(zone.serial);
+        let live_zone = zone.clone();
+        let rec = req.record;
+        let zkey_for_edit = zkey.clone();
+        modify(
+            state,
+            None,
+            &format!("api: zone {zkey} ANAME record added"),
+            |cur, files, _| {
+                let mut zones = cur.zones.clone();
+                let pos = find_zone_index(&zones, &zkey_for_edit)
+                    .ok_or_else(|| ApiError::not_found(format!("no zone {zkey_for_edit}")))?;
+                zones[pos].records.push(rec.clone());
+                bump_config_soa(&mut zones[pos], &live_zone, new_serial);
+                let val = serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
+                edit::set_section(files, &[], "zones", &val)
+                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+            },
+        )
+        .await?;
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        return ok(zone_detail_for_server(&state.server, &zkey)?);
+    }
+
     let parsed = parse_record_config(&zone.apex, zone.config.default_ttl, &req.record)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     let owner = canonical_name(&parsed.name);
@@ -660,33 +941,38 @@ pub async fn add_record(
         )));
     }
 
-    let zname = zone.apex.to_string();
     if let Some(file_path) = zone.config.file.clone() {
         let updated = {
             let _guard = state.server.sync.write_lock.lock().await;
             let updated = resolver
                 .zones()
-                .add_record(&zname, parsed)
+                .add_record(&zkey, parsed)
                 .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-            write_zone_file_atomic(&file_path, &updated.apex, &updated.all_records())
-                .map_err(ApiError::internal)?;
+            write_zone_file_with_anames_atomic(
+                &file_path,
+                &updated.apex,
+                &updated.all_records(),
+                &updated.anames,
+            )
+            .map_err(ApiError::internal)?;
             if updated.config.dnssec.enabled {
                 let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply(resolver.zones(), &zname, &state_dir, now_unix())
+                dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
                     .map_err(ApiError::internal)?;
             }
             updated
         };
         if zone.config.soa.is_some() && state.server.config_path.is_some() {
             let new_serial = updated.serial;
+            let zkey_for_edit = zkey.clone();
             modify(
                 state,
                 None,
-                &format!("api: zone {name} serial bumped to {new_serial}"),
+                &format!("api: zone {zkey} serial bumped to {new_serial}"),
                 |cur, files, _| {
                     let mut zones = cur.zones.clone();
-                    if let Some(z) = zones.iter_mut().find(|z| same_dns_name(&z.name, name))
-                        && let Some(soa) = z.soa.as_mut()
+                    if let Some(pos) = find_zone_index(&zones, &zkey_for_edit)
+                        && let Some(soa) = zones[pos].soa.as_mut()
                     {
                         soa.serial = new_serial;
                     }
@@ -699,24 +985,23 @@ pub async fn add_record(
             .await?;
         }
         resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
-        return ok(zone_detail_for_server(&state.server, name)?);
+        return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
     let new_serial = next_serial(zone.serial);
     let live_zone = zone.clone();
     let rec = req.record;
+    let zkey_for_edit = zkey.clone();
     modify(
         state,
         None,
-        &format!("api: zone {name} record added"),
+        &format!("api: zone {zkey} record added"),
         |cur, files, _| {
             let mut zones = cur.zones.clone();
-            let z = zones
-                .iter_mut()
-                .find(|z| same_dns_name(&z.name, name))
-                .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
-            z.records.push(rec.clone());
-            bump_config_soa(z, &live_zone, new_serial);
+            let pos = find_zone_index(&zones, &zkey_for_edit)
+                .ok_or_else(|| ApiError::not_found(format!("no zone {zkey_for_edit}")))?;
+            zones[pos].records.push(rec.clone());
+            bump_config_soa(&mut zones[pos], &live_zone, new_serial);
             let val = serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
             edit::set_section(files, &[], "zones", &val)
                 .map_err(|e| ApiError::bad_request(format!("{e:#}")))
@@ -724,19 +1009,19 @@ pub async fn add_record(
     )
     .await?;
     resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
-    ok(zone_detail_for_server(&state.server, name)?)
+    ok(zone_detail_for_server(&state.server, &zkey)?)
 }
 
 pub async fn delete_record(
     state: &AppState,
     name: &str,
+    query: &BTreeMap<String, String>,
     req: ZoneRecordDeleteReq,
 ) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
     let resolver = &state.server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
-        .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
+    let zone = resolve_zone_from_store(resolver.zones(), selector)
+        .ok_or_else(|| ApiError::not_found(format!("no zone {selector}")))?;
     if zone.kind != ZoneKind::Primary {
         return Err(ApiError::bad_request(format!(
             "zone `{}` is {:?} and cannot be mutated locally",
@@ -745,6 +1030,142 @@ pub async fn delete_record(
     }
     let target_owner = resolve_owner(&zone.apex, &req.name)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let zkey = zone_key(&zone.config);
+    let zname = zone.apex.to_string();
+
+    if is_aname_type(&req.rtype) {
+        let wanted_target: Option<CanonicalName> = req
+            .value
+            .as_deref()
+            .and_then(|v| resolve_aname_target_fqdn(&zone.apex, v));
+        let matches_aname = |owner: &CanonicalName, target: &Name| -> bool {
+            if owner != &target_owner {
+                return false;
+            }
+            match &req.value {
+                None => true,
+                Some(raw_val) => {
+                    if let Some(wanted) = &wanted_target
+                        && &canonical_name(target) == wanted
+                    {
+                        return true;
+                    }
+                    same_dns_name(&target.to_string(), raw_val)
+                }
+            }
+        };
+
+        if let Some(file_path) = zone.config.file.clone() {
+            let has_match = zone
+                .anames
+                .get(&target_owner)
+                .is_some_and(|list| list.iter().any(|t| matches_aname(&target_owner, &t.target)));
+            if !has_match {
+                return Err(ApiError::not_found("no matching record found"));
+            }
+            let new_serial = {
+                let _guard = state.server.sync.write_lock.lock().await;
+                let bumped = resolver
+                    .zones()
+                    .bump_serial(&zkey)
+                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+                let mut updated = (*bumped).clone();
+                if let Some(list) = updated.anames.get_mut(&target_owner) {
+                    list.retain(|t| !matches_aname(&target_owner, &t.target));
+                    if list.is_empty() {
+                        updated.anames.remove(&target_owner);
+                    }
+                }
+                write_zone_file_with_anames_atomic(
+                    &file_path,
+                    &updated.apex,
+                    &updated.all_records(),
+                    &updated.anames,
+                )
+                .map_err(ApiError::internal)?;
+                let serial = updated.serial;
+                let dnssec_on = updated.config.dnssec.enabled;
+                resolver.zones().put_zone_data(updated);
+                if dnssec_on {
+                    let state_dir = resolver.config().server.state_dir;
+                    dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                        .map_err(ApiError::internal)?;
+                }
+                serial
+            };
+            if state.server.config_path.is_some()
+                && (zone.config.soa.is_some() || !zone.config.records.is_empty())
+            {
+                let apex = zone.apex.clone();
+                let default_ttl = zone.config.default_ttl;
+                let zkey_for_edit = zkey.clone();
+                modify(
+                    state,
+                    None,
+                    &format!("api: zone {zkey} ANAME record deleted"),
+                    |cur, files, _| {
+                        let mut zones = cur.zones.clone();
+                        if let Some(pos) = find_zone_index(&zones, &zkey_for_edit) {
+                            let z = &mut zones[pos];
+                            z.records.retain(|rc| {
+                                parse_aname_config(&apex, default_ttl, rc)
+                                    .ok()
+                                    .flatten()
+                                    .map(|(o, t, _)| !matches_aname(&canonical_name(&o), &t))
+                                    .unwrap_or(true)
+                            });
+                            if let Some(soa) = z.soa.as_mut() {
+                                soa.serial = new_serial;
+                            }
+                        }
+                        let val = serde_json::to_value(&zones)
+                            .map_err(|e| ApiError::internal(e.into()))?;
+                        edit::set_section(files, &[], "zones", &val)
+                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+                    },
+                )
+                .await?;
+            }
+            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+            return ok(zone_detail_for_server(&state.server, &zkey)?);
+        }
+
+        let new_serial = next_serial(zone.serial);
+        let live_zone = zone.clone();
+        let apex = zone.apex.clone();
+        let default_ttl = zone.config.default_ttl;
+        let zkey_for_edit = zkey.clone();
+        modify(
+            state,
+            None,
+            &format!("api: zone {zkey} ANAME record deleted"),
+            |cur, files, _| {
+                let mut zones = cur.zones.clone();
+                let pos = find_zone_index(&zones, &zkey_for_edit)
+                    .ok_or_else(|| ApiError::not_found(format!("no zone {zkey_for_edit}")))?;
+                let z = &mut zones[pos];
+                let before = z.records.len();
+                z.records.retain(|rc| {
+                    parse_aname_config(&apex, default_ttl, rc)
+                        .ok()
+                        .flatten()
+                        .map(|(o, t, _)| !matches_aname(&canonical_name(&o), &t))
+                        .unwrap_or(true)
+                });
+                if z.records.len() == before {
+                    return Err(ApiError::not_found("no matching record found"));
+                }
+                bump_config_soa(z, &live_zone, new_serial);
+                let val = serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
+                edit::set_section(files, &[], "zones", &val)
+                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+            },
+        )
+        .await?;
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        return ok(zone_detail_for_server(&state.server, &zkey)?);
+    }
+
     let target_rtype: RecordType =
         req.rtype.trim().to_ascii_uppercase().parse().map_err(|e| {
             ApiError::bad_request(format!("unknown record type {:?}: {e}", req.rtype))
@@ -785,7 +1206,6 @@ pub async fn delete_record(
         }
     };
 
-    let zname = zone.apex.to_string();
     if let Some(file_path) = zone.config.file.clone() {
         let to_delete: Vec<Record> = zone
             .get_rrset(&target_owner, target_rtype)
@@ -798,13 +1218,18 @@ pub async fn delete_record(
             let _guard = state.server.sync.write_lock.lock().await;
             let updated = resolver
                 .zones()
-                .apply_delta(&zname, to_delete, Vec::new())
+                .apply_delta(&zkey, to_delete, Vec::new())
                 .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-            write_zone_file_atomic(&file_path, &updated.apex, &updated.all_records())
-                .map_err(ApiError::internal)?;
+            write_zone_file_with_anames_atomic(
+                &file_path,
+                &updated.apex,
+                &updated.all_records(),
+                &updated.anames,
+            )
+            .map_err(ApiError::internal)?;
             if updated.config.dnssec.enabled {
                 let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply(resolver.zones(), &zname, &state_dir, now_unix())
+                dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
                     .map_err(ApiError::internal)?;
             }
             updated
@@ -815,13 +1240,15 @@ pub async fn delete_record(
             let new_serial = updated.serial;
             let apex = zone.apex.clone();
             let default_ttl = zone.config.default_ttl;
+            let zkey_for_edit = zkey.clone();
             modify(
                 state,
                 None,
-                &format!("api: zone {name} record deleted"),
+                &format!("api: zone {zkey} record deleted"),
                 |cur, files, _| {
                     let mut zones = cur.zones.clone();
-                    if let Some(z) = zones.iter_mut().find(|z| same_dns_name(&z.name, name)) {
+                    if let Some(pos) = find_zone_index(&zones, &zkey_for_edit) {
+                        let z = &mut zones[pos];
                         z.records.retain(|rc| {
                             parse_record_config(&apex, default_ttl, rc)
                                 .map(|r| !matches_rec(&r))
@@ -840,23 +1267,23 @@ pub async fn delete_record(
             .await?;
         }
         resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
-        return ok(zone_detail_for_server(&state.server, name)?);
+        return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
     let new_serial = next_serial(zone.serial);
     let live_zone = zone.clone();
     let apex = zone.apex.clone();
     let default_ttl = zone.config.default_ttl;
+    let zkey_for_edit = zkey.clone();
     modify(
         state,
         None,
-        &format!("api: zone {name} record deleted"),
+        &format!("api: zone {zkey} record deleted"),
         |cur, files, _| {
             let mut zones = cur.zones.clone();
-            let z = zones
-                .iter_mut()
-                .find(|z| same_dns_name(&z.name, name))
-                .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
+            let pos = find_zone_index(&zones, &zkey_for_edit)
+                .ok_or_else(|| ApiError::not_found(format!("no zone {zkey_for_edit}")))?;
+            let z = &mut zones[pos];
             let before = z.records.len();
             z.records.retain(|rc| {
                 parse_record_config(&apex, default_ttl, rc)
@@ -874,27 +1301,37 @@ pub async fn delete_record(
     )
     .await?;
     resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
-    ok(zone_detail_for_server(&state.server, name)?)
+    ok(zone_detail_for_server(&state.server, &zkey)?)
 }
 
-pub fn export(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
-    ok(export_for_server(&state.server, name)?)
+pub fn export(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
+    ok(export_for_server(&state.server, selector)?)
 }
 
-pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResult<ApiResponse> {
+pub async fn import(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+    req: ZoneImportReq,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
     let resolver = &state.server.resolver;
-    let zone = resolver
-        .zones()
-        .get_zone(name)
-        .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
+    let zone = resolve_zone_from_store(resolver.zones(), selector)
+        .ok_or_else(|| ApiError::not_found(format!("no zone {selector}")))?;
     if zone.kind != ZoneKind::Primary {
         return Err(ApiError::bad_request(format!(
             "zone `{}` is {:?} and cannot import BIND records",
             zone.apex, zone.kind
         )));
     }
-    let parsed = parse_bind_zone(&req.bind, &zone.apex, zone.config.default_ttl)
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let (parsed, parsed_anames) =
+        parse_bind_zone_extended(&req.bind, &zone.apex, zone.config.default_ttl)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
 
     let mut imported_soa: Option<Record> = None;
     let mut imported_records: Vec<Record> = Vec::new();
@@ -917,12 +1354,27 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
             imported_records.push(rec);
         }
     }
+    for (owner_name, _, _) in &parsed_anames {
+        let owner = canonical_name(owner_name);
+        if !zone.apex_key.zone_of(&owner) {
+            return Err(ApiError::bad_request(format!(
+                "imported ANAME owner `{owner}` is outside zone `{}`",
+                zone.apex_key
+            )));
+        }
+    }
 
     let replace = req.replace.unwrap_or(true);
+    let zkey = zone_key(&zone.config);
     let zname = zone.apex.to_string();
 
     if let Some(file_path) = zone.config.file.clone() {
         let mut final_records = Vec::new();
+        let mut final_anames: BTreeMap<CanonicalName, Vec<AnameTarget>> = if replace {
+            BTreeMap::new()
+        } else {
+            zone.anames.clone()
+        };
         if !replace {
             for rec in zone.all_records() {
                 if !(rec.record_type() == RecordType::SOA
@@ -933,6 +1385,14 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
             }
         }
         final_records.extend(imported_records);
+        for (owner_name, target, ttl) in parsed_anames {
+            let owner = canonical_name(&owner_name);
+            let entry = AnameTarget { target, ttl };
+            let list = final_anames.entry(owner).or_default();
+            if !list.contains(&entry) {
+                list.push(entry);
+            }
+        }
 
         let soa_rec = if let Some(s) = imported_soa {
             s
@@ -958,7 +1418,7 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
         };
         final_records.push(soa_rec);
 
-        let new_data = ZoneData::from_records(
+        let mut new_data = ZoneData::from_records(
             zone.apex.clone(),
             ZoneKind::Primary,
             zone.config.clone(),
@@ -967,15 +1427,22 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
             Some(now_unix()),
         )
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        new_data.anames = final_anames;
+        new_data.client_nets = zone.client_nets.clone();
 
         {
             let _guard = state.server.sync.write_lock.lock().await;
-            write_zone_file_atomic(&file_path, &new_data.apex, &new_data.all_records())
-                .map_err(ApiError::internal)?;
+            write_zone_file_with_anames_atomic(
+                &file_path,
+                &new_data.apex,
+                &new_data.all_records(),
+                &new_data.anames,
+            )
+            .map_err(ApiError::internal)?;
             resolver.zones().put_zone_data(new_data);
             if zone.config.dnssec.enabled {
                 let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply(resolver.zones(), &zname, &state_dir, now_unix())
+                dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
                     .map_err(ApiError::internal)?;
             }
         }
@@ -984,14 +1451,15 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
             && state.server.config_path.is_some()
             && let Some(soa_cfg) = new_soa_cfg
         {
+            let zkey_for_edit = zkey.clone();
             modify(
                 state,
                 None,
-                &format!("api: zone {name} imported"),
+                &format!("api: zone {zkey} imported"),
                 |cur, files, _| {
                     let mut zones = cur.zones.clone();
-                    if let Some(z) = zones.iter_mut().find(|z| same_dns_name(&z.name, name)) {
-                        z.soa = Some(soa_cfg.clone());
+                    if let Some(pos) = find_zone_index(&zones, &zkey_for_edit) {
+                        zones[pos].soa = Some(soa_cfg.clone());
                     }
                     let val =
                         serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
@@ -1002,11 +1470,11 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
             .await?;
         }
         resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
-        return ok(zone_detail_for_server(&state.server, name)?);
+        return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
     // Config-backed primary zone: convert records to ZoneRecordConfig + ZoneSoaConfig.
-    let new_record_cfgs: Vec<ZoneRecordConfig> = imported_records
+    let mut new_record_cfgs: Vec<ZoneRecordConfig> = imported_records
         .iter()
         .map(|rec| ZoneRecordConfig {
             name: format_owner(&rec.name, &zone.apex),
@@ -1015,23 +1483,31 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
             value: format_rdata(&rec.data),
         })
         .collect();
+    for (owner_name, target, ttl) in parsed_anames {
+        new_record_cfgs.push(ZoneRecordConfig {
+            name: format_owner(&owner_name, &zone.apex),
+            rtype: "ANAME".into(),
+            ttl: (ttl != zone.config.default_ttl).then_some(ttl),
+            value: target.to_string(),
+        });
+    }
     let imported_soa_cfg = imported_soa.and_then(|rec| match &rec.data {
         RData::SOA(s) => Some(soa_to_config(s, Some(rec.ttl), zone.config.default_ttl)),
         _ => None,
     });
     let live_zone = zone.clone();
     let bumped_serial = next_serial(zone.serial);
+    let zkey_for_edit = zkey.clone();
 
     modify(
         state,
         None,
-        &format!("api: zone {name} imported"),
+        &format!("api: zone {zkey} imported"),
         |cur, files, _| {
             let mut zones = cur.zones.clone();
-            let z = zones
-                .iter_mut()
-                .find(|z| same_dns_name(&z.name, name))
-                .ok_or_else(|| ApiError::not_found(format!("no zone {name}")))?;
+            let pos = find_zone_index(&zones, &zkey_for_edit)
+                .ok_or_else(|| ApiError::not_found(format!("no zone {zkey_for_edit}")))?;
+            let z = &mut zones[pos];
             if replace {
                 z.records = new_record_cfgs.clone();
             } else {
@@ -1049,31 +1525,397 @@ pub async fn import(state: &AppState, name: &str, req: ZoneImportReq) -> ApiResu
     )
     .await?;
     resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
-    ok(zone_detail_for_server(&state.server, name)?)
+    ok(zone_detail_for_server(&state.server, &zkey)?)
 }
 
-pub async fn transfer(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
-    ok(transfer_for_server(&state.server, name).await?)
+pub async fn transfer(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
+    ok(transfer_for_server(&state.server, selector).await?)
 }
 
-pub async fn notify(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
-    ok(notify_for_server(&state.server, name).await?)
+pub async fn notify(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
+    ok(notify_for_server(&state.server, selector).await?)
 }
 
-pub fn dnssec_status(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
-    ok(dnssec_status_for_server(&state.server, name)?)
+pub fn dnssec_status(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
+    ok(dnssec_status_for_server(&state.server, selector)?)
 }
 
-pub fn dnssec_sign(state: &AppState, name: &str) -> ApiResult<ApiResponse> {
-    ok(dnssec_sign_for_server(&state.server, name)?)
+pub fn dnssec_sign(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+) -> ApiResult<ApiResponse> {
+    let selector = effective_selector(name, query);
+    ok(dnssec_sign_for_server(&state.server, selector)?)
 }
 
 pub fn dnssec_rollover(
     state: &AppState,
     name: &str,
+    query: &BTreeMap<String, String>,
     req: DnssecRolloverReq,
 ) -> ApiResult<ApiResponse> {
-    ok(dnssec_rollover_for_server(&state.server, name, &req.kind)?)
+    let selector = effective_selector(name, query);
+    ok(dnssec_rollover_for_server(
+        &state.server,
+        selector,
+        &req.kind,
+    )?)
+}
+
+fn format_primary_addr(ip: IpAddr, use_tls: bool) -> String {
+    if use_tls {
+        match ip {
+            IpAddr::V4(v4) => format!("tls://{v4}:853"),
+            IpAddr::V6(v6) => format!("tls://[{v6}]:853"),
+        }
+    } else {
+        SocketAddr::new(ip, 53).to_string()
+    }
+}
+
+fn derive_local_ip(peer_ip: IpAddr, cfg: &crate::config::Config) -> IpAddr {
+    let bind_addr = match peer_ip {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    if let Ok(sock) = std::net::UdpSocket::bind(bind_addr)
+        && sock.connect(SocketAddr::new(peer_ip, 53)).is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_unspecified()
+        && (!local.ip().is_loopback() || peer_ip.is_loopback())
+    {
+        return local.ip();
+    }
+    for sa in &cfg.server.listen {
+        if !sa.ip().is_unspecified() {
+            return sa.ip();
+        }
+    }
+    if peer_ip.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+}
+
+async fn resolve_peer_ip(peer_url: &str) -> ApiResult<IpAddr> {
+    let parsed = reqwest::Url::parse(peer_url)
+        .map_err(|e| ApiError::bad_request(format!("invalid peer URL {peer_url:?}: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::bad_request(format!("peer URL {peer_url:?} has no host")))?;
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut addrs = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|e| ApiError::bad_request(format!("resolving peer host {bare_host:?}: {e}")))?;
+    addrs
+        .next()
+        .map(|sa| sa.ip())
+        .ok_or_else(|| ApiError::bad_request(format!("peer host {bare_host:?} resolved to no IPs")))
+}
+
+/// One-click HA peer replication: provisions a shared `ha-zone-sync` TSIG key on both nodes,
+/// configures `allow_transfer` + `also_notify` on this Primary, creates/updates a matching
+/// `Secondary` zone on the target peer, and sends an immediate RFC 1996 `NOTIFY`.
+pub async fn replicate_peer(
+    state: &AppState,
+    name: &str,
+    query: &BTreeMap<String, String>,
+    req: ReplicatePeerReq,
+) -> ApiResult<ApiResponse> {
+    const HA_TSIG_KEY: &str = "ha-zone-sync";
+
+    let selector = effective_selector(name, query);
+    let resolver = &state.server.resolver;
+    let zone = resolve_zone_from_store(resolver.zones(), selector)
+        .ok_or_else(|| ApiError::not_found(format!("no zone {selector}")))?;
+    if zone.kind != ZoneKind::Primary {
+        return Err(ApiError::bad_request(format!(
+            "zone `{}` is {:?}, expected primary",
+            zone.apex, zone.kind
+        )));
+    }
+    let zkey = zone_key(&zone.config);
+
+    let cfg = state.cfg();
+    let peer_url = match req.peer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p.trim_end_matches('/').to_string(),
+        None => cfg
+            .cluster
+            .peers
+            .first()
+            .map(|p| p.trim_end_matches('/').to_string())
+            .ok_or_else(|| {
+                ApiError::bad_request("no cluster peer configured in `cluster.peers`")
+            })?,
+    };
+    let peer_token = crate::config_sync::peer_token(&cfg, state.server.config_path.as_deref())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "cluster peer token is not configured (`cluster.peer_token_file`)",
+            )
+        })?;
+
+    // Ensure `ha-zone-sync` TSIG key exists locally (reusing existing secret or generating a new 32-byte key).
+    let (tsig_alg, tsig_secret) = if let Some(existing) = resolver.tsig().get(HA_TSIG_KEY) {
+        (existing.algorithm, existing.secret_base64())
+    } else {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| ApiError::internal(anyhow::anyhow!("generating TSIG secret: {e}")))?;
+        let encoded = BASE64_STANDARD.encode(bytes);
+        let key_cfg = TsigKeyConfig {
+            name: HA_TSIG_KEY.into(),
+            algorithm: TsigAlgorithm::HmacSha256,
+            secret: Some(encoded.clone()),
+            secret_env: None,
+            secret_file: None,
+        };
+        let key_val = serde_json::to_value(&key_cfg).map_err(|e| ApiError::internal(e.into()))?;
+        modify(
+            state,
+            None,
+            "api: ha-zone-sync TSIG key created",
+            |cur, files, _| {
+                if cur
+                    .tsig_keys
+                    .iter()
+                    .any(|k| same_dns_name(&k.name, HA_TSIG_KEY))
+                {
+                    return Ok(files.clone());
+                }
+                edit::append_element(files, &[], "tsig_keys", &key_val)
+                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+            },
+        )
+        .await?;
+        let loaded = resolver.tsig().get(HA_TSIG_KEY);
+        match loaded {
+            Some(k) => (k.algorithm, k.secret_base64()),
+            None => (TsigAlgorithm::HmacSha256, encoded),
+        }
+    };
+
+    // Derive peer IP, ACL CIDR, notify target, and local `primary_addr`.
+    let peer_ip = resolve_peer_ip(&peer_url).await?;
+    let peer_cidr = match peer_ip {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => format!("{v6}/128"),
+    };
+    let peer_notify_addr = SocketAddr::new(peer_ip, 53).to_string();
+    let use_tls = req.use_tls == Some(true);
+    let primary_addr = match req
+        .primary_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => {
+            crate::config::parse_zone_primary(explicit)
+                .map_err(|e| ApiError::bad_request(format!("invalid primary_addr: {e:#}")))?;
+            explicit.to_string()
+        }
+        None => {
+            let local_ip = derive_local_ip(peer_ip, &cfg);
+            format_primary_addr(local_ip, use_tls)
+        }
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| ApiError::internal(e.into()))?;
+
+    // Push TSIG key to peer (ignoring 409 if already present with the same name).
+    let tsig_url = format!("{peer_url}/api/v1/tsig");
+    let tsig_body = serde_json::json!({
+        "name": HA_TSIG_KEY,
+        "algorithm": tsig_alg,
+        "secret": tsig_secret,
+    });
+    let tsig_bytes = serde_json::to_vec(&tsig_body).map_err(|e| ApiError::internal(e.into()))?;
+    let tsig_resp = client
+        .post(&tsig_url)
+        .bearer_auth(&peer_token)
+        .header("content-type", "application/json")
+        .body(tsig_bytes)
+        .send()
+        .await
+        .map_err(|e| ApiError::new(502, "peer_error", format!("pushing TSIG key to peer: {e}")))?;
+    let tsig_status = tsig_resp.status().as_u16();
+    if tsig_status != 200 && tsig_status != 201 && tsig_status != 409 {
+        let body = tsig_resp.text().await.unwrap_or_default();
+        return Err(ApiError::new(
+            502,
+            "peer_error",
+            format!("{tsig_url}: HTTP {tsig_status}: {body}"),
+        ));
+    }
+
+    // Idempotently add allow_transfer and also_notify entries on the local Primary zone & reload.
+    let zkey_for_edit = zkey.clone();
+    let acl_entry = ZoneAclEntry {
+        cidr: Some(peer_cidr),
+        tsig_key: Some(HA_TSIG_KEY.into()),
+    };
+    let notify_entry = ZoneNotifyTarget {
+        addr: peer_notify_addr,
+        tsig_key: Some(HA_TSIG_KEY.into()),
+    };
+    modify(
+        state,
+        None,
+        &format!("api: zone {zkey} replicate-peer"),
+        |cur, files, _| {
+            let mut zones = cur.zones.clone();
+            let pos = find_zone_index(&zones, &zkey_for_edit)
+                .ok_or_else(|| ApiError::not_found(format!("no zone {zkey_for_edit}")))?;
+            let z = &mut zones[pos];
+            let has_acl = z.allow_transfer.iter().any(|e| {
+                e.cidr == acl_entry.cidr
+                    && e.tsig_key
+                        .as_deref()
+                        .is_some_and(|k| same_dns_name(k, HA_TSIG_KEY))
+            });
+            if !has_acl {
+                z.allow_transfer.push(acl_entry.clone());
+            }
+            let has_notify = z.also_notify.iter().any(|t| {
+                t.addr == notify_entry.addr
+                    && t.tsig_key
+                        .as_deref()
+                        .is_some_and(|k| same_dns_name(k, HA_TSIG_KEY))
+            });
+            if !has_notify {
+                z.also_notify.push(notify_entry.clone());
+            }
+            let val = serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
+            edit::set_section(files, &[], "zones", &val)
+                .map_err(|e| ApiError::bad_request(format!("{e:#}")))
+        },
+    )
+    .await?;
+
+    // Configure matching Secondary zone on the peer (POST, falling back to PUT on 409).
+    let peer_zone = ZoneConfig {
+        name: zone.config.name.clone(),
+        kind: ZoneKind::Secondary,
+        enabled: true,
+        default_ttl: zone.config.default_ttl,
+        file: None,
+        soa: None,
+        records: vec![],
+        primaries: vec![primary_addr.clone()],
+        primary_tsig: Some(HA_TSIG_KEY.into()),
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: Default::default(),
+        views: zone.config.views.clone(),
+        clients: zone.config.clients.clone(),
+    };
+    let peer_zone_body = serde_json::json!({ "zone": peer_zone });
+    let peer_zone_bytes =
+        serde_json::to_vec(&peer_zone_body).map_err(|e| ApiError::internal(e.into()))?;
+    let zones_url = format!("{peer_url}/api/v1/zones");
+    let post_resp = client
+        .post(&zones_url)
+        .bearer_auth(&peer_token)
+        .header("content-type", "application/json")
+        .body(peer_zone_bytes.clone())
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                502,
+                "peer_error",
+                format!("creating secondary zone on peer: {e}"),
+            )
+        })?;
+    let post_status = post_resp.status().as_u16();
+    let secondary_created = if post_status == 200 || post_status == 201 {
+        true
+    } else if post_status == 409 {
+        let encoded_name: String =
+            form_urlencoded::byte_serialize(zone.config.name.as_bytes()).collect();
+        let put_url = if zone.is_scoped() {
+            let encoded_key: String = form_urlencoded::byte_serialize(zkey.as_bytes()).collect();
+            format!("{peer_url}/api/v1/zones/{encoded_name}?key={encoded_key}")
+        } else {
+            format!("{peer_url}/api/v1/zones/{encoded_name}")
+        };
+        let put_resp = client
+            .put(&put_url)
+            .bearer_auth(&peer_token)
+            .header("content-type", "application/json")
+            .body(peer_zone_bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    502,
+                    "peer_error",
+                    format!("updating secondary zone on peer: {e}"),
+                )
+            })?;
+        let put_status = put_resp.status().as_u16();
+        if put_status != 200 && put_status != 201 {
+            let body = put_resp.text().await.unwrap_or_default();
+            return Err(ApiError::new(
+                502,
+                "peer_error",
+                format!("{put_url}: HTTP {put_status}: {body}"),
+            ));
+        }
+        false
+    } else {
+        let body = post_resp.text().await.unwrap_or_default();
+        return Err(ApiError::new(
+            502,
+            "peer_error",
+            format!("{zones_url}: HTTP {post_status}: {body}"),
+        ));
+    };
+
+    // Send immediate RFC 1996 NOTIFY to configured secondaries.
+    let notified = if let Some(live_zone) = resolve_zone_from_store(resolver.zones(), &zkey) {
+        let results = crate::zones::transfer::send_notify(&live_zone, &resolver.tsig()).await;
+        if !results.is_empty() {
+            resolver.record_zone_notify(&live_zone.apex.to_string(), now_unix());
+        }
+        results.iter().any(|(_, r)| r.is_ok())
+    } else {
+        false
+    };
+
+    ok(ReplicatePeerResp {
+        ok: true,
+        peer: peer_url,
+        tsig_key: HA_TSIG_KEY.into(),
+        primary_addr,
+        secondary_created,
+        notified,
+    })
 }
 
 pub fn tsig_list(state: &AppState) -> TsigListResp {
@@ -1790,5 +2632,504 @@ mail    IN A    192.0.2.20
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aname_records_add_list_delete_config_and_file_backed() {
+        let (dir, server, state) = start_zones_server("").await;
+
+        // 1. Create config-backed primary zone with an inline ANAME record.
+        let (st, body) = req(
+            &state,
+            "POST",
+            "/zones",
+            ADMIN,
+            Some(json!({
+                "zone": {
+                    "name": "aname.test",
+                    "kind": "primary",
+                    "default_ttl": 300,
+                    "records": [
+                        {"name": "@", "rtype": "ANAME", "ttl": 120, "value": "cdn.provider.test."},
+                        {"name": "www", "rtype": "A", "value": "192.0.2.10"}
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let live = body["live_records"].as_array().unwrap();
+        assert!(
+            live.iter().any(|r| {
+                r["name"] == "@"
+                    && r["rtype"] == "ANAME"
+                    && r["ttl"] == 120
+                    && r["value"] == "cdn.provider.test."
+            }),
+            "expected apex ANAME in live_records: {live:?}"
+        );
+
+        // 2. Add a second ALIAS record via POST /zones/:name/records.
+        let (st, body) = req(
+            &state,
+            "POST",
+            "/zones/aname.test/records",
+            ADMIN,
+            Some(json!({
+                "record": {"name": "app", "rtype": "ALIAS", "ttl": 60, "value": "edge.provider.test."}
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let live = body["live_records"].as_array().unwrap();
+        assert!(
+            live.iter().any(|r| {
+                r["name"] == "app"
+                    && r["rtype"] == "ANAME"
+                    && r["ttl"] == 60
+                    && r["value"] == "edge.provider.test."
+            }),
+            "expected app ANAME in live_records: {live:?}"
+        );
+
+        // 3. Delete apex ANAME via DELETE /zones/:name/records.
+        let (st, body) = req(
+            &state,
+            "DELETE",
+            "/zones/aname.test/records",
+            ADMIN,
+            Some(json!({
+                "name": "@",
+                "rtype": "ANAME",
+                "value": "cdn.provider.test."
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let live = body["live_records"].as_array().unwrap();
+        assert!(
+            !live
+                .iter()
+                .any(|r| r["name"] == "@" && r["rtype"] == "ANAME"),
+            "apex ANAME should be removed: {live:?}"
+        );
+        assert!(
+            live.iter()
+                .any(|r| r["name"] == "app" && r["rtype"] == "ANAME"),
+            "app ANAME should remain: {live:?}"
+        );
+
+        // 4. File-backed zone ANAME add + persist + delete.
+        let zfile = dir.join("file-aname.zone");
+        std::fs::write(
+            &zfile,
+            "$ORIGIN fileaname.test.\n@ 300 IN SOA ns1.fileaname.test. hostmaster.fileaname.test. 5 3600 600 604800 300\n",
+        )
+        .unwrap();
+        let (st, body) = req(
+            &state,
+            "POST",
+            "/zones",
+            ADMIN,
+            Some(json!({
+                "zone": {
+                    "name": "fileaname.test",
+                    "kind": "primary",
+                    "file": zfile.to_string_lossy()
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+
+        let (st, body) = req(
+            &state,
+            "POST",
+            "/zones/fileaname.test/records",
+            ADMIN,
+            Some(json!({
+                "record": {"name": "@", "rtype": "ANAME", "ttl": 90, "value": "lb.cloud.test."}
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["serial"], 6);
+        let on_disk = std::fs::read_to_string(&zfile).unwrap();
+        assert!(on_disk.contains("ANAME\tlb.cloud.test."), "{on_disk}");
+
+        let (st, body) = req(
+            &state,
+            "DELETE",
+            "/zones/fileaname.test/records",
+            ADMIN,
+            Some(json!({"name": "@", "rtype": "ANAME", "value": "lb.cloud.test."})),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["serial"], 7);
+        let on_disk = std::fs::read_to_string(&zfile).unwrap();
+        assert!(!on_disk.contains("lb.cloud.test."), "{on_disk}");
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multi_view_scoped_zones_crud_and_key_lookup() {
+        let (dir, server, state) =
+            start_zones_server(r#""views": [{"name": "internal", "clients": ["10.0.0.0/8"]}]"#)
+                .await;
+
+        // 1. Create unscoped default zone + view-scoped variant + client-scoped variant for same apex.
+        let (st, def_z) = req(
+            &state,
+            "POST",
+            "/zones",
+            ADMIN,
+            Some(json!({
+                "zone": {
+                    "name": "split.test",
+                    "kind": "primary",
+                    "records": [{"name": "www", "rtype": "A", "value": "203.0.113.10"}]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{def_z}");
+
+        let (st, int_z) = req(
+            &state,
+            "POST",
+            "/zones",
+            ADMIN,
+            Some(json!({
+                "zone": {
+                    "name": "split.test",
+                    "kind": "primary",
+                    "views": ["internal"],
+                    "records": [{"name": "www", "rtype": "A", "value": "10.0.0.10"}]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{int_z}");
+        assert_eq!(int_z["config"]["views"], json!(["internal"]));
+
+        let (st, cli_z) = req(
+            &state,
+            "POST",
+            "/zones",
+            ADMIN,
+            Some(json!({
+                "zone": {
+                    "name": "split.test",
+                    "kind": "primary",
+                    "clients": ["192.168.50.0/24"],
+                    "records": [{"name": "www", "rtype": "A", "value": "192.168.50.10"}]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{cli_z}");
+        assert_eq!(cli_z["config"]["clients"], json!(["192.168.50.0/24"]));
+
+        // Duplicate scoped variant must return 409 Conflict.
+        let (st, _) = req(
+            &state,
+            "POST",
+            "/zones",
+            ADMIN,
+            Some(json!({
+                "zone": {
+                    "name": "split.test",
+                    "kind": "primary",
+                    "views": ["internal"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        // GET /zones exposes views and clients on ZoneSummary.
+        let (st, list_body) = req(&state, "GET", "/zones", READER, None).await;
+        assert_eq!(st, 200, "{list_body}");
+        let zs = list_body["zones"].as_array().unwrap();
+        assert_eq!(zs.len(), 3, "{zs:?}");
+        assert!(zs.iter().any(|z| z["views"] == json!(["internal"])));
+        assert!(
+            zs.iter()
+                .any(|z| z["clients"] == json!(["192.168.50.0/24"]))
+        );
+
+        // Lookup by ?key=<zone_key> and by pipe selector `split.test|internal`.
+        let int_key = "split.test.[views=internal;clients=]";
+        let encoded_key: String = form_urlencoded::byte_serialize(int_key.as_bytes()).collect();
+        let (st, by_key) = req(
+            &state,
+            "GET",
+            &format!("/zones/split.test?key={encoded_key}"),
+            READER,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{by_key}");
+        assert!(
+            by_key["live_records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["value"] == "10.0.0.10")
+        );
+
+        let (st, by_pipe) = req(&state, "GET", "/zones/split.test%7Cinternal", READER, None).await;
+        assert_eq!(st, 200, "{by_pipe}");
+        assert_eq!(by_pipe["config"]["views"], json!(["internal"]));
+
+        // Add record to internal variant only; default variant stays untouched.
+        let (st, added) = req(
+            &state,
+            "POST",
+            &format!("/zones/split.test/records?key={encoded_key}"),
+            ADMIN,
+            Some(json!({"record": {"name": "db", "rtype": "A", "value": "10.0.0.99"}})),
+        )
+        .await;
+        assert_eq!(st, 200, "{added}");
+        assert!(
+            added["live_records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "db.split.test." && r["value"] == "10.0.0.99")
+        );
+        let (st, def_after) = req(&state, "GET", "/zones/split.test", READER, None).await;
+        assert_eq!(st, 200);
+        assert!(
+            !def_after["live_records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "db.split.test.")
+        );
+
+        // PUT updates only the targeted scoped variant.
+        let mut upd_int = added["config"].clone();
+        upd_int["default_ttl"] = json!(600);
+        let (st, updated) = req(
+            &state,
+            "PUT",
+            &format!("/zones/split.test?key={encoded_key}"),
+            ADMIN,
+            Some(json!({"zone": upd_int})),
+        )
+        .await;
+        assert_eq!(st, 200, "{updated}");
+        assert_eq!(updated["config"]["default_ttl"], 600);
+
+        // DELETE removes only the targeted scoped variant.
+        let (st, del) = req(
+            &state,
+            "DELETE",
+            &format!("/zones/split.test?key={encoded_key}"),
+            ADMIN,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{del}");
+        let (st, list_after) = req(&state, "GET", "/zones", READER, None).await;
+        assert_eq!(st, 200);
+        let zs_after = list_after["zones"].as_array().unwrap();
+        assert_eq!(zs_after.len(), 2, "{zs_after:?}");
+        assert!(!zs_after.iter().any(|z| z["views"] == json!(["internal"])));
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recursor_api_forward_and_recursive_modes() {
+        // 1. Forward mode (default).
+        let (dir_fwd, server_fwd, state_fwd) = start_zones_server("").await;
+        let unauth = handle(&state_fwd, ApiRequest::new("GET", "/api/v1/recursor")).await;
+        assert_eq!(unauth.status, 401);
+
+        let (st, fwd_body) = req(&state_fwd, "GET", "/recursor", READER, None).await;
+        assert_eq!(st, 200, "{fwd_body}");
+        assert_eq!(fwd_body["enabled"], false);
+        assert_eq!(fwd_body["mode"], "forward");
+        assert!(fwd_body["snapshot"].is_null());
+        assert!(fwd_body["cache_hit_ratio"].is_null());
+        server_fwd.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir_fwd);
+
+        // 2. Recursive mode.
+        let dir_rec = std::env::temp_dir().join(format!(
+            "warren-api-recursor-{}-{}",
+            std::process::id(),
+            crate::plugins::bg::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_rec);
+        std::fs::create_dir_all(&dir_rec).unwrap();
+        std::fs::write(dir_rec.join("read.tok"), format!("{READER}\n")).unwrap();
+        let cfg_path = dir_rec.join("config.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{"listen": ["127.0.0.1:0"], "http_listen": null, "state_dir": {state}, "control_socket": {sock}}},
+  "upstream": {{"mode": "recursive", "recursor": {{"prime": false, "dnssec": true}}, "dnssec_check": {{"enabled": false}}}},
+  "api": {{"tokens": [{{"name": "reader", "role": "read", "secret": {{"file": "read.tok"}}}}]}}
+}}"#,
+                state = json!(dir_rec.join("state")),
+                sock = json!(dir_rec.join("control.sock")),
+            ),
+        )
+        .unwrap();
+        let server_rec = Server::start(Config::load(&cfg_path).unwrap(), Some(cfg_path))
+            .await
+            .unwrap();
+        let state_rec = AppState::new(server_rec.clone());
+
+        let (st, rec_body) = req(&state_rec, "GET", "/recursor", READER, None).await;
+        assert_eq!(st, 200, "{rec_body}");
+        assert_eq!(rec_body["enabled"], true);
+        assert_eq!(rec_body["mode"], "recursive");
+        assert_eq!(rec_body["snapshot"]["dnssec"], true);
+        assert!(rec_body["snapshot"]["roots"].as_u64().unwrap() > 0);
+
+        server_rec.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir_rec);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicate_peer_and_sync_dnssec_mode_toggle() {
+        let base = std::env::temp_dir().join(format!(
+            "warren-api-repl-peer-{}-{}",
+            std::process::id(),
+            crate::plugins::bg::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let peer_dir = base.join("peer");
+        let pri_dir = base.join("primary");
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        std::fs::create_dir_all(&pri_dir).unwrap();
+
+        let shared_tok = "ha-shared-admin-secret";
+        std::fs::write(peer_dir.join("admin.tok"), format!("{shared_tok}\n")).unwrap();
+        std::fs::write(pri_dir.join("admin.tok"), format!("{shared_tok}\n")).unwrap();
+
+        // Start peer server with HTTP API bound on 127.0.0.1:0.
+        let peer_cfg_path = peer_dir.join("config.jsonc");
+        std::fs::write(
+            &peer_cfg_path,
+            format!(
+                r#"{{
+  "server": {{"listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "state_dir": {state}, "control_socket": {sock}}},
+  "upstream": {{"servers": ["udp://127.0.0.1:9"], "dnssec_check": {{"enabled": false}}}},
+  "api": {{"tokens": [{{"name": "admin", "role": "admin", "secret": {{"file": "admin.tok"}}}}]}}
+}}"#,
+                state = json!(peer_dir.join("state")),
+                sock = json!(peer_dir.join("control.sock")),
+            ),
+        )
+        .unwrap();
+        let peer_server = Server::start(Config::load(&peer_cfg_path).unwrap(), Some(peer_cfg_path))
+            .await
+            .unwrap();
+        let peer_http = peer_server.http_addr.expect("peer HTTP bound");
+        let peer_url = format!("http://{peer_http}");
+
+        // Start primary server with cluster.peers + cluster.peer_token_file + a Primary zone.
+        let pri_cfg_path = pri_dir.join("config.jsonc");
+        std::fs::write(
+            &pri_cfg_path,
+            format!(
+                r#"{{
+  "server": {{"listen": ["127.0.0.1:0"], "http_listen": null, "state_dir": {state}, "control_socket": {sock}}},
+  "upstream": {{"servers": ["udp://127.0.0.1:9"], "dnssec_check": {{"enabled": false}}}},
+  "cluster": {{"peers": [{peer}], "peer_token_file": "admin.tok"}},
+  "api": {{"tokens": [{{"name": "admin", "role": "admin", "secret": {{"file": "admin.tok"}}}}]}},
+  "zones": [{{
+    "name": "ha.test",
+    "kind": "primary",
+    "records": [{{"name": "www", "rtype": "A", "value": "192.0.2.80"}}]
+  }}]
+}}"#,
+                state = json!(pri_dir.join("state")),
+                sock = json!(pri_dir.join("control.sock")),
+                peer = json!(&peer_url),
+            ),
+        )
+        .unwrap();
+        let pri_server = Server::start(Config::load(&pri_cfg_path).unwrap(), Some(pri_cfg_path))
+            .await
+            .unwrap();
+        let pri_state = AppState::new(pri_server.clone());
+        let pri_dns = pri_server.dns_addrs[0];
+
+        // 1. Toggle sync_dnssec_keys via PUT /sync/mode and read via GET /sync/status.
+        let (st, s0) = req(&pri_state, "GET", "/sync/status", shared_tok, None).await;
+        assert_eq!(st, 200, "{s0}");
+        assert_eq!(s0["sync_dnssec_keys"], false);
+
+        let (st, s1) = req(
+            &pri_state,
+            "PUT",
+            "/sync/mode",
+            shared_tok,
+            Some(json!({"sync_dnssec_keys": true})),
+        )
+        .await;
+        assert_eq!(st, 200, "{s1}");
+        assert_eq!(s1["sync_dnssec_keys"], true);
+
+        // 2. First replicate-peer call provisions TSIG key, allow_transfer, also_notify, and peer Secondary.
+        let (st, r1) = req(
+            &pri_state,
+            "POST",
+            "/zones/ha.test/replicate-peer",
+            shared_tok,
+            Some(json!({"primary_addr": pri_dns.to_string()})),
+        )
+        .await;
+        assert_eq!(st, 200, "{r1}");
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["peer"], peer_url);
+        assert_eq!(r1["tsig_key"], "ha-zone-sync");
+        assert_eq!(r1["primary_addr"], pri_dns.to_string());
+        assert_eq!(r1["secondary_created"], true);
+
+        assert!(pri_server.resolver.tsig().get("ha-zone-sync").is_some());
+        assert!(peer_server.resolver.tsig().get("ha-zone-sync").is_some());
+        let peer_zone = peer_server
+            .resolver
+            .zones()
+            .get_zone("ha.test")
+            .expect("secondary zone created on peer");
+        assert_eq!(peer_zone.kind, ZoneKind::Secondary);
+        assert_eq!(peer_zone.config.primaries, vec![pri_dns.to_string()]);
+        assert_eq!(
+            peer_zone.config.primary_tsig.as_deref(),
+            Some("ha-zone-sync")
+        );
+
+        // 3. Second replicate-peer call is idempotent (updates existing secondary, no duplicate ACL/notify).
+        let (st, r2) = req(
+            &pri_state,
+            "POST",
+            "/zones/ha.test/replicate-peer",
+            shared_tok,
+            Some(json!({"primary_addr": pri_dns.to_string()})),
+        )
+        .await;
+        assert_eq!(st, 200, "{r2}");
+        assert_eq!(r2["secondary_created"], false);
+        let pri_zone = pri_server.resolver.zones().get_zone("ha.test").unwrap();
+        assert_eq!(pri_zone.config.allow_transfer.len(), 1);
+        assert_eq!(pri_zone.config.also_notify.len(), 1);
+
+        pri_server.shutdown().await;
+        peer_server.shutdown().await;
+        let _ = std::fs::remove_dir_all(base);
     }
 }

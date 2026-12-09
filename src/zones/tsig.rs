@@ -84,6 +84,11 @@ impl TsigKey {
     pub fn canonical_name_str(&self) -> String {
         canonical_name(&self.name).to_string()
     }
+
+    /// Base64-encoded shared secret bytes (internal HA replication only; never expose via public APIs).
+    pub(crate) fn secret_base64(&self) -> String {
+        BASE64_STANDARD.encode(&self.secret)
+    }
 }
 
 /// Safe public metadata for a configured TSIG key (never includes secret bytes).

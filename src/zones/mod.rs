@@ -7,7 +7,7 @@ pub mod tsig;
 pub mod update;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,11 @@ use hickory_proto::dnssec::rdata::DNSSECRData;
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
+use ipnet::IpNet;
 
-use crate::config::{Config, ZoneConfig, ZoneKind, ZoneSoaConfig, parse_addr_or_ip};
+use crate::config::{
+    Config, ViewConfig, ZoneConfig, ZoneKind, ZonePrimary, ZoneSoaConfig, parse_zone_primary,
+};
 
 /// Canonical lowercase FQDN name ordered per RFC 4034 §6.1.
 pub type CanonicalName = LowerName;
@@ -81,6 +84,45 @@ pub struct ZoneDelta {
     pub added: Vec<Record>,
 }
 
+/// Target entry for an `ANAME` / `ALIAS` apex-flattening record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnameTarget {
+    /// Normalized FQDN target to resolve for `A` / `AAAA` queries.
+    pub target: Name,
+    /// Maximum TTL (seconds) clamped onto flattened answers.
+    pub ttl: u32,
+}
+
+/// Deterministic canonical key for a [`ZoneConfig`], distinguishing view/client-scoped zones
+/// that share the same apex name. Unscoped zones use their canonical apex string (e.g. `example.com.`).
+pub fn zone_key(cfg: &ZoneConfig) -> String {
+    let apex_str = parse_fqdn(&cfg.name)
+        .map(|n| canonical_name(&n).to_string())
+        .unwrap_or_else(|_| cfg.name.trim().to_ascii_lowercase());
+    if cfg.views.is_empty() && cfg.clients.is_empty() {
+        return apex_str;
+    }
+    let mut views = cfg.views.clone();
+    views.sort();
+    views.dedup();
+    let mut clients: Vec<String> = cfg
+        .clients
+        .iter()
+        .map(|c| {
+            c.parse::<IpNet>()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| c.trim().to_string())
+        })
+        .collect();
+    clients.sort();
+    clients.dedup();
+    format!(
+        "{apex_str}[views={};clients={}]",
+        views.join(","),
+        clients.join(",")
+    )
+}
+
 /// Immutable snapshot of one loaded authoritative zone.
 #[derive(Debug, Clone)]
 pub struct ZoneData {
@@ -96,8 +138,15 @@ pub struct ZoneData {
     pub serial: u32,
     /// Parsed primary server addresses for `Secondary` and `Stub` zones.
     pub primaries: Vec<SocketAddr>,
+    /// Parsed primary server endpoints (including optional XFR-over-TLS SNI) for `Secondary` and `Stub` zones.
+    pub primary_endpoints: Vec<ZonePrimary>,
     /// Authoritative zone records indexed by canonical owner name -> record type -> RRset.
     pub records: BTreeMap<CanonicalName, BTreeMap<RecordType, Vec<Record>>>,
+    /// `ANAME` / `ALIAS` apex-flattening targets indexed by canonical owner name.
+    pub anames: BTreeMap<CanonicalName, Vec<AnameTarget>>,
+    /// Resolved client networks for view/client-scoped zones (from `config.clients` + referenced `views[].clients`).
+    /// Empty for unscoped default zones.
+    pub client_nets: Vec<IpNet>,
     /// Optional DNSSEC overlay records (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`),
     /// indexed by canonical owner name -> record type -> RRset.
     pub dnssec_records: BTreeMap<CanonicalName, BTreeMap<RecordType, Vec<Record>>>,
@@ -107,21 +156,81 @@ pub struct ZoneData {
     pub last_refreshed_unix: Option<u64>,
 }
 
+fn resolve_zone_client_nets(zc: &ZoneConfig, all_views: &[ViewConfig]) -> Result<Vec<IpNet>> {
+    let mut nets = Vec::new();
+    for c in &zc.clients {
+        let net = c
+            .parse::<IpNet>()
+            .with_context(|| format!("zone {}: invalid client CIDR {c:?}", zc.name))?;
+        nets.push(net);
+    }
+    for vname in &zc.views {
+        if let Some(v) = all_views.iter().find(|v| v.name == *vname) {
+            if v.clients.is_empty() {
+                nets.push("0.0.0.0/0".parse().unwrap());
+                nets.push("::/0".parse().unwrap());
+            } else {
+                nets.extend(v.clients.iter().copied());
+            }
+        }
+    }
+    nets.sort_by_key(|n| std::cmp::Reverse(n.prefix_len()));
+    nets.dedup();
+    Ok(nets)
+}
+
+fn build_aname_map(
+    apex_key: &CanonicalName,
+    raw_anames: Vec<(Name, Name, u32)>,
+) -> Result<BTreeMap<CanonicalName, Vec<AnameTarget>>> {
+    let mut map: BTreeMap<CanonicalName, Vec<AnameTarget>> = BTreeMap::new();
+    for (mut owner, mut target, ttl) in raw_anames {
+        owner.set_fqdn(true);
+        target.set_fqdn(true);
+        let owner_key = canonical_name(&owner);
+        if !apex_key.zone_of(&owner_key) {
+            bail!("ANAME owner `{owner_key}` is outside zone `{apex_key}`");
+        }
+        let entry = AnameTarget { target, ttl };
+        let list = map.entry(owner_key).or_default();
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+    Ok(map)
+}
+
 impl ZoneData {
-    /// Load a single zone snapshot from its [`ZoneConfig`].
+    /// Whether this zone is scoped to specific views or client CIDRs (not the default unscoped zone).
+    pub fn is_scoped(&self) -> bool {
+        !self.config.views.is_empty()
+            || !self.config.clients.is_empty()
+            || !self.client_nets.is_empty()
+    }
+
+    /// Load a single zone snapshot from its [`ZoneConfig`] (without top-level view resolution).
     pub fn from_config(zc: &ZoneConfig) -> Result<Self> {
+        Self::from_config_with_views(zc, &[])
+    }
+
+    /// Load a single zone snapshot from its [`ZoneConfig`], resolving any referenced `views[]`
+    /// client networks against `all_views`.
+    pub fn from_config_with_views(zc: &ZoneConfig, all_views: &[ViewConfig]) -> Result<Self> {
         let apex =
             parse_fqdn(&zc.name).with_context(|| format!("invalid zone name {:?}", zc.name))?;
-        let primaries: Vec<SocketAddr> = zc
+        let apex_key = canonical_name(&apex);
+        let primary_endpoints: Vec<ZonePrimary> = zc
             .primaries
             .iter()
             .map(|p| {
-                parse_addr_or_ip(p)
+                parse_zone_primary(p)
                     .with_context(|| format!("zone {}: invalid primary {p:?}", zc.name))
             })
             .collect::<Result<_>>()?;
+        let primaries: Vec<SocketAddr> = primary_endpoints.iter().map(|ep| ep.addr).collect();
+        let client_nets = resolve_zone_client_nets(zc, all_views)?;
 
-        match zc.kind {
+        let mut zone = match zc.kind {
             ZoneKind::Stub => Self::from_records(
                 apex,
                 ZoneKind::Stub,
@@ -129,28 +238,31 @@ impl ZoneData {
                 primaries,
                 Vec::new(),
                 None,
-            ),
+            )?,
             ZoneKind::Secondary => {
                 // If an on-disk cached zone file already exists for a secondary, load it;
                 // otherwise leave it empty until AXFR populates it via `put_zone_data`.
                 if let Some(path) = &zc.file
                     && path.is_file()
                 {
-                    let recs = bind::parse_bind_zone_file(path, &apex, zc.default_ttl)?;
+                    let (recs, raw_anames) =
+                        bind::parse_bind_zone_file_extended(path, &apex, zc.default_ttl)?;
                     let mtime = std::fs::metadata(path)
                         .ok()
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or_else(now_unix);
-                    Self::from_records(
+                    let mut z = Self::from_records(
                         apex,
                         ZoneKind::Secondary,
                         zc.clone(),
                         primaries,
                         recs,
                         Some(mtime),
-                    )
+                    )?;
+                    z.anames = build_aname_map(&apex_key, raw_anames)?;
+                    z
                 } else {
                     Self::from_records(
                         apex,
@@ -159,20 +271,26 @@ impl ZoneData {
                         primaries,
                         Vec::new(),
                         None,
-                    )
+                    )?
                 }
             }
             ZoneKind::Primary => {
                 let mut all_records = Vec::new();
+                let mut raw_anames = Vec::new();
                 if let Some(path) = &zc.file {
-                    let file_records = bind::parse_bind_zone_file(path, &apex, zc.default_ttl)?;
+                    let (file_records, file_anames) =
+                        bind::parse_bind_zone_file_extended(path, &apex, zc.default_ttl)?;
                     all_records.extend(file_records);
+                    raw_anames.extend(file_anames);
                 }
                 for rec_cfg in &zc.records {
-                    let rec = bind::parse_record_config(&apex, zc.default_ttl, rec_cfg)?;
-                    all_records.push(rec);
+                    if let Some(aname) = bind::parse_aname_config(&apex, zc.default_ttl, rec_cfg)? {
+                        raw_anames.push(aname);
+                    } else {
+                        let rec = bind::parse_record_config(&apex, zc.default_ttl, rec_cfg)?;
+                        all_records.push(rec);
+                    }
                 }
-                let apex_key = canonical_name(&apex);
                 if let Some(soa_cfg) = &zc.soa {
                     let soa_rec = build_soa_record(&apex, zc.default_ttl, soa_cfg)?;
                     // Explicit `soa` config overrides any SOA from file/records.
@@ -186,16 +304,21 @@ impl ZoneData {
                     // Synthesize a sensible default SOA so NXDOMAIN/NODATA always carry a valid RFC 2308 SOA.
                     all_records.push(default_soa_record(&apex, zc.default_ttl)?);
                 }
-                Self::from_records(
+                let mut z = Self::from_records(
                     apex,
                     ZoneKind::Primary,
                     zc.clone(),
                     primaries,
                     all_records,
                     Some(now_unix()),
-                )
+                )?;
+                z.anames = build_aname_map(&apex_key, raw_anames)?;
+                z
             }
-        }
+        };
+        zone.primary_endpoints = primary_endpoints;
+        zone.client_nets = client_nets;
+        Ok(zone)
     }
 
     /// Construct a [`ZoneData`] snapshot from an explicit list of records.
@@ -239,6 +362,39 @@ impl ZoneData {
             })
             .unwrap_or(0);
 
+        let primary_endpoints = if !config.primaries.is_empty() {
+            config
+                .primaries
+                .iter()
+                .map(|p| parse_zone_primary(p))
+                .collect::<Result<Vec<_>>>()
+                .unwrap_or_else(|_| {
+                    primaries
+                        .iter()
+                        .map(|&addr| ZonePrimary {
+                            addr,
+                            tls_sni: None,
+                        })
+                        .collect()
+                })
+        } else {
+            primaries
+                .iter()
+                .map(|&addr| ZonePrimary {
+                    addr,
+                    tls_sni: None,
+                })
+                .collect()
+        };
+
+        let mut client_nets: Vec<IpNet> = config
+            .clients
+            .iter()
+            .filter_map(|c| c.parse::<IpNet>().ok())
+            .collect();
+        client_nets.sort_by_key(|n| std::cmp::Reverse(n.prefix_len()));
+        client_nets.dedup();
+
         Ok(Self {
             apex,
             apex_key,
@@ -246,7 +402,10 @@ impl ZoneData {
             config,
             serial,
             primaries,
+            primary_endpoints,
             records,
+            anames: BTreeMap::new(),
+            client_nets,
             dnssec_records,
             journal: VecDeque::new(),
             last_refreshed_unix,
@@ -362,6 +521,9 @@ impl ZoneData {
         {
             return true;
         }
+        if self.anames.get(owner).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
         // Apex DNSKEY/NSEC3PARAM also exist at apex (apex normally has SOA too).
         if owner == &self.apex_key
             && self
@@ -375,19 +537,27 @@ impl ZoneData {
     }
 
     /// Whether `owner` is an Empty Non-Terminal (ENT): no direct RRsets at `owner`,
-    /// but at least one strict descendant exists in `self.records`.
+    /// but at least one strict descendant exists in `self.records` or `self.anames`.
     ///
     /// Runs in O(log N) by exploiting RFC 4034 §6.1 canonical DNS name order on `CanonicalName`.
     pub fn is_empty_non_terminal(&self, owner: &CanonicalName) -> bool {
         if self.owner_exists(owner) {
             return false;
         }
-        self.records
+        let has_record_child = self
+            .records
             .range((Bound::Excluded(owner), Bound::Unbounded))
             .next()
             .is_some_and(|(next_owner, by_type)| {
                 owner.zone_of(next_owner) && by_type.values().any(|v| !v.is_empty())
-            })
+            });
+        if has_record_child {
+            return true;
+        }
+        self.anames
+            .range((Bound::Excluded(owner), Bound::Unbounded))
+            .next()
+            .is_some_and(|(next_owner, targets)| owner.zone_of(next_owner) && !targets.is_empty())
     }
 
     /// Return all RRsets at `owner` (used for `ANY` queries).
@@ -558,14 +728,137 @@ pub enum ZoneResolution {
         /// Primary server addresses for the stub zone.
         servers: Vec<SocketAddr>,
     },
+    /// Query matched an `ANAME`/`ALIAS` record for `A` or `AAAA` and must be flattened by the pipeline.
+    AnameFlatten {
+        /// Canonical zone apex name (e.g. `example.com.`).
+        zone: String,
+        /// Owner name to stamp onto the flattened `A`/`AAAA` answers.
+        owner: Name,
+        /// Target FQDN to resolve.
+        target: Name,
+        /// Maximum TTL (seconds) clamped onto flattened answers.
+        ttl: u32,
+        /// Requested address record type (`A` or `AAAA`).
+        qtype: RecordType,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
 struct ZoneIndex {
     /// Enabled zones indexed by canonical apex name.
-    enabled: BTreeMap<CanonicalName, Arc<ZoneData>>,
+    /// Scoped zones (sorted by longest `client_nets` prefix descending) precede the unscoped default zone.
+    enabled: BTreeMap<CanonicalName, Vec<Arc<ZoneData>>>,
     /// All configured zones (enabled and disabled) indexed by canonical apex name.
-    all: BTreeMap<CanonicalName, Arc<ZoneData>>,
+    all: BTreeMap<CanonicalName, Vec<Arc<ZoneData>>>,
+    /// Top-level views from the last reload (used to resolve `client_nets` on `put_zone_data`).
+    views: Vec<ViewConfig>,
+}
+
+fn sort_zone_variants(variants: &mut [Arc<ZoneData>]) {
+    variants.sort_by(|a, b| {
+        let a_scoped = a.is_scoped();
+        let b_scoped = b.is_scoped();
+        b_scoped.cmp(&a_scoped).then_with(|| {
+            let a_max = a
+                .client_nets
+                .iter()
+                .map(IpNet::prefix_len)
+                .max()
+                .unwrap_or(0);
+            let b_max = b
+                .client_nets
+                .iter()
+                .map(IpNet::prefix_len)
+                .max()
+                .unwrap_or(0);
+            b_max.cmp(&a_max)
+        })
+    });
+}
+
+fn upsert_variant(
+    map: &mut BTreeMap<CanonicalName, Vec<Arc<ZoneData>>>,
+    apex_key: CanonicalName,
+    arc: Arc<ZoneData>,
+) {
+    let target_key = zone_key(&arc.config);
+    let variants = map.entry(apex_key).or_default();
+    if let Some(pos) = variants
+        .iter()
+        .position(|z| zone_key(&z.config) == target_key)
+    {
+        variants[pos] = arc;
+    } else {
+        variants.push(arc);
+    }
+    sort_zone_variants(variants);
+}
+
+fn remove_variant(
+    map: &mut BTreeMap<CanonicalName, Vec<Arc<ZoneData>>>,
+    apex_key: &CanonicalName,
+    target_key: &str,
+) {
+    if let Some(variants) = map.get_mut(apex_key) {
+        variants.retain(|z| zone_key(&z.config) != target_key);
+        if variants.is_empty() {
+            map.remove(apex_key);
+        }
+    }
+}
+
+fn select_variant_for_client(variants: &[Arc<ZoneData>], client: IpAddr) -> Option<Arc<ZoneData>> {
+    let client = match client {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(client),
+        c => c,
+    };
+    let mut best_scoped: Option<(u8, &Arc<ZoneData>)> = None;
+    let mut unscoped: Option<&Arc<ZoneData>> = None;
+    for z in variants {
+        if !z.is_scoped() {
+            if unscoped.is_none() {
+                unscoped = Some(z);
+            }
+        } else if let Some(prefix) = z
+            .client_nets
+            .iter()
+            .filter(|n| n.contains(&client))
+            .map(IpNet::prefix_len)
+            .max()
+            && best_scoped.is_none_or(|(best_p, _)| prefix > best_p)
+        {
+            best_scoped = Some((prefix, z));
+        }
+    }
+    if let Some((_, z)) = best_scoped {
+        return Some(Arc::clone(z));
+    }
+    unscoped.cloned()
+}
+
+fn select_unscoped_variant(variants: &[Arc<ZoneData>]) -> Option<Arc<ZoneData>> {
+    variants.iter().find(|z| !z.is_scoped()).cloned()
+}
+
+fn find_variant_by_name_or_key<'a>(
+    idx: &'a ZoneIndex,
+    name: &str,
+) -> Option<(&'a CanonicalName, &'a Arc<ZoneData>)> {
+    // 1. Exact `zone_key` match (supports targeting a specific scoped zone).
+    for (apex_key, variants) in &idx.all {
+        if let Some(z) = variants.iter().find(|z| zone_key(&z.config) == name) {
+            return Some((apex_key, z));
+        }
+    }
+    // 2. Canonical apex lookup (preferring unscoped default, else first configured variant).
+    let fqdn = parse_fqdn(name).ok()?;
+    let apex_key = canonical_name(&fqdn);
+    let variants = idx.all.get(&apex_key)?;
+    let chosen = variants
+        .iter()
+        .find(|z| !z.is_scoped())
+        .or_else(|| variants.first())?;
+    Some((&chosen.apex_key, chosen))
 }
 
 /// Lock-free authoritative zone store backed by [`ArcSwap`].
@@ -609,13 +902,20 @@ impl ZoneStore {
     pub fn reload(&self, cfg: &Config) -> Result<()> {
         let _guard = self.write_lock.lock().unwrap();
         let prev = self.index.load();
-        let mut next = ZoneIndex::default();
+        let mut next = ZoneIndex {
+            views: cfg.views.clone(),
+            ..ZoneIndex::default()
+        };
 
         for zc in &cfg.zones {
-            let mut data = ZoneData::from_config(zc)?;
+            let mut data = ZoneData::from_config_with_views(zc, &cfg.views)?;
+            let target_key = zone_key(&data.config);
             // Preserve live secondary zone data across config reloads so we don't drop into SERVFAIL.
             if data.kind == ZoneKind::Secondary
-                && let Some(old) = prev.all.get(&data.apex_key)
+                && let Some(old_variants) = prev.all.get(&data.apex_key)
+                && let Some(old) = old_variants
+                    .iter()
+                    .find(|z| zone_key(&z.config) == target_key)
                 && old.kind == ZoneKind::Secondary
                 && old.last_refreshed_unix.is_some()
             {
@@ -629,9 +929,9 @@ impl ZoneStore {
             let enabled = data.config.enabled;
             let arc = Arc::new(data);
             if enabled {
-                next.enabled.insert(key.clone(), Arc::clone(&arc));
+                upsert_variant(&mut next.enabled, key.clone(), Arc::clone(&arc));
             }
-            next.all.insert(key, arc);
+            upsert_variant(&mut next.all, key, arc);
         }
 
         let is_active = !next.enabled.is_empty();
@@ -646,25 +946,36 @@ impl ZoneStore {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// List all configured zones (enabled and disabled) in canonical apex order.
+    /// List all configured zones (enabled and disabled, including view/client-scoped variants)
+    /// in canonical apex order.
     pub fn list_zones(&self) -> Vec<Arc<ZoneData>> {
         let idx = self.index.load();
-        idx.all.values().cloned().collect()
+        idx.all
+            .values()
+            .flat_map(|variants| variants.iter().cloned())
+            .collect()
     }
 
-    /// Look up a configured zone by exact apex name string (case-insensitive, trailing dot optional).
+    /// Look up a configured zone by exact [`zone_key`] or apex name string (case-insensitive,
+    /// trailing dot optional; prefers the unscoped default zone when multiple scopes exist).
     pub fn get_zone(&self, name: &str) -> Option<Arc<ZoneData>> {
-        let fqdn = parse_fqdn(name).ok()?;
-        self.get_zone_by_name(&fqdn)
+        let idx = self.index.load();
+        find_variant_by_name_or_key(&idx, name).map(|(_, z)| Arc::clone(z))
     }
 
-    /// Look up a configured zone by exact apex [`Name`].
+    /// Look up a configured zone by exact apex [`Name`] (prefers unscoped default when multiple scopes exist).
     pub fn get_zone_by_name(&self, name: &Name) -> Option<Arc<ZoneData>> {
         let key = canonical_name(name);
-        self.index.load().all.get(&key).cloned()
+        let idx = self.index.load();
+        let variants = idx.all.get(&key)?;
+        variants
+            .iter()
+            .find(|z| !z.is_scoped())
+            .or_else(|| variants.first())
+            .cloned()
     }
 
-    /// Find the longest-matching enabled zone whose apex is an ancestor of (or equal to) `qname`.
+    /// Find the longest-matching enabled unscoped zone whose apex is an ancestor of (or equal to) `qname`.
     pub fn find_zone(&self, qname: &Name) -> Option<Arc<ZoneData>> {
         if !self.is_active() {
             return None;
@@ -672,8 +983,31 @@ impl ZoneStore {
         let idx = self.index.load();
         let mut cur = canonical_name(qname);
         loop {
-            if let Some(zone) = idx.enabled.get(&cur) {
-                return Some(Arc::clone(zone));
+            if let Some(variants) = idx.enabled.get(&cur)
+                && let Some(zone) = select_unscoped_variant(variants)
+            {
+                return Some(zone);
+            }
+            if cur.is_root() {
+                return None;
+            }
+            cur = cur.base_name();
+        }
+    }
+
+    /// Find the longest-matching enabled zone for `client` (preferring the matching scoped zone
+    /// with the longest CIDR prefix over the unscoped default at each label).
+    pub fn find_zone_for_client(&self, qname: &Name, client: IpAddr) -> Option<Arc<ZoneData>> {
+        if !self.is_active() {
+            return None;
+        }
+        let idx = self.index.load();
+        let mut cur = canonical_name(qname);
+        loop {
+            if let Some(variants) = idx.enabled.get(&cur)
+                && let Some(zone) = select_variant_for_client(variants, client)
+            {
+                return Some(zone);
             }
             if cur.is_root() {
                 return None;
@@ -683,19 +1017,26 @@ impl ZoneStore {
     }
 
     /// Atomically insert or replace a zone snapshot (used by AXFR/IXFR, DNSSEC signing, tests).
-    pub fn put_zone_data(&self, data: ZoneData) {
+    pub fn put_zone_data(&self, mut data: ZoneData) {
         let _guard = self.write_lock.lock().unwrap();
         let prev = self.index.load();
         let mut next = (**prev).clone();
+        if data.client_nets.is_empty()
+            && !data.config.views.is_empty()
+            && let Ok(nets) = resolve_zone_client_nets(&data.config, &next.views)
+        {
+            data.client_nets = nets;
+        }
         let key = data.apex_key.clone();
+        let target_key = zone_key(&data.config);
         let enabled = data.config.enabled;
         let arc = Arc::new(data);
         if enabled {
-            next.enabled.insert(key.clone(), Arc::clone(&arc));
+            upsert_variant(&mut next.enabled, key.clone(), Arc::clone(&arc));
         } else {
-            next.enabled.remove(&key);
+            remove_variant(&mut next.enabled, &key, &target_key);
         }
-        next.all.insert(key, arc);
+        upsert_variant(&mut next.all, key, arc);
         let is_active = !next.enabled.is_empty();
         self.index.store(Arc::new(next));
         self.active.store(is_active, Ordering::Release);
@@ -703,14 +1044,11 @@ impl ZoneStore {
 
     /// Increment the apex SOA serial of a primary zone per RFC 1982 (e.g. before periodic DNSSEC re-signing).
     pub fn bump_serial(&self, zone_name: &str) -> Result<Arc<ZoneData>> {
-        let apex = parse_fqdn(zone_name)?;
-        let zone_key = canonical_name(&apex);
         let _guard = self.write_lock.lock().unwrap();
         let prev = self.index.load();
-        let old = prev
-            .all
-            .get(&zone_key)
+        let (apex_key, old) = find_variant_by_name_or_key(&prev, zone_name)
             .with_context(|| format!("unknown zone {zone_name:?}"))?;
+        let apex_key = apex_key.clone();
         if old.kind != ZoneKind::Primary {
             bail!(
                 "zone `{}` is {:?} and cannot bump SOA serial locally",
@@ -728,9 +1066,9 @@ impl ZoneStore {
         let arc = Arc::new(updated);
         let mut next = (**prev).clone();
         if arc.config.enabled {
-            next.enabled.insert(zone_key.clone(), Arc::clone(&arc));
+            upsert_variant(&mut next.enabled, apex_key.clone(), Arc::clone(&arc));
         }
-        next.all.insert(zone_key, Arc::clone(&arc));
+        upsert_variant(&mut next.all, apex_key, Arc::clone(&arc));
         self.index.store(Arc::new(next));
         Ok(arc)
     }
@@ -742,22 +1080,19 @@ impl ZoneStore {
         zone_name: &str,
         dnssec_records: BTreeMap<CanonicalName, BTreeMap<RecordType, Vec<Record>>>,
     ) -> Result<Arc<ZoneData>> {
-        let apex = parse_fqdn(zone_name)?;
-        let key = canonical_name(&apex);
         let _guard = self.write_lock.lock().unwrap();
         let prev = self.index.load();
-        let old = prev
-            .all
-            .get(&key)
+        let (apex_key, old) = find_variant_by_name_or_key(&prev, zone_name)
             .with_context(|| format!("unknown zone {zone_name:?}"))?;
+        let apex_key = apex_key.clone();
         let mut updated = (**old).clone();
         updated.dnssec_records = dnssec_records;
         let arc = Arc::new(updated);
         let mut next = (**prev).clone();
         if arc.config.enabled {
-            next.enabled.insert(key.clone(), Arc::clone(&arc));
+            upsert_variant(&mut next.enabled, apex_key.clone(), Arc::clone(&arc));
         }
-        next.all.insert(key, Arc::clone(&arc));
+        upsert_variant(&mut next.all, apex_key, Arc::clone(&arc));
         self.index.store(Arc::new(next));
         Ok(arc)
     }
@@ -822,14 +1157,11 @@ impl ZoneStore {
         deleted: Vec<Record>,
         added: Vec<Record>,
     ) -> Result<Arc<ZoneData>> {
-        let apex = parse_fqdn(zone_name)?;
-        let zone_key = canonical_name(&apex);
         let _guard = self.write_lock.lock().unwrap();
         let prev = self.index.load();
-        let old = prev
-            .all
-            .get(&zone_key)
+        let (apex_key, old) = find_variant_by_name_or_key(&prev, zone_name)
             .with_context(|| format!("unknown zone {zone_name:?}"))?;
+        let zone_key = apex_key.clone();
         if old.kind != ZoneKind::Primary {
             bail!(
                 "zone `{}` is {:?} and cannot be mutated locally",
@@ -966,45 +1298,58 @@ impl ZoneStore {
         let arc = Arc::new(updated);
         let mut next = (**prev).clone();
         if arc.config.enabled {
-            next.enabled.insert(zone_key.clone(), Arc::clone(&arc));
+            upsert_variant(&mut next.enabled, zone_key.clone(), Arc::clone(&arc));
         }
-        next.all.insert(zone_key, Arc::clone(&arc));
+        upsert_variant(&mut next.all, zone_key, Arc::clone(&arc));
         let is_active = !next.enabled.is_empty();
         self.index.store(Arc::new(next));
         self.active.store(is_active, Ordering::Release);
         Ok(arc)
     }
 
-    /// Resolve a DNS [`Query`] against enabled authoritative zones per RFC 1034 and RFC 4592.
+    /// Resolve a DNS [`Query`] against enabled unscoped authoritative zones per RFC 1034 and RFC 4592.
     ///
-    /// Returns `None` if no enabled zone covers `query.name()`.
+    /// Returns `None` if no enabled unscoped zone covers `query.name()`.
     pub fn resolve(&self, query: &Query, dnssec_ok: bool) -> Option<ZoneResolution> {
         let zone = self.find_zone(query.name())?;
-        let zone_name = zone.apex.to_string();
-
-        if zone.kind == ZoneKind::Stub {
-            return Some(ZoneResolution::StubForward {
-                zone: zone_name,
-                servers: zone.primaries.clone(),
-            });
-        }
-
-        if zone.is_expired(now_unix()) {
-            let mut msg = base_response(query);
-            msg.metadata.authoritative = false;
-            msg.metadata.response_code = ResponseCode::ServFail;
-            return Some(ZoneResolution::Authoritative {
-                zone: zone_name,
-                message: msg,
-            });
-        }
-
-        let message = resolve_in_zone(&zone, query, dnssec_ok);
-        Some(ZoneResolution::Authoritative {
-            zone: zone_name,
-            message,
-        })
+        Some(resolve_with_zone(&zone, query, dnssec_ok))
     }
+
+    /// Resolve a DNS [`Query`] for `client` against enabled authoritative zones, selecting
+    /// the most specific matching view/client-scoped zone at each label before falling back
+    /// to the unscoped default zone.
+    pub fn resolve_for_client(
+        &self,
+        query: &Query,
+        client: IpAddr,
+        dnssec_ok: bool,
+    ) -> Option<ZoneResolution> {
+        let zone = self.find_zone_for_client(query.name(), client)?;
+        Some(resolve_with_zone(&zone, query, dnssec_ok))
+    }
+}
+
+fn resolve_with_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> ZoneResolution {
+    let zone_name = zone.apex.to_string();
+
+    if zone.kind == ZoneKind::Stub {
+        return ZoneResolution::StubForward {
+            zone: zone_name,
+            servers: zone.primaries.clone(),
+        };
+    }
+
+    if zone.is_expired(now_unix()) {
+        let mut msg = base_response(query);
+        msg.metadata.authoritative = false;
+        msg.metadata.response_code = ResponseCode::ServFail;
+        return ZoneResolution::Authoritative {
+            zone: zone_name,
+            message: msg,
+        };
+    }
+
+    resolve_in_zone(zone, query, dnssec_ok)
 }
 
 fn bump_apex_soa_serial(zone: &mut ZoneData, new_serial: u32) -> Result<()> {
@@ -1052,7 +1397,12 @@ fn base_response(query: &Query) -> Message {
     msg
 }
 
-fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
+fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> ZoneResolution {
+    let zone_name = zone.apex.to_string();
+    let wrap_auth = |message: Message| ZoneResolution::Authoritative {
+        zone: zone_name.clone(),
+        message,
+    };
     let mut msg = base_response(query);
     let qtype = query.query_type();
     let mut cur_name = canonical_name(query.name());
@@ -1082,7 +1432,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                     }
                 }
                 strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-                return msg;
+                return wrap_auth(msg);
             }
 
             // Referral (AA=0 if initial query hit cut; AA=1 if we already answered an in-zone CNAME).
@@ -1090,7 +1440,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
             msg.metadata.response_code = ResponseCode::NoError;
             add_delegation_referral(zone, &mut msg, &cut, dnssec_ok);
             strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-            return msg;
+            return wrap_auth(msg);
         }
 
         // 2. Check exact owner match.
@@ -1106,7 +1456,21 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                 }
             }
             strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-            return msg;
+            return wrap_auth(msg);
+        }
+
+        // 2a. Check ANAME / ALIAS apex flattening for A / AAAA when no exact RRset exists.
+        if hop == 0
+            && matches!(qtype, RecordType::A | RecordType::AAAA)
+            && let Some(aname) = zone.anames.get(&cur_name).and_then(|v| v.first())
+        {
+            return ZoneResolution::AnameFlatten {
+                zone: zone_name,
+                owner: Name::from(cur_name),
+                target: aname.target.clone(),
+                ttl: aname.ttl,
+                qtype,
+            };
         }
 
         // 2b. Check CNAME at exact owner (when not querying CNAME/RRSIG/NSEC directly).
@@ -1134,7 +1498,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                 continue;
             }
             strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-            return msg;
+            return wrap_auth(msg);
         }
 
         // 2c. Owner exists with other types -> NODATA.
@@ -1146,7 +1510,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                 add_nodata_denial(zone, &mut msg, &cur_name, false);
             }
             strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-            return msg;
+            return wrap_auth(msg);
         }
 
         // 3. Empty Non-Terminal (ENT) -> NODATA.
@@ -1158,7 +1522,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                 add_nodata_denial(zone, &mut msg, &cur_name, true);
             }
             strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-            return msg;
+            return wrap_auth(msg);
         }
 
         // 4. Wildcard synthesis (RFC 4592 §3.3).
@@ -1182,7 +1546,21 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                     add_wildcard_answer_proof(zone, &mut msg, &cur_name, &next_closer);
                 }
                 strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-                return msg;
+                return wrap_auth(msg);
+            }
+
+            // 4a-bis. Wildcard has ANAME / ALIAS for A / AAAA.
+            if hop == 0
+                && matches!(qtype, RecordType::A | RecordType::AAAA)
+                && let Some(aname) = zone.anames.get(&wildcard).and_then(|v| v.first())
+            {
+                return ZoneResolution::AnameFlatten {
+                    zone: zone_name,
+                    owner: Name::from(cur_name),
+                    target: aname.target.clone(),
+                    ttl: aname.ttl,
+                    qtype,
+                };
             }
 
             // 4b. Wildcard has CNAME (and qtype != CNAME/RRSIG/NSEC).
@@ -1209,7 +1587,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                     continue;
                 }
                 strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-                return msg;
+                return wrap_auth(msg);
             }
 
             // 4c. Wildcard exists (or is ENT) without matching type -> Wildcard NODATA.
@@ -1225,7 +1603,7 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
                 );
             }
             strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-            return msg;
+            return wrap_auth(msg);
         }
 
         // 5. NXDOMAIN.
@@ -1236,14 +1614,14 @@ fn resolve_in_zone(zone: &ZoneData, query: &Query, dnssec_ok: bool) -> Message {
             add_nxdomain_denial(zone, &mut msg, &cur_name, &closest_encloser, &next_closer);
         }
         strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-        return msg;
+        return wrap_auth(msg);
     }
 
     // Reached MAX_CNAME_HOPS without terminating.
     msg.metadata.authoritative = true;
     msg.metadata.response_code = ResponseCode::NoError;
     strip_dnssec_if_needed(&mut msg, qtype, dnssec_ok);
-    msg
+    wrap_auth(msg)
 }
 
 /// Walk down from `zone.apex_key` to `target` (strictly below apex) and return the highest
@@ -2140,5 +2518,178 @@ mod tests {
         };
         assert_eq!(message.answers.len(), 1);
         assert_eq!(message.answers[0].record_type(), RecordType::NSEC);
+    }
+
+    #[test]
+    fn view_and_client_scoped_zones_select_most_specific_match() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "views": [
+                { "name": "lan", "clients": ["192.168.0.0/16"] }
+              ],
+              "zones": [
+                {
+                  "name": "example.com",
+                  "views": ["lan"],
+                  "records": [{ "name": "app", "rtype": "A", "value": "192.168.1.50" }]
+                },
+                {
+                  "name": "example.com",
+                  "clients": ["192.168.10.0/24"],
+                  "records": [{ "name": "app", "rtype": "A", "value": "192.168.10.50" }]
+                },
+                {
+                  "name": "example.com",
+                  "records": [{ "name": "app", "rtype": "A", "value": "198.51.100.10" }]
+                },
+                {
+                  "name": "internal.only",
+                  "views": ["lan"],
+                  "records": [{ "name": "db", "rtype": "A", "value": "192.168.1.99" }]
+                }
+              ]
+            }"#,
+            "views.jsonc",
+        )
+        .unwrap();
+        let store = ZoneStore::from_config(&cfg).unwrap();
+
+        // All 4 configured zones (including 3 variants for `example.com.`) are visible in `list_zones()`.
+        assert_eq!(store.list_zones().len(), 4);
+
+        let q = make_query("app.example.com.", RecordType::A);
+
+        // /24 client-scoped zone beats /16 view-scoped zone.
+        let Some(ZoneResolution::Authoritative { message, .. }) =
+            store.resolve_for_client(&q, "192.168.10.5".parse().unwrap(), false)
+        else {
+            panic!("expected /24 scoped zone");
+        };
+        assert_eq!(
+            message.answers[0].data,
+            RData::A(A(Ipv4Addr::new(192, 168, 10, 50)))
+        );
+
+        // /16 LAN view-scoped zone matches other 192.168.x.x clients.
+        let Some(ZoneResolution::Authoritative { message, .. }) =
+            store.resolve_for_client(&q, "192.168.2.5".parse().unwrap(), false)
+        else {
+            panic!("expected LAN view zone");
+        };
+        assert_eq!(
+            message.answers[0].data,
+            RData::A(A(Ipv4Addr::new(192, 168, 1, 50)))
+        );
+
+        // Public client falls back to the unscoped default zone.
+        let Some(ZoneResolution::Authoritative { message, .. }) =
+            store.resolve_for_client(&q, "203.0.113.7".parse().unwrap(), false)
+        else {
+            panic!("expected default unscoped zone");
+        };
+        assert_eq!(
+            message.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 10)))
+        );
+
+        // Unscoped `resolve()` matches the default unscoped zone.
+        let Some(ZoneResolution::Authoritative { message, .. }) = store.resolve(&q, false) else {
+            panic!("expected default unscoped zone");
+        };
+        assert_eq!(
+            message.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 10)))
+        );
+
+        // Scoped-only zone with no default returns None for non-matching clients.
+        let q_int = make_query("db.internal.only.", RecordType::A);
+        assert!(
+            store
+                .resolve_for_client(&q_int, "203.0.113.7".parse().unwrap(), false)
+                .is_none()
+        );
+        assert!(
+            store
+                .resolve_for_client(&q_int, "192.168.1.5".parse().unwrap(), false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn aname_flattening_resolution_preserves_non_address_apex_records() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "zones": [
+                {
+                  "name": "example.com",
+                  "default_ttl": 3600,
+                  "records": [
+                    { "name": "@", "rtype": "NS", "value": "ns1.example.com." },
+                    { "name": "@", "rtype": "TXT", "value": "\"v=spf1 -all\"" },
+                    { "name": "@", "rtype": "ANAME", "ttl": 120, "value": "edge.cdn.net." },
+                    { "name": "app", "rtype": "ALIAS", "value": "lb.cdn.net." },
+                    { "name": "*.dyn", "rtype": "ANAME", "ttl": 60, "value": "pool.cdn.net." }
+                  ]
+                }
+              ]
+            }"#,
+            "aname.jsonc",
+        )
+        .unwrap();
+        let store = ZoneStore::from_config(&cfg).unwrap();
+
+        // Apex A & AAAA trigger AnameFlatten.
+        for qt in [RecordType::A, RecordType::AAAA] {
+            match store.resolve(&make_query("example.com.", qt), false) {
+                Some(ZoneResolution::AnameFlatten {
+                    zone,
+                    owner,
+                    target,
+                    ttl,
+                    qtype,
+                }) => {
+                    assert_eq!(zone, "example.com.");
+                    assert_eq!(owner, Name::from_ascii("example.com.").unwrap());
+                    assert_eq!(target, Name::from_ascii("edge.cdn.net.").unwrap());
+                    assert_eq!(ttl, 120);
+                    assert_eq!(qtype, qt);
+                }
+                other => panic!("expected AnameFlatten for {qt}, got {other:?}"),
+            }
+        }
+
+        // Apex SOA, NS, TXT still answer normally!
+        for qt in [RecordType::SOA, RecordType::NS, RecordType::TXT] {
+            let Some(ZoneResolution::Authoritative { message, .. }) =
+                store.resolve(&make_query("example.com.", qt), false)
+            else {
+                panic!("expected authoritative answer for apex {qt}");
+            };
+            assert!(message.metadata.authoritative);
+            assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+            assert!(!message.answers.is_empty(), "missing answer for apex {qt}");
+        }
+
+        // ANAME-only owner returns NODATA (not NXDOMAIN) for TXT queries.
+        let Some(ZoneResolution::Authoritative { message, .. }) =
+            store.resolve(&make_query("app.example.com.", RecordType::TXT), false)
+        else {
+            panic!("expected NODATA for ANAME-only owner");
+        };
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(message.answers.is_empty());
+        assert_eq!(message.authorities[0].record_type(), RecordType::SOA);
+
+        // Wildcard ANAME synthesizes owner name.
+        match store.resolve(&make_query("foo.dyn.example.com.", RecordType::A), false) {
+            Some(ZoneResolution::AnameFlatten {
+                owner, target, ttl, ..
+            }) => {
+                assert_eq!(owner, Name::from_ascii("foo.dyn.example.com.").unwrap());
+                assert_eq!(target, Name::from_ascii("pool.cdn.net.").unwrap());
+                assert_eq!(ttl, 60);
+            }
+            other => panic!("expected wildcard AnameFlatten, got {other:?}"),
+        }
     }
 }

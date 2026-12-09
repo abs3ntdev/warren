@@ -26,6 +26,8 @@
 	let rnameTouched = $state(false);
 	let primariesText = $state('');
 	let primaryTsig = $state('');
+	let viewsText = $state('');
+	let clientsText = $state('');
 	let dnssecEnabled = $state(false);
 	let dnssecAlgorithm = $state<DnssecAlgorithm>('ecdsa-p256-sha256');
 	let initialBind = $state('');
@@ -42,6 +44,8 @@
 		rnameTouched = false;
 		primariesText = '';
 		primaryTsig = '';
+		viewsText = '';
+		clientsText = '';
 		dnssecEnabled = false;
 		dnssecAlgorithm = 'ecdsa-p256-sha256';
 		initialBind = '';
@@ -80,6 +84,8 @@
 
 		const zone = defaultZoneConfig(clean, kind);
 		zone.default_ttl = ttl;
+		zone.views = [...new Set(viewsText.split(/[,\r\n]+/).map((s) => s.trim()).filter(Boolean))];
+		zone.clients = [...new Set(clientsText.split(/[,\r\n]+/).map((s) => s.trim()).filter(Boolean))];
 
 		if (kind === 'primary') {
 			const soa = defaultSoa(clean);
@@ -209,11 +215,11 @@
 			</label>
 		{:else}
 			<label class="block space-y-1">
-				<span class="label">Primary servers (one ip[:port] per line)</span>
+				<span class="label">Primary servers (one per line: ip[:53] or tls://ip[:853][#sni])</span>
 				<textarea
 					class="input w-full font-mono text-xs"
 					rows="3"
-					placeholder={'192.168.0.53:53\n192.168.0.54:53'}
+					placeholder={'192.168.0.10:53\ntls://192.168.0.10:853#ns1.example.com'}
 					bind:value={primariesText}
 					disabled={busy}
 					required
@@ -232,6 +238,27 @@
 				</label>
 			{/if}
 		{/if}
+
+		<div class="grid gap-3 sm:grid-cols-2 border-t border-line pt-3">
+			<label class="block space-y-1">
+				<span class="label">Views (optional, comma-separated)</span>
+				<input
+					class="input w-full font-mono text-xs"
+					placeholder="lan, vpn"
+					bind:value={viewsText}
+					disabled={busy}
+				/>
+			</label>
+			<label class="block space-y-1">
+				<span class="label">Client CIDRs (optional, comma-separated)</span>
+				<input
+					class="input w-full font-mono text-xs"
+					placeholder="192.168.0.0/16, 10.8.0.0/24"
+					bind:value={clientsText}
+					disabled={busy}
+				/>
+			</label>
+		</div>
 
 		{#if formError}
 			<p class="rounded-lg border border-block/40 bg-block/10 px-3 py-2 text-xs text-block" role="alert">{formError}</p>

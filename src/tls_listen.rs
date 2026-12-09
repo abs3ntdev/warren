@@ -796,7 +796,14 @@ async fn serve_dot(
     }
 }
 
-/// Handle one DoT stream with RFC 7858 §3.3 request pipelining and out-of-order responses.
+/// Outbound payload queued for the DoT connection writer (single response or contiguous XoT transfer batch).
+enum DotOut {
+    Single(Vec<u8>),
+    Batch(Vec<Vec<u8>>),
+}
+
+/// Handle one DoT stream with RFC 7858 §3.3 request pipelining, out-of-order responses,
+/// and RFC 9103 XFR-over-TLS (`AXFR`/`IXFR`) zone transfer framing.
 async fn dot_conn<S>(
     tls: S,
     peer_ip: IpAddr,
@@ -808,15 +815,35 @@ async fn dot_conn<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(tls);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_DOT_INFLIGHT_PER_CONN);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DotOut>(MAX_DOT_INFLIGHT_PER_CONN);
     let writer_task = tokio::spawn(async move {
-        while let Some(resp) = rx.recv().await {
-            let write_res = tokio::time::timeout(DOT_IO_TIMEOUT, async {
-                write_frame(&mut writer, &resp).await?;
-                writer.flush().await
-            })
-            .await;
-            if !matches!(write_res, Ok(Ok(()))) {
+        while let Some(out) = rx.recv().await {
+            let write_ok = match out {
+                DotOut::Single(resp) => {
+                    let r = tokio::time::timeout(DOT_IO_TIMEOUT, async {
+                        write_frame(&mut writer, &resp).await?;
+                        writer.flush().await
+                    })
+                    .await;
+                    matches!(r, Ok(Ok(())))
+                }
+                DotOut::Batch(frames) => {
+                    let mut ok = true;
+                    for frame in frames {
+                        let r = tokio::time::timeout(DOT_IO_TIMEOUT, async {
+                            write_frame(&mut writer, &frame).await?;
+                            writer.flush().await
+                        })
+                        .await;
+                        if !matches!(r, Ok(Ok(()))) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                }
+            };
+            if !write_ok {
                 break;
             }
         }
@@ -857,6 +884,12 @@ async fn dot_conn<S>(
         query_tasks.spawn(async move {
             let _permit = permit;
             crate::metrics::global().transport(Transport::Dot);
+            if resolver_q.zones().is_active() && Resolver::is_transfer_query(&buf) {
+                if let Some(frames) = resolver_q.handle_transfer(peer_ip, &buf) {
+                    let _ = tx_q.send(DotOut::Batch(frames)).await;
+                }
+                return;
+            }
             let resp = if resolver_q.ratelimit().enabled() {
                 resolver_q
                     .handle_bytes_limited_with_client_id(
@@ -878,7 +911,7 @@ async fn dot_conn<S>(
             if u16::try_from(resp.len()).is_err() {
                 return;
             }
-            let _ = tx_q.send(resp).await;
+            let _ = tx_q.send(DotOut::Single(resp)).await;
         });
         while query_tasks.try_join_next().is_some() {}
     }

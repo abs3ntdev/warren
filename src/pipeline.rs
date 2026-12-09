@@ -35,6 +35,17 @@ pub use crate::zones::{ZoneEvent, ZoneSyncStatus};
 /// Query-log tag bit 3: query matched a shadow / audit-mode blocklist (would have been blocked).
 pub const TAG_WOULD_BLOCK: u32 = 1 << 2;
 
+/// Maximum recursive resolution depth for `ANAME` / `ALIAS` apex flattening.
+const MAX_ANAME_DEPTH: u8 = 4;
+
+tokio::task_local! {
+    static ANAME_DEPTH: u8;
+}
+
+fn current_aname_depth() -> u8 {
+    ANAME_DEPTH.try_with(|d| *d).unwrap_or(0)
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -635,7 +646,11 @@ fn init_zones_post_load(zones: &ZoneStore, state_dir: &Path) -> Result<()> {
                                 recs,
                                 Some(mtime),
                             ) {
-                                Ok(loaded) => zones.put_zone_data(loaded),
+                                Ok(mut loaded) => {
+                                    loaded.client_nets = zone.client_nets.clone();
+                                    loaded.primary_endpoints = zone.primary_endpoints.clone();
+                                    zones.put_zone_data(loaded);
+                                }
                                 Err(e) => tracing::warn!(
                                     zone = %zone.apex,
                                     path = %cache_path.display(),
@@ -740,8 +755,9 @@ impl Resolver {
         let current = self.rt();
         let same_recursor = current.cfg.upstream.mode == cfg.upstream.mode
             && current.cfg.upstream.recursor == cfg.upstream.recursor;
-        let zones_changed =
-            current.cfg.zones != cfg.zones || current.cfg.server.state_dir != cfg.server.state_dir;
+        let zones_changed = current.cfg.zones != cfg.zones
+            || current.cfg.views != cfg.views
+            || current.cfg.server.state_dir != cfg.server.state_dir;
         let tsig_changed = current.cfg.tsig_keys != cfg.tsig_keys;
         let new_tsig = if tsig_changed || !cfg.tsig_keys.is_empty() {
             Some(TsigStore::from_config(&cfg.tsig_keys)?)
@@ -969,6 +985,24 @@ impl Resolver {
             .context("dropped")
     }
 
+    /// Resolve an `ANAME` / `ALIAS` target through zones, rewrites, forwarders, cache, and
+    /// upstream/recursor with blocking and plugins bypassed so apex flattening always resolves.
+    async fn resolve_for_aname(
+        &self,
+        target: Name,
+        qtype: RecordType,
+        client: IpAddr,
+    ) -> Option<Message> {
+        let mut req = Message::query();
+        req.metadata.recursion_desired = true;
+        req.add_query(Query::query(target, qtype));
+        let rt = self.rt();
+        let (out, _, _) = self
+            .handle_core::<false>(&rt, client, &req, None, &[], None, true)
+            .await;
+        out.into_message()
+    }
+
     /// Detached resolver for `cfg` that shares nothing mutable with `self`:
     /// copies the live dynamic rewrites (non-static providers), downloaded lists
     /// and temp rules. It reads the live cache but never writes it, never
@@ -1173,7 +1207,7 @@ impl Resolver {
             Arc::new(vec![])
         };
         let (out, mut trace, pq) = self
-            .handle_core::<TRACE>(&rt, client, req, raw_wire, &hot, client_id)
+            .handle_core::<TRACE>(&rt, client, req, raw_wire, &hot, client_id, false)
             .await;
         let out = match (out, pq) {
             (out @ (Outcome::Respond(_) | Outcome::Cached(_)), Some(pq)) if !hot.is_empty() => {
@@ -1196,6 +1230,7 @@ impl Resolver {
         (out, trace)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_core<const TRACE: bool>(
         &self,
         rt: &Arc<Runtime>,
@@ -1204,6 +1239,7 @@ impl Resolver {
         raw_wire: Option<&[u8]>,
         hot: &[Arc<crate::plugins::runtime::Loaded>],
         client_id: Option<&str>,
+        skip_blocking: bool,
     ) -> (Outcome, Trace, Option<PQuery>) {
         let q = req.queries.first().cloned();
         let mut trace = Trace {
@@ -1452,7 +1488,7 @@ impl Resolver {
         }
 
         let name = trace.name.clone();
-        if !self.inner.sandbox {
+        if !self.inner.sandbox && !skip_blocking {
             self.inner.top.record(&name, q.query_type, client);
         }
         let (group_hint, group_name) = match group_info {
@@ -1477,11 +1513,12 @@ impl Resolver {
         }
 
         // 2. Temporary rules.
-        let mut temp_allow = false;
-        if let Some(r) = self
-            .inner
-            .temp
-            .lookup_client(&name, trace.group.as_deref(), Some(client))
+        let mut temp_allow = skip_blocking;
+        if !skip_blocking
+            && let Some(r) =
+                self.inner
+                    .temp
+                    .lookup_client(&name, trace.group.as_deref(), Some(client))
         {
             match r.action {
                 TempAction::Block => {
@@ -1525,7 +1562,11 @@ impl Resolver {
         let mut stub_servers: Option<Vec<Upstream>> = None;
         let mut stub_route: Option<String> = None;
         if zones_active {
-            match self.inner.zones.resolve(&q, dnssec_ok(req)) {
+            match self
+                .inner
+                .zones
+                .resolve_for_client(&q, client, dnssec_ok(req))
+            {
                 Some(ZoneResolution::Authoritative { zone, mut message }) => {
                     message.metadata.id = req.metadata.id;
                     message.metadata.recursion_desired = req.metadata.recursion_desired;
@@ -1570,6 +1611,90 @@ impl Resolver {
                     stub_route = Some(format!("stub:{zone}"));
                     stub_servers = Some(ups);
                     local = true;
+                }
+                Some(ZoneResolution::AnameFlatten {
+                    zone,
+                    owner,
+                    target,
+                    ttl,
+                    qtype,
+                }) => {
+                    let depth = current_aname_depth();
+                    if depth >= MAX_ANAME_DEPTH {
+                        trace.decide_if::<TRACE>(
+                            Stage::Authoritative,
+                            "servfail",
+                            || Some(format!("zone:{zone}")),
+                            || Some(format!("aname loop depth exceeded -> {target}")),
+                        );
+                        return (
+                            Outcome::Respond(response_for(req, ResponseCode::ServFail)),
+                            trace,
+                            pq,
+                        );
+                    }
+                    let resolved = Box::pin(ANAME_DEPTH.scope(
+                        depth + 1,
+                        self.resolve_for_aname(target.clone(), qtype, client),
+                    ))
+                    .await;
+                    let Some(sub_msg) = resolved else {
+                        trace.decide_if::<TRACE>(
+                            Stage::Authoritative,
+                            "servfail",
+                            || Some(format!("zone:{zone}")),
+                            || Some(format!("aname dropped -> {target}")),
+                        );
+                        return (
+                            Outcome::Respond(response_for(req, ResponseCode::ServFail)),
+                            trace,
+                            pq,
+                        );
+                    };
+                    match sub_msg.metadata.response_code {
+                        ResponseCode::NoError | ResponseCode::NXDomain => {
+                            let mut msg = response_for(req, ResponseCode::NoError);
+                            msg.metadata.authoritative = true;
+                            for mut rec in sub_msg.answers {
+                                if rec.record_type() == qtype {
+                                    rec.name = owner.clone();
+                                    rec.ttl = rec.ttl.min(ttl);
+                                    msg.add_answer(rec);
+                                }
+                            }
+                            if msg.answers.is_empty()
+                                && let Some(z) =
+                                    self.inner.zones.find_zone_for_client(&owner, client)
+                                && let Some(soa_rec) = z.soa_record()
+                            {
+                                let mut neg_soa = soa_rec.clone();
+                                if let RData::SOA(soa) = &soa_rec.data {
+                                    neg_soa.ttl = soa_rec.ttl.min(soa.minimum).min(ttl);
+                                }
+                                msg.add_authority(neg_soa);
+                            }
+                            trace.decide_if::<TRACE>(
+                                Stage::Authoritative,
+                                "aname",
+                                || Some(format!("zone:{zone}")),
+                                || Some(format!("aname -> {target}")),
+                            );
+                            return (Outcome::Respond(msg), trace, pq);
+                        }
+                        rc => {
+                            trace.decide_if::<TRACE>(
+                                Stage::Authoritative,
+                                "servfail",
+                                || Some(format!("zone:{zone}")),
+                                || Some(format!("aname failed ({rc}) -> {target}")),
+                            );
+                            return (
+                                Outcome::Respond(response_for(req, ResponseCode::ServFail)),
+                                trace,
+                                pq,
+                            );
+                        }
+                    }
                 }
                 None => trace.step_if::<TRACE>(Stage::Authoritative, "pass", || None, || None),
             }
@@ -4584,5 +4709,172 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn aname_flattening_and_view_scoped_zones_end_to_end() {
+        // Fake UDP upstream returning A (TTL 600) and AAAA (TTL 600) for `edge.cdn.test.`.
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = sock.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(q.clone());
+                if q.name.to_ascii().eq_ignore_ascii_case("edge.cdn.test.") {
+                    match q.query_type {
+                        RecordType::A => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                600,
+                                RData::A(A(Ipv4Addr::new(198, 51, 100, 42))),
+                            ));
+                        }
+                        RecordType::AAAA => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                600,
+                                RData::AAAA(AAAA("2001:db8::42".parse::<Ipv6Addr>().unwrap())),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let cfg = Config::from_jsonc(
+            &format!(
+                r#"{{
+                  "acl": {{ "allow": ["127.0.0.0/8", "10.0.0.0/8"] }},
+                  "upstream": {{ "servers": ["udp://{up_addr}"] }},
+                  "blocking": {{
+                    "enabled": true,
+                    "groups": [
+                      {{ "name": "all", "clients": ["0.0.0.0/0"], "block": ["cdn.test"] }}
+                    ]
+                  }},
+                  "views": [
+                    {{ "name": "corp", "clients": ["10.10.0.0/16"] }}
+                  ],
+                  "zones": [
+                    {{
+                      "name": "example.test",
+                      "views": ["corp"],
+                      "records": [
+                        {{ "name": "@", "rtype": "A", "ttl": 300, "value": "10.10.0.1" }}
+                      ]
+                    }},
+                    {{
+                      "name": "example.test",
+                      "default_ttl": 3600,
+                      "records": [
+                        {{ "name": "@", "rtype": "NS", "value": "ns1.example.test." }},
+                        {{ "name": "@", "rtype": "TXT", "value": "\"v=spf1 -all\"" }},
+                        {{ "name": "@", "rtype": "ANAME", "ttl": 120, "value": "edge.cdn.test." }},
+                        {{ "name": "loopa", "rtype": "ANAME", "ttl": 60, "value": "loopb.example.test." }},
+                        {{ "name": "loopb", "rtype": "ANAME", "ttl": 60, "value": "loopa.example.test." }}
+                      ]
+                    }}
+                  ]
+                }}"#
+            ),
+            "aname-e2e.jsonc",
+        )
+        .unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+
+        let mk_q = |name: &str, qt: RecordType| {
+            let mut m = Message::query();
+            m.metadata.id = 42;
+            m.metadata.recursion_desired = true;
+            m.add_query(Query::query(Name::from_ascii(name).unwrap(), qt));
+            m
+        };
+
+        let pub_client: IpAddr = "127.0.0.1".parse().unwrap();
+        let corp_client: IpAddr = "10.10.0.5".parse().unwrap();
+
+        // 1. Apex ANAME flattens A from upstream (skipping blocking on `cdn.test`), clamping TTL 600 -> 120.
+        let (out, trace) = r
+            .handle(pub_client, &mk_q("example.test.", RecordType::A))
+            .await;
+        let msg = out.into_message().unwrap();
+        assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+        assert!(msg.metadata.authoritative);
+        assert!(msg.metadata.recursion_available);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(
+            msg.answers[0].name,
+            Name::from_ascii("example.test.").unwrap()
+        );
+        assert_eq!(msg.answers[0].ttl, 120);
+        assert_eq!(
+            msg.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 42)))
+        );
+        assert_eq!(trace.decided_by, Some(Stage::Authoritative));
+        let last_step = trace.steps.last().unwrap();
+        assert_eq!(last_step.decision, "aname");
+        assert_eq!(last_step.rule.as_deref(), Some("zone:example.test."));
+        assert_eq!(last_step.detail.as_deref(), Some("aname -> edge.cdn.test."));
+
+        // 2. Apex ANAME flattens AAAA as well.
+        let (out_v6, _) = r
+            .handle(pub_client, &mk_q("example.test.", RecordType::AAAA))
+            .await;
+        let msg_v6 = out_v6.into_message().unwrap();
+        assert_eq!(msg_v6.metadata.response_code, ResponseCode::NoError);
+        assert!(msg_v6.metadata.authoritative);
+        assert_eq!(msg_v6.answers.len(), 1);
+        assert_eq!(
+            msg_v6.answers[0].name,
+            Name::from_ascii("example.test.").unwrap()
+        );
+        assert_eq!(msg_v6.answers[0].ttl, 120);
+        assert_eq!(
+            msg_v6.answers[0].data,
+            RData::AAAA(AAAA("2001:db8::42".parse::<Ipv6Addr>().unwrap()))
+        );
+
+        // 3. Apex TXT still answers authoritatively.
+        let (out_txt, _) = r
+            .handle(pub_client, &mk_q("example.test.", RecordType::TXT))
+            .await;
+        let msg_txt = out_txt.into_message().unwrap();
+        assert_eq!(msg_txt.metadata.response_code, ResponseCode::NoError);
+        assert!(msg_txt.metadata.authoritative);
+        assert_eq!(msg_txt.answers.len(), 1);
+
+        // 4. View-scoped client gets the `corp` zone's direct A record instead of the default ANAME.
+        let (out_corp, _) = r
+            .handle(corp_client, &mk_q("example.test.", RecordType::A))
+            .await;
+        let msg_corp = out_corp.into_message().unwrap();
+        assert_eq!(msg_corp.metadata.response_code, ResponseCode::NoError);
+        assert!(msg_corp.metadata.authoritative);
+        assert_eq!(
+            msg_corp.answers[0].data,
+            RData::A(A(Ipv4Addr::new(10, 10, 0, 1)))
+        );
+
+        // 5. ANAME loop (`loopa -> loopb -> loopa`) hits depth guard and returns SERVFAIL.
+        let (out_loop, trace_loop) = r
+            .handle(pub_client, &mk_q("loopa.example.test.", RecordType::A))
+            .await;
+        let msg_loop = out_loop.into_message().unwrap();
+        assert_eq!(msg_loop.metadata.response_code, ResponseCode::ServFail);
+        assert_eq!(trace_loop.decided_by, Some(Stage::Authoritative));
+        assert_eq!(trace_loop.steps.last().unwrap().decision, "servfail");
+
+        up_task.abort();
     }
 }

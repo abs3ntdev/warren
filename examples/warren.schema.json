@@ -117,6 +117,7 @@
         "sync": {
           "debounce_ms": 2000,
           "mode": "auto",
+          "sync_dnssec_keys": false,
           "sync_temp_rules": true,
           "watch_files": true
         }
@@ -1030,6 +1031,7 @@
           "default": {
             "debounce_ms": 2000,
             "mode": "auto",
+            "sync_dnssec_keys": false,
             "sync_temp_rules": true,
             "watch_files": true
           }
@@ -2861,6 +2863,11 @@
           "$ref": "#/$defs/SyncMode",
           "default": "auto"
         },
+        "sync_dnssec_keys": {
+          "description": "Include `state_dir/dnssec/` key files in authenticated HA peer sync so HA primary nodes\nsign with identical KSK/ZSK keys (default `false`).",
+          "type": "boolean",
+          "default": false
+        },
         "sync_temp_rules": {
           "description": "Replicate temporary allow/block rules (`warren allow|block`, client pauses) to `cluster.peers`.",
           "type": "boolean",
@@ -3455,6 +3462,13 @@
             "$ref": "#/$defs/ZoneNotifyTarget"
           }
         },
+        "clients": {
+          "description": "Optional direct client CIDRs this zone applies to (e.g. `[\"192.168.0.0/16\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "default_ttl": {
           "description": "Default TTL in seconds for records without an explicit TTL (default `3600`).",
           "type": "integer",
@@ -3488,7 +3502,7 @@
           "type": "string"
         },
         "primaries": {
-          "description": "Upstream primary server addresses (`ip` or `ip:port`, default port `53`) for `secondary` or `stub` zones.",
+          "description": "Upstream primary server addresses (`ip`, `ip:port`, `tcp://ip[:port]`, or `tls://ip[:853][#sni]`\nfor RFC 9103 XFR-over-TLS on secondary zones) for `secondary` or `stub` zones.",
           "type": "array",
           "items": {
             "type": "string"
@@ -3518,6 +3532,13 @@
               "type": "null"
             }
           ]
+        },
+        "views": {
+          "description": "Optional list of top-level `views[]` names this zone applies to.\nEmpty (together with empty `clients`) makes this the default unscoped zone.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,

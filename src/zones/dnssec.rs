@@ -1563,6 +1563,7 @@ mod tests {
         match store.resolve(&q, dnssec_ok).expect("zone should match") {
             ZoneResolution::Authoritative { message, .. } => message,
             ZoneResolution::StubForward { .. } => panic!("unexpected stub forward"),
+            ZoneResolution::AnameFlatten { .. } => panic!("unexpected aname flatten"),
         }
     }
 

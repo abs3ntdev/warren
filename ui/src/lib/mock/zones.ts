@@ -4,6 +4,8 @@ import type {
 	DnssecKeyInfo,
 	DnssecKeyRole,
 	DsRecordInfo,
+	ReplicatePeerReq,
+	ReplicatePeerResp,
 	TsigKeyMeta,
 	ZoneConfig,
 	ZoneDeleteRecordReq,
@@ -221,6 +223,7 @@ const primaryZoneConfig: ZoneConfig = {
 		{ name: 'ns2', rtype: 'A', ttl: 3600, value: '192.168.0.54' },
 		{ name: '@', rtype: 'A', ttl: 300, value: '192.168.0.80' },
 		{ name: '@', rtype: 'AAAA', ttl: 300, value: 'fd00:192:168::80' },
+		{ name: '@', rtype: 'ANAME', ttl: 300, value: 'ingress.example.com.' },
 		{ name: 'www', rtype: 'CNAME', ttl: 300, value: 'home.example.com.' },
 		{ name: 'grafana', rtype: 'A', ttl: 300, value: '192.168.0.80' },
 		{ name: 'nas', rtype: 'A', ttl: 300, value: '192.168.0.81' },
@@ -243,7 +246,9 @@ const primaryZoneConfig: ZoneConfig = {
 		sig_validity_days: 30,
 		resign_before_days: 7,
 		key_dir: null
-	}
+	},
+	views: ['lan'],
+	clients: ['192.168.0.0/16']
 };
 
 const secondaryZoneConfig: ZoneConfig = {
@@ -254,12 +259,14 @@ const secondaryZoneConfig: ZoneConfig = {
 	file: null,
 	soa: null,
 	records: [],
-	primaries: ['10.8.0.1:53'],
+	primaries: ['10.8.0.1:53', 'tls://10.8.0.2:853#ns2.corp.internal'],
 	primary_tsig: 'secondary-xfer',
 	allow_transfer: [],
 	also_notify: [],
 	allow_update: [],
-	dnssec: defaultDnssecConfig()
+	dnssec: defaultDnssecConfig(),
+	views: [],
+	clients: []
 };
 
 const stubZoneConfig: ZoneConfig = {
@@ -275,7 +282,9 @@ const stubZoneConfig: ZoneConfig = {
 	allow_transfer: [],
 	also_notify: [],
 	allow_update: [],
-	dnssec: defaultDnssecConfig()
+	dnssec: defaultDnssecConfig(),
+	views: [],
+	clients: ['192.168.10.0/24']
 };
 
 const zonesState: StoredZone[] = [
@@ -330,7 +339,9 @@ function toSummary(z: StoredZone): ZoneSummary {
 		last_error: z.sync?.last_error ?? null,
 		allow_transfer_count: z.config.allow_transfer.length,
 		allow_update_count: z.config.allow_update.length,
-		also_notify_count: z.config.also_notify.length
+		also_notify_count: z.config.also_notify.length,
+		views: [...(z.config.views ?? [])],
+		clients: [...(z.config.clients ?? [])]
 	};
 }
 
@@ -408,6 +419,8 @@ export async function zonesMock(c: MockZonesCtx, method: string, path: string, r
 		if (findZone(cfg.name)) return c.err(409, 'conflict', `zone ${cfg.name} already exists`);
 		if (cfg.kind === 'primary' && !cfg.soa) cfg.soa = defaultSoa(cfg.name);
 		if (!cfg.dnssec) cfg.dnssec = defaultDnssecConfig();
+		cfg.views = cfg.views ?? [];
+		cfg.clients = cfg.clients ?? [];
 		const serial = cfg.soa?.serial ?? 2026120801;
 		const stored: StoredZone = {
 			config: cfg,
@@ -510,6 +523,38 @@ export async function zonesMock(c: MockZonesCtx, method: string, path: string, r
 		});
 	}
 
+	if ((mt = path.match(/^\/zones\/([^/]+)\/replicate-peer$/)) && method === 'POST') {
+		const z = findZone(decodeURIComponent(mt[1]));
+		if (!z) return c.err(404, 'not_found', `no zone ${decodeURIComponent(mt[1])}`);
+		if (z.config.kind !== 'primary') return c.err(400, 'bad_request', 'only primary zones can be replicated to a peer');
+		const b = await body<ReplicatePeerReq>().catch(() => ({}) as ReplicatePeerReq);
+		const peer = b?.peer?.trim() || 'http://dietpi:8053';
+		const tsig_key = 'ha-zone-sync';
+		if (!tsigState.some((k) => k.name === tsig_key)) {
+			tsigState.push({ name: tsig_key, algorithm: 'hmac-sha256', source: 'config' });
+		}
+		const primary_addr =
+			b?.primary_addr?.trim() ||
+			(b?.use_tls ? `tls://192.168.0.53:853#ns1.${z.config.name}` : '192.168.0.53:53');
+		if (!z.config.allow_transfer.some((e) => e.tsig_key === tsig_key)) {
+			z.config.allow_transfer.push({ cidr: '192.168.0.54/32', tsig_key });
+		}
+		if (!z.config.also_notify.some((t) => t.tsig_key === tsig_key)) {
+			z.config.also_notify.push({ addr: '192.168.0.54:53', tsig_key });
+		}
+		z.sync = { ...(z.sync ?? {}), last_notify_unix: nowS() };
+		c.bumpHash();
+		const resp: ReplicatePeerResp = {
+			ok: true,
+			peer,
+			tsig_key,
+			primary_addr,
+			secondary_created: true,
+			notified: true
+		};
+		return c.json(resp);
+	}
+
 	if ((mt = path.match(/^\/zones\/([^/]+)\/dnssec$/)) && method === 'GET') {
 		const z = findZone(decodeURIComponent(mt[1]));
 		if (!z) return c.err(404, 'not_found', `no zone ${decodeURIComponent(mt[1])}`);
@@ -598,6 +643,8 @@ export async function zonesMock(c: MockZonesCtx, method: string, path: string, r
 			const cur = zonesState[idx];
 			const nextCfg = structuredClone(b.zone);
 			nextCfg.name = normalizeZoneName(nextCfg.name || cur.config.name);
+			nextCfg.views = nextCfg.views ?? [];
+			nextCfg.clients = nextCfg.clients ?? [];
 			if (nextCfg.kind === 'primary') {
 				if (!nextCfg.soa) nextCfg.soa = defaultSoa(nextCfg.name);
 				cur.serial = Math.max(nextCfg.soa.serial, cur.serial);

@@ -39,6 +39,11 @@
 		}, force ? 'Pushed (forced) to peers' : 'Pushed to peers');
 	const pull = (peer?: string) => run(() => api.syncPull(peer), 'Pulled config from peer');
 	const setMode = (m: SyncMode) => run(() => api.setSyncMode(m), `Sync mode: ${m}`);
+	const setSyncDnssecKeys = (checked: boolean) =>
+		run(
+			() => api.setSyncMode(s!.mode, checked),
+			checked ? 'DNSSEC signing key sync enabled' : 'DNSSEC signing key sync disabled'
+		);
 	const dot: Record<string, string> = { in_sync: 'bg-accent', conflict: 'bg-block', error: 'bg-warn', unknown: 'bg-muted' };
 </script>
 
@@ -68,6 +73,21 @@
 		<p class="text-xs text-muted">
 			{s.node} · <code>{s.hash.slice(0, 8)}</code>{s.pending ? ' · push pending' : ''} · pushed {fmtAgo(s.last_push)} · received {fmtAgo(s.last_receive)}
 		</p>
+		<div class="rounded-lg border border-line bg-panel2/40 px-2.5 py-2 space-y-1">
+			<label class="flex items-center gap-2 text-xs font-medium text-fg">
+				<input
+					type="checkbox"
+					checked={!!s.sync_dnssec_keys}
+					disabled={busy || app.readOnly}
+					onchange={(e) => setSyncDnssecKeys(e.currentTarget.checked)}
+					data-testid="sync-dnssec-keys"
+				/>
+				<span>Sync DNSSEC signing keys</span>
+			</label>
+			<p class="text-[11px] text-muted">
+				Syncs <code class="font-mono">state_dir/dnssec/</code> KSK/ZSK keys to peers over authenticated cluster sync.
+			</p>
+		</div>
 		{#if !s.token_configured}<p class="text-xs text-warn">cluster.peer_token_file is not set: sync is inactive.</p>{/if}
 		{#each s.peers as p (p.url)}
 			<div class="flex items-center justify-between gap-2 text-xs">

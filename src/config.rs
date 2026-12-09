@@ -414,7 +414,8 @@ pub struct ZoneConfig {
     /// Inline resource records for a primary zone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<ZoneRecordConfig>,
-    /// Upstream primary server addresses (`ip` or `ip:port`, default port `53`) for `secondary` or `stub` zones.
+    /// Upstream primary server addresses (`ip`, `ip:port`, `tcp://ip[:port]`, or `tls://ip[:853][#sni]`
+    /// for RFC 9103 XFR-over-TLS on secondary zones) for `secondary` or `stub` zones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primaries: Vec<String>,
     /// Optional TSIG key name used when transferring from `primaries` (must exist in `tsig_keys`).
@@ -432,18 +433,85 @@ pub struct ZoneConfig {
     /// Online DNSSEC signing settings for this zone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub dnssec: ZoneDnssecConfig,
+    /// Optional list of top-level `views[]` names this zone applies to.
+    /// Empty (together with empty `clients`) makes this the default unscoped zone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<String>,
+    /// Optional direct client CIDRs this zone applies to (e.g. `["192.168.0.0/16"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<String>,
 }
 
-/// Parse an `ip:port` or plain `ip` (defaulting to port 53) into a [`SocketAddr`].
-pub fn parse_addr_or_ip(s: &str) -> Result<SocketAddr> {
+/// Parsed primary server endpoint for a `secondary` or `stub` zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZonePrimary {
+    /// Target socket address (`ip:port`).
+    pub addr: SocketAddr,
+    /// Optional TLS Server Name Indication for RFC 9103 XFR-over-TLS (`tls://...`).
+    /// `None` means plain TCP/UDP.
+    pub tls_sni: Option<String>,
+}
+
+fn parse_addr_or_ip_with_default_port(s: &str, default_port: u16) -> Result<SocketAddr> {
     let trimmed = s.trim();
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         return Ok(sa);
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 53));
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
     }
     bail!("expected IP address or ip:port, got {s:?}")
+}
+
+/// Parse an `ip:port` or plain `ip` (defaulting to port 53) into a [`SocketAddr`].
+pub fn parse_addr_or_ip(s: &str) -> Result<SocketAddr> {
+    parse_addr_or_ip_with_default_port(s, 53)
+}
+
+/// Parse a zone primary endpoint:
+/// - `tls://<ip>[:853][#<sni>]` (RFC 9103 XFR-over-TLS; default port `853`, default SNI = IP string)
+/// - `tcp://<ip>[:53]` (plain TCP; default port `53`)
+/// - `<ip>[:53]` (plain IP or `ip:port`; default port `53`)
+pub fn parse_zone_primary(s: &str) -> Result<ZonePrimary> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let (host_port, sni) = match rest.split_once('#') {
+            Some((hp, frag)) => {
+                let frag = frag.trim();
+                if frag.is_empty() {
+                    bail!("expected non-empty TLS SNI after `#` in {s:?}");
+                }
+                (hp.trim(), Some(frag.to_string()))
+            }
+            None => (rest.trim(), None),
+        };
+        let addr = parse_addr_or_ip_with_default_port(host_port, 853)
+            .with_context(|| format!("expected tls://<ip>[:port][#sni], got {s:?}"))?;
+        let tls_sni = sni.unwrap_or_else(|| addr.ip().to_string());
+        rustls::pki_types::ServerName::try_from(tls_sni.as_str())
+            .map_err(|_| anyhow::anyhow!("invalid TLS SNI {tls_sni:?} in {s:?}"))?;
+        return Ok(ZonePrimary {
+            addr,
+            tls_sni: Some(tls_sni),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("tcp://") {
+        let addr = parse_addr_or_ip_with_default_port(rest.trim(), 53)
+            .with_context(|| format!("expected tcp://<ip>[:port], got {s:?}"))?;
+        return Ok(ZonePrimary {
+            addr,
+            tls_sni: None,
+        });
+    }
+    let addr = parse_addr_or_ip(trimmed)?;
+    Ok(ZonePrimary {
+        addr,
+        tls_sni: None,
+    })
 }
 
 /// Management API settings.
@@ -1099,7 +1167,7 @@ impl RewriteConfig {
 pub const DEFAULT_VIEW: &str = "default";
 
 /// A split-horizon client view.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     pub name: String,
@@ -2327,13 +2395,44 @@ impl Config {
             }
         }
 
-        let mut zone_names = std::collections::HashSet::new();
+        let view_names: std::collections::HashSet<&str> =
+            self.views.iter().map(|v| v.name.as_str()).collect();
+        let mut unscoped_zones = std::collections::HashSet::new();
+        let mut scoped_zones = std::collections::HashSet::new();
         for z in &self.zones {
             let apex = crate::zones::parse_fqdn(&z.name)
                 .with_context(|| format!("zones: invalid zone name {:?}", z.name))?;
             let key = crate::zones::canonical_name(&apex);
-            if !zone_names.insert(key) {
-                bail!("zones: duplicate zone name {:?}", z.name);
+
+            for v in &z.views {
+                if !view_names.contains(v.as_str()) {
+                    bail!("zones.{}: unknown view {v:?}", z.name);
+                }
+            }
+            let mut norm_clients: Vec<String> = Vec::with_capacity(z.clients.len());
+            for c in &z.clients {
+                let net = c
+                    .parse::<IpNet>()
+                    .with_context(|| format!("zones.{}.clients: invalid CIDR {c:?}", z.name))?;
+                norm_clients.push(net.to_string());
+            }
+
+            if z.views.is_empty() && z.clients.is_empty() {
+                if !unscoped_zones.insert(key) {
+                    bail!("zones: duplicate unscoped zone name {:?}", z.name);
+                }
+            } else {
+                let mut sorted_views = z.views.clone();
+                sorted_views.sort();
+                sorted_views.dedup();
+                norm_clients.sort();
+                norm_clients.dedup();
+                if !scoped_zones.insert((key, sorted_views, norm_clients)) {
+                    bail!(
+                        "zones: duplicate scoped zone name {:?} with identical views/clients",
+                        z.name
+                    );
+                }
             }
 
             if matches!(z.kind, ZoneKind::Secondary | ZoneKind::Stub) && z.primaries.is_empty() {
@@ -2344,8 +2443,14 @@ impl Config {
                 );
             }
             for p in &z.primaries {
-                parse_addr_or_ip(p)
+                let parsed = parse_zone_primary(p)
                     .with_context(|| format!("zones.{}: invalid primary address {p:?}", z.name))?;
+                if z.kind == ZoneKind::Stub && parsed.tls_sni.is_some() {
+                    bail!(
+                        "zones.{}: stub zones do not support `tls://` primaries ({p:?}); use plain IP or `tcp://`",
+                        z.name
+                    );
+                }
             }
             if let Some(k) = &z.primary_tsig
                 && !tsig_names.contains(k.as_str())
@@ -2927,6 +3032,90 @@ mod zone_config_tests {
         for case in bad_cases {
             assert!(
                 Config::from_jsonc(case, "bad.jsonc").is_err(),
+                "expected error for: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_view_scoped_zones_and_xot_primaries() {
+        // Distinct scopes for the same zone apex (view-scoped, client-scoped, and default unscoped) are valid.
+        let cfg = Config::from_jsonc(
+            r#"{
+              "views": [
+                { "name": "lan", "clients": ["192.168.0.0/16"] },
+                { "name": "vpn", "clients": ["100.64.0.0/10"] }
+              ],
+              "zones": [
+                { "name": "example.com", "views": ["lan"] },
+                { "name": "EXAMPLE.COM.", "clients": ["10.0.0.0/8"] },
+                { "name": "example.com" },
+                {
+                  "name": "sec.example.net",
+                  "kind": "secondary",
+                  "primaries": [
+                    "tls://192.0.2.10#ns1.example.net",
+                    "tls://192.0.2.11:8853",
+                    "tls://[::1]:853#v6.example.net",
+                    "tcp://192.0.2.12:5353",
+                    "192.0.2.13"
+                  ]
+                },
+                {
+                  "name": "stub.example.net",
+                  "kind": "stub",
+                  "primaries": ["tcp://10.0.0.53", "10.0.0.54:5353"]
+                }
+              ]
+            }"#,
+            "scoped.jsonc",
+        )
+        .unwrap();
+        assert_eq!(cfg.zones.len(), 5);
+        assert_eq!(cfg.zones[0].views, vec!["lan"]);
+        assert_eq!(cfg.zones[1].clients, vec!["10.0.0.0/8"]);
+
+        // Direct parse_zone_primary checks.
+        let p1 = parse_zone_primary("tls://192.0.2.10#ns1.example.net").unwrap();
+        assert_eq!(p1.addr, "192.0.2.10:853".parse().unwrap());
+        assert_eq!(p1.tls_sni.as_deref(), Some("ns1.example.net"));
+
+        let p2 = parse_zone_primary("tls://192.0.2.11:8853").unwrap();
+        assert_eq!(p2.addr, "192.0.2.11:8853".parse().unwrap());
+        assert_eq!(p2.tls_sni.as_deref(), Some("192.0.2.11"));
+
+        let p3 = parse_zone_primary("tls://[::1]").unwrap();
+        assert_eq!(p3.addr, "[::1]:853".parse().unwrap());
+        assert_eq!(p3.tls_sni.as_deref(), Some("::1"));
+
+        let p4 = parse_zone_primary("tcp://192.0.2.12").unwrap();
+        assert_eq!(p4.addr, "192.0.2.12:53".parse().unwrap());
+        assert_eq!(p4.tls_sni, None);
+
+        // Invalid cases must be rejected.
+        let bad = [
+            // Unknown view name
+            r#"{"zones":[{"name":"example.com","views":["missing"]}]}"#,
+            // Invalid client CIDR
+            r#"{"zones":[{"name":"example.com","clients":["not-a-cidr"]}]}"#,
+            // Duplicate exact scoped zone (even with reordered views/clients)
+            r#"{
+              "views": [{"name":"a","clients":["10.0.0.0/8"]},{"name":"b","clients":["172.16.0.0/12"]}],
+              "zones": [
+                {"name":"example.com","views":["a","b"],"clients":["192.168.1.0/24","192.168.2.0/24"]},
+                {"name":"EXAMPLE.COM.","views":["b","a"],"clients":["192.168.2.0/24","192.168.1.0/24"]}
+              ]
+            }"#,
+            // tls:// rejected on Stub zone
+            r#"{"zones":[{"name":"stub.example","kind":"stub","primaries":["tls://192.0.2.1#ns1.example"]}]}"#,
+            // Empty SNI fragment
+            r#"{"zones":[{"name":"sec.example","kind":"secondary","primaries":["tls://192.0.2.1#"]}]}"#,
+            // Hostname instead of literal IP in tls://
+            r#"{"zones":[{"name":"sec.example","kind":"secondary","primaries":["tls://ns1.example.com:853"]}]}"#,
+        ];
+        for case in bad {
+            assert!(
+                Config::from_jsonc(case, "bad-scoped.jsonc").is_err(),
                 "expected error for: {case}"
             );
         }

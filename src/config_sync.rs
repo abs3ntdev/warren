@@ -21,15 +21,20 @@
 //! silently revert edits made on the backup node.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, LOCAL_FILE};
+
+static DNSSEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// File name used for a single-file config in sync payloads, so nodes with differently named
 /// config files still compare equal.
@@ -40,6 +45,14 @@ const RETRY_MAX_SECS: u64 = 60;
 
 /// Lightweight metadata fingerprint of shared config files: `(name, len, mtime, ino)`.
 type DiskMeta = Vec<(String, u64, Option<SystemTime>, u64)>;
+
+/// Snapshot of shared config files, optional DNSSEC keys, and their combined sync hash.
+struct CurrentSync {
+    dir: bool,
+    files: BTreeMap<String, String>,
+    dnssec_keys: BTreeMap<String, String>,
+    hash: String,
+}
 
 fn file_ino(md: &std::fs::Metadata) -> u64 {
     #[cfg(unix)]
@@ -121,6 +134,10 @@ pub struct SyncConfig {
     /// Replicate temporary allow/block rules (`warren allow|block`, client pauses) to `cluster.peers`.
     #[serde(default = "default_true")]
     pub sync_temp_rules: bool,
+    /// Include `state_dir/dnssec/` key files in authenticated HA peer sync so HA primary nodes
+    /// sign with identical KSK/ZSK keys (default `false`).
+    #[serde(default)]
+    pub sync_dnssec_keys: bool,
 }
 
 impl Default for SyncConfig {
@@ -130,6 +147,7 @@ impl Default for SyncConfig {
             debounce_ms: 2000,
             watch_files: true,
             sync_temp_rules: true,
+            sync_dnssec_keys: false,
         }
     }
 }
@@ -148,6 +166,250 @@ pub fn shared_hash(files: &BTreeMap<String, String>) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Content hash of shared config files plus optional DNSSEC key material.
+///
+/// Returns the exact same hash as [`shared_hash`] when `include_dnssec` is `false` (or when
+/// `dnssec_keys` is empty), so clusters with `sync_dnssec_keys: false` keep an identical `sync_hash`.
+pub fn shared_hash_with_dnssec(
+    files: &BTreeMap<String, String>,
+    dnssec_keys: &BTreeMap<String, String>,
+    include_dnssec: bool,
+) -> String {
+    if !include_dnssec || dnssec_keys.is_empty() {
+        return shared_hash(files);
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (n, t) in files {
+        h.update(n.as_bytes());
+        h.update([0]);
+        h.update(t.as_bytes());
+        h.update([0]);
+    }
+    h.update(b"\0dnssec_keys\0");
+    for (k, v) in dnssec_keys {
+        h.update(k.as_bytes());
+        h.update([0]);
+        h.update(v.as_bytes());
+        h.update([0]);
+    }
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Validate a relative DNSSEC key path of the exact form `<zone_dir>/<filename>`.
+fn validate_dnssec_rel_path(rel: &str) -> Result<(&str, &str)> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        bail!("invalid DNSSEC key path {rel:?}");
+    }
+    let mut comps = Path::new(rel).components();
+    let (Some(Component::Normal(zone_os)), Some(Component::Normal(file_os)), None) =
+        (comps.next(), comps.next(), comps.next())
+    else {
+        bail!("DNSSEC key path must have exactly two normal components (<zone>/<file>): {rel:?}");
+    };
+    let zone = zone_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 zone directory in {rel:?}"))?;
+    let file = file_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 key filename in {rel:?}"))?;
+    if zone.is_empty()
+        || file.is_empty()
+        || zone == "."
+        || zone == ".."
+        || file == "."
+        || file == ".."
+        || zone.starts_with('.')
+        || file.starts_with('.')
+        || zone.ends_with(".tmp")
+        || file.ends_with(".tmp")
+        || rel != format!("{zone}/{file}")
+    {
+        bail!("unsafe DNSSEC key path {rel:?}");
+    }
+    Ok((zone, file))
+}
+
+/// Read DNSSEC key files under `<state_dir>/dnssec/<zone>/` as `<zone>/<file>` -> base64 bytes.
+///
+/// Hidden files, `.tmp` files, and symlinks are ignored.
+pub fn read_dnssec_keys(state_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let root = state_dir.join("dnssec");
+    let root_md = match std::fs::symlink_metadata(&root) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", root.display())),
+    };
+    if root_md.file_type().is_symlink() || !root_md.file_type().is_dir() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut out = BTreeMap::new();
+    for zentry in std::fs::read_dir(&root).with_context(|| format!("reading {}", root.display()))? {
+        let zentry = zentry?;
+        let zpath = zentry.path();
+        let zmd = std::fs::symlink_metadata(&zpath)?;
+        if zmd.file_type().is_symlink() || !zmd.file_type().is_dir() {
+            continue;
+        }
+        let Some(zone_name) = zentry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if zone_name.starts_with('.') || zone_name.ends_with(".tmp") {
+            continue;
+        }
+        for fentry in
+            std::fs::read_dir(&zpath).with_context(|| format!("reading {}", zpath.display()))?
+        {
+            let fentry = fentry?;
+            let fpath = fentry.path();
+            let fmd = std::fs::symlink_metadata(&fpath)?;
+            if fmd.file_type().is_symlink() || !fmd.file_type().is_file() {
+                continue;
+            }
+            let Some(file_name) = fentry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if file_name.starts_with('.') || file_name.ends_with(".tmp") {
+                continue;
+            }
+            let rel = format!("{zone_name}/{file_name}");
+            if validate_dnssec_rel_path(&rel).is_err() {
+                continue;
+            }
+            let bytes = std::fs::read(&fpath)
+                .with_context(|| format!("reading DNSSEC key file {}", fpath.display()))?;
+            out.insert(rel, BASE64_STANDARD.encode(bytes));
+        }
+    }
+    Ok(out)
+}
+
+/// Atomically write synced DNSSEC key files into `<state_dir>/dnssec/<zone>/<file>`.
+///
+/// Validates every path strictly before touching disk, enforces `0700` directory and `0600` file
+/// permissions on Unix, and returns `true` if any file content changed.
+pub fn write_dnssec_keys(state_dir: &Path, keys: &BTreeMap<String, String>) -> Result<bool> {
+    use std::io::Write as _;
+
+    let mut decoded: Vec<(&str, &str, Vec<u8>)> = Vec::with_capacity(keys.len());
+    for (rel, b64) in keys {
+        let (zone, file) = validate_dnssec_rel_path(rel)?;
+        let bytes = BASE64_STANDARD
+            .decode(b64.trim())
+            .with_context(|| format!("invalid base64 payload for DNSSEC key {rel:?}"))?;
+        decoded.push((zone, file, bytes));
+    }
+    if decoded.is_empty() {
+        return Ok(false);
+    }
+
+    let root = state_dir.join("dnssec");
+    if let Ok(md) = std::fs::symlink_metadata(&root)
+        && md.file_type().is_symlink()
+    {
+        bail!("refusing to write through symlink {}", root.display());
+    }
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", root.display()))?;
+    }
+
+    let mut changed = false;
+    for (zone, file, bytes) in decoded {
+        let zone_dir = root.join(zone);
+        if let Ok(md) = std::fs::symlink_metadata(&zone_dir)
+            && md.file_type().is_symlink()
+        {
+            bail!("refusing to write through symlink {}", zone_dir.display());
+        }
+        std::fs::create_dir_all(&zone_dir)
+            .with_context(|| format!("creating {}", zone_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&zone_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("setting 0700 permissions on {}", zone_dir.display()))?;
+        }
+
+        let target = zone_dir.join(file);
+        if let Ok(md) = std::fs::symlink_metadata(&target) {
+            if md.file_type().is_symlink() {
+                bail!("refusing to overwrite symlink {}", target.display());
+            }
+            if md.file_type().is_file()
+                && std::fs::read(&target).ok().as_deref() == Some(bytes.as_slice())
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if md.permissions().mode() & 0o777 != 0o600 {
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                            .with_context(|| {
+                            format!("setting 0600 permissions on {}", target.display())
+                        })?;
+                    }
+                }
+                continue;
+            }
+        }
+
+        let seq = DNSSEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = zone_dir.join(format!(".{file}.{}.{seq}.tmp", std::process::id()));
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .with_context(|| format!("creating temporary key file {}", tmp.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating temporary key file {}", tmp.display()))?;
+
+        if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("writing {}", tmp.display()));
+        }
+        drop(f);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e)
+                    .with_context(|| format!("setting 0600 permissions on {}", tmp.display()));
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e)
+                .with_context(|| format!("renaming {} to {}", tmp.display(), target.display()));
+        }
+        changed = true;
+    }
+
+    Ok(changed)
 }
 
 /// The synced part of the config at `path`: `(dir, files)` without `local.jsonc`. A single
@@ -206,6 +468,10 @@ pub struct Payload {
     /// Overwrite even on conflict (manual resolution).
     #[serde(default)]
     pub force: bool,
+    /// Base64-encoded DNSSEC key files under `state_dir/dnssec/<zone>/<file>`, populated only
+    /// when `cluster.sync.sync_dnssec_keys` is enabled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dnssec_keys: BTreeMap<String, String>,
 }
 
 /// Body of a peer temporary-rules sync push (`POST /api/v1/cluster/sync/temp-rules`).
@@ -251,6 +517,8 @@ pub struct SyncStatus {
     /// A local change is waiting for the debounce to push.
     pub pending: bool,
     pub token_configured: bool,
+    /// Whether `state_dir/dnssec/` key files are included in authenticated peer sync.
+    pub sync_dnssec_keys: bool,
     pub last_push: Option<u64>,
     pub last_receive: Option<u64>,
     pub peers: Vec<PeerSync>,
@@ -287,6 +555,10 @@ struct SyncState {
     disk_meta: Option<DiskMeta>,
     /// Cached peer settings for best-effort `temp_rules` replication.
     temp_target: TempSyncTarget,
+    /// Cached `cluster.sync.sync_dnssec_keys` flag from the last reload.
+    sync_dnssec_keys: bool,
+    /// Cached `server.state_dir` from the last reload (for `hash()` without `&Config`).
+    state_dir: Option<PathBuf>,
 }
 
 impl SyncState {
@@ -455,19 +727,57 @@ impl ConfigSync {
         }
     }
 
-    fn current(&self) -> Result<(bool, BTreeMap<String, String>, String)> {
+    fn current(&self) -> Result<CurrentSync> {
+        let (sync_dnssec_keys, state_dir) = {
+            let st = self.state.lock().unwrap();
+            (st.sync_dnssec_keys, st.state_dir.clone())
+        };
         let path = self
             .path
             .as_ref()
             .context("server started without a config path")?;
         let (dir, files) = shared_files(path)?;
-        let h = shared_hash(&files);
-        Ok((dir, files, h))
+        let dnssec_keys = match (sync_dnssec_keys, state_dir.as_deref()) {
+            (true, Some(sd)) => read_dnssec_keys(sd)?,
+            _ => BTreeMap::new(),
+        };
+        let hash = shared_hash_with_dnssec(&files, &dnssec_keys, sync_dnssec_keys);
+        Ok(CurrentSync {
+            dir,
+            files,
+            dnssec_keys,
+            hash,
+        })
+    }
+
+    fn current_for(&self, cfg: &Config) -> Result<CurrentSync> {
+        let path = self
+            .path
+            .as_ref()
+            .context("server started without a config path")?;
+        let (dir, files) = shared_files(path)?;
+        let dnssec_keys = if cfg.cluster.sync.sync_dnssec_keys {
+            read_dnssec_keys(&cfg.server.state_dir)?
+        } else {
+            BTreeMap::new()
+        };
+        let hash = shared_hash_with_dnssec(&files, &dnssec_keys, cfg.cluster.sync.sync_dnssec_keys);
+        Ok(CurrentSync {
+            dir,
+            files,
+            dnssec_keys,
+            hash,
+        })
     }
 
     /// Current shared-config hash (empty without a config path).
     pub fn hash(&self) -> String {
-        self.current().map(|c| c.2).unwrap_or_default()
+        self.current().map(|c| c.hash).unwrap_or_default()
+    }
+
+    /// Current shared-config hash computed explicitly against `cfg`.
+    pub fn hash_for(&self, cfg: &Config) -> String {
+        self.current_for(cfg).map(|c| c.hash).unwrap_or_default()
     }
 
     /// Called after every successful (re)load. Records the hash and, in auto mode, schedules a
@@ -481,8 +791,10 @@ impl ConfigSync {
                 peers: cfg.cluster.peers.clone(),
                 peer_token_file: cfg.cluster.peer_token_file.clone(),
             };
+            st.sync_dnssec_keys = cfg.cluster.sync.sync_dnssec_keys;
+            st.state_dir = Some(cfg.server.state_dir.clone());
         }
-        let Ok((_, _, h)) = self.current() else {
+        let Ok(CurrentSync { hash: h, .. }) = self.current_for(cfg) else {
             return;
         };
         let meta = self.path.as_deref().and_then(|p| read_disk_meta(p).ok());
@@ -506,7 +818,12 @@ impl ConfigSync {
     }
 
     fn payload(&self, cfg: &Config, force: bool) -> Result<Payload> {
-        let (dir, files, hash) = self.current()?;
+        let CurrentSync {
+            dir,
+            files,
+            dnssec_keys,
+            hash,
+        } = self.current_for(cfg)?;
         let mut st = self.state.lock().unwrap();
         self.remember(&mut st, cfg, std::slice::from_ref(&hash));
         Ok(Payload {
@@ -516,11 +833,12 @@ impl ConfigSync {
             hash,
             history: st.history.iter().cloned().collect(),
             force,
+            dnssec_keys,
         })
     }
 
     pub fn status(&self, cfg: &Config) -> SyncStatus {
-        let hash = self.hash();
+        let hash = self.hash_for(cfg);
         let mut st = self.state.lock().unwrap();
         self.load_history(&mut st, cfg);
         let peers = cfg
@@ -541,6 +859,7 @@ impl ConfigSync {
             hash,
             pending: st.dirty_since.is_some() || st.retry_at.is_some(),
             token_configured: peer_token(cfg, self.path.as_deref()).is_some(),
+            sync_dnssec_keys: cfg.cluster.sync.sync_dnssec_keys,
             last_push: st.last_push,
             last_receive: st.last_receive,
             peers,
@@ -797,8 +1116,15 @@ impl ConfigSync {
             .clone()
             .context("server started without a config path")?;
         let _g = self.write_lock.lock().await;
-        let (dir, files, cur) = self.current()?;
-        if shared_hash(&p.files) != p.hash {
+        let CurrentSync {
+            dir,
+            files,
+            hash: cur,
+            ..
+        } = self.current_for(&cfg)?;
+        let expected_hash =
+            shared_hash_with_dnssec(&p.files, &p.dnssec_keys, cfg.cluster.sync.sync_dnssec_keys);
+        if expected_hash != p.hash {
             return Err(SyncError::Invalid(
                 "payload hash does not match its files".into(),
             ));
@@ -865,9 +1191,28 @@ impl ConfigSync {
         crate::api::edit::validate(&check).map_err(|e| {
             SyncError::Invalid(format!("peer config does not validate here: {e:#}"))
         })?;
+        if cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty() {
+            for (rel, b64) in &p.dnssec_keys {
+                validate_dnssec_rel_path(rel).map_err(|e| SyncError::Invalid(format!("{e:#}")))?;
+                BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
+                    SyncError::Invalid(format!("invalid base64 for DNSSEC key {rel:?}: {e}"))
+                })?;
+            }
+        }
         let (_, old) = crate::snapshot::read_sources(&path)?;
         let write_set = if dir { check.clone() } else { new.clone() };
         crate::api::edit::write_sources(&path, dir, &write_set)?;
+        if cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty() {
+            let keys_changed = write_dnssec_keys(&cfg.server.state_dir, &p.dnssec_keys)
+                .map_err(|e| SyncError::Invalid(format!("writing synced DNSSEC keys: {e:#}")))?;
+            if keys_changed {
+                tracing::info!(
+                    peer = p.node,
+                    files = p.dnssec_keys.len(),
+                    "synced DNSSEC key files from peer"
+                );
+            }
+        }
         if let Err(e) = server.reload_with_reason(source).await {
             let _ = crate::api::edit::write_sources(&path, dir, &old);
             let _ = server.reload_with_reason("peer: revert failed sync").await;
@@ -967,6 +1312,22 @@ impl ConfigSync {
         server: &crate::server::Server,
         mode: SyncMode,
     ) -> Result<(), SyncError> {
+        self.set_settings(server, Some(mode), None).await
+    }
+
+    /// Update `cluster.sync.mode` and/or `cluster.sync.sync_dnssec_keys` in this node's
+    /// `local.jsonc` (created if missing) and reload.
+    pub async fn set_settings(
+        &self,
+        server: &crate::server::Server,
+        mode: Option<SyncMode>,
+        sync_dnssec_keys: Option<bool>,
+    ) -> Result<(), SyncError> {
+        if mode.is_none() && sync_dnssec_keys.is_none() {
+            return Err(SyncError::Invalid(
+                "specify at least one of `mode` or `sync_dnssec_keys`".into(),
+            ));
+        }
         let path = self
             .path
             .clone()
@@ -974,14 +1335,24 @@ impl ConfigSync {
         let _g = self.write_lock.lock().await;
         let lp = local_path(&path);
         let old = std::fs::read_to_string(&lp).ok();
-        let files = BTreeMap::from([(
+        let mut files = BTreeMap::from([(
             LOCAL_FILE.to_string(),
             old.clone()
                 .unwrap_or_else(|| "// Node-local settings (never synced to peers).\n{}\n".into()),
         )]);
-        let v = serde_json::to_value(mode).unwrap_or_default();
-        let new = crate::api::edit::set_section(&files, &["cluster", "sync"], "mode", &v)?;
-        let text = new[LOCAL_FILE].clone();
+        if let Some(mode) = mode {
+            let v = serde_json::to_value(mode).unwrap_or_default();
+            files = crate::api::edit::set_section(&files, &["cluster", "sync"], "mode", &v)?;
+        }
+        if let Some(sdk) = sync_dnssec_keys {
+            files = crate::api::edit::set_section(
+                &files,
+                &["cluster", "sync"],
+                "sync_dnssec_keys",
+                &serde_json::Value::Bool(sdk),
+            )?;
+        }
+        let text = files[LOCAL_FILE].clone();
         let (_, mut all) = crate::snapshot::read_sources(&path)?;
         all.remove(LOCAL_FILE);
         all.insert(LOCAL_FILE.into(), text.clone());
@@ -1019,6 +1390,8 @@ impl ConfigSync {
             && let Some(path) = self.path.clone()
         {
             let prev_meta = self.state.lock().unwrap().disk_meta.clone();
+            let sync_dnssec = cfg.cluster.sync.sync_dnssec_keys;
+            let state_dir = cfg.server.state_dir.clone();
             let check =
                 tokio::task::spawn_blocking(move || -> Result<Option<(DiskMeta, String)>> {
                     let meta = read_disk_meta(&path)?;
@@ -1026,7 +1399,12 @@ impl ConfigSync {
                         return Ok(None);
                     }
                     let (_, files) = shared_files(&path)?;
-                    let h = shared_hash(&files);
+                    let keys = if sync_dnssec {
+                        read_dnssec_keys(&state_dir)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let h = shared_hash_with_dnssec(&files, &keys, sync_dnssec);
                     Ok(Some((meta, h)))
                 })
                 .await;
@@ -1038,9 +1416,19 @@ impl ConfigSync {
                     // Let editors finish writing, then reload (which schedules the push).
                     tokio::time::sleep(debounce).await;
                     let path2 = self.path.clone().unwrap();
+                    let state_dir2 = cfg.server.state_dir.clone();
                     let recheck = tokio::task::spawn_blocking(move || {
                         let meta = read_disk_meta(&path2).ok();
-                        let h = shared_files(&path2).map(|(_, f)| shared_hash(&f)).ok();
+                        let h = shared_files(&path2)
+                            .and_then(|(_, f)| {
+                                let keys = if sync_dnssec {
+                                    read_dnssec_keys(&state_dir2)?
+                                } else {
+                                    BTreeMap::new()
+                                };
+                                Ok(shared_hash_with_dnssec(&f, &keys, sync_dnssec))
+                            })
+                            .ok();
                         (meta, h)
                     })
                     .await
@@ -1497,5 +1885,133 @@ mod tests {
         assert!(sync.push_temp_rules_now(&cfg, rules).await.is_empty());
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dnssec_key_sync_roundtrip_and_path_traversal_rejection() {
+        let base = std::env::temp_dir().join(format!(
+            "warren-sync-dnssec-{}-{}",
+            std::process::id(),
+            DNSSEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_state = base.join("src");
+        let dst_state = base.join("dst");
+        let cfg_file = base.join("warren.jsonc");
+        std::fs::create_dir_all(src_state.join("dnssec/example.com")).unwrap();
+        std::fs::create_dir_all(&dst_state).unwrap();
+        std::fs::write(&cfg_file, "{}\n").unwrap();
+
+        // Populate valid key files + ignored hidden/tmp files.
+        let key_meta = br#"{"version":1,"zone":"example.com.","keys":[]}"#;
+        let pkcs8_bytes = b"\x30\x81\x87fake-pkcs8-private-key-material";
+        std::fs::write(src_state.join("dnssec/example.com/keys.json"), key_meta).unwrap();
+        std::fs::write(
+            src_state.join("dnssec/example.com/ksk-12345.pkcs8"),
+            pkcs8_bytes,
+        )
+        .unwrap();
+        std::fs::write(src_state.join("dnssec/example.com/.hidden"), b"ignore").unwrap();
+        std::fs::write(src_state.join("dnssec/example.com/ksk.pkcs8.tmp"), b"tmp").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, src_state.join("dnssec/example.com/link.pkcs8"))
+                .unwrap();
+        }
+
+        // 1. Read skips hidden, tmp, and symlink entries; captures real key files.
+        let keys = read_dnssec_keys(&src_state).unwrap();
+        assert_eq!(
+            keys.keys().collect::<Vec<_>>(),
+            vec!["example.com/keys.json", "example.com/ksk-12345.pkcs8"]
+        );
+
+        // 2. Write creates 0700 dirs and 0600 files atomically, returning true on first write and false on repeat.
+        assert!(write_dnssec_keys(&dst_state, &keys).unwrap());
+        assert!(!write_dnssec_keys(&dst_state, &keys).unwrap());
+        assert_eq!(
+            std::fs::read(dst_state.join("dnssec/example.com/keys.json")).unwrap(),
+            key_meta
+        );
+        assert_eq!(
+            std::fs::read(dst_state.join("dnssec/example.com/ksk-12345.pkcs8")).unwrap(),
+            pkcs8_bytes
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root_mode = std::fs::metadata(dst_state.join("dnssec"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let zone_mode = std::fs::metadata(dst_state.join("dnssec/example.com"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(dst_state.join("dnssec/example.com/ksk-12345.pkcs8"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(root_mode, 0o700, "dnssec root dir must be 0700");
+            assert_eq!(zone_mode, 0o700, "dnssec zone dir must be 0700");
+            assert_eq!(file_mode, 0o600, "dnssec key file must be 0600");
+        }
+
+        // Round-trip read on dst matches src identically.
+        assert_eq!(read_dnssec_keys(&dst_state).unwrap(), keys);
+
+        // 3. Path traversal and malformed paths are rejected without writing anything.
+        let payload_val = BASE64_STANDARD.encode(b"evil");
+        for bad_path in [
+            "../evil.pkcs8",
+            "example.com/../../etc/passwd",
+            "/etc/passwd",
+            "singlefile",
+            "a/b/c",
+            "example.com/.hidden",
+            "example.com/key.tmp",
+            "example.com\\key.pkcs8",
+            "",
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert(bad_path.to_string(), payload_val.clone());
+            assert!(
+                write_dnssec_keys(&dst_state, &bad).is_err(),
+                "expected rejection for path {bad_path:?}"
+            );
+        }
+
+        // 4. sync_hash is unchanged when sync_dnssec_keys == false, and changes when true.
+        let (_, files) = shared_files(&cfg_file).unwrap();
+        let plain_hash = shared_hash(&files);
+        assert_eq!(shared_hash_with_dnssec(&files, &keys, false), plain_hash);
+        let with_keys_hash = shared_hash_with_dnssec(&files, &keys, true);
+        assert_ne!(with_keys_hash, plain_hash);
+
+        let sync = ConfigSync::new(Some(cfg_file.clone()));
+        let mut cfg = Config::default();
+        cfg.server.state_dir = src_state.clone();
+        cfg.cluster.sync.sync_dnssec_keys = false;
+        sync.note_reload(&cfg, "start");
+        assert_eq!(sync.hash(), plain_hash);
+        assert!(!sync.status(&cfg).sync_dnssec_keys);
+        assert!(sync.export(&cfg).unwrap().dnssec_keys.is_empty());
+
+        cfg.cluster.sync.sync_dnssec_keys = true;
+        sync.note_reload(&cfg, "start");
+        assert_eq!(sync.hash(), with_keys_hash);
+        assert!(sync.status(&cfg).sync_dnssec_keys);
+        let exported = sync.export(&cfg).unwrap();
+        assert_eq!(exported.dnssec_keys, keys);
+        assert_eq!(exported.hash, with_keys_hash);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

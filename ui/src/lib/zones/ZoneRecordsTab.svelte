@@ -47,6 +47,13 @@
 		});
 	});
 
+	function rtypeBadgeClass(rtype: string): string {
+		const up = rtype.toUpperCase();
+		if (up === 'ANAME') return 'bg-purple-500/15 text-purple-400';
+		if (AUTO_TYPES.has(up)) return 'bg-panel2 text-muted';
+		return 'bg-accent/10 text-accent';
+	}
+
 	function canDelete(r: ZoneRecordView): boolean {
 		return editable && !AUTO_TYPES.has(r.rtype.toUpperCase());
 	}
@@ -258,7 +265,10 @@
 					<tr>
 						<td class="font-mono text-xs whitespace-nowrap">{r.name}</td>
 						<td>
-							<span class="chip font-mono {AUTO_TYPES.has(r.rtype.toUpperCase()) ? 'bg-panel2 text-muted' : 'bg-accent/10 text-accent'}">
+							<span
+								class="chip font-mono {rtypeBadgeClass(r.rtype)}"
+								title={r.rtype.toUpperCase() === 'ANAME' ? 'Apex alias / CNAME flattening (A/AAAA)' : undefined}
+							>
 								{r.rtype}
 							</span>
 						</td>

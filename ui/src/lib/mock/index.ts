@@ -455,6 +455,7 @@ const configText = () => `{
 let cfgHash = 'b41f9a0c';
 const syncState = {
 	mode: 'auto' as 'auto' | 'manual' | 'off',
+	sync_dnssec_keys: false,
 	node: 'tower',
 	hash: '6c1d93e0a7b2f415',
 	pending: false,
@@ -940,6 +941,38 @@ export async function handle(req: Request): Promise<Response> {
 			}
 			case path === '/upstreams':
 				return json({ strategy: 'fastest_n', divergence_total: 10, pools: ['family', 'work'], upstreams: upstreamRows() });
+			case path === '/recursor' && m === 'GET': {
+				const enabled = typeof localStorage === 'undefined' || localStorage.getItem('warren.mock.recursor') !== '0';
+				if (!enabled) {
+					return json({ enabled: false, mode: 'forward', snapshot: null, cache_hit_ratio: null });
+				}
+				return json({
+					enabled: true,
+					mode: 'recursive',
+					cache_hit_ratio: 0.742,
+					snapshot: {
+						dnssec: true,
+						ipv4_only_mode: 'auto-detected',
+						roots: 13,
+						ns_cache_size: 4096,
+						record_cache_size: 32768,
+						validation_cache_size: 8192,
+						queries_total: 14820,
+						dnssec_secure: 6412,
+						dnssec_insecure: 8384,
+						dnssec_bogus: 3,
+						dnssec_ds_fallback: 19,
+						cname_revalidated: 142,
+						timeouts: 2,
+						errors: 0,
+						primed: true,
+						primed_at_unix: nowS() - 1840,
+						prime_ok: 13,
+						prime_failed: 0,
+						prime_elapsed_ms: 42
+					}
+				});
+			}
 			case !!(mt = path.match(/^\/upstreams\/([^/]+)\/failures$/)): {
 				const label = decodeURIComponent(mt![1]);
 				const i = upstreamLabels.indexOf(label);
@@ -1209,9 +1242,11 @@ export async function handle(req: Request): Promise<Response> {
 				return json({ applied: true, hash: p.hash, peer: p.url, status: syncState });
 			}
 			case path === '/cluster/sync/mode' && m === 'PUT': {
-				const mode = (await body<{ mode?: string }>()).mode;
+				const b = await body<{ mode?: string; sync_dnssec_keys?: boolean }>();
+				const mode = b.mode;
 				if (mode !== 'auto' && mode !== 'manual' && mode !== 'off') return err(400, 'bad_request', 'mode must be auto, manual or off');
 				syncState.mode = mode;
+				if (typeof b.sync_dnssec_keys === 'boolean') syncState.sync_dnssec_keys = b.sync_dnssec_keys;
 				return json(syncState);
 			}
 			case !!(mt = path.match(/^\/snapshots\/([^/]+)\/rollback$/)): {

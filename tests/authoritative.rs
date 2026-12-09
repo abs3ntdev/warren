@@ -21,12 +21,13 @@ use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use warren::config::{
-    BlockingConfig, Config, DnssecAlgorithm, GroupConfig, TsigAlgorithm, TsigKeyConfig,
+    BlockingConfig, Config, DnssecAlgorithm, GroupConfig, TsigAlgorithm, TsigKeyConfig, ViewConfig,
     ZoneAclEntry, ZoneConfig, ZoneDnssecConfig, ZoneKind, ZoneNotifyTarget, ZoneRecordConfig,
     ZoneSoaConfig,
 };
-use warren::pipeline::Stage;
+use warren::pipeline::{Outcome, Stage};
 use warren::server::Server;
+use warren::tls_listen::TlsConfig;
 use warren::zones::tsig::{TsigKey, sign_request, verify_chained_message};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -296,6 +297,8 @@ async fn primary_zone_answers_records_wildcards_delegations_ent_and_nxdomain() {
         also_notify: vec![],
         allow_update: vec![],
         dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
     });
 
     let cfg_path = dir.join("warren.jsonc");
@@ -485,6 +488,8 @@ async fn rfc2136_update_tsig_auth_prerequisites_and_persistence() {
             tsig_key: Some("acme-key.dyn.example.".into()),
         }],
         dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
     });
 
     let server = Server::start(cfg, None).await.unwrap();
@@ -699,6 +704,8 @@ async fn primary_to_secondary_axfr_notify_and_ixfr_replication() {
             tsig_key: Some("upd-key.repl.example.".into()),
         }],
         dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
     });
     std::fs::write(
         &primary_cfg_path,
@@ -735,6 +742,8 @@ async fn primary_to_secondary_axfr_notify_and_ixfr_replication() {
         also_notify: vec![],
         allow_update: vec![],
         dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
     });
     let secondary = Server::start(secondary_cfg, None).await.unwrap();
     let secondary_addr = secondary.dns_addrs[0];
@@ -890,6 +899,8 @@ async fn authoritative_dnssec_signed_zone_verifies_cryptographically_and_resigns
             nsec3: true,
             ..ZoneDnssecConfig::default()
         },
+        views: vec![],
+        clients: vec![],
     });
 
     let server = Server::start(cfg, None).await.unwrap();
@@ -1110,6 +1121,8 @@ async fn stub_zone_forwards_to_authoritative_primary_skipping_blocking() {
         also_notify: vec![],
         allow_update: vec![],
         dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
     });
 
     let server = Server::start(cfg, None).await.unwrap();
@@ -1136,6 +1149,499 @@ async fn stub_zone_forwards_to_authoritative_primary_skipping_blocking() {
             && s.decision == "stub"
             && s.rule.as_deref() == Some("zone:stub.example.")
     }));
+
+    fake_task.abort();
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn xot_transfer_over_loopback_dot_axfr_and_ixfr() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let primary_dir = temp_dir("xot-primary");
+    let secondary_dir = temp_dir("xot-secondary");
+
+    let ck = rcgen::generate_simple_self_signed(vec!["xot.test".into()]).unwrap();
+    let cert_path = primary_dir.join("cert.pem");
+    let key_path = primary_dir.join("key.pem");
+    std::fs::write(&cert_path, ck.cert.pem()).unwrap();
+    std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ck.cert.der().clone()).unwrap();
+    let mut tls_client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls_client_cfg.alpn_protocols = vec![b"dot".to_vec()];
+    let tls_client_cfg = Arc::new(tls_client_cfg);
+
+    let (xfer_tsig_cfg, _xfer_key) =
+        make_tsig_cfg("xot-key.xot.example.", b"xot-transfer-secret-32-bytes!!!!");
+    let (upd_tsig_cfg, upd_key) =
+        make_tsig_cfg("upd-key.xot.example.", b"xot-update-secret-32-bytes!!!!!!");
+
+    let mut primary_cfg = base_config(&primary_dir);
+    primary_cfg.server.tls = Some(TlsConfig {
+        dot_listen: vec!["127.0.0.1:0".parse().unwrap()],
+        doh_listen: vec![],
+        doh_path: "/dns-query".into(),
+        doq_listen: vec![],
+        doh3_listen: vec![],
+        pad_responses: true,
+        cert_file: Some(cert_path),
+        key_file: Some(key_path),
+        acme: None,
+        acl: vec![],
+        trusted_proxies: vec![],
+        client_id: false,
+        ddr: Default::default(),
+    });
+    primary_cfg.tsig_keys = vec![xfer_tsig_cfg.clone(), upd_tsig_cfg];
+    primary_cfg.zones.push(ZoneConfig {
+        name: "xot.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: Some(ZoneSoaConfig {
+            mname: "ns1.xot.example.".into(),
+            rname: "hostmaster.xot.example.".into(),
+            serial: 50,
+            refresh: 3600,
+            retry: 600,
+            expire: 604800,
+            minimum: 300,
+            ttl: Some(300),
+        }),
+        records: vec![
+            ZoneRecordConfig {
+                name: "@".into(),
+                rtype: "NS".into(),
+                ttl: Some(3600),
+                value: "ns1.xot.example.".into(),
+            },
+            ZoneRecordConfig {
+                name: "ns1".into(),
+                rtype: "A".into(),
+                ttl: Some(3600),
+                value: "192.0.2.10".into(),
+            },
+            ZoneRecordConfig {
+                name: "tls-host".into(),
+                rtype: "A".into(),
+                ttl: Some(300),
+                value: "192.0.2.60".into(),
+            },
+        ],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![ZoneAclEntry {
+            cidr: Some("127.0.0.0/8".into()),
+            tsig_key: Some("xot-key.xot.example.".into()),
+        }],
+        also_notify: vec![],
+        allow_update: vec![ZoneAclEntry {
+            cidr: None,
+            tsig_key: Some("upd-key.xot.example.".into()),
+        }],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
+    });
+
+    let primary = Server::start(primary_cfg, None).await.unwrap();
+    let primary_udp = primary.dns_addrs[0];
+    let primary_dot = primary.tls_addrs.dot[0];
+
+    let mut secondary_cfg = base_config(&secondary_dir);
+    secondary_cfg.tsig_keys = vec![xfer_tsig_cfg];
+    secondary_cfg.zones.push(ZoneConfig {
+        name: "xot.example.".into(),
+        kind: ZoneKind::Secondary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![],
+        primaries: vec![format!("tls://{primary_dot}#xot.test")],
+        primary_tsig: Some("xot-key.xot.example.".into()),
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
+    });
+    let secondary = Server::start(secondary_cfg, None).await.unwrap();
+    let secondary_addr = secondary.dns_addrs[0];
+
+    // 1. Initial AXFR over TLS (RFC 9103 XoT) via real loopback DoT listener.
+    let serial = warren::zones::transfer::pull_zone_with_tls_config(
+        secondary.resolver.zones(),
+        &secondary.resolver.tsig(),
+        "xot.example.",
+        &secondary_dir,
+        tls_client_cfg.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serial, 50);
+
+    let resp = udp_query(
+        secondary_addr,
+        "tls-host.xot.example.",
+        RecordType::A,
+        false,
+    )
+    .await;
+    assert_eq!(resp.response_code, ResponseCode::NoError);
+    assert!(resp.authoritative);
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(
+        resp.answers[0].data,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 60)))
+    );
+
+    // 2. Apply TSIG-signed RFC 2136 UPDATE on Primary, then pull incremental IXFR over TLS.
+    let mut upd = update_msg(91, "xot.example.");
+    upd.add_authority(Record::from_rdata(
+        Name::from_ascii("ixfr-xot.xot.example.").unwrap(),
+        120,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 91))),
+    ));
+    let (wire, mac) = sign_request(&upd_key, &upd, now_unix()).unwrap();
+    let resp_wire = udp_exchange(primary_udp, &wire).await;
+    verify_chained_message(&upd_key, &resp_wire, &mac, true, now_unix()).unwrap();
+    assert_eq!(
+        Message::from_vec(&resp_wire).unwrap().response_code,
+        ResponseCode::NoError
+    );
+
+    let serial2 = warren::zones::transfer::pull_zone_with_tls_config(
+        secondary.resolver.zones(),
+        &secondary.resolver.tsig(),
+        "xot.example.",
+        &secondary_dir,
+        tls_client_cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(serial2, 51);
+
+    let resp2 = udp_query(
+        secondary_addr,
+        "ixfr-xot.xot.example.",
+        RecordType::A,
+        false,
+    )
+    .await;
+    assert_eq!(resp2.response_code, ResponseCode::NoError);
+    assert!(resp2.authoritative);
+    assert_eq!(
+        resp2.answers[0].data,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 91)))
+    );
+    let sec_zone = secondary.resolver.zones().get_zone("xot.example.").unwrap();
+    assert_eq!(sec_zone.journal.len(), 1);
+    assert_eq!(sec_zone.journal[0].from_serial, 50);
+    assert_eq!(sec_zone.journal[0].to_serial, 51);
+
+    secondary.shutdown().await;
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&primary_dir);
+    let _ = std::fs::remove_dir_all(&secondary_dir);
+}
+
+#[tokio::test]
+async fn split_horizon_view_scoped_zones_and_aname_apex_flattening() {
+    let dir = temp_dir("views-aname");
+
+    // Start fake upstream UDP server returning A and AAAA for `cdn.provider.test.` with TTL 600.
+    let fake_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_sock.local_addr().unwrap();
+    let fake_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = fake_sock.recv_from(&mut buf).await else {
+                return;
+            };
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let q = req.queries[0].clone();
+            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+            resp.metadata.recursion_available = true;
+            resp.add_query(q.clone());
+            if q.name.to_ascii().eq_ignore_ascii_case("cdn.provider.test.") {
+                match q.query_type {
+                    RecordType::A => {
+                        resp.add_answer(Record::from_rdata(
+                            q.name,
+                            600,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 77))),
+                        ));
+                    }
+                    RecordType::AAAA => {
+                        resp.add_answer(Record::from_rdata(
+                            q.name,
+                            600,
+                            RData::AAAA(hickory_proto::rr::rdata::AAAA(
+                                "2001:db8::77".parse::<Ipv6Addr>().unwrap(),
+                            )),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let _ = fake_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let mut cfg = base_config(&dir);
+    cfg.upstream.servers = vec![format!("udp://{fake_addr}")];
+    cfg.acl.allow = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+    cfg.views = vec![
+        ViewConfig {
+            name: "internal".into(),
+            clients: vec!["10.0.0.0/8".parse().unwrap()],
+            providers: vec![],
+        },
+        ViewConfig {
+            name: "loopback".into(),
+            clients: vec!["127.0.0.1/32".parse().unwrap()],
+            providers: vec![],
+        },
+    ];
+    cfg.zones.push(ZoneConfig {
+        name: "split.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![ZoneRecordConfig {
+            name: "www".into(),
+            rtype: "A".into(),
+            ttl: Some(300),
+            value: "10.0.0.10".into(),
+        }],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec!["internal".into()],
+        clients: vec![],
+    });
+    cfg.zones.push(ZoneConfig {
+        name: "split.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![ZoneRecordConfig {
+            name: "www".into(),
+            rtype: "A".into(),
+            ttl: Some(300),
+            value: "192.168.50.10".into(),
+        }],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec!["192.168.50.0/24".into()],
+    });
+    cfg.zones.push(ZoneConfig {
+        name: "split.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![ZoneRecordConfig {
+            name: "www".into(),
+            rtype: "A".into(),
+            ttl: Some(300),
+            value: "203.0.113.10".into(),
+        }],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
+    });
+    cfg.zones.push(ZoneConfig {
+        name: "localview.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![ZoneRecordConfig {
+            name: "app".into(),
+            rtype: "A".into(),
+            ttl: Some(300),
+            value: "127.0.0.42".into(),
+        }],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec!["loopback".into()],
+        clients: vec![],
+    });
+    cfg.zones.push(ZoneConfig {
+        name: "localview.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![ZoneRecordConfig {
+            name: "app".into(),
+            rtype: "A".into(),
+            ttl: Some(300),
+            value: "203.0.113.42".into(),
+        }],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
+    });
+    cfg.zones.push(ZoneConfig {
+        name: "aname.example.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        default_ttl: 300,
+        file: None,
+        soa: None,
+        records: vec![
+            ZoneRecordConfig {
+                name: "@".into(),
+                rtype: "ANAME".into(),
+                ttl: Some(120),
+                value: "cdn.provider.test.".into(),
+            },
+            ZoneRecordConfig {
+                name: "@".into(),
+                rtype: "TXT".into(),
+                ttl: Some(300),
+                value: "\"v=spf1 -all\"".into(),
+            },
+            ZoneRecordConfig {
+                name: "www".into(),
+                rtype: "A".into(),
+                ttl: Some(300),
+                value: "192.0.2.5".into(),
+            },
+        ],
+        primaries: vec![],
+        primary_tsig: None,
+        allow_transfer: vec![],
+        also_notify: vec![],
+        allow_update: vec![],
+        dnssec: ZoneDnssecConfig::default(),
+        views: vec![],
+        clients: vec![],
+    });
+
+    let server = Server::start(cfg, None).await.unwrap();
+    let addr = server.dns_addrs[0];
+
+    // 1. Split-horizon view-scoped and client-CIDR-scoped zones answer per client IP.
+    let q = build_query(101, "www.split.example.", RecordType::A, false);
+    for (client_ip, expected_ip) in [
+        ("10.1.2.3", Ipv4Addr::new(10, 0, 0, 10)),
+        ("192.168.50.9", Ipv4Addr::new(192, 168, 50, 10)),
+        ("198.51.100.5", Ipv4Addr::new(203, 0, 113, 10)),
+    ] {
+        let (out, _trace) = server
+            .resolver
+            .handle(client_ip.parse::<IpAddr>().unwrap(), &q)
+            .await;
+        let Outcome::Respond(msg) = out else {
+            panic!("expected response for {client_ip}");
+        };
+        assert_eq!(msg.response_code, ResponseCode::NoError);
+        assert!(msg.authoritative);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].data, RData::A(A(expected_ip)));
+    }
+
+    // Real UDP query from 127.0.0.1 hits the `loopback` view-scoped zone variant.
+    let local_udp = udp_query(addr, "app.localview.example.", RecordType::A, false).await;
+    assert_eq!(local_udp.response_code, ResponseCode::NoError);
+    assert!(local_udp.authoritative);
+    assert_eq!(
+        local_udp.answers[0].data,
+        RData::A(A(Ipv4Addr::new(127, 0, 0, 42)))
+    );
+
+    // 2. ANAME apex flattening over live UDP for both A and AAAA, clamping TTL <= 120.
+    let aname_a = udp_query(addr, "aname.example.", RecordType::A, false).await;
+    assert_eq!(aname_a.response_code, ResponseCode::NoError);
+    assert!(aname_a.authoritative);
+    assert_eq!(aname_a.answers.len(), 1);
+    assert_eq!(
+        aname_a.answers[0].name,
+        Name::from_ascii("aname.example.").unwrap()
+    );
+    assert_eq!(
+        aname_a.answers[0].data,
+        RData::A(A(Ipv4Addr::new(198, 51, 100, 77)))
+    );
+    assert!(aname_a.answers[0].ttl <= 120);
+
+    let aname_aaaa = udp_query(addr, "aname.example.", RecordType::AAAA, false).await;
+    assert_eq!(aname_aaaa.response_code, ResponseCode::NoError);
+    assert!(aname_aaaa.authoritative);
+    assert_eq!(aname_aaaa.answers.len(), 1);
+    assert_eq!(
+        aname_aaaa.answers[0].name,
+        Name::from_ascii("aname.example.").unwrap()
+    );
+    assert_eq!(
+        aname_aaaa.answers[0].data,
+        RData::AAAA(hickory_proto::rr::rdata::AAAA(
+            "2001:db8::77".parse::<Ipv6Addr>().unwrap()
+        ))
+    );
+    assert!(aname_aaaa.answers[0].ttl <= 120);
+
+    // Non-A/AAAA apex records and sibling records still resolve authoritatively alongside ANAME.
+    let aname_txt = udp_query(addr, "aname.example.", RecordType::TXT, false).await;
+    assert_eq!(aname_txt.response_code, ResponseCode::NoError);
+    assert!(aname_txt.authoritative);
+    assert!(
+        aname_txt.answers[0]
+            .data
+            .to_string()
+            .contains("v=spf1 -all")
+    );
+
+    let sibling_a = udp_query(addr, "www.aname.example.", RecordType::A, false).await;
+    assert_eq!(sibling_a.response_code, ResponseCode::NoError);
+    assert!(sibling_a.authoritative);
+    assert_eq!(
+        sibling_a.answers[0].data,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 5)))
+    );
 
     fake_task.abort();
     server.shutdown().await;

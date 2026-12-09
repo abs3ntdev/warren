@@ -560,6 +560,21 @@ fn diff_record_maps(
 
 /// Atomically persist `records` in deterministic BIND master zone format to `path` via temp + rename.
 pub(crate) fn write_zone_file_atomic(path: &Path, apex: &Name, records: &[Record]) -> Result<()> {
+    write_zone_file_content_atomic(path, &format_bind_zone(apex, records))
+}
+
+/// Atomically persist `records` and `anames` in deterministic BIND master zone format to `path`.
+pub(crate) fn write_zone_file_with_anames_atomic(
+    path: &Path,
+    apex: &Name,
+    records: &[Record],
+    anames: &BTreeMap<CanonicalName, Vec<crate::zones::AnameTarget>>,
+) -> Result<()> {
+    let content = crate::zones::bind::format_bind_zone_with_anames(apex, records, anames);
+    write_zone_file_content_atomic(path, &content)
+}
+
+fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -567,7 +582,6 @@ pub(crate) fn write_zone_file_atomic(path: &Path, apex: &Name, records: &[Record
             .with_context(|| format!("creating zone file parent directory {}", parent.display()))?;
     }
 
-    let content = format_bind_zone(apex, records);
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("zone");
     let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
@@ -669,6 +683,8 @@ mod tests {
             also_notify: Vec::new(),
             allow_update,
             dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
         });
         ZoneStore::from_config(&cfg).unwrap()
     }

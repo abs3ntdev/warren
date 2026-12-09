@@ -39,6 +39,7 @@ import type {
 	TempRule,
 	Upstreams,
 	UpstreamFailures,
+	RecursorApiResp,
 	RateLimitStatus,
 	View,
 	OnboardingEndpoints,
@@ -57,6 +58,8 @@ import type {
 	ZoneExportResp,
 	ZoneTransferResp,
 	ZoneNotifyResp,
+	ReplicatePeerReq,
+	ReplicatePeerResp,
 	ZoneDnssecStatus,
 	DnssecKeyRole,
 	TsigKeysResp,
@@ -169,6 +172,7 @@ export const api = {
 	status: () => request<Status>('GET', '/status'),
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
 	upstreamFailures: (label: string) => request<UpstreamFailures>('GET', `/upstreams/${enc(label)}/failures`),
+	recursor: () => request<RecursorApiResp>('GET', '/recursor'),
 	coreStats: (top = 20, include_system = false) => request<CoreStats>('GET', '/stats', { query: { top, include_system } }),
 	ratelimit: () => request<RateLimitStatus>('GET', '/ratelimit'),
 
@@ -241,6 +245,8 @@ export const api = {
 		request<ZoneDetailResp>('POST', `/zones/${enc(name)}/import`, { body: { bind, replace } }),
 	transferZone: (name: string) => request<ZoneTransferResp>('POST', `/zones/${enc(name)}/transfer`),
 	notifyZone: (name: string) => request<ZoneNotifyResp>('POST', `/zones/${enc(name)}/notify`),
+	replicateZoneToPeer: (name: string, req: ReplicatePeerReq = {}) =>
+		request<ReplicatePeerResp>('POST', `/zones/${enc(name)}/replicate-peer`, { body: req }),
 	zoneDnssec: (name: string) => request<ZoneDnssecStatus>('GET', `/zones/${enc(name)}/dnssec`),
 	signZone: (name: string) => request<ZoneDnssecStatus>('POST', `/zones/${enc(name)}/dnssec/sign`),
 	rolloverZoneDnssec: (name: string, kind: DnssecKeyRole) =>
@@ -266,7 +272,10 @@ export const api = {
 	syncPush: (force = false) => request<{ results: SyncPushResult[]; status: SyncStatus }>('POST', '/cluster/sync', { body: { force } }),
 	/** Replace this node's shared config with the peer's (default: first peer). */
 	syncPull: (peer?: string) => request<{ applied: boolean; hash: string; peer: string; status: SyncStatus }>('POST', '/cluster/sync/pull', { body: peer ? { peer } : {} }),
-	setSyncMode: (mode: SyncMode) => request<SyncStatus>('PUT', '/cluster/sync/mode', { body: { mode } }),
+	setSyncMode: (mode: SyncMode, syncDnssecKeys?: boolean) =>
+		request<SyncStatus>('PUT', '/cluster/sync/mode', {
+			body: syncDnssecKeys === undefined ? { mode } : { mode, sync_dnssec_keys: syncDnssecKeys }
+		}),
 
 	// config history (config-history plugin; 404 not_found when not configured)
 	history: (n?: number) => request<HistoryEntry[]>('GET', '/history', { query: { n } }),

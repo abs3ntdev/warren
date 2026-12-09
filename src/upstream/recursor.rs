@@ -6,7 +6,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hickory_proto::dnssec::Nsec3HashAlgorithm;
@@ -19,6 +20,7 @@ use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::recursor::{
     DnssecConfig, DnssecPolicy, QNameMinimization, Recursor, RecursorError, RecursorOptions,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::config::RecursorConfig;
 
@@ -151,6 +153,49 @@ fn build_recursor_options(
     (effective_roots, opts)
 }
 
+/// Lock-free telemetry counters for [`LocalRecursor`].
+#[derive(Default)]
+struct RecursorStats {
+    queries_total: AtomicU64,
+    dnssec_secure: AtomicU64,
+    dnssec_insecure: AtomicU64,
+    dnssec_bogus: AtomicU64,
+    dnssec_ds_fallback: AtomicU64,
+    cname_revalidated: AtomicU64,
+    timeouts: AtomicU64,
+    errors: AtomicU64,
+    primed: AtomicBool,
+    primed_at_unix: AtomicU64,
+    prime_ok: AtomicU64,
+    prime_failed: AtomicU64,
+    prime_elapsed_ms: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`LocalRecursor`] configuration and runtime counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RecursorSnapshot {
+    pub dnssec: bool,
+    /// `"configured"`, `"auto-detected"`, or `"off"`.
+    pub ipv4_only_mode: String,
+    pub roots: usize,
+    pub ns_cache_size: usize,
+    pub record_cache_size: usize,
+    pub validation_cache_size: usize,
+    pub queries_total: u64,
+    pub dnssec_secure: u64,
+    pub dnssec_insecure: u64,
+    pub dnssec_bogus: u64,
+    pub dnssec_ds_fallback: u64,
+    pub cname_revalidated: u64,
+    pub timeouts: u64,
+    pub errors: u64,
+    pub primed: bool,
+    pub primed_at_unix: Option<u64>,
+    pub prime_ok: u64,
+    pub prime_failed: u64,
+    pub prime_elapsed_ms: u64,
+}
+
 /// Native iterative recursive resolver with optional local DNSSEC validation.
 pub struct LocalRecursor {
     /// Primary recursor (validating when `dnssec` is true, security-unaware when false).
@@ -158,6 +203,12 @@ pub struct LocalRecursor {
     /// Secondary non-validating recursor used for `CD=1` queries when `dnssec` is enabled.
     unchecked: Option<Recursor<TokioRuntimeProvider>>,
     dnssec: bool,
+    ipv4_only_mode: &'static str,
+    root_count: usize,
+    ns_cache_size: usize,
+    record_cache_size: usize,
+    validation_cache_size: usize,
+    stats: RecursorStats,
 }
 
 impl LocalRecursor {
@@ -184,24 +235,31 @@ impl LocalRecursor {
         if roots.is_empty() {
             bail!("recursor requires at least one root hint address");
         }
-        let ipv4_only = cfg.ipv4_only || (!allow_loopback && !has_ipv6_route());
+        let ipv4_only_mode = if cfg.ipv4_only {
+            "configured"
+        } else if !allow_loopback && !has_ipv6_route() {
+            "auto-detected"
+        } else {
+            "off"
+        };
+        let ipv4_only = ipv4_only_mode != "off";
         let (effective_roots, opts) = build_recursor_options(roots, cfg, allow_loopback, ipv4_only);
         if ipv4_only {
             tracing::info!(
-                mode = if cfg.ipv4_only {
-                    "configured"
-                } else {
-                    "auto-detected"
-                },
+                mode = ipv4_only_mode,
                 roots = effective_roots.len(),
                 "recursive resolver using IPv4-only mode"
             );
         }
+        let root_count = effective_roots.len();
+        let ns_cache_size = opts.ns_cache_size;
+        let record_cache_size = opts.response_cache_size as usize;
 
         let provider = TokioRuntimeProvider::default();
         if cfg.dnssec {
+            let validation_cache_size = cfg.validation_cache_size.max(1);
             let mut dnssec_cfg = DnssecConfig::default();
-            dnssec_cfg.validation_cache_size = Some(cfg.validation_cache_size.max(1));
+            dnssec_cfg.validation_cache_size = Some(validation_cache_size);
             let primary = Recursor::new(
                 &effective_roots,
                 DnssecPolicy::ValidateWithStaticKey(dnssec_cfg),
@@ -222,6 +280,12 @@ impl LocalRecursor {
                 primary,
                 unchecked: Some(unchecked),
                 dnssec: true,
+                ipv4_only_mode,
+                root_count,
+                ns_cache_size,
+                record_cache_size,
+                validation_cache_size,
+                stats: RecursorStats::default(),
             })
         } else {
             let primary = Recursor::new(
@@ -236,6 +300,12 @@ impl LocalRecursor {
                 primary,
                 unchecked: None,
                 dnssec: false,
+                ipv4_only_mode,
+                root_count,
+                ns_cache_size,
+                record_cache_size,
+                validation_cache_size: 0,
+                stats: RecursorStats::default(),
             })
         }
     }
@@ -243,6 +313,49 @@ impl LocalRecursor {
     /// Whether cryptographic DNSSEC validation is enabled.
     pub fn is_validating(&self) -> bool {
         self.dnssec
+    }
+
+    /// Point-in-time snapshot of recursor configuration and lock-free telemetry counters.
+    pub fn snapshot(&self) -> RecursorSnapshot {
+        let primed = self.stats.primed.load(Ordering::Acquire);
+        let primed_at_unix = if primed {
+            let ts = self.stats.primed_at_unix.load(Ordering::Relaxed);
+            (ts > 0).then_some(ts)
+        } else {
+            None
+        };
+        RecursorSnapshot {
+            dnssec: self.dnssec,
+            ipv4_only_mode: self.ipv4_only_mode.to_string(),
+            roots: self.root_count,
+            ns_cache_size: self.ns_cache_size,
+            record_cache_size: self.record_cache_size,
+            validation_cache_size: self.validation_cache_size,
+            queries_total: self.stats.queries_total.load(Ordering::Relaxed),
+            dnssec_secure: self.stats.dnssec_secure.load(Ordering::Relaxed),
+            dnssec_insecure: self.stats.dnssec_insecure.load(Ordering::Relaxed),
+            dnssec_bogus: self.stats.dnssec_bogus.load(Ordering::Relaxed),
+            dnssec_ds_fallback: self.stats.dnssec_ds_fallback.load(Ordering::Relaxed),
+            cname_revalidated: self.stats.cname_revalidated.load(Ordering::Relaxed),
+            timeouts: self.stats.timeouts.load(Ordering::Relaxed),
+            errors: self.stats.errors.load(Ordering::Relaxed),
+            primed,
+            primed_at_unix,
+            prime_ok: self.stats.prime_ok.load(Ordering::Relaxed),
+            prime_failed: self.stats.prime_failed.load(Ordering::Relaxed),
+            prime_elapsed_ms: self.stats.prime_elapsed_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_answer_outcome(&self, msg: &Message) {
+        if msg.metadata.authentic_data {
+            self.stats.dnssec_secure.fetch_add(1, Ordering::Relaxed);
+        } else if matches!(
+            msg.metadata.response_code,
+            ResponseCode::NoError | ResponseCode::NXDomain
+        ) {
+            self.stats.dnssec_insecure.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Spawn a non-blocking background pass to prime root and common TLD nameserver caches.
@@ -302,10 +415,25 @@ impl LocalRecursor {
             }
         }
 
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.stats.prime_ok.store(ok as u64, Ordering::Relaxed);
+        self.stats
+            .prime_failed
+            .store(failed as u64, Ordering::Relaxed);
+        self.stats
+            .prime_elapsed_ms
+            .store(elapsed_ms, Ordering::Relaxed);
+        self.stats.primed_at_unix.store(now_unix, Ordering::Relaxed);
+        self.stats.primed.store(true, Ordering::Release);
+
         tracing::debug!(
             ok,
             failed,
-            elapsed_ms = started.elapsed().as_millis() as u64,
+            elapsed_ms,
             "recursive resolver priming finished"
         );
     }
@@ -321,6 +449,8 @@ impl LocalRecursor {
         cd: bool,
         timeout: Duration,
     ) -> Result<Message> {
+        self.stats.queries_total.fetch_add(1, Ordering::Relaxed);
+
         let mut query = q.clone();
         if !query.name.is_fqdn() {
             query.name.set_fqdn(true);
@@ -333,25 +463,41 @@ impl LocalRecursor {
         };
 
         let deadline = Instant::now() + timeout;
-        let res = tokio::time::timeout(
+        let res = match tokio::time::timeout(
             timeout,
             rec.resolve(query.clone(), Instant::now(), dnssec_ok),
         )
         .await
-        .map_err(|_| anyhow!("recursive query timed out after {} ms", timeout.as_millis()))?;
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
+                return Err(anyhow!(
+                    "recursive query timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+        };
 
         match res {
             Ok(mut msg) => {
                 let out = finalize_positive(&query, &mut msg, validating, cd);
-                if validating
-                    && out.metadata.response_code == ResponseCode::ServFail
-                    && let Some(unchecked) = &self.unchecked
-                    && let Some(fallback) =
-                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
-                            .await
-                {
-                    return Ok(fallback);
+                if validating && out.metadata.response_code == ResponseCode::ServFail {
+                    if let Some(unchecked) = &self.unchecked
+                        && let Some(fallback) = retry_if_provably_insecure(
+                            rec, unchecked, &query, dnssec_ok, cd, deadline,
+                        )
+                        .await
+                    {
+                        self.stats
+                            .dnssec_ds_fallback
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(fallback);
+                    }
+                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    return Ok(out);
                 }
+                self.record_answer_outcome(&out);
                 Ok(out)
             }
             Err(RecursorError::Negative(auth)) => {
@@ -369,15 +515,22 @@ impl LocalRecursor {
                     dnssec_ok,
                     cd,
                 );
-                if validating
-                    && out.metadata.response_code == ResponseCode::ServFail
-                    && let Some(unchecked) = &self.unchecked
-                    && let Some(fallback) =
-                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
-                            .await
-                {
-                    return Ok(fallback);
+                if validating && out.metadata.response_code == ResponseCode::ServFail {
+                    if let Some(unchecked) = &self.unchecked
+                        && let Some(fallback) = retry_if_provably_insecure(
+                            rec, unchecked, &query, dnssec_ok, cd, deadline,
+                        )
+                        .await
+                    {
+                        self.stats
+                            .dnssec_ds_fallback
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(fallback);
+                    }
+                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    return Ok(out);
                 }
+                self.record_answer_outcome(&out);
                 Ok(out)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(nr)))) => {
@@ -390,15 +543,22 @@ impl LocalRecursor {
                     dnssec_ok,
                     cd,
                 );
-                if validating
-                    && out.metadata.response_code == ResponseCode::ServFail
-                    && let Some(unchecked) = &self.unchecked
-                    && let Some(fallback) =
-                        retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
-                            .await
-                {
-                    return Ok(fallback);
+                if validating && out.metadata.response_code == ResponseCode::ServFail {
+                    if let Some(unchecked) = &self.unchecked
+                        && let Some(fallback) = retry_if_provably_insecure(
+                            rec, unchecked, &query, dnssec_ok, cd, deadline,
+                        )
+                        .await
+                    {
+                        self.stats
+                            .dnssec_ds_fallback
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(fallback);
+                    }
+                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    return Ok(out);
                 }
+                self.record_answer_outcome(&out);
                 Ok(out)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::Nsec {
@@ -411,6 +571,8 @@ impl LocalRecursor {
                             resolve_cross_zone_cname_negative(rec, &query, dnssec_ok, cd, deadline)
                                 .await
                     {
+                        self.stats.cname_revalidated.fetch_add(1, Ordering::Relaxed);
+                        self.record_answer_outcome(&msg);
                         return Ok(msg);
                     }
                     if let Some(unchecked) = &self.unchecked
@@ -419,8 +581,12 @@ impl LocalRecursor {
                         )
                         .await
                     {
+                        self.stats
+                            .dnssec_ds_fallback
+                            .fetch_add(1, Ordering::Relaxed);
                         return Ok(fallback);
                     }
+                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
                     return Ok(empty_response(&query, ResponseCode::ServFail, cd));
                 }
                 let mut msg = response.into_message();
@@ -434,6 +600,7 @@ impl LocalRecursor {
                 if !dnssec_ok {
                     strip_dnssec_records(&mut msg.authorities);
                 }
+                self.record_answer_outcome(&msg);
                 Ok(msg)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::DnssecBogus))) => {
@@ -443,16 +610,25 @@ impl LocalRecursor {
                         retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
                             .await
                 {
+                    self.stats
+                        .dnssec_ds_fallback
+                        .fetch_add(1, Ordering::Relaxed);
                     return Ok(fallback);
                 }
+                self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
                 Ok(empty_response(&query, ResponseCode::ServFail, cd))
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::ResponseCode(rc))))
                 if rc != ResponseCode::ServFail =>
             {
-                Ok(empty_response(&query, rc, cd))
+                let out = empty_response(&query, rc, cd);
+                self.record_answer_outcome(&out);
+                Ok(out)
             }
-            Err(e) => Err(anyhow!("recursive resolution failed: {e}")),
+            Err(e) => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                Err(anyhow!("recursive resolution failed: {e}"))
+            }
         }
     }
 }
@@ -1612,5 +1788,91 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
                 DsCheck::Inconclusive
             );
         }
+    }
+
+    #[test]
+    fn snapshot_reflects_config_and_serde_round_trip() {
+        let cfg_v4 = RecursorConfig {
+            dnssec: true,
+            ns_cache_size: 2048,
+            record_cache_size: 16384,
+            validation_cache_size: 4096,
+            ipv4_only: true,
+            ..RecursorConfig::default()
+        };
+        let rec_v4 = LocalRecursor::with_roots(&IANA_ROOT_HINTS, &cfg_v4, true).unwrap();
+        let snap_v4 = rec_v4.snapshot();
+        assert!(snap_v4.dnssec);
+        assert_eq!(snap_v4.ipv4_only_mode, "configured");
+        assert_eq!(snap_v4.roots, 13);
+        assert_eq!(snap_v4.ns_cache_size, 2048);
+        assert_eq!(snap_v4.record_cache_size, 16384);
+        assert_eq!(snap_v4.validation_cache_size, 4096);
+        assert_eq!(snap_v4.queries_total, 0);
+        assert_eq!(snap_v4.dnssec_secure, 0);
+        assert_eq!(snap_v4.dnssec_insecure, 0);
+        assert_eq!(snap_v4.dnssec_bogus, 0);
+        assert_eq!(snap_v4.dnssec_ds_fallback, 0);
+        assert_eq!(snap_v4.cname_revalidated, 0);
+        assert_eq!(snap_v4.timeouts, 0);
+        assert_eq!(snap_v4.errors, 0);
+        assert!(!snap_v4.primed);
+        assert_eq!(snap_v4.primed_at_unix, None);
+        assert_eq!(snap_v4.prime_ok, 0);
+        assert_eq!(snap_v4.prime_failed, 0);
+        assert_eq!(snap_v4.prime_elapsed_ms, 0);
+
+        let json = serde_json::to_string(&snap_v4).unwrap();
+        let round_trip: RecursorSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, snap_v4);
+
+        let cfg_plain = RecursorConfig {
+            dnssec: false,
+            ipv4_only: false,
+            ..RecursorConfig::default()
+        };
+        let rec_plain = LocalRecursor::with_roots(&IANA_ROOT_HINTS, &cfg_plain, true).unwrap();
+        let snap_plain = rec_plain.snapshot();
+        assert!(!snap_plain.dnssec);
+        assert_eq!(snap_plain.ipv4_only_mode, "off");
+        assert_eq!(snap_plain.roots, 26);
+        assert_eq!(snap_plain.validation_cache_size, 0);
+    }
+
+    #[tokio::test]
+    async fn query_timeout_and_answer_outcome_counters() {
+        let cfg = RecursorConfig {
+            dnssec: true,
+            ipv4_only: true,
+            ..RecursorConfig::default()
+        };
+        let rec =
+            LocalRecursor::with_roots(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &cfg, true).unwrap();
+
+        let q = Query::query(Name::from_ascii("example.test.").unwrap(), RecordType::A);
+        let err = rec.query(&q, true, false, Duration::ZERO).await;
+        assert!(err.is_err());
+
+        // Exercise answer-outcome classification directly for AD=1, AD=0 non-error, and error rcodes.
+        let mut secure_msg = empty_response(&q, ResponseCode::NoError, false);
+        secure_msg.metadata.authentic_data = true;
+        rec.record_answer_outcome(&secure_msg);
+
+        let insecure_noerror = empty_response(&q, ResponseCode::NoError, false);
+        rec.record_answer_outcome(&insecure_noerror);
+
+        let insecure_nxdomain = empty_response(&q, ResponseCode::NXDomain, false);
+        rec.record_answer_outcome(&insecure_nxdomain);
+
+        let refused = empty_response(&q, ResponseCode::Refused, false);
+        rec.record_answer_outcome(&refused);
+
+        let snap = rec.snapshot();
+        assert_eq!(snap.queries_total, 1);
+        assert_eq!(snap.timeouts, 1);
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.dnssec_secure, 1);
+        assert_eq!(snap.dnssec_insecure, 2);
+        assert_eq!(snap.dnssec_bogus, 0);
     }
 }

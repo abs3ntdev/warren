@@ -382,6 +382,15 @@ pub struct UpstreamFailures {
     pub failures: Vec<crate::upstream::failures::Failure>,
 }
 
+/// `GET /recursor`: native iterative recursive resolver status and counters.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RecursorApiResp {
+    pub enabled: bool,
+    pub mode: crate::config::UpstreamMode,
+    pub snapshot: Option<crate::upstream::recursor::RecursorSnapshot>,
+    pub cache_hit_ratio: Option<f64>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExplainQuery {
     pub name: String,
@@ -742,6 +751,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["explain"]) => explain(state, from_query(q)?).await,
         ("GET", ["triage"]) => triage(state, q).await,
         ("GET", ["upstreams"]) => ok(upstreams(state)),
+        ("GET", ["recursor"]) => ok(recursor_status(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),
         ("GET", ["upstreams", label, "failures"]) => upstream_failures(state, label),
         ("GET", ["onboarding"]) => ok(onboarding::endpoints(state).await?),
@@ -808,21 +818,30 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["views"]) => ok(rewrites::views(state)),
         ("GET", ["zones"]) => ok(zones::list(state)),
         ("POST", ["zones"]) => zones::create(state, from_body(b)?).await,
-        ("GET", ["zones", name]) => zones::get(state, name),
-        ("PUT", ["zones", name]) => zones::update(state, name, from_body(b)?).await,
+        ("GET", ["zones", name]) => zones::get(state, name, &query_map(q)),
+        ("PUT", ["zones", name]) => zones::update(state, name, &query_map(q), from_body(b)?).await,
         ("DELETE", ["zones", name]) => zones::delete(state, name, &query_map(q)).await,
-        ("POST", ["zones", name, "records"]) => zones::add_record(state, name, from_body(b)?).await,
-        ("DELETE", ["zones", name, "records"]) => {
-            zones::delete_record(state, name, from_body(b)?).await
+        ("POST", ["zones", name, "records"]) => {
+            zones::add_record(state, name, &query_map(q), from_body(b)?).await
         }
-        ("GET", ["zones", name, "export"]) => zones::export(state, name),
-        ("POST", ["zones", name, "import"]) => zones::import(state, name, from_body(b)?).await,
-        ("POST", ["zones", name, "transfer"]) => zones::transfer(state, name).await,
-        ("POST", ["zones", name, "notify"]) => zones::notify(state, name).await,
-        ("GET", ["zones", name, "dnssec"]) => zones::dnssec_status(state, name),
-        ("POST", ["zones", name, "dnssec", "sign"]) => zones::dnssec_sign(state, name),
+        ("DELETE", ["zones", name, "records"]) => {
+            zones::delete_record(state, name, &query_map(q), from_body(b)?).await
+        }
+        ("GET", ["zones", name, "export"]) => zones::export(state, name, &query_map(q)),
+        ("POST", ["zones", name, "import"]) => {
+            zones::import(state, name, &query_map(q), from_body(b)?).await
+        }
+        ("POST", ["zones", name, "transfer"]) => zones::transfer(state, name, &query_map(q)).await,
+        ("POST", ["zones", name, "notify"]) => zones::notify(state, name, &query_map(q)).await,
+        ("POST", ["zones", name, "replicate-peer"]) => {
+            zones::replicate_peer(state, name, &query_map(q), from_body_or_default(b)?).await
+        }
+        ("GET", ["zones", name, "dnssec"]) => zones::dnssec_status(state, name, &query_map(q)),
+        ("POST", ["zones", name, "dnssec", "sign"]) => {
+            zones::dnssec_sign(state, name, &query_map(q))
+        }
         ("POST", ["zones", name, "dnssec", "rollover"]) => {
-            zones::dnssec_rollover(state, name, from_body(b)?)
+            zones::dnssec_rollover(state, name, &query_map(q), from_body(b)?)
         }
         ("GET", ["tsig"]) => ok(zones::tsig_list(state)),
         ("POST", ["tsig"]) => zones::tsig_create(state, from_body(b)?).await,
@@ -857,13 +876,17 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
             )
             .await
         }
-        ("GET", ["cluster", "sync"]) => ok(state.server.sync.status(&state.cfg())),
+        ("GET", ["cluster", "sync"]) | ("GET", ["sync", "status"]) => {
+            ok(state.server.sync.status(&state.cfg()))
+        }
         ("GET", ["cluster", "sync", "export"]) => sync_export(state, who.as_ref()),
         ("POST", ["cluster", "sync"]) => sync_push(state, from_body_or_default(b)?).await,
         ("POST", ["cluster", "sync", "pull"]) => sync_pull(state, from_body_or_default(b)?).await,
         ("POST", ["cluster", "sync", "receive"]) => sync_receive(state, from_body(b)?).await,
         ("POST", ["cluster", "sync", "temp-rules"]) => sync_temp_rules(state, from_body(b)?),
-        ("PUT", ["cluster", "sync", "mode"]) => sync_mode(state, from_body(b)?).await,
+        ("PUT", ["cluster", "sync", "mode"]) | ("PUT", ["sync", "mode"]) => {
+            sync_mode(state, from_body(b)?).await
+        }
         ("GET", ["plugins"]) => ok(plugins::views(state, &state.cfg(), is_admin).await),
         ("GET", ["plugins", "store"]) => plugins::store(state),
         ("GET", ["plugins", name]) => {
@@ -965,6 +988,7 @@ fn known_path(p: &[&str]) -> bool {
                 | "explain"
                 | "triage"
                 | "upstreams"
+                | "recursor"
                 | "cache"
                 | "groups"
                 | "services"
@@ -985,6 +1009,7 @@ fn known_path(p: &[&str]) -> bool {
                 | "ratelimit"
                 | "topology"
                 | "cluster"
+                | "sync"
                 | "insights"
                 | "onboarding"
                 | "bypass"
@@ -1410,6 +1435,20 @@ pub fn upstreams(state: &AppState) -> Value {
     }
     let pools: Vec<String> = cfg.upstream.pools.keys().cloned().collect();
     json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "dnssec_check": cfg.upstream.dnssec_check.enabled, "upstreams": rows, "pools": pools})
+}
+
+pub fn recursor_status(state: &AppState) -> RecursorApiResp {
+    let cfg = state.cfg();
+    let snapshot = state.server.resolver.recursor().map(|r| r.snapshot());
+    let cache = state.server.resolver.cache().stats();
+    let total = cache.hits.saturating_add(cache.misses);
+    let cache_hit_ratio = (total > 0).then(|| cache.hits as f64 / total as f64);
+    RecursorApiResp {
+        enabled: snapshot.is_some(),
+        mode: cfg.upstream.mode,
+        snapshot,
+        cache_hit_ratio,
+    }
 }
 
 /// Most recent failures (newest first, at most 50) of a configured upstream, by its label.
@@ -2674,7 +2713,10 @@ pub struct SyncPullReq {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SyncModeReq {
-    pub mode: crate::config_sync::SyncMode,
+    #[serde(default)]
+    pub mode: Option<crate::config_sync::SyncMode>,
+    #[serde(default)]
+    pub sync_dnssec_keys: Option<bool>,
 }
 
 fn from_body_or_default<T: DeserializeOwned + Default>(b: &[u8]) -> ApiResult<T> {
@@ -2782,7 +2824,7 @@ async fn sync_mode(state: &AppState, r: SyncModeReq) -> ApiResult<ApiResponse> {
     state
         .server
         .sync
-        .set_mode(&state.server, r.mode)
+        .set_settings(&state.server, r.mode, r.sync_dnssec_keys)
         .await
         .map_err(sync_err)?;
     ok(state.server.sync.status(&state.cfg()))
@@ -2808,6 +2850,7 @@ pub fn schema_json() -> String {
         StatsQuery,
         Stats,
         UpstreamFailures,
+        RecursorApiResp,
         ExplainQuery,
         Group,
         AllowReq,
@@ -2906,10 +2949,10 @@ pub fn schema_json() -> String {
         };
         use crate::zones::tsig::TsigKeyMeta;
         use zones::{
-            DnssecRolloverReq, NotifyTargetResult, TsigCreateReq, TsigCreateResp, TsigListResp,
-            ZoneDetailResp, ZoneExportResp, ZoneImportReq, ZoneNotifyResp, ZoneOkResp,
-            ZoneRecordAddReq, ZoneRecordDeleteReq, ZoneRecordView, ZoneSummary, ZoneTransferResp,
-            ZoneWriteReq, ZonesListResp,
+            DnssecRolloverReq, NotifyTargetResult, ReplicatePeerReq, ReplicatePeerResp,
+            TsigCreateReq, TsigCreateResp, TsigListResp, ZoneDetailResp, ZoneExportResp,
+            ZoneImportReq, ZoneNotifyResp, ZoneOkResp, ZoneRecordAddReq, ZoneRecordDeleteReq,
+            ZoneRecordView, ZoneSummary, ZoneTransferResp, ZoneWriteReq, ZonesListResp,
         };
         add!(
             ZonesListResp,
@@ -2925,6 +2968,8 @@ pub fn schema_json() -> String {
             ZoneTransferResp,
             ZoneNotifyResp,
             NotifyTargetResult,
+            ReplicatePeerReq,
+            ReplicatePeerResp,
             DnssecRolloverReq,
             TsigListResp,
             TsigCreateReq,

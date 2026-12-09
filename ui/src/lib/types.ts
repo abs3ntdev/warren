@@ -231,6 +231,35 @@ export interface RateLimitStatus {
 	clients: LimitedClient[];
 }
 
+export interface RecursorSnapshot {
+	dnssec: boolean;
+	ipv4_only_mode: 'configured' | 'auto-detected' | 'off' | string;
+	roots: number;
+	ns_cache_size: number;
+	record_cache_size: number;
+	validation_cache_size: number;
+	queries_total: number;
+	dnssec_secure: number;
+	dnssec_insecure: number;
+	dnssec_bogus: number;
+	dnssec_ds_fallback: number;
+	cname_revalidated: number;
+	timeouts: number;
+	errors: number;
+	primed: boolean;
+	primed_at_unix: number | null;
+	prime_ok: number;
+	prime_failed: number;
+	prime_elapsed_ms: number;
+}
+
+export interface RecursorApiResp {
+	enabled: boolean;
+	mode: 'forward' | 'recursive';
+	snapshot: RecursorSnapshot | null;
+	cache_hit_ratio: number | null;
+}
+
 export interface Upstreams {
 	strategy: string;
 	divergence_total: number;
@@ -537,6 +566,7 @@ export interface SyncConflict {
 }
 export interface SyncStatus {
 	mode: SyncMode;
+	sync_dnssec_keys: boolean;
 	node: string;
 	/** Hash of the shared files (without local.jsonc). */
 	hash: string;
@@ -771,6 +801,8 @@ export interface ZoneSummary {
 	allow_transfer_count: number;
 	allow_update_count: number;
 	also_notify_count: number;
+	views: string[];
+	clients: string[];
 }
 
 export interface ZonesListResp {
@@ -838,6 +870,8 @@ export interface ZoneConfig {
 	also_notify: ZoneNotifyTarget[];
 	allow_update: ZoneAclEntry[];
 	dnssec: ZoneDnssecConfig;
+	views: string[];
+	clients: string[];
 }
 
 export interface DnssecKeyInfo {
@@ -915,6 +949,21 @@ export interface ZoneNotifyResult {
 
 export interface ZoneNotifyResp {
 	sent: ZoneNotifyResult[];
+}
+
+export interface ReplicatePeerReq {
+	peer?: string;
+	use_tls?: boolean;
+	primary_addr?: string;
+}
+
+export interface ReplicatePeerResp {
+	ok: boolean;
+	peer: string;
+	tsig_key: string;
+	primary_addr: string;
+	secondary_created: boolean;
+	notified: boolean;
 }
 
 export interface TsigKeyMeta {

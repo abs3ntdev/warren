@@ -3368,6 +3368,13 @@
         "dir": {
           "type": "boolean"
         },
+        "dnssec_keys": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Base64-encoded DNSSEC key files under `state_dir/dnssec/<zone>/<file>`, populated only\nwhen `cluster.sync.sync_dnssec_keys` is enabled.",
+          "type": "object"
+        },
         "files": {
           "additionalProperties": {
             "type": "string"
@@ -4272,6 +4279,39 @@
       ],
       "type": "object"
     },
+    "RecursorApiResp": {
+      "description": "`GET /recursor`: native iterative recursive resolver status and counters.",
+      "properties": {
+        "cache_hit_ratio": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/UpstreamMode"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecursorSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "mode"
+      ],
+      "type": "object"
+    },
     "RecursorConfig": {
       "additionalProperties": false,
       "description": "Settings for native iterative recursive resolution (`upstream.mode: \"recursive\"`).",
@@ -4328,6 +4368,125 @@
           "type": "integer"
         }
       },
+      "type": "object"
+    },
+    "RecursorSnapshot": {
+      "description": "Point-in-time snapshot of [`LocalRecursor`] configuration and runtime counters.",
+      "properties": {
+        "cname_revalidated": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnssec": {
+          "type": "boolean"
+        },
+        "dnssec_bogus": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnssec_ds_fallback": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnssec_insecure": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dnssec_secure": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "errors": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ipv4_only_mode": {
+          "description": "`\"configured\"`, `\"auto-detected\"`, or `\"off\"`.",
+          "type": "string"
+        },
+        "ns_cache_size": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prime_elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prime_failed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prime_ok": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "primed": {
+          "type": "boolean"
+        },
+        "primed_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queries_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "record_cache_size": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "roots": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeouts": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "validation_cache_size": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dnssec",
+        "ipv4_only_mode",
+        "roots",
+        "ns_cache_size",
+        "record_cache_size",
+        "validation_cache_size",
+        "queries_total",
+        "dnssec_secure",
+        "dnssec_insecure",
+        "dnssec_bogus",
+        "dnssec_ds_fallback",
+        "cname_revalidated",
+        "timeouts",
+        "errors",
+        "primed",
+        "prime_ok",
+        "prime_failed",
+        "prime_elapsed_ms"
+      ],
       "type": "object"
     },
     "RefreshResult": {
@@ -4395,6 +4554,67 @@
         "kind",
         "name",
         "file"
+      ],
+      "type": "object"
+    },
+    "ReplicatePeerReq": {
+      "additionalProperties": false,
+      "properties": {
+        "peer": {
+          "default": null,
+          "description": "Target peer base URL from `cluster.peers` (default: first configured peer).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "primary_addr": {
+          "default": null,
+          "description": "Explicit primary address for the peer secondary to pull from (e.g. `192.168.0.2:53` or `tls://192.168.0.2:853#dns.lan`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "use_tls": {
+          "default": null,
+          "description": "Configure the peer secondary to pull via RFC 9103 XFR-over-TLS (`tls://<ip>:853`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReplicatePeerResp": {
+      "properties": {
+        "notified": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "peer": {
+          "type": "string"
+        },
+        "primary_addr": {
+          "type": "string"
+        },
+        "secondary_created": {
+          "type": "boolean"
+        },
+        "tsig_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "peer",
+        "tsig_key",
+        "primary_addr",
+        "secondary_created",
+        "notified"
       ],
       "type": "object"
     },
@@ -5654,12 +5874,24 @@
       "additionalProperties": false,
       "properties": {
         "mode": {
-          "$ref": "#/$defs/SyncMode"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SyncMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sync_dnssec_keys": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
-      "required": [
-        "mode"
-      ],
       "type": "object"
     },
     "SyncPullReq": {
@@ -5730,6 +5962,10 @@
           "description": "A local change is waiting for the debounce to push.",
           "type": "boolean"
         },
+        "sync_dnssec_keys": {
+          "description": "Whether `state_dir/dnssec/` key files are included in authenticated peer sync.",
+          "type": "boolean"
+        },
         "token_configured": {
           "type": "boolean"
         }
@@ -5740,6 +5976,7 @@
         "hash",
         "pending",
         "token_configured",
+        "sync_dnssec_keys",
         "peers",
         "conflicts"
       ],
@@ -6724,6 +6961,13 @@
           },
           "type": "array"
         },
+        "clients": {
+          "description": "Optional direct client CIDRs this zone applies to (e.g. `[\"192.168.0.0/16\"]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "default_ttl": {
           "default": 3600,
           "description": "Default TTL in seconds for records without an explicit TTL (default `3600`).",
@@ -6757,7 +7001,7 @@
           "type": "string"
         },
         "primaries": {
-          "description": "Upstream primary server addresses (`ip` or `ip:port`, default port `53`) for `secondary` or `stub` zones.",
+          "description": "Upstream primary server addresses (`ip`, `ip:port`, `tcp://ip[:port]`, or `tls://ip[:853][#sni]`\nfor RFC 9103 XFR-over-TLS on secondary zones) for `secondary` or `stub` zones.",
           "items": {
             "type": "string"
           },
@@ -6787,6 +7031,13 @@
             }
           ],
           "description": "Optional SOA record settings for a primary zone."
+        },
+        "views": {
+          "description": "Optional list of top-level `views[]` names this zone applies to.\nEmpty (together with empty `clients`) makes this the default unscoped zone.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -7244,6 +7495,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "clients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "default_ttl": {
           "format": "uint32",
           "minimum": 0,
@@ -7307,6 +7564,12 @@
             "integer",
             "null"
           ]
+        },
+        "views": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -7321,7 +7584,9 @@
         "dnssec_signed",
         "allow_transfer_count",
         "allow_update_count",
-        "also_notify_count"
+        "also_notify_count",
+        "views",
+        "clients"
       ],
       "type": "object"
     },
@@ -7537,11 +7802,20 @@
     "RecentClient": {
       "$ref": "#/$defs/RecentClient"
     },
+    "RecursorApiResp": {
+      "$ref": "#/$defs/RecursorApiResp"
+    },
     "RefreshResult": {
       "$ref": "#/$defs/RefreshResult"
     },
     "Removed": {
       "$ref": "#/$defs/Removed"
+    },
+    "ReplicatePeerReq": {
+      "$ref": "#/$defs/ReplicatePeerReq"
+    },
+    "ReplicatePeerResp": {
+      "$ref": "#/$defs/ReplicatePeerResp"
     },
     "Rewrite": {
       "$ref": "#/$defs/Rewrite"

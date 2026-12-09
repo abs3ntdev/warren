@@ -11,15 +11,41 @@ use hickory_proto::serialize::txt::Parser;
 use crate::config::ZoneRecordConfig;
 use crate::zones::canonical_name;
 
+/// Parsed `ANAME` / `ALIAS` entry: `(owner_fqdn, target_fqdn, ttl)`.
+pub type AnameEntry = (Name, Name, u32);
+
 /// Parse a BIND master zone text document using `origin` and `default_ttl`.
 ///
 /// Later `$ORIGIN` and `$TTL` directives inside `text` override the defaults cleanly.
+/// Any `ANAME`/`ALIAS` lines are ignored here; use [`parse_bind_zone_extended`] to retrieve them.
 pub fn parse_bind_zone(text: &str, origin: &Name, default_ttl: u32) -> Result<Vec<Record>> {
+    let (records, _) = parse_bind_zone_inner(text, None, origin, default_ttl)?;
+    Ok(records)
+}
+
+/// Parse a BIND master zone text document, returning both standard DNS records and any
+/// `ANAME`/`ALIAS` apex-flattening entries `(owner_fqdn, target_fqdn, ttl)`.
+pub fn parse_bind_zone_extended(
+    text: &str,
+    origin: &Name,
+    default_ttl: u32,
+) -> Result<(Vec<Record>, Vec<AnameEntry>)> {
     parse_bind_zone_inner(text, None, origin, default_ttl)
 }
 
 /// Parse a BIND master zone file on disk (allowing relative `$INCLUDE` directives).
 pub fn parse_bind_zone_file(path: &Path, origin: &Name, default_ttl: u32) -> Result<Vec<Record>> {
+    let (records, _) = parse_bind_zone_file_extended(path, origin, default_ttl)?;
+    Ok(records)
+}
+
+/// Parse a BIND master zone file on disk, returning both standard DNS records and any
+/// `ANAME`/`ALIAS` apex-flattening entries `(owner_fqdn, target_fqdn, ttl)`.
+pub fn parse_bind_zone_file_extended(
+    path: &Path,
+    origin: &Name,
+    default_ttl: u32,
+) -> Result<(Vec<Record>, Vec<AnameEntry>)> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading zone file {}", path.display()))?;
     parse_bind_zone_inner(&text, Some(path.to_path_buf()), origin, default_ttl)
@@ -31,13 +57,15 @@ fn parse_bind_zone_inner(
     path: Option<std::path::PathBuf>,
     origin: &Name,
     default_ttl: u32,
-) -> Result<Vec<Record>> {
+) -> Result<(Vec<Record>, Vec<AnameEntry>)> {
     let mut fqdn_origin = origin.clone();
     fqdn_origin.set_fqdn(true);
 
+    let (filtered_text, anames) = extract_aname_lines(text, &fqdn_origin, default_ttl)?;
+
     // Prepend $ORIGIN and $TTL so records without an explicit TTL inherit `default_ttl`
     // while any $ORIGIN / $TTL directives in `text` override them in order.
-    let prefixed = format!("$ORIGIN {fqdn_origin}\n$TTL {default_ttl}\n{text}\n");
+    let prefixed = format!("$ORIGIN {fqdn_origin}\n$TTL {default_ttl}\n{filtered_text}\n");
     let parser = Parser::new(prefixed, path, Some(fqdn_origin));
     let (_parsed_origin, record_sets) = parser
         .parse()
@@ -56,7 +84,259 @@ fn parse_bind_zone_inner(
             records.push(s);
         }
     }
-    Ok(records)
+    Ok((records, anames))
+}
+
+fn strip_bind_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn update_paren_depth(uncommented: &str, depth: &mut usize) {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in uncommented.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => *depth = depth.saturating_add(1),
+            ')' if !in_quotes => *depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
+fn parse_bind_ttl(tok: &str) -> Option<u32> {
+    if tok.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = tok.parse::<u32>() {
+        return Some(secs);
+    }
+    let mut total: u64 = 0;
+    let mut num: u64 = 0;
+    let mut saw_digit = false;
+    for ch in tok.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num.checked_mul(10)?.checked_add(u64::from(d))?;
+            saw_digit = true;
+        } else if saw_digit {
+            let mult = match ch.to_ascii_lowercase() {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86_400,
+                'w' => 604_800,
+                _ => return None,
+            };
+            total = total.checked_add(num.checked_mul(mult)?)?;
+            num = 0;
+            saw_digit = false;
+        } else {
+            return None;
+        }
+    }
+    if saw_digit {
+        total = total.checked_add(num)?;
+    }
+    u32::try_from(total).ok()
+}
+
+fn is_bind_class(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("IN")
+        || tok.eq_ignore_ascii_case("CH")
+        || tok.eq_ignore_ascii_case("HS")
+}
+
+fn resolve_bind_name(raw: &str, origin: &Name) -> Result<Name> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        bail!("invalid DNS name {raw:?}");
+    }
+    let mut name = if s == "@" {
+        origin.clone()
+    } else {
+        Name::parse(s, Some(origin)).with_context(|| format!("invalid DNS name {raw:?}"))?
+    };
+    name.set_fqdn(true);
+    Ok(name)
+}
+
+fn extract_aname_lines(
+    text: &str,
+    initial_origin: &Name,
+    initial_ttl: u32,
+) -> Result<(String, Vec<AnameEntry>)> {
+    let mut cur_origin = initial_origin.clone();
+    cur_origin.set_fqdn(true);
+    let mut cur_ttl = initial_ttl;
+    let mut last_owner: Option<Name> = None;
+    let mut pending_owner_tok: Option<String> = None;
+    let mut paren_depth: usize = 0;
+    let mut filtered = String::with_capacity(text.len());
+    let mut anames = Vec::new();
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let uncommented = strip_bind_comment(raw_line);
+        if paren_depth > 0 {
+            update_paren_depth(uncommented, &mut paren_depth);
+            filtered.push_str(raw_line);
+            filtered.push('\n');
+            continue;
+        }
+
+        let trimmed = uncommented.trim();
+        if trimmed.is_empty() {
+            filtered.push_str(raw_line);
+            filtered.push('\n');
+            continue;
+        }
+
+        let starts_ws = uncommented.starts_with(char::is_whitespace);
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+
+        // Handle $ORIGIN / $TTL directives without stripping them from hickory's input.
+        if !starts_ws && tokens[0].starts_with('$') {
+            if tokens[0].eq_ignore_ascii_case("$ORIGIN")
+                && let Some(&orig_tok) = tokens.get(1)
+                && let Ok(new_orig) = resolve_bind_name(orig_tok, &cur_origin)
+            {
+                cur_origin = new_orig;
+                pending_owner_tok = None;
+            } else if tokens[0].eq_ignore_ascii_case("$TTL")
+                && let Some(&ttl_tok) = tokens.get(1)
+                && let Some(parsed_ttl) = parse_bind_ttl(ttl_tok)
+            {
+                cur_ttl = parsed_ttl;
+            }
+            update_paren_depth(uncommented, &mut paren_depth);
+            filtered.push_str(raw_line);
+            filtered.push('\n');
+            continue;
+        }
+
+        // Parse optional leading owner token.
+        let (owner_tok, mut idx) = if starts_ws {
+            (None, 0usize)
+        } else {
+            (Some(tokens[0]), 1usize)
+        };
+
+        // Parse optional [TTL] [CLASS] or [CLASS] [TTL].
+        let mut explicit_ttl: Option<u32> = None;
+        let mut seen_class = false;
+        for _ in 0..2 {
+            let Some(&tok) = tokens.get(idx) else {
+                break;
+            };
+            if explicit_ttl.is_none()
+                && let Some(t) = parse_bind_ttl(tok)
+            {
+                explicit_ttl = Some(t);
+                idx += 1;
+            } else if !seen_class && is_bind_class(tok) {
+                seen_class = true;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let is_aname = tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("ANAME") || t.eq_ignore_ascii_case("ALIAS"));
+
+        if is_aname {
+            let line_no = line_idx + 1;
+            let owner_name = match owner_tok {
+                Some(tok) => {
+                    let n = resolve_bind_name(tok, &cur_origin)
+                        .with_context(|| format!("line {line_no}: invalid ANAME owner {tok:?}"))?;
+                    last_owner = Some(n.clone());
+                    pending_owner_tok = Some(tok.to_string());
+                    n
+                }
+                None => last_owner.clone().ok_or_else(|| {
+                    anyhow::anyhow!("line {line_no}: ANAME record missing owner name")
+                })?,
+            };
+            let rest = &tokens[idx + 1..];
+            if rest.len() != 1 {
+                bail!(
+                    "line {line_no}: ANAME record expects a single target domain, got {}",
+                    rest.len()
+                );
+            }
+            let target_name = resolve_bind_name(rest[0], &cur_origin)
+                .with_context(|| format!("line {line_no}: invalid ANAME target {:?}", rest[0]))?;
+            anames.push((owner_name, target_name, explicit_ttl.unwrap_or(cur_ttl)));
+            // Keep line count aligned for hickory diagnostics.
+            filtered.push('\n');
+            continue;
+        }
+
+        // Standard RR line: keep `last_owner` updated and restore explicit owner if a stripped
+        // ANAME line established the owner for a following indented RR line.
+        if let Some(tok) = owner_tok {
+            if let Ok(n) = resolve_bind_name(tok, &cur_origin) {
+                last_owner = Some(n);
+            }
+            pending_owner_tok = None;
+            filtered.push_str(raw_line);
+            filtered.push('\n');
+        } else if let Some(prev_owner) = pending_owner_tok.take() {
+            filtered.push_str(&prev_owner);
+            filtered.push(' ');
+            filtered.push_str(raw_line);
+            filtered.push('\n');
+        } else {
+            filtered.push_str(raw_line);
+            filtered.push('\n');
+        }
+
+        update_paren_depth(uncommented, &mut paren_depth);
+    }
+
+    Ok((filtered, anames))
+}
+
+/// Parse an `ANAME` or `ALIAS` inline record config into `(owner_fqdn, target_fqdn, ttl)`.
+///
+/// Returns `Ok(None)` when `rec.rtype` is not `ANAME`/`ALIAS` so callers can fall through
+/// to [`parse_record_config`].
+pub fn parse_aname_config(
+    origin: &Name,
+    default_ttl: u32,
+    rec: &ZoneRecordConfig,
+) -> Result<Option<(Name, Name, u32)>> {
+    let rtype = rec.rtype.trim();
+    if !(rtype.eq_ignore_ascii_case("ANAME") || rtype.eq_ignore_ascii_case("ALIAS")) {
+        return Ok(None);
+    }
+    let mut fqdn_origin = origin.clone();
+    fqdn_origin.set_fqdn(true);
+    let owner = resolve_bind_name(&rec.name, &fqdn_origin)
+        .with_context(|| format!("invalid ANAME owner name {:?}", rec.name))?;
+    let target = resolve_bind_name(&rec.value, &fqdn_origin)
+        .with_context(|| format!("invalid ANAME target {:?}", rec.value))?;
+    Ok(Some((owner, target, rec.ttl.unwrap_or(default_ttl))))
 }
 
 /// Parse a single [`ZoneRecordConfig`] entry using the BIND master presentation parser.
@@ -153,6 +433,28 @@ pub fn format_bind_zone(origin: &Name, records: &[Record]) -> String {
             rec.dns_class,
             rec.record_type(),
         );
+    }
+    out
+}
+
+/// Format a set of DNS records plus `ANAME` apex-flattening entries into a deterministic BIND master zone file.
+pub fn format_bind_zone_with_anames(
+    origin: &Name,
+    records: &[Record],
+    anames: &std::collections::BTreeMap<
+        crate::zones::CanonicalName,
+        Vec<crate::zones::AnameTarget>,
+    >,
+) -> String {
+    let mut out = format_bind_zone(origin, records);
+    let mut fqdn_origin = origin.clone();
+    fqdn_origin.set_fqdn(true);
+    for (owner_key, targets) in anames {
+        let owner_name = Name::from(owner_key.clone());
+        let owner = format_owner(&owner_name, &fqdn_origin);
+        for t in targets {
+            let _ = writeln!(out, "{owner}\t{}\tIN\tANAME\t{}", t.ttl, t.target);
+        }
     }
     out
 }
@@ -425,5 +727,79 @@ _sip._tcp IN SRV 10 60 5060 sip.example.com.
             value: "192.0.2.1\nevil 300 IN A 192.0.2.2".into(),
         };
         assert!(parse_record_config(&origin(), 3600, &cfg).is_err());
+    }
+
+    #[test]
+    fn parse_aname_config_and_bind_zone_extended() {
+        let orig = origin();
+
+        // Non-ANAME returns Ok(None).
+        let a_cfg = ZoneRecordConfig {
+            name: "www".into(),
+            rtype: "A".into(),
+            ttl: None,
+            value: "192.0.2.1".into(),
+        };
+        assert_eq!(parse_aname_config(&orig, 3600, &a_cfg).unwrap(), None);
+
+        // Apex ANAME and ALIAS.
+        let apex_cfg = ZoneRecordConfig {
+            name: "@".into(),
+            rtype: "ANAME".into(),
+            ttl: Some(120),
+            value: "edge.cdn.net.".into(),
+        };
+        let (owner, target, ttl) = parse_aname_config(&orig, 3600, &apex_cfg).unwrap().unwrap();
+        assert_eq!(owner, Name::from_ascii("example.com.").unwrap());
+        assert_eq!(target, Name::from_ascii("edge.cdn.net.").unwrap());
+        assert_eq!(ttl, 120);
+
+        let alias_cfg = ZoneRecordConfig {
+            name: "app".into(),
+            rtype: "alias".into(),
+            ttl: None,
+            value: "lb".into(),
+        };
+        let (owner, target, ttl) = parse_aname_config(&orig, 3600, &alias_cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner, Name::from_ascii("app.example.com.").unwrap());
+        assert_eq!(target, Name::from_ascii("lb.example.com.").unwrap());
+        assert_eq!(ttl, 3600);
+
+        // BIND zone text with ANAME, ALIAS, inherited owner, and standard RRs.
+        let zone_text = r#"
+$ORIGIN example.com.
+$TTL 600
+@       IN SOA  ns1.example.com. hostmaster.example.com. (
+                1 3600 600 604800 300 )
+@       IN NS   ns1.example.com.
+@       300 IN ANAME edge.cdn.net.
+        IN TXT  "v=spf1 -all"
+sub     IN ALIAS lb.other.net. ; inline comment
+"#;
+        let (records, anames) = parse_bind_zone_extended(zone_text, &orig, 3600).unwrap();
+        assert_eq!(anames.len(), 2);
+        assert_eq!(
+            anames[0],
+            (
+                Name::from_ascii("example.com.").unwrap(),
+                Name::from_ascii("edge.cdn.net.").unwrap(),
+                300
+            )
+        );
+        assert_eq!(
+            anames[1],
+            (
+                Name::from_ascii("sub.example.com.").unwrap(),
+                Name::from_ascii("lb.other.net.").unwrap(),
+                600
+            )
+        );
+        // The indented TXT line right after `@ ... ANAME` must still belong to `example.com.`.
+        assert!(records.iter().any(|r| {
+            r.name == Name::from_ascii("example.com.").unwrap()
+                && r.record_type() == RecordType::TXT
+        }));
     }
 }

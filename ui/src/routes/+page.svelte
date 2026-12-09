@@ -2,11 +2,12 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
-	import type { Bucket, CoreStats, RateLimitStatus, Status, StatsResponse, Upstreams } from '#lib/types.ts';
+	import type { Bucket, CoreStats, RateLimitStatus, RecursorApiResp, Status, StatsResponse, Upstreams } from '#lib/types.ts';
 	import Chart from '#lib/components/Chart.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import TopList from '#lib/components/TopList.svelte';
 	import LatencyCard from '#lib/components/LatencyCard.svelte';
+	import RecursorCard from '#lib/components/RecursorCard.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import { clusterLabel } from '#lib/cluster.ts';
 
@@ -20,6 +21,7 @@
 	let stats = $state<StatsResponse | null>(null);
 	let overview = $state<Status | null>(null);
 	let ups = $state<Upstreams | null>(null);
+	let recursor = $state<RecursorApiResp | null>(null);
 	let core = $state<CoreStats | null>(null);
 	let rl = $state<RateLimitStatus | null>(null);
 	let error = $state('');
@@ -33,12 +35,13 @@
 		const myGen = ++gen;
 		const sys = app.includeSystem;
 		const r = range;
-		const [o, c, u, rlRes] = await Promise.allSettled([api.status(), api.coreStats(10, sys), api.upstreams(), api.ratelimit()]);
+		const [o, c, u, rlRes, recRes] = await Promise.allSettled([api.status(), api.coreStats(10, sys), api.upstreams(), api.ratelimit(), api.recursor()]);
 		if (myGen !== gen) return;
 		if (o.status === 'fulfilled') overview = o.value;
 		if (c.status === 'fulfilled') core = c.value;
 		if (u.status === 'fulfilled') ups = u.value;
 		rl = rlRes.status === 'fulfilled' ? rlRes.value : null;
+		recursor = recRes.status === 'fulfilled' ? recRes.value : null;
 		const failed = [o, c, u].find((x) => x.status === 'rejected');
 		error = failed ? errText((failed as PromiseRejectedResult).reason) : '';
 		if (overview?.querylog) {
@@ -174,6 +177,12 @@
 	<TopList title="Top blocked" items={stats?.top_blocked ?? []} color="bg-block" href={(k) => `/querylog?domain=${encodeURIComponent(k)}&result=blocked`} />
 	<TopList title="Top clients" items={stats?.top_clients ?? []} color="bg-cache" label={clientLabel} href={(k) => `/clients/${encodeURIComponent(k)}`} />
 </div>
+{/if}
+
+{#if recursor?.enabled && recursor.snapshot}
+	<div class="mt-4">
+		<RecursorCard {recursor} compact />
+	</div>
 {/if}
 
 <div class="card mt-4 overflow-x-auto p-0" data-testid="upstreams-card">

@@ -1374,6 +1374,8 @@ async fn zone_cmd(cli: &Cli, cmd: &ZoneCmd) -> Result<()> {
                 also_notify: Vec::new(),
                 allow_update: Vec::new(),
                 dnssec: config::ZoneDnssecConfig::default(),
+                views: Vec::new(),
+                clients: Vec::new(),
             };
             let zone = crate::zones::ZoneData::from_records(
                 apex.clone(),

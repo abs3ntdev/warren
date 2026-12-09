@@ -40,8 +40,29 @@
 	const filteredZones = $derived.by(() => {
 		const q = zoneFilter.trim().toLowerCase();
 		if (!q) return zones;
-		return zones.filter((z) => z.name.toLowerCase().includes(q) || z.kind.includes(q));
+		return zones.filter(
+			(z) =>
+				z.name.toLowerCase().includes(q) ||
+				z.kind.includes(q) ||
+				(z.views ?? []).some((v) => v.toLowerCase().includes(q)) ||
+				(z.clients ?? []).some((c) => c.toLowerCase().includes(q))
+		);
 	});
+
+	function scopeBadge(z: { views?: string[]; clients?: string[] }): { label: string; title: string } | null {
+		const views = z.views ?? [];
+		const clients = z.clients ?? [];
+		if (!views.length && !clients.length) return null;
+		const parts: string[] = [];
+		if (views.length === 1) parts.push(views[0]);
+		else if (views.length > 1) parts.push(`${views.length} views`);
+		if (clients.length === 1) parts.push(clients[0]);
+		else if (clients.length > 1) parts.push(`${clients.length} CIDRs`);
+		const titleParts: string[] = [];
+		if (views.length) titleParts.push(`Views: ${views.join(', ')}`);
+		if (clients.length) titleParts.push(`Clients: ${clients.join(', ')}`);
+		return { label: parts.join(' · '), title: titleParts.join(' | ') };
+	}
 
 	function setTopTab(t: TopTab) {
 		const params = new URLSearchParams(page.url.search);
@@ -308,6 +329,12 @@
 												{z.dnssec_signed ? 'DNSSEC Signed' : z.dnssec_enabled ? 'DNSSEC Pending' : 'DNSSEC Off'}
 											</span>
 										{/if}
+										{#if scopeBadge(z)}
+											{@const scope = scopeBadge(z)!}
+											<span class="chip bg-purple-500/15 text-purple-400 font-mono" title={scope.title} data-testid="zone-scope-chip">
+												{scope.label}
+											</span>
+										{/if}
 									</div>
 								</div>
 								<span class="shrink-0 font-mono text-[11px] tabular-nums text-muted" title="SOA serial">
@@ -396,6 +423,12 @@
 								{#if detail.config.kind === 'primary' && detail.dnssec?.enabled}
 									<span class="chip {detail.dnssec.needs_resign ? 'bg-warn/15 text-warn' : 'bg-accent/15 text-accent'}">
 										{detail.dnssec.needs_resign ? 'DNSSEC · Re-sign needed' : 'DNSSEC Signed'}
+									</span>
+								{/if}
+								{#if scopeBadge(detail.config)}
+									{@const scope = scopeBadge(detail.config)!}
+									<span class="chip bg-purple-500/15 text-purple-400 font-mono" title={scope.title}>
+										{scope.label}
 									</span>
 								{/if}
 							</div>

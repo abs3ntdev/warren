@@ -2,8 +2,9 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtInt } from '#lib/format.ts';
-	import type { UpstreamFailures, Upstreams } from '#lib/types.ts';
+	import type { RecursorApiResp, UpstreamFailures, Upstreams } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import RecursorCard from '#lib/components/RecursorCard.svelte';
 	import UpstreamHistory from '#lib/components/UpstreamHistory.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 
@@ -24,8 +25,12 @@
 	const qlogHref = (f: { qname: string }) => `/querylog?domain=${encodeURIComponent(f.qname.replace(/\.$/, ''))}`;
 
 	let u = $state<Upstreams | null>(null);
+	let recursor = $state<RecursorApiResp | null>(null);
 	async function load() {
-		u = await api.upstreams().catch((e) => (app.notify(errText(e), 'err'), u));
+		const [uRes, rRes] = await Promise.allSettled([api.upstreams(), api.recursor()]);
+		if (uRes.status === 'fulfilled') u = uRes.value;
+		else app.notify(errText(uRes.reason), 'err');
+		if (rRes.status === 'fulfilled') recursor = rRes.value;
 	}
 	$effect(() => {
 		load();
@@ -47,12 +52,29 @@
 	const ms = (n: number) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
 	const penalty = (r: { score: number; latency_ms: number | null }) => (r.latency_ms ? r.score - r.latency_ms : 0);
 	const pct = (n: number) => `${(n * 100).toFixed(n < 0.01 && n > 0 ? 2 : 1)}%`;
+	const pageSub = $derived.by(() => {
+		if (recursor?.enabled && !ranked.length) {
+			return 'recursive mode · built-in iterative resolver with DNSSEC validation';
+		}
+		if (u) {
+			const prefix = recursor?.enabled ? 'recursive mode · ' : '';
+			return `${prefix}strategy ${u.strategy} · ${fmtInt(u.divergence_total)} answer divergences seen · ranked by effective latency (lower is better)`;
+		}
+		return '';
+	});
 </script>
 
-<PageHeader title="Upstreams" sub={u ? `strategy ${u.strategy} · ${fmtInt(u.divergence_total)} answer divergences seen · ranked by effective latency (lower is better)` : ''}>
+<PageHeader title="Upstreams" sub={pageSub}>
 	{#snippet actions()}<a class="btn" href="/cache">Manage cache</a>{/snippet}
 </PageHeader>
 
+{#if recursor?.enabled && recursor.snapshot}
+	<div class="mb-4">
+		<RecursorCard {recursor} />
+	</div>
+{/if}
+
+{#if ranked.length}
 <div class="grid gap-4 md:grid-cols-2">
 	{#each ranked as r, i (r.upstream)}
 		<div class="card">
@@ -80,6 +102,9 @@
 		</div>
 	{/each}
 </div>
+{:else if !recursor?.enabled && u}
+	<div class="card text-sm text-muted">No upstream forwarders configured.</div>
+{/if}
 
 <UpstreamHistory live={u} />
 

@@ -1371,6 +1371,9 @@ impl Metrics {
         crate::upstream::score::board().render(&mut o);
         crate::upstream::dnssec::render(&mut o);
         if let Some(r) = resolver {
+            if let Some(rec) = r.recursor() {
+                render_recursor_metrics(&mut o, &rec.snapshot());
+            }
             r.ratelimit().render(&mut o);
             let a = r.adaptive_ttl();
             head(
@@ -1763,6 +1766,99 @@ impl Metrics {
         crate::plugins::runtime::render_metrics(&mut o);
         o
     }
+}
+
+/// Render Prometheus metrics for the built-in iterative recursive resolver.
+pub fn render_recursor_metrics(
+    out: &mut String,
+    snap: &crate::upstream::recursor::RecursorSnapshot,
+) {
+    let head = |o: &mut String, name: &str, kind: &str, help: &str| {
+        let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    };
+
+    head(
+        out,
+        "warren_recursor_queries_total",
+        "counter",
+        "Total iterative recursive queries executed by the local recursor.",
+    );
+    let _ = writeln!(out, "warren_recursor_queries_total {}", snap.queries_total);
+
+    head(
+        out,
+        "warren_recursor_dnssec_total",
+        "counter",
+        "Local recursor DNSSEC validation outcomes (secure, insecure, bogus, ds_fallback).",
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_dnssec_total{{outcome=\"secure\"}} {}",
+        snap.dnssec_secure
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_dnssec_total{{outcome=\"insecure\"}} {}",
+        snap.dnssec_insecure
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_dnssec_total{{outcome=\"bogus\"}} {}",
+        snap.dnssec_bogus
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_dnssec_total{{outcome=\"ds_fallback\"}} {}",
+        snap.dnssec_ds_fallback
+    );
+
+    head(
+        out,
+        "warren_recursor_cname_revalidated_total",
+        "counter",
+        "Cross-zone CNAME negative responses recovered by re-validating the target.",
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_cname_revalidated_total {}",
+        snap.cname_revalidated
+    );
+
+    head(
+        out,
+        "warren_recursor_timeouts_total",
+        "counter",
+        "Iterative recursive queries that timed out.",
+    );
+    let _ = writeln!(out, "warren_recursor_timeouts_total {}", snap.timeouts);
+
+    head(
+        out,
+        "warren_recursor_errors_total",
+        "counter",
+        "Iterative recursive queries that failed with a resolution error.",
+    );
+    let _ = writeln!(out, "warren_recursor_errors_total {}", snap.errors);
+
+    head(
+        out,
+        "warren_recursor_primed",
+        "gauge",
+        "1 after the recursor root and TLD priming pass has completed.",
+    );
+    let _ = writeln!(out, "warren_recursor_primed {}", u8::from(snap.primed));
+
+    head(
+        out,
+        "warren_recursor_ipv4_only",
+        "gauge",
+        "1 when the local recursor is running in IPv4-only mode.",
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_ipv4_only {}",
+        u8::from(snap.ipv4_only_mode != "off")
+    );
 }
 
 #[cfg(test)]
@@ -2176,5 +2272,84 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn render_recursor_metrics_emits_all_series_and_gauges() {
+        use crate::upstream::recursor::RecursorSnapshot;
+
+        let snap = RecursorSnapshot {
+            dnssec: true,
+            ipv4_only_mode: "auto-detected".into(),
+            roots: 13,
+            ns_cache_size: 4096,
+            record_cache_size: 65536,
+            validation_cache_size: 8192,
+            queries_total: 42,
+            dnssec_secure: 30,
+            dnssec_insecure: 8,
+            dnssec_bogus: 1,
+            dnssec_ds_fallback: 2,
+            cname_revalidated: 3,
+            timeouts: 1,
+            errors: 4,
+            primed: true,
+            primed_at_unix: Some(1_700_000_000),
+            prime_ok: 12,
+            prime_failed: 0,
+            prime_elapsed_ms: 150,
+        };
+        let mut out = String::new();
+        render_recursor_metrics(&mut out, &snap);
+        for expected in [
+            "# TYPE warren_recursor_queries_total counter\nwarren_recursor_queries_total 42\n",
+            "# TYPE warren_recursor_dnssec_total counter\n",
+            "warren_recursor_dnssec_total{outcome=\"secure\"} 30\n",
+            "warren_recursor_dnssec_total{outcome=\"insecure\"} 8\n",
+            "warren_recursor_dnssec_total{outcome=\"bogus\"} 1\n",
+            "warren_recursor_dnssec_total{outcome=\"ds_fallback\"} 2\n",
+            "# TYPE warren_recursor_cname_revalidated_total counter\nwarren_recursor_cname_revalidated_total 3\n",
+            "# TYPE warren_recursor_timeouts_total counter\nwarren_recursor_timeouts_total 1\n",
+            "# TYPE warren_recursor_errors_total counter\nwarren_recursor_errors_total 4\n",
+            "# TYPE warren_recursor_primed gauge\nwarren_recursor_primed 1\n",
+            "# TYPE warren_recursor_ipv4_only gauge\nwarren_recursor_ipv4_only 1\n",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+        }
+
+        let off_snap = RecursorSnapshot {
+            ipv4_only_mode: "off".into(),
+            primed: false,
+            primed_at_unix: None,
+            ..snap
+        };
+        let mut off_out = String::new();
+        render_recursor_metrics(&mut off_out, &off_snap);
+        assert!(off_out.contains("warren_recursor_primed 0\n"));
+        assert!(off_out.contains("warren_recursor_ipv4_only 0\n"));
+    }
+
+    #[test]
+    fn render_includes_recursor_metrics_only_in_recursive_mode() {
+        let m = Metrics::default();
+
+        let fwd_cfg = crate::config::Config::from_jsonc(
+            r#"{"upstream": {"servers": ["udp://127.0.0.1:5353"]}}"#,
+            "fwd.jsonc",
+        )
+        .unwrap();
+        let fwd_resolver = Resolver::new(&fwd_cfg).unwrap();
+        let fwd_out = m.render(Some(&fwd_resolver), &[], "h", 0);
+        assert!(!fwd_out.contains("warren_recursor_queries_total"));
+
+        let rec_cfg = crate::config::Config::from_jsonc(
+            r#"{"upstream": {"mode": "recursive", "servers": [], "recursor": {"ipv4_only": true}}}"#,
+            "rec.jsonc",
+        )
+        .unwrap();
+        let rec_resolver = Resolver::new(&rec_cfg).unwrap();
+        let rec_out = m.render(Some(&rec_resolver), &[], "h", 0);
+        assert!(rec_out.contains("warren_recursor_queries_total 0\n"));
+        assert!(rec_out.contains("warren_recursor_ipv4_only 1\n"));
     }
 }

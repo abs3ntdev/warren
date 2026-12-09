@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -13,11 +13,12 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{Name, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::debug;
 
-use crate::config::{ZoneKind, parse_addr_or_ip};
+use crate::config::{ZoneKind, ZonePrimary, parse_addr_or_ip};
 use crate::zones::tsig::{
     TsigKey, TsigStore, TsigVerifyOutcome, VerifiedTsig, acl_allows, attach_tsig_error,
     normalize_key_name, sign_request, sign_response, sign_response_with_mac, sign_transfer_chunk,
@@ -433,14 +434,64 @@ fn new_transfer_msg(id: u16, query: Option<&Query>) -> Message {
     msg
 }
 
+fn default_xot_tls_connector() -> tokio_rustls::TlsConnector {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            // RFC 9103 §4: XFR-over-TLS uses ALPN "dot".
+            cfg.alpn_protocols = vec![b"dot".to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        })
+        .clone()
+}
+
 /// Pull a `Secondary` zone from its configured `primaries` via `IXFR` (when warm) or `AXFR`
-/// (when cold or on fallback), publish into `zones`, persist a BIND cache file atomically,
-/// and return the resulting SOA serial.
+/// (when cold or on fallback) over plain TCP or RFC 9103 XFR-over-TLS (`tls://`), publish into
+/// `zones`, persist a BIND cache file atomically, and return the resulting SOA serial.
 pub async fn pull_zone(
     zones: &ZoneStore,
     tsig: &TsigStore,
     zone_name: &str,
     state_dir: &Path,
+) -> Result<u32> {
+    pull_zone_with_tls(zones, tsig, zone_name, state_dir, None).await
+}
+
+/// Same as [`pull_zone`], using a custom [`rustls::ClientConfig`] for `tls://` primaries
+/// (e.g. private CAs or self-signed certificates in tests).
+pub async fn pull_zone_with_tls_config(
+    zones: &ZoneStore,
+    tsig: &TsigStore,
+    zone_name: &str,
+    state_dir: &Path,
+    tls_config: Arc<rustls::ClientConfig>,
+) -> Result<u32> {
+    pull_zone_with_tls(
+        zones,
+        tsig,
+        zone_name,
+        state_dir,
+        Some(tokio_rustls::TlsConnector::from(tls_config)),
+    )
+    .await
+}
+
+async fn pull_zone_with_tls(
+    zones: &ZoneStore,
+    tsig: &TsigStore,
+    zone_name: &str,
+    state_dir: &Path,
+    tls_connector: Option<tokio_rustls::TlsConnector>,
 ) -> Result<u32> {
     let zone = zones
         .get_zone(zone_name)
@@ -452,7 +503,18 @@ pub async fn pull_zone(
             zone.kind
         );
     }
-    if zone.primaries.is_empty() {
+    let endpoints: Vec<ZonePrimary> = if !zone.primary_endpoints.is_empty() {
+        zone.primary_endpoints.clone()
+    } else {
+        zone.primaries
+            .iter()
+            .map(|&addr| ZonePrimary {
+                addr,
+                tls_sni: None,
+            })
+            .collect()
+    };
+    if endpoints.is_empty() {
         bail!("secondary zone `{}` has no configured primaries", zone.apex);
     }
 
@@ -474,10 +536,12 @@ pub async fn pull_zone(
     let try_ixfr = current_soa.is_some() && current_serial > 0;
 
     let mut last_err: Option<anyhow::Error> = None;
-    for &primary in &zone.primaries {
+    for ep in &endpoints {
+        let primary = ep.addr;
         let transfer_res = if try_ixfr {
             match fetch_transfer(
-                primary,
+                ep,
+                tls_connector.as_ref(),
                 &zone.apex,
                 &zone.apex_key,
                 RecordType::IXFR,
@@ -491,11 +555,13 @@ pub async fn pull_zone(
                     debug!(
                         zone = %zone.apex,
                         %primary,
+                        xot = ep.tls_sni.is_some(),
                         error = %ixfr_err,
                         "IXFR failed; retrying with full AXFR"
                     );
                     fetch_transfer(
-                        primary,
+                        ep,
+                        tls_connector.as_ref(),
                         &zone.apex,
                         &zone.apex_key,
                         RecordType::AXFR,
@@ -507,7 +573,8 @@ pub async fn pull_zone(
             }
         } else {
             fetch_transfer(
-                primary,
+                ep,
+                tls_connector.as_ref(),
                 &zone.apex,
                 &zone.apex_key,
                 RecordType::AXFR,
@@ -528,7 +595,7 @@ pub async fn pull_zone(
                 records,
                 new_serial,
             }) => {
-                let new_zone = ZoneData::from_records(
+                let mut new_zone = ZoneData::from_records(
                     zone.apex.clone(),
                     ZoneKind::Secondary,
                     zone.config.clone(),
@@ -536,6 +603,8 @@ pub async fn pull_zone(
                     records,
                     Some(now_unix()),
                 )?;
+                new_zone.client_nets = zone.client_nets.clone();
+                new_zone.primary_endpoints = zone.primary_endpoints.clone();
                 let persist_records = new_zone.all_records();
                 let cache_path = secondary_cache_path(&zone, state_dir);
                 write_zone_file_atomic(&cache_path, &new_zone.apex, &persist_records)?;
@@ -555,7 +624,13 @@ pub async fn pull_zone(
                 return Ok(new_serial);
             }
             Err(e) => {
-                debug!(zone = %zone.apex, %primary, error = %e, "zone transfer from primary failed");
+                debug!(
+                    zone = %zone.apex,
+                    %primary,
+                    xot = ep.tls_sni.is_some(),
+                    error = %e,
+                    "zone transfer from primary failed"
+                );
                 last_err = Some(e);
             }
         }
@@ -579,18 +654,70 @@ enum TransferPayload {
 }
 
 async fn fetch_transfer(
-    primary: SocketAddr,
+    primary: &ZonePrimary,
+    tls_connector: Option<&tokio_rustls::TlsConnector>,
     apex: &Name,
     apex_key: &CanonicalName,
     qtype: RecordType,
     current_soa: Option<&Record>,
     tsig_key: Option<&TsigKey>,
 ) -> Result<TransferPayload> {
-    let mut stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(primary))
+    let addr = primary.addr;
+    let tcp = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
-        .with_context(|| format!("connecting to primary {primary} timed out"))?
-        .with_context(|| format!("connecting to primary {primary}"))?;
+        .with_context(|| format!("connecting to primary {addr} timed out"))?
+        .with_context(|| format!("connecting to primary {addr}"))?;
 
+    if let Some(sni) = primary.tls_sni.as_deref() {
+        let server_name = ServerName::try_from(sni.to_string())
+            .map_err(|_| anyhow::anyhow!("invalid TLS SNI {sni:?} for primary {addr}"))?;
+        let connector = tls_connector
+            .cloned()
+            .unwrap_or_else(default_xot_tls_connector);
+        let mut tls_stream =
+            tokio::time::timeout(TCP_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+                .await
+                .with_context(|| format!("TLS handshake with primary {addr} ({sni}) timed out"))?
+                .with_context(|| format!("TLS handshake with primary {addr} ({sni})"))?;
+        let label = format!("tls://{addr}#{sni}");
+        exchange_transfer_over_stream(
+            &mut tls_stream,
+            &label,
+            apex,
+            apex_key,
+            qtype,
+            current_soa,
+            tsig_key,
+        )
+        .await
+    } else {
+        let mut tcp = tcp;
+        let label = addr.to_string();
+        exchange_transfer_over_stream(
+            &mut tcp,
+            &label,
+            apex,
+            apex_key,
+            qtype,
+            current_soa,
+            tsig_key,
+        )
+        .await
+    }
+}
+
+async fn exchange_transfer_over_stream<S>(
+    stream: &mut S,
+    primary: &str,
+    apex: &Name,
+    apex_key: &CanonicalName,
+    qtype: RecordType,
+    current_soa: Option<&Record>,
+    tsig_key: Option<&TsigKey>,
+) -> Result<TransferPayload>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let req_id = next_tx_id();
     let mut req = Message::new(req_id, MessageType::Query, OpCode::Query);
     req.add_query(Query::query(apex.clone(), qtype));
@@ -1218,6 +1345,8 @@ mod tests {
             also_notify,
             allow_update: Vec::new(),
             dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
         });
         ZoneStore::from_config(&cfg).unwrap()
     }
@@ -1238,6 +1367,8 @@ mod tests {
             also_notify: Vec::new(),
             allow_update: Vec::new(),
             dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
         });
         ZoneStore::from_config(&cfg).unwrap()
     }
@@ -1656,5 +1787,190 @@ mod tests {
         let notify_outcome = recv_task.await.unwrap();
         assert_eq!(notify_outcome.rcode, ResponseCode::NoError);
         assert_eq!(notify_outcome.wake_zone.as_deref(), Some("example.com."));
+    }
+
+    #[tokio::test]
+    async fn pull_zone_xot_over_tls_axfr_and_ixfr_with_tsig() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-xot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ck = rcgen::generate_simple_self_signed(vec!["xot.test".into(), "127.0.0.1".into()])
+            .unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, ck.cert.pem()).unwrap();
+        std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+
+        let tsig_secret_b64 = BASE64_STANDARD.encode(b"xot-loopback-tsig-secret-32bytes");
+        let mut primary_cfg = Config::from_jsonc(
+            &format!(
+                r#"{{
+                  "acl": {{ "allow": ["127.0.0.0/8"] }},
+                  "blocking": {{ "enabled": false }},
+                  "tsig_keys": [
+                    {{ "name": "xot-key.example.com.", "algorithm": "hmac-sha256", "secret": "{tsig_secret_b64}" }}
+                  ],
+                  "zones": [
+                    {{
+                      "name": "example.com.",
+                      "kind": "primary",
+                      "soa": {{
+                        "mname": "ns1.example.com.",
+                        "rname": "hostmaster.example.com.",
+                        "serial": 200,
+                        "refresh": 3600,
+                        "retry": 600,
+                        "expire": 604800,
+                        "minimum": 300
+                      }},
+                      "records": [
+                        {{ "name": "@", "rtype": "NS", "value": "ns1.example.com." }},
+                        {{ "name": "www", "rtype": "A", "ttl": 300, "value": "192.0.2.55" }}
+                      ],
+                      "allow_transfer": [
+                        {{ "cidr": "127.0.0.1/32", "tsig_key": "xot-key.example.com." }}
+                      ]
+                    }}
+                  ]
+                }}"#
+            ),
+            "xot-primary.jsonc",
+        )
+        .unwrap();
+        primary_cfg.server.state_dir = dir.join("primary-state");
+
+        let primary_resolver = crate::pipeline::Resolver::new(&primary_cfg).unwrap();
+        let tls_cfg = crate::tls_listen::TlsConfig {
+            dot_listen: vec!["127.0.0.1:0".parse().unwrap()],
+            doh_listen: vec![],
+            doh_path: "/dns-query".into(),
+            doq_listen: vec![],
+            doh3_listen: vec![],
+            pad_responses: true,
+            cert_file: Some(cert_path),
+            key_file: Some(key_path),
+            acme: None,
+            acl: vec![],
+            trusted_proxies: vec![],
+            client_id: false,
+            ddr: Default::default(),
+        };
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (bound, _cert_store) = crate::tls_listen::start(
+            &tls_cfg,
+            primary_resolver.clone(),
+            &dir,
+            &mut tasks,
+            stop_rx,
+        )
+        .await
+        .unwrap();
+        let dot_addr = bound.dot[0];
+
+        // Configure Secondary pointing to `tls://127.0.0.1:<port>#xot.test`.
+        let mut sec_cfg = Config {
+            tsig_keys: primary_cfg.tsig_keys.clone(),
+            ..Config::default()
+        };
+        sec_cfg.zones.push(ZoneConfig {
+            name: "example.com.".into(),
+            kind: ZoneKind::Secondary,
+            enabled: true,
+            default_ttl: 3600,
+            file: None,
+            soa: None,
+            records: Vec::new(),
+            primaries: vec![format!("tls://{dot_addr}#xot.test")],
+            primary_tsig: Some("xot-key.example.com.".into()),
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+        let secondary_store = ZoneStore::from_config(&sec_cfg).unwrap();
+        let tsig_store = TsigStore::from_config(&sec_cfg.tsig_keys).unwrap();
+
+        // Build client TLS config trusting the self-signed test cert with ALPN "dot".
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"dot".to_vec()];
+        let client_tls = Arc::new(client_tls);
+
+        let sec_state = dir.join("secondary-state");
+
+        // 1. Cold XoT AXFR over TLS/853.
+        let serial = pull_zone_with_tls_config(
+            &secondary_store,
+            &tsig_store,
+            "example.com.",
+            &sec_state,
+            client_tls.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serial, 200);
+        let z = secondary_store.get_zone("example.com.").unwrap();
+        assert_eq!(
+            z.get_rrset(
+                &canonical_name(&Name::from_ascii("www.example.com.").unwrap()),
+                RecordType::A
+            )
+            .unwrap()[0]
+                .data,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 55)))
+        );
+
+        // 2. Mutate primary (serial 200 -> 201) and pull incremental IXFR over TLS.
+        primary_resolver
+            .zones()
+            .add_record(
+                "example.com.",
+                Record::from_rdata(
+                    Name::from_ascii("xot-new.example.com.").unwrap(),
+                    120,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 88))),
+                ),
+            )
+            .unwrap();
+        let serial2 = pull_zone_with_tls_config(
+            &secondary_store,
+            &tsig_store,
+            "example.com.",
+            &sec_state,
+            client_tls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(serial2, 201);
+        let z2 = secondary_store.get_zone("example.com.").unwrap();
+        assert!(
+            z2.get_rrset(
+                &canonical_name(&Name::from_ascii("xot-new.example.com.").unwrap()),
+                RecordType::A
+            )
+            .is_some()
+        );
+
+        let _ = stop_tx.send(true);
+        tasks.abort_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
