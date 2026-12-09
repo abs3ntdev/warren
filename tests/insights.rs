@@ -41,7 +41,7 @@ async fn start(d: &Path) -> Arc<Server> {
         ],
     });
     let path = write_cfg(d, &cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path))
+    warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap()
 }
@@ -201,7 +201,7 @@ async fn overhead() {
             "plugins": plugins,
         });
         let path = write_cfg(&d, &cfg);
-        let server = Server::start(Config::load(&path).unwrap(), Some(path))
+        let server = warren::server::start(Config::load(&path).unwrap(), Some(path))
             .await
             .unwrap();
         let reqs: Arc<Vec<Vec<u8>>> = Arc::new(

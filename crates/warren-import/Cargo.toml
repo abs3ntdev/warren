@@ -1,0 +1,13 @@
+[package]
+name = "warren-import"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+warren-config.workspace = true
+
+anyhow.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

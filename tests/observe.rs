@@ -8,7 +8,6 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use warren::config::Config;
-use warren::server::Server;
 
 async fn fake_upstream() -> std::net::SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -78,7 +77,7 @@ async fn metrics_endpoint_scrape() {
     );
     std::fs::write(dir.join("config.jsonc"), text).unwrap();
     let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
-    let server = Server::start(cfg, Some(dir.join("config.jsonc")))
+    let server = warren::server::start(cfg, Some(dir.join("config.jsonc")))
         .await
         .unwrap();
     let dns = server.dns_addrs[0];

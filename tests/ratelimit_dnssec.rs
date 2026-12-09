@@ -33,7 +33,7 @@ async fn start(extra: &str, tag: &str) -> (std::sync::Arc<Server>, SocketAddr) {
     );
     std::fs::write(dir.join("config.jsonc"), text).unwrap();
     let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
-    let server = Server::start(cfg, Some(dir.join("config.jsonc")))
+    let server = warren::server::start(cfg, Some(dir.join("config.jsonc")))
         .await
         .unwrap();
     let addr = server.dns_addrs[0];
@@ -136,7 +136,7 @@ async fn flood_from_one_client_is_limited_others_are_not() {
         1,
         "only the flooder: {st}"
     );
-    let metrics = warren::metrics::global().render(Some(&server.resolver), &[], "h", 0);
+    let metrics = server.render_metrics();
     assert!(
         metrics.contains("warren_ratelimit_client_limited_total{client=\"127.0.0.2\"}"),
         "{metrics}"

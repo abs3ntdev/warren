@@ -1,0 +1,26 @@
+[package]
+name = "warren-auth"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+warren-config.workspace = true
+
+anyhow.workspace = true
+argon2.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http.workspace = true
+openidconnect.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -114,7 +114,7 @@ async fn imported_adguard_routes_select_the_correct_dns_peer() {
     cfg.server.http_listen = None;
     cfg.server.control_socket = dir.join("control.sock");
     cfg.server.state_dir = dir.clone();
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     let harness = Harness {
         server,
         dir: dir.clone(),
@@ -204,7 +204,7 @@ impl Harness {
         );
         std::fs::write(dir.join("config.jsonc"), text).unwrap();
         let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
-        let server = Server::start(cfg, Some(dir.join("config.jsonc")))
+        let server = warren::server::start(cfg, Some(dir.join("config.jsonc")))
             .await
             .unwrap();
         Self {

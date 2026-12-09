@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use warren::config::Config;
-use warren::server::Server;
 
 mod common;
 use common::wasm::build_plugin;
@@ -115,7 +114,7 @@ async fn example_leases_names_groups_and_flows() {
         ),
     )
     .unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let dns = server.dns_addrs[0];

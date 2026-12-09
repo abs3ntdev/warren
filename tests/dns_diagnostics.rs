@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use warren::api::{ApiRequest, AppState, handle};
 use warren::config::Config;
-use warren::server::Server;
 
 fn reply(bytes: &[u8]) -> Vec<u8> {
     let req = Message::from_vec(bytes).unwrap();
@@ -159,7 +158,7 @@ async fn diagnostic_api_security_transports_failures_and_admission() {
         "rewrites":[{"name":"answer.test","answer":"10.0.0.77"}],
         "api":{"tokens":[{"name":"admin","role":"admin","secret":{"file":"admin.token"}},{"name":"reader","role":"read","secret":{"file":"reader.token"}}]}
     }).to_string()).unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap();
     let state = AppState::new(server.clone());

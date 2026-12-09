@@ -77,7 +77,7 @@ fn plugin(list_addr: SocketAddr, interval: u64) -> Value {
 }
 
 async fn start(path: &Path) -> Arc<Server> {
-    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
+    warren::server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
         .await
         .unwrap()
 }

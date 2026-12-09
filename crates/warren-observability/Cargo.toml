@@ -1,0 +1,19 @@
+[package]
+name = "warren-observability"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+warren-config.workspace = true
+
+anyhow.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }

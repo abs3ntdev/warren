@@ -233,7 +233,7 @@ async fn call(d: &Path, method: &str, params: Value) -> Value {
 }
 
 async fn start(path: &Path) -> Arc<Server> {
-    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
+    warren::server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
         .await
         .unwrap()
 }

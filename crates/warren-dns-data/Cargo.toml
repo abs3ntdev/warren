@@ -1,0 +1,28 @@
+[package]
+name = "warren-dns-data"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+warren-config.workspace = true
+warren-observability.workspace = true
+
+anyhow.workspace = true
+arc-swap.workspace = true
+crossbeam-queue.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hickory-proto.workspace = true
+humantime.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+libc.workspace = true
+quick_cache.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

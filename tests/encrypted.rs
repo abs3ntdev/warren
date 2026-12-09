@@ -49,7 +49,7 @@ async fn start(tls_acl: &str) -> Tls {
     );
     std::fs::write(dir.join("config.jsonc"), text).unwrap();
     let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     Tls { server, roots, dir }
 }
 

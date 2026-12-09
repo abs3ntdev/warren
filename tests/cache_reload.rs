@@ -87,7 +87,7 @@ impl Harness {
         config.cache = cache;
         let path = dir.join("config.jsonc");
         std::fs::write(&path, warren::config::to_jsonc(&config, &[]).unwrap()).unwrap();
-        let server = Server::start(Config::load(&path).unwrap(), Some(path))
+        let server = warren::server::start(Config::load(&path).unwrap(), Some(path))
             .await
             .unwrap();
         Self {

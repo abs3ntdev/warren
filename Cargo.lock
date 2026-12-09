@@ -1154,6 +1154,7 @@ dependencies = [
  "getrandom 0.4.3",
  "poly1305",
  "rand 0.10.4",
+ "reqwest",
  "salsa20",
  "subtle",
  "tokio",
@@ -4727,53 +4728,267 @@ name = "warren"
 version = "0.2.1"
 dependencies = [
  "anyhow",
- "arc-swap",
- "argon2",
  "base64 0.22.1",
  "bytes",
  "chrono",
  "clap",
- "cms",
  "criterion",
- "crossbeam-queue",
- "dns-stamp-parser",
  "dnscrypt",
  "flate2",
  "form_urlencoded",
  "fst",
  "futures",
- "getrandom 0.3.4",
- "h3",
- "h3-quinn",
  "hex",
  "hickory-proto",
- "hickory-resolver",
  "http",
  "http-body-util",
  "humantime",
  "hyper",
  "hyper-util",
- "idna",
- "instant-acme",
  "ipnet",
- "jiff 1.1.0",
- "jsonc-parser",
  "jsonschema",
- "libc",
  "liblzma",
- "mime_guess",
  "openidconnect",
  "plist",
  "proptest",
- "psl",
- "quick_cache",
  "quinn",
  "rcgen",
- "regex",
  "reqwest",
  "ring",
  "rpassword",
- "rust-embed",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "warren-api",
+ "warren-auth",
+ "warren-blocking",
+ "warren-config",
+ "warren-dns-data",
+ "warren-import",
+ "warren-observability",
+ "warren-pipeline",
+ "warren-plugins",
+ "warren-server",
+ "warren-tls",
+ "warren-ui",
+ "warren-upstream",
+ "warren-zones",
+ "zstd",
+]
+
+[[package]]
+name = "warren-api"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "cms",
+ "flate2",
+ "form_urlencoded",
+ "futures",
+ "getrandom 0.3.4",
+ "hex",
+ "hickory-proto",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jiff 1.1.0",
+ "jsonc-parser",
+ "plist",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "warren-auth",
+ "warren-blocking",
+ "warren-config",
+ "warren-dns-data",
+ "warren-observability",
+ "warren-pipeline",
+ "warren-plugins",
+ "warren-server",
+ "warren-tls",
+ "warren-upstream",
+ "warren-zones",
+ "x509-parser",
+]
+
+[[package]]
+name = "warren-auth"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "hex",
+ "http",
+ "openidconnect",
+ "reqwest",
+ "ring",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "warren-config",
+]
+
+[[package]]
+name = "warren-blocking"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "flate2",
+ "getrandom 0.3.4",
+ "hickory-proto",
+ "ipnet",
+ "jiff 1.1.0",
+ "liblzma",
+ "psl",
+ "regex",
+ "reqwest",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "warren-config",
+ "warren-dns-data",
+ "warren-observability",
+ "zstd",
+]
+
+[[package]]
+name = "warren-config"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "dns-stamp-parser",
+ "getrandom 0.3.4",
+ "hex",
+ "hickory-proto",
+ "http",
+ "idna",
+ "ipnet",
+ "jiff 1.1.0",
+ "jsonc-parser",
+ "psl",
+ "rustls-pki-types",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "warren-dns-data"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "crossbeam-queue",
+ "futures",
+ "getrandom 0.3.4",
+ "hickory-proto",
+ "humantime",
+ "ipnet",
+ "jiff 1.1.0",
+ "libc",
+ "quick_cache",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "warren-config",
+ "warren-observability",
+]
+
+[[package]]
+name = "warren-import"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "ipnet",
+ "regex",
+ "serde",
+ "serde_json",
+ "warren-config",
+]
+
+[[package]]
+name = "warren-observability"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "futures",
+ "reqwest",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "warren-config",
+]
+
+[[package]]
+name = "warren-pipeline"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "crossbeam-queue",
+ "getrandom 0.3.4",
+ "hickory-proto",
+ "ipnet",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "warren-blocking",
+ "warren-config",
+ "warren-dns-data",
+ "warren-observability",
+ "warren-upstream",
+ "warren-zones",
+]
+
+[[package]]
+name = "warren-plugins"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "futures",
+ "getrandom 0.3.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jsonschema",
+ "rcgen",
+ "reqwest",
+ "ring",
  "rustls",
  "rustls-webpki",
  "schemars 1.2.3",
@@ -4783,13 +4998,160 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "tracing-subscriber",
+ "warren-blocking",
+ "warren-config",
+ "warren-dns-data",
+ "warren-observability",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
  "webpki-roots",
+]
+
+[[package]]
+name = "warren-server"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "base64 0.22.1",
+ "futures",
+ "hickory-proto",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "libc",
+ "reqwest",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "warren-blocking",
+ "warren-config",
+ "warren-dns-data",
+ "warren-observability",
+ "warren-pipeline",
+ "warren-plugins",
+ "warren-tls",
+ "warren-upstream",
+ "warren-zones",
+]
+
+[[package]]
+name = "warren-tls"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "base64 0.22.1",
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "hickory-proto",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "instant-acme",
+ "ipnet",
+ "quinn",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "warren-config",
+ "warren-observability",
+ "warren-pipeline",
  "x509-parser",
- "zstd",
+]
+
+[[package]]
+name = "warren-ui"
+version = "0.2.1"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "mime_guess",
+ "rust-embed",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
+name = "warren-upstream"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "base64 0.22.1",
+ "bytes",
+ "dns-stamp-parser",
+ "dnscrypt",
+ "futures",
+ "getrandom 0.3.4",
+ "h3",
+ "h3-quinn",
+ "hex",
+ "hickory-proto",
+ "hickory-resolver",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "quick_cache",
+ "quinn",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "warren-config",
+ "warren-observability",
+ "webpki-roots",
+ "x509-parser",
+]
+
+[[package]]
+name = "warren-zones"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "base64 0.22.1",
+ "futures",
+ "hex",
+ "hickory-proto",
+ "ipnet",
+ "ring",
+ "rustls",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "warren-config",
+ "webpki-roots",
 ]
 
 [[package]]

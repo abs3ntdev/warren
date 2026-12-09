@@ -55,7 +55,7 @@ fn probe(name: &str, config: Value, extra: Value) -> Value {
 async fn start(d: &Path, cfg: &Value) -> Arc<Server> {
     std::fs::write(d.join("bl.txt"), "listed.test\n").unwrap();
     let path = write_cfg(d, cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path))
+    warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap()
 }
@@ -431,8 +431,8 @@ async fn hot_call_latency_bench() {
     );
     let server = start(&d, &base(&d, up, json!([cfg]))).await;
     let set = server.resolver.plugin_hot_set().get();
-    let p = set[0].hot().unwrap();
-    let q = warren::plugins::hot::Query {
+    let p = &set[0];
+    let q = warren::events::PluginQuery {
         name: "miss.test".into(),
         qtype: 1,
         client: "127.0.0.1".into(),
@@ -446,7 +446,7 @@ async fn hot_call_latency_bench() {
         let t = Instant::now();
         let r = p.resolve(&q).await;
         samples.push(t.elapsed());
-        assert!(matches!(r, warren::plugins::hot::Hot::Ok(_)));
+        assert!(matches!(r, warren::events::HotResult::Ok(_)));
     }
     samples.sort();
     let p50 = samples[samples.len() / 2];

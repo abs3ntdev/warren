@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use warren::config::Config;
-use warren::server::Server;
 
 mod common;
 use common::wasm::build_plugin;
@@ -86,7 +85,7 @@ async fn records_diffs_and_rolls_back() {
     let d = tmpdir("cfghist");
     let path = d.join("warren.jsonc");
     std::fs::write(&path, cfg(&d, "10.0.0.1", plugin(None))).unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let h = wait_revs(&d, 1).await;
@@ -166,7 +165,7 @@ async fn records_diffs_and_rolls_back() {
 
     // Versions survive a restart (kv on disk).
     server.shutdown().await;
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let h = wait_revs(&d, 3).await;
@@ -284,7 +283,7 @@ async fn backs_up_to_github_contents_api() {
     let gh = json!({"repo": "me/cfg", "branch": "main", "path": "nodes/a", "api": api});
     let path = d.join("warren.jsonc");
     std::fs::write(&path, cfg(&d, "10.0.0.1", plugin(Some(gh.clone())))).unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let puts = || {
@@ -346,7 +345,7 @@ async fn api_history_proxy_matches_plugin_methods() {
         serde_json::to_string_pretty(&v).unwrap()
     };
     std::fs::write(&path, with_api("10.0.0.1")).unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     wait_revs(&d, 1).await;

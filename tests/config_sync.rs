@@ -58,7 +58,7 @@ fn write_node(d: &Path, name: &str, port: u16, peer_port: u16, mode: &str) {
 
 async fn start(d: &Path) -> Arc<Server> {
     let p = d.join("cfg");
-    Server::start(Config::load(&p).unwrap(), Some(p))
+    warren::server::start(Config::load(&p).unwrap(), Some(p))
         .await
         .unwrap()
 }

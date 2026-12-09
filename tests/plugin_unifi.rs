@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket};
 use warren::config::Config;
-use warren::server::Server;
 
 mod common;
 use common::wasm::build_plugin;
@@ -204,7 +203,7 @@ async fn devices_unifi_source_records_and_bypass() {
     let (unifi, pin) = mock_unifi(reqs.clone()).await;
     let up = upstream().await;
     let path = write_cfg(&d, &wasm, up, unifi, &pin);
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let dns = server.dns_addrs[0];
@@ -437,7 +436,7 @@ async fn devices_unifi_names_ptr_and_network_groups() {
     let (unifi, pin) = mock_unifi(reqs.clone()).await;
     let up = upstream().await;
     let path = write_ng_cfg(&d, &wasm, up, unifi, &pin);
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let dns = server.dns_addrs[0];

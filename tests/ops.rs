@@ -116,7 +116,7 @@ impl H {
         if !cfg.exists() {
             std::fs::write(&cfg, config_text(&dir, up, "10.0.0.1")).unwrap();
         }
-        let server = Server::start(Config::load(&cfg).unwrap(), Some(cfg.clone()))
+        let server = warren::server::start(Config::load(&cfg).unwrap(), Some(cfg.clone()))
             .await
             .unwrap();
         Self {

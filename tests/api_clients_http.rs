@@ -36,7 +36,7 @@ async fn node(tag: &str, peers: &[String]) -> (std::path::PathBuf, Arc<Server>, 
         ),
     )
     .unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap();
     let base = format!("http://{}/api/v1", server.http_addr.unwrap());

@@ -1,6 +1,6 @@
 //! Lossless rewrite editing at the real HTTP/config-file boundary.
 use serde_json::{Value, json};
-use warren::{config::Config, server::Server};
+use warren::config::Config;
 mod common;
 use common::tmpdir;
 
@@ -59,7 +59,7 @@ async fn rewrite_document_preserves_split_horizon_order_and_fragments_and_reject
         "views":views
     }).to_string();
     std::fs::write(dir.join("local.jsonc"), &local).unwrap();
-    let server = Server::start(Config::load(&dir).unwrap(), Some(dir.clone()))
+    let server = warren::server::start(Config::load(&dir).unwrap(), Some(dir.clone()))
         .await
         .unwrap();
     let base = format!("http://{}/api/v1", server.http_addr.unwrap());
@@ -157,7 +157,7 @@ async fn single_file_rewrites_keep_identity_overlay_and_refuse_overlay_owned_rul
     });
     let local_text = format!("// node identity\n{identity}\n");
     std::fs::write(dir.join("local.jsonc"), &local_text).unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path.clone()))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
     let base = format!("http://{}/api/v1/rewrites", server.http_addr.unwrap());

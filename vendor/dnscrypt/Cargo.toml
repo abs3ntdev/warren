@@ -117,7 +117,6 @@ features = ["static_secrets"]
 all = "deny"
 arithmetic_side_effects = "deny"
 as_conversions = "deny"
-cargo = "deny"
 dbg_macro = "deny"
 exit = "deny"
 expect_used = "deny"

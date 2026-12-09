@@ -211,7 +211,7 @@ async fn dispatch_tool(name: &str, args: &Value, ctx: &McpContext) -> ToolOutcom
                 json!({ "name": qname, "client": client, "qtype": qtype }),
             )
             .await
-            .map(crate::cli::with_suggestion)
+            .map(crate::control::with_suggestion)
             .into()
         }
         "warren_stats" => control::call(&ctx.socket, "stats", Value::Null)

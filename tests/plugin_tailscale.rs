@@ -122,7 +122,7 @@ fn cfg(d: &Path, wasm: &Path, api: SocketAddr, secrets: &str, config: &str) -> s
 }
 
 async fn start(path: &Path) -> Arc<Server> {
-    Server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
+    warren::server::start(Config::load(path).unwrap(), Some(path.to_path_buf()))
         .await
         .unwrap()
 }

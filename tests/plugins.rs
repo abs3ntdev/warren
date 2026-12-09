@@ -59,7 +59,9 @@ fn write_cfg(d: &Path, body: &str) -> PathBuf {
 
 async fn start(path: &Path) -> Arc<Server> {
     let cfg = Config::load(path).unwrap();
-    Server::start(cfg, Some(path.to_path_buf())).await.unwrap()
+    warren::server::start(cfg, Some(path.to_path_buf()))
+        .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

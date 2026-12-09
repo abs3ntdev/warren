@@ -198,6 +198,11 @@ impl Client {
 
     /// Forward an existing DNS message without rebuilding its header or EDNS records.
     /// Intended for a client configured with one stamped resolver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query length is out of bounds, no resolver session is
+    /// available, or the encrypted exchange fails.
     pub async fn raw_query(&self, query: &[u8]) -> Result<Vec<u8>, Error> {
         if !(12..=65_000).contains(&query.len()) {
             return Err(Error::Protocol("invalid query length"));

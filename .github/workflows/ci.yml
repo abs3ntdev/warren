@@ -52,7 +52,7 @@ jobs:
           if grep -qE '^(ui/|tests/dns_diagnostics_mock\.mjs$)' <<< "$changed"; then
             ui=true
             real_browser=true
-          elif grep -qE '^(src/api/|src/ui\.rs$)' <<< "$changed"; then
+          elif grep -qE '^(crates/warren-api/|crates/warren-auth/|crates/warren-ui/)' <<< "$changed"; then
             real_browser=true
           fi
           echo "ui=$ui" >> "$GITHUB_OUTPUT"

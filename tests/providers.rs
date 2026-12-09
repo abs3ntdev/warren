@@ -9,7 +9,6 @@ use std::time::Duration;
 use hickory_proto::rr::RecordType;
 use serde_json::json;
 use warren::config::Config;
-use warren::server::Server;
 
 mod common;
 use common::*;
@@ -82,7 +81,7 @@ async fn providers_end_to_end() {
         d = dir.display()
     );
     let cfg = Config::from_jsonc(&text, "test").unwrap();
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     let dns = server.dns_addrs[0];
     let st = server.providers.clone();
     wait_for(|| {
@@ -176,7 +175,7 @@ async fn pangolin_missing_key_reports_error() {
 }}"#,
         d = dir.display()
     );
-    let server = Server::start(Config::from_jsonc(&text, "test").unwrap(), None)
+    let server = warren::server::start(Config::from_jsonc(&text, "test").unwrap(), None)
         .await
         .unwrap();
     let st = server.providers.clone();
@@ -215,7 +214,7 @@ async fn pangolin_disk_cache_survives_restart_during_outage() {
     // Run 1: live success writes the cache.
     let fail = Arc::new(AtomicBool::new(false));
     let live = mock_pangolin(fail.clone()).await;
-    let server = Server::start(pangolin_cfg(&dir, live, "default"), None)
+    let server = warren::server::start(pangolin_cfg(&dir, live, "default"), None)
         .await
         .unwrap();
     let st = server.providers.clone();
@@ -237,7 +236,7 @@ async fn pangolin_disk_cache_survives_restart_during_outage() {
 
     // Run 2: restart while the same Pangolin (same endpoint+org hash) returns 503.
     fail.store(true, Ordering::SeqCst);
-    let server = Server::start(pangolin_cfg(&dir, live, "default"), None)
+    let server = warren::server::start(pangolin_cfg(&dir, live, "default"), None)
         .await
         .unwrap();
     let st = server.providers.clone();
@@ -267,7 +266,7 @@ async fn pangolin_disk_cache_survives_restart_during_outage() {
 
     // Run 3: 503 endpoint on another address -> hash mismatch -> cache ignored, nothing served.
     let down = mock_pangolin_down().await;
-    let server = Server::start(pangolin_cfg(&dir, down, "default"), None)
+    let server = warren::server::start(pangolin_cfg(&dir, down, "default"), None)
         .await
         .unwrap();
     let st = server.providers.clone();
@@ -285,7 +284,7 @@ async fn pangolin_disk_cache_survives_restart_during_outage() {
 
     // Run 4: corrupt file is ignored.
     std::fs::write(&cache_file, "{ corrupt").unwrap();
-    let server = Server::start(pangolin_cfg(&dir, live, "default"), None)
+    let server = warren::server::start(pangolin_cfg(&dir, live, "default"), None)
         .await
         .unwrap();
     let st = server.providers.clone();

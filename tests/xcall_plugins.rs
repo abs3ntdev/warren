@@ -48,7 +48,7 @@ fn probe(name: &str, calls: Value, config: Value, extra: Value) -> Value {
 
 async fn start(d: &Path, cfg: &Value) -> Arc<Server> {
     let path = write_cfg(d, cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path))
+    warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap()
 }

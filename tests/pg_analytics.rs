@@ -130,7 +130,7 @@ async fn call(d: &Path, method: &str, params: Value) -> anyhow::Result<Value> {
 
 async fn start(d: &Path, cfg: &Value) -> Arc<Server> {
     let path = write_cfg(d, cfg);
-    Server::start(Config::load(&path).unwrap(), Some(path))
+    warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap()
 }
@@ -555,7 +555,7 @@ async fn pg_querylog_spools_while_db_down_and_replays() {
     assert_eq!(st["events"], 30, "{st}");
     assert!(st["last_error"].is_string(), "{st}");
     assert!(spool.exists());
-    let m = warren::metrics::global().render(None, &[], "h", 0);
+    let m = warren::metrics::global().render_basic(&[], "h", 0);
     assert!(
         m.contains("warren_plugin_log_spool_events{plugin=\"pglog\"} 30"),
         "{m}"

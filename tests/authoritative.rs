@@ -26,7 +26,6 @@ use warren::config::{
     ZoneSoaConfig,
 };
 use warren::pipeline::{Outcome, Stage};
-use warren::server::Server;
 use warren::tls_listen::TlsConfig;
 use warren::zones::tsig::{TsigKey, sign_request, verify_chained_message};
 
@@ -304,7 +303,9 @@ async fn primary_zone_answers_records_wildcards_delegations_ent_and_nxdomain() {
     let cfg_path = dir.join("warren.jsonc");
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    let server = Server::start(cfg, Some(cfg_path.clone())).await.unwrap();
+    let server = warren::server::start(cfg, Some(cfg_path.clone()))
+        .await
+        .unwrap();
     let addr = server.dns_addrs[0];
 
     // 1. A, AAAA, TXT, MX, SRV, CAA.
@@ -492,7 +493,7 @@ async fn rfc2136_update_tsig_auth_prerequisites_and_persistence() {
         clients: vec![],
     });
 
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     let addr = server.dns_addrs[0];
 
     // 1. Unauthorized unsigned UPDATE -> REFUSED.
@@ -713,7 +714,7 @@ async fn primary_to_secondary_axfr_notify_and_ixfr_replication() {
     )
     .unwrap();
 
-    let primary = Server::start(primary_cfg.clone(), Some(primary_cfg_path.clone()))
+    let primary = warren::server::start(primary_cfg.clone(), Some(primary_cfg_path.clone()))
         .await
         .unwrap();
     let primary_addr = primary.dns_addrs[0];
@@ -745,7 +746,7 @@ async fn primary_to_secondary_axfr_notify_and_ixfr_replication() {
         views: vec![],
         clients: vec![],
     });
-    let secondary = Server::start(secondary_cfg, None).await.unwrap();
+    let secondary = warren::server::start(secondary_cfg, None).await.unwrap();
     let secondary_addr = secondary.dns_addrs[0];
 
     // Wait for automatic initial AXFR pull to complete.
@@ -903,7 +904,7 @@ async fn authoritative_dnssec_signed_zone_verifies_cryptographically_and_resigns
         clients: vec![],
     });
 
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     let addr = server.dns_addrs[0];
 
     // 1. Query DNSKEY with DO=1 and verify RRSIG(DNSKEY).
@@ -1125,7 +1126,7 @@ async fn stub_zone_forwards_to_authoritative_primary_skipping_blocking() {
         clients: vec![],
     });
 
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     let addr = server.dns_addrs[0];
 
     // Live UDP query should forward to `fake_addr`, skip blocking, and skip rebinding.
@@ -1253,7 +1254,7 @@ async fn xot_transfer_over_loopback_dot_axfr_and_ixfr() {
         clients: vec![],
     });
 
-    let primary = Server::start(primary_cfg, None).await.unwrap();
+    let primary = warren::server::start(primary_cfg, None).await.unwrap();
     let primary_udp = primary.dns_addrs[0];
     let primary_dot = primary.tls_addrs.dot[0];
 
@@ -1276,7 +1277,7 @@ async fn xot_transfer_over_loopback_dot_axfr_and_ixfr() {
         views: vec![],
         clients: vec![],
     });
-    let secondary = Server::start(secondary_cfg, None).await.unwrap();
+    let secondary = warren::server::start(secondary_cfg, None).await.unwrap();
     let secondary_addr = secondary.dns_addrs[0];
 
     // 1. Initial AXFR over TLS (RFC 9103 XoT) via real loopback DoT listener.
@@ -1561,7 +1562,7 @@ async fn split_horizon_view_scoped_zones_and_aname_apex_flattening() {
         clients: vec![],
     });
 
-    let server = Server::start(cfg, None).await.unwrap();
+    let server = warren::server::start(cfg, None).await.unwrap();
     let addr = server.dns_addrs[0];
 
     // 1. Split-horizon view-scoped and client-CIDR-scoped zones answer per client IP.
@@ -1645,5 +1646,199 @@ async fn split_horizon_view_scoped_zones_and_aname_apex_flattening() {
 
     fake_task.abort();
     server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pull_zone_xot_over_tls_axfr_and_ixfr_with_tsig() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use std::sync::Arc;
+    use std::time::UNIX_EPOCH;
+    use warren::config::{Config, ZoneConfig, ZoneKind};
+    use warren::zones::transfer::pull_zone_with_tls_config;
+    use warren::zones::tsig::TsigStore;
+    use warren::zones::{ZoneStore, canonical_name};
+
+    let dir = std::env::temp_dir().join(format!(
+        "warren-xot-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["xot.test".into(), "127.0.0.1".into()]).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, ck.cert.pem()).unwrap();
+    std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+
+    let tsig_secret_b64 = BASE64_STANDARD.encode(b"xot-loopback-tsig-secret-32bytes");
+    let mut primary_cfg = Config::from_jsonc(
+        &format!(
+            r#"{{
+              "acl": {{ "allow": ["127.0.0.0/8"] }},
+              "blocking": {{ "enabled": false }},
+              "tsig_keys": [
+                {{ "name": "xot-key.example.com.", "algorithm": "hmac-sha256", "secret": "{tsig_secret_b64}" }}
+              ],
+              "zones": [
+                {{
+                  "name": "example.com.",
+                  "kind": "primary",
+                  "soa": {{
+                    "mname": "ns1.example.com.",
+                    "rname": "hostmaster.example.com.",
+                    "serial": 200,
+                    "refresh": 3600,
+                    "retry": 600,
+                    "expire": 604800,
+                    "minimum": 300
+                  }},
+                  "records": [
+                    {{ "name": "@", "rtype": "NS", "value": "ns1.example.com." }},
+                    {{ "name": "www", "rtype": "A", "ttl": 300, "value": "192.0.2.55" }}
+                  ],
+                  "allow_transfer": [
+                    {{ "cidr": "127.0.0.1/32", "tsig_key": "xot-key.example.com." }}
+                  ]
+                }}
+              ]
+            }}"#
+        ),
+        "xot-primary.jsonc",
+    )
+    .unwrap();
+    primary_cfg.server.state_dir = dir.join("primary-state");
+
+    let primary_resolver = warren::pipeline::Resolver::new(&primary_cfg).unwrap();
+    let tls_cfg = warren::tls_listen::TlsConfig {
+        dot_listen: vec!["127.0.0.1:0".parse().unwrap()],
+        doh_listen: vec![],
+        doh_path: "/dns-query".into(),
+        doq_listen: vec![],
+        doh3_listen: vec![],
+        pad_responses: true,
+        cert_file: Some(cert_path),
+        key_file: Some(key_path),
+        acme: None,
+        acl: vec![],
+        trusted_proxies: vec![],
+        client_id: false,
+        ddr: Default::default(),
+    };
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (bound, _cert_store) = warren::tls_listen::start(
+        &tls_cfg,
+        primary_resolver.clone(),
+        &dir,
+        &mut tasks,
+        stop_rx,
+    )
+    .await
+    .unwrap();
+    let dot_addr = bound.dot[0];
+
+    // Configure Secondary pointing to `tls://127.0.0.1:<port>#xot.test`.
+    let mut sec_cfg = Config {
+        tsig_keys: primary_cfg.tsig_keys.clone(),
+        ..Config::default()
+    };
+    sec_cfg.zones.push(ZoneConfig {
+        name: "example.com.".into(),
+        kind: ZoneKind::Secondary,
+        enabled: true,
+        default_ttl: 3600,
+        file: None,
+        soa: None,
+        records: Vec::new(),
+        primaries: vec![format!("tls://{dot_addr}#xot.test")],
+        primary_tsig: Some("xot-key.example.com.".into()),
+        allow_transfer: Vec::new(),
+        also_notify: Vec::new(),
+        allow_update: Vec::new(),
+        dnssec: Default::default(),
+        views: Vec::new(),
+        clients: Vec::new(),
+    });
+    let secondary_store = ZoneStore::from_config(&sec_cfg).unwrap();
+    let tsig_store = TsigStore::from_config(&sec_cfg.tsig_keys).unwrap();
+
+    // Build client TLS config trusting the self-signed test cert with ALPN "dot".
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ck.cert.der().clone()).unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"dot".to_vec()];
+    let client_tls = Arc::new(client_tls);
+
+    let sec_state = dir.join("secondary-state");
+
+    // 1. Cold XoT AXFR over TLS/853.
+    let serial = pull_zone_with_tls_config(
+        &secondary_store,
+        &tsig_store,
+        "example.com.",
+        &sec_state,
+        client_tls.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serial, 200);
+    let z = secondary_store.get_zone("example.com.").unwrap();
+    assert_eq!(
+        z.get_rrset(
+            &canonical_name(&Name::from_ascii("www.example.com.").unwrap()),
+            RecordType::A
+        )
+        .unwrap()[0]
+            .data,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 55)))
+    );
+
+    // 2. Mutate primary (serial 200 -> 201) and pull incremental IXFR over TLS.
+    primary_resolver
+        .zones()
+        .add_record(
+            "example.com.",
+            Record::from_rdata(
+                Name::from_ascii("xot-new.example.com.").unwrap(),
+                120,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 88))),
+            ),
+        )
+        .unwrap();
+    let serial2 = pull_zone_with_tls_config(
+        &secondary_store,
+        &tsig_store,
+        "example.com.",
+        &sec_state,
+        client_tls,
+    )
+    .await
+    .unwrap();
+    assert_eq!(serial2, 201);
+    let z2 = secondary_store.get_zone("example.com.").unwrap();
+    assert!(
+        z2.get_rrset(
+            &canonical_name(&Name::from_ascii("xot-new.example.com.").unwrap()),
+            RecordType::A
+        )
+        .is_some()
+    );
+
+    let _ = stop_tx.send(true);
+    tasks.abort_all();
     let _ = std::fs::remove_dir_all(&dir);
 }

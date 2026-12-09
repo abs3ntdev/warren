@@ -41,7 +41,7 @@ async fn start(single_file: bool) -> (std::path::PathBuf, Arc<Server>, String) {
     } else {
         dir.clone()
     };
-    let server = Server::start(Config::load(&path).unwrap(), Some(path))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap();
     let base = format!("http://{}/api/v1/backups", server.http_addr.unwrap());

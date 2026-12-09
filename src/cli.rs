@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 
 use crate::config::{self, Config};
 use crate::control;
-use crate::server::Server;
 
 #[derive(Parser, Debug)]
 #[command(name = "warren", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("WARREN_GIT_SHA"), ")"), about = "Split-horizon DNS server")]
@@ -526,69 +525,7 @@ fn human_explain(v: &Value) -> String {
     out.trim_end().to_string()
 }
 
-/// Add `verdict` and, for blocks, a `suggestion` command to an explain result.
-pub(crate) fn with_suggestion(mut v: Value) -> Value {
-    let decided = v
-        .get("decided_by")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let step = v
-        .get("steps")
-        .and_then(|s| s.as_array())
-        .and_then(|s| {
-            s.iter()
-                .rev()
-                .find(|st| st.get("stage").and_then(|x| x.as_str()) == Some(&decided))
-        })
-        .cloned();
-    let decision = step
-        .as_ref()
-        .and_then(|s| s.get("decision"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let rule = step
-        .as_ref()
-        .and_then(|s| s.get("rule"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let name = v
-        .get("name")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let group = v.get("group").and_then(|x| x.as_str()).map(String::from);
-    let blocked = decided == "blocking" || (decided == "temp_rules" && decision == "nxdomain");
-    let verdict = match (decided.as_str(), decision.as_str()) {
-        ("blocking", "cname") => format!("BLOCKED via CNAME chain by {rule}"),
-        ("blocking", "ip") => format!("BLOCKED: answer IP in {rule}"),
-        ("blocking", _) => format!("BLOCKED by {rule}"),
-        ("temp_rules", "nxdomain") => format!("BLOCKED by temporary rule {rule}"),
-        ("acl", _) => "DROPPED by the ACL (client not allowed or query refused)".to_string(),
-        ("", _) => "no decision".to_string(),
-        (st, d) => format!(
-            "{d} via {st}{}",
-            if rule.is_empty() {
-                String::new()
-            } else {
-                format!(" ({rule})")
-            }
-        ),
-    };
-    if let Some(o) = v.as_object_mut() {
-        o.insert("verdict".into(), json!(verdict));
-        if blocked {
-            let g = group.map(|g| format!(" --group {g}")).unwrap_or_default();
-            o.insert(
-                "suggestion".into(),
-                json!(format!("warren allow {name} --for 1h{g}")),
-            );
-        }
-    }
-    v
-}
+pub use crate::control::with_suggestion;
 
 fn human_why(v: &Value) -> String {
     let mut out = format!(
@@ -653,7 +590,7 @@ fn human_top(v: &Value, blocked: bool) -> String {
 
 async fn serve(cli: &Cli) -> Result<()> {
     let cfg = Config::load(&cli.config)?;
-    let server = Server::start(cfg, Some(cli.config.clone())).await?;
+    let server = crate::server::start(cfg, Some(cli.config.clone())).await?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     loop {

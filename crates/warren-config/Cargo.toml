@@ -1,0 +1,23 @@
+[package]
+name = "warren-config"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+dns-stamp-parser.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hickory-proto.workspace = true
+http.workspace = true
+idna.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+jsonc-parser.workspace = true
+psl.workspace = true
+rustls-pki-types.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

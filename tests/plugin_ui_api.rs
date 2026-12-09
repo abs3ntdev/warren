@@ -45,7 +45,7 @@ async fn start(reg_port: u16) -> (std::path::PathBuf, Arc<Server>, String) {
         ),
     )
     .unwrap();
-    let server = Server::start(Config::load(&path).unwrap(), Some(path))
+    let server = warren::server::start(Config::load(&path).unwrap(), Some(path))
         .await
         .unwrap();
     let base = format!("http://{}/api/v1", server.http_addr.unwrap());
