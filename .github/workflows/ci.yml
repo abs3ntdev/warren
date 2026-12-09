@@ -94,6 +94,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: clippy
+          cache-all-crates: true
       - run: cargo clippy --all-targets -- -D warnings
       - run: shellcheck deploy/sync.sh deploy/keepalived/*.sh
 
@@ -126,6 +127,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ steps.plugin-cache.outputs.workspaces }}
+          cache-all-crates: true
       # mold: much faster linking of the many large wasmtime test binaries.
       - uses: rui314/setup-mold@v1
       - uses: acifani/setup-tinygo@v2
@@ -239,6 +241,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ steps.plugin-cache.outputs.workspaces }}
+          cache-all-crates: true
       - run: |
           python3 scripts/plugins.py build
           sha256sum plugins/dist/*.wasm
@@ -306,6 +309,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          cache-all-crates: true
       - uses: mlugg/setup-zig@v2
       - uses: taiki-e/install-action@v2
         with:
