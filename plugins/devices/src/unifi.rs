@@ -171,7 +171,8 @@ pub fn label(name: &str) -> Option<String> {
 }
 
 /// Built-in DoH / DoT provider hostnames (shared with the host's `builtin:encrypted-dns`).
-pub const ENCRYPTED_DNS: &str = include_str!("../../../src/blocking/encrypted_dns.txt");
+pub const ENCRYPTED_DNS: &str =
+    include_str!("../../../crates/warren-blocking/src/encrypted_dns.txt");
 pub const FIREFOX_CANARY: &str = "use-application-dns.net";
 
 pub fn encrypted_set() -> BTreeSet<&'static str> {
