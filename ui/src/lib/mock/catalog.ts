@@ -2,7 +2,7 @@
 // GET /blocklists/overlap, GET /blocklists/test). Shapes mirror src/api/catalog.rs and were checked
 // against a live server (Tower, 2026-12-02). The catalog data is the server's embedded file.
 
-import raw from '../../../../src/blocking/catalog.jsonc?raw';
+import raw from '../../../../crates/warren-config/src/catalog.jsonc?raw';
 import type { BlockList, Explain, Group } from '../types';
 import type { Catalog, CatalogList, CatalogProvider } from '../catalog';
 
