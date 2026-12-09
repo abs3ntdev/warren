@@ -29,7 +29,7 @@ pub mod zones;
 
 pub use rewrites::Rewrite;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1419,30 +1419,85 @@ pub async fn explain(state: &AppState, q: ExplainQuery) -> ApiResult<ApiResponse
 
 pub fn upstreams(state: &AppState) -> Value {
     let cfg = state.cfg();
-    let labels: Vec<String> = cfg
-        .upstream
-        .servers
-        .iter()
-        .chain(&cfg.upstream.fallback_servers)
-        .filter_map(|s| crate::upstream::Upstream::parse(s).ok())
-        .map(|u| u.label())
-        .collect();
+    let mut entries: Vec<(String, &'static str)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |servers: &[String], role: &'static str| {
+        for s in servers {
+            if let Ok(u) = crate::upstream::Upstream::parse(s) {
+                let label = u.label();
+                if seen.insert(label.clone()) {
+                    entries.push((label, role));
+                }
+            }
+        }
+    };
+    match cfg.upstream.mode {
+        crate::config::UpstreamMode::Forward => {
+            push(&cfg.upstream.servers, "primary");
+            push(&cfg.upstream.fallback_servers, "fallback");
+        }
+        crate::config::UpstreamMode::Recursive => {
+            push(&cfg.upstream.fallback_servers, "fallback");
+            push(&cfg.upstream.servers, "inactive");
+        }
+    }
+    let labels: Vec<String> = entries.iter().map(|(l, _)| l.clone()).collect();
     let b = crate::upstream::score::board();
     let mut rows = serde_json::to_value(b.rows(&labels)).unwrap_or_default();
-    for r in rows.as_array_mut().into_iter().flatten() {
+    for (r, (_, role)) in rows
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(entries.iter())
+    {
         let dnssec = crate::upstream::dnssec::status(r["upstream"].as_str().unwrap_or_default());
         r["dnssec"] = serde_json::to_value(dnssec).unwrap_or_default();
+        r["role"] = json!(role);
     }
     let pools: Vec<String> = cfg.upstream.pools.keys().cloned().collect();
-    json!({"strategy": cfg.upstream.strategy, "divergence_total": b.divergence_total(), "dnssec_check": cfg.upstream.dnssec_check.enabled, "upstreams": rows, "pools": pools})
+    let mut forwarder_seen = HashSet::new();
+    let mut forwarder_servers = Vec::new();
+    for f in &cfg.forwarders {
+        for s in &f.servers {
+            if let Ok(u) = crate::upstream::Upstream::parse(s) {
+                let label = u.label();
+                if forwarder_seen.insert(label.clone()) {
+                    forwarder_servers.push(label);
+                }
+            }
+        }
+    }
+    let mut pool_seen = HashSet::new();
+    let mut pool_servers = Vec::new();
+    for pool in cfg.upstream.pools.values() {
+        for s in pool.servers.iter().chain(&pool.fallback_servers) {
+            if let Ok(u) = crate::upstream::Upstream::parse(s) {
+                let label = u.label();
+                if pool_seen.insert(label.clone()) {
+                    pool_servers.push(label);
+                }
+            }
+        }
+    }
+    json!({
+        "mode": cfg.upstream.mode,
+        "strategy": cfg.upstream.strategy,
+        "divergence_total": b.divergence_total(),
+        "dnssec_check": cfg.upstream.dnssec_check.enabled,
+        "upstreams": rows,
+        "pools": pools,
+        "forwarder_servers": forwarder_servers,
+        "pool_servers": pool_servers,
+    })
 }
 
 pub fn recursor_status(state: &AppState) -> RecursorApiResp {
     let cfg = state.cfg();
     let snapshot = state.server.resolver.recursor().map(|r| r.snapshot());
     let cache = state.server.resolver.cache().stats();
-    let total = cache.hits.saturating_add(cache.misses);
-    let cache_hit_ratio = (total > 0).then(|| cache.hits as f64 / total as f64);
+    let hits = cache.hits.saturating_add(cache.stale_hits);
+    let total = hits.saturating_add(cache.misses);
+    let cache_hit_ratio = (total > 0).then(|| hits as f64 / total as f64);
     RecursorApiResp {
         enabled: snapshot.is_some(),
         mode: cfg.upstream.mode,

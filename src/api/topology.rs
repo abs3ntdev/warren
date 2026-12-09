@@ -36,6 +36,8 @@ pub struct Topology {
     pub cache: CacheInfo,
     /// Same body as `GET /upstreams`.
     pub upstream: Value,
+    /// Same body as `GET /recursor`.
+    pub recursor: super::RecursorApiResp,
     pub plugins: Vec<PluginNode>,
     /// Plugin backing `/querylog/*`, if configured.
     pub querylog_plugin: Option<String>,
@@ -250,6 +252,7 @@ pub async fn topology(state: &AppState) -> Topology {
             misses: cs.misses,
         },
         upstream: super::upstreams(state),
+        recursor: super::recursor_status(state),
         plugins,
         querylog_plugin: super::querylog_plugin(&cfg),
         devices_plugin: super::has_plugin(&cfg, &cfg.api.devices_plugin)

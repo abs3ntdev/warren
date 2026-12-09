@@ -1,6 +1,6 @@
 // Wire shape of `GET /api/v1/topology` (docs/API.md, `Topology` in docs/api.schema.json).
 
-import type { BlockList, UpstreamRow } from '../types';
+import type { BlockList, RecursorStatus, UpstreamMode, UpstreamRow } from '../types';
 
 export interface ProviderStatus {
 	/** `ok`, `cached`, `stale`, `error` or `starting`. */
@@ -65,7 +65,15 @@ export interface Topology {
 	providers: Record<string, ProviderStatus>;
 	blocklists: BlockList[];
 	cache: { enabled: boolean; max_entries: number; entries: number; hits: number; stale_hits: number; misses: number };
-	upstream: { strategy: string; divergence_total: number; upstreams: UpstreamRow[] };
+	upstream: {
+		mode?: UpstreamMode;
+		strategy: string;
+		divergence_total: number;
+		upstreams: UpstreamRow[];
+		forwarder_servers?: string[];
+		pool_servers?: string[];
+	};
+	recursor?: RecursorStatus;
 	plugins: TopoPlugin[];
 	querylog_plugin: string | null;
 	devices_plugin: string | null;

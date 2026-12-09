@@ -126,7 +126,7 @@
 	const snippet = (v: unknown) => JSON.stringify(v, null, 2);
 </script>
 
-<PageHeader title="Topology" sub="How a query is answered: listeners → pipeline → upstreams, with every source feeding each stage.">
+<PageHeader title="Topology" sub={t?.recursor?.enabled || t?.upstream.mode === 'recursive' ? 'How a query is answered: listeners → pipeline → recursor, with every source feeding each stage.' : 'How a query is answered: listeners → pipeline → upstreams, with every source feeding each stage.'}>
 	{#snippet actions()}
 		<button class="btn" onclick={() => map?.fit()} aria-label="Fit to screen">⤢ Fit</button>
 		<button class="btn" onclick={() => map?.zoom(1.25)} aria-label="Zoom in">＋</button>

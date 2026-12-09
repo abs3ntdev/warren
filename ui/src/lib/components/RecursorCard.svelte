@@ -59,7 +59,7 @@
 					</dd>
 				</div>
 				<div>
-					<dt class="text-muted">Cache hit ratio</dt>
+					<dt class="text-muted" title="Share of DNS queries served from Warren's front-end response cache">Resolver cache hit ⓘ</dt>
 					<dd class="mt-0.5 text-base font-semibold text-cache tabular-nums">{hitPct}</dd>
 				</div>
 				<div>
@@ -92,7 +92,7 @@
 					<dd class="mt-1 text-lg font-semibold tabular-nums">{fmtInt(snap.queries_total)}</dd>
 				</div>
 				<div class="rounded-lg border border-line bg-panel2/40 p-2.5">
-					<dt class="text-muted">Cache hit ratio</dt>
+					<dt class="text-muted" title="Share of DNS queries served from Warren's front-end response cache">Resolver cache hit ⓘ</dt>
 					<dd class="mt-1 text-lg font-semibold text-cache tabular-nums">{hitPct}</dd>
 				</div>
 				<div class="rounded-lg border border-line bg-panel2/40 p-2.5">

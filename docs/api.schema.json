@@ -6172,6 +6172,10 @@
             "null"
           ]
         },
+        "recursor": {
+          "$ref": "#/$defs/RecursorApiResp",
+          "description": "Same body as `GET /recursor`."
+        },
         "rewrites": {
           "additionalProperties": {
             "format": "uint",
@@ -6227,6 +6231,7 @@
         "blocklists",
         "cache",
         "upstream",
+        "recursor",
         "plugins",
         "decisions",
         "cluster"

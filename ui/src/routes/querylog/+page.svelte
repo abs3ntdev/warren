@@ -269,7 +269,7 @@
 						<dt class="text-muted">Type / rcode</dt><dd>{qtypeName(r.qtype)} · {rcodeName(r.rcode)}</dd>
 						<dt class="text-muted">Decided by</dt><dd class="font-mono">{r.stage}:{r.action}</dd>
 						<dt class="text-muted">Rule</dt><dd class="font-mono break-all">{r.rule ?? '–'}</dd>
-						<dt class="text-muted">Upstream</dt><dd class="font-mono break-all">{r.upstream ?? '–'}</dd>
+						<dt class="text-muted">{r.upstream === 'recursive' ? 'Resolver' : 'Upstream'}</dt><dd class="break-all {r.upstream === 'recursive' ? '' : 'font-mono'}">{#if r.upstream === 'recursive'}Built-in recursor <span class="chip ml-1 bg-accent/15 text-accent">recursor</span>{:else}{r.upstream ?? '–'}{/if}</dd>
 						<dt class="text-muted">Answer</dt><dd class="font-mono break-all">{r.answer.length ? r.answer.join(', ') : '–'}</dd>
 						<dt class="text-muted">Took</dt><dd>{fmtDuration(r.duration_us)}</dd>
 					</dl>

@@ -374,7 +374,7 @@ impl LocalRecursor {
 
         let root_ns = Query::query(Name::root(), RecordType::NS);
         match self
-            .query(&root_ns, self.dnssec, false, PRIME_TIMEOUT)
+            .query_inner(&root_ns, self.dnssec, false, PRIME_TIMEOUT, false)
             .await
         {
             Ok(_) => ok += 1,
@@ -382,7 +382,10 @@ impl LocalRecursor {
         }
         if self.dnssec {
             let root_dnskey = Query::query(Name::root(), RecordType::DNSKEY);
-            match self.query(&root_dnskey, true, false, PRIME_TIMEOUT).await {
+            match self
+                .query_inner(&root_dnskey, true, false, PRIME_TIMEOUT, false)
+                .await
+            {
                 Ok(_) => ok += 1,
                 Err(_) => failed += 1,
             }
@@ -405,7 +408,9 @@ impl LocalRecursor {
                     return false;
                 };
                 let q = Query::query(name, RecordType::NS);
-                rec.query(&q, dnssec, false, PRIME_TIMEOUT).await.is_ok()
+                rec.query_inner(&q, dnssec, false, PRIME_TIMEOUT, false)
+                    .await
+                    .is_ok()
             });
         }
         while let Some(res) = set.join_next().await {
@@ -449,7 +454,20 @@ impl LocalRecursor {
         cd: bool,
         timeout: Duration,
     ) -> Result<Message> {
-        self.stats.queries_total.fetch_add(1, Ordering::Relaxed);
+        self.query_inner(q, dnssec_ok, cd, timeout, true).await
+    }
+
+    async fn query_inner(
+        &self,
+        q: &Query,
+        dnssec_ok: bool,
+        cd: bool,
+        timeout: Duration,
+        record_stats: bool,
+    ) -> Result<Message> {
+        if record_stats {
+            self.stats.queries_total.fetch_add(1, Ordering::Relaxed);
+        }
 
         let mut query = q.clone();
         if !query.name.is_fqdn() {
@@ -471,7 +489,9 @@ impl LocalRecursor {
         {
             Ok(res) => res,
             Err(_) => {
-                self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
+                if record_stats {
+                    self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(anyhow!(
                     "recursive query timed out after {} ms",
                     timeout.as_millis()
@@ -489,15 +509,21 @@ impl LocalRecursor {
                         )
                         .await
                     {
-                        self.stats
-                            .dnssec_ds_fallback
-                            .fetch_add(1, Ordering::Relaxed);
+                        if record_stats {
+                            self.stats
+                                .dnssec_ds_fallback
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         return Ok(fallback);
                     }
-                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    if record_stats {
+                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(out);
                 }
-                self.record_answer_outcome(&out);
+                if record_stats {
+                    self.record_answer_outcome(&out);
+                }
                 Ok(out)
             }
             Err(RecursorError::Negative(auth)) => {
@@ -522,15 +548,21 @@ impl LocalRecursor {
                         )
                         .await
                     {
-                        self.stats
-                            .dnssec_ds_fallback
-                            .fetch_add(1, Ordering::Relaxed);
+                        if record_stats {
+                            self.stats
+                                .dnssec_ds_fallback
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         return Ok(fallback);
                     }
-                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    if record_stats {
+                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(out);
                 }
-                self.record_answer_outcome(&out);
+                if record_stats {
+                    self.record_answer_outcome(&out);
+                }
                 Ok(out)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(nr)))) => {
@@ -550,15 +582,21 @@ impl LocalRecursor {
                         )
                         .await
                     {
-                        self.stats
-                            .dnssec_ds_fallback
-                            .fetch_add(1, Ordering::Relaxed);
+                        if record_stats {
+                            self.stats
+                                .dnssec_ds_fallback
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         return Ok(fallback);
                     }
-                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    if record_stats {
+                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(out);
                 }
-                self.record_answer_outcome(&out);
+                if record_stats {
+                    self.record_answer_outcome(&out);
+                }
                 Ok(out)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::Nsec {
@@ -571,8 +609,10 @@ impl LocalRecursor {
                             resolve_cross_zone_cname_negative(rec, &query, dnssec_ok, cd, deadline)
                                 .await
                     {
-                        self.stats.cname_revalidated.fetch_add(1, Ordering::Relaxed);
-                        self.record_answer_outcome(&msg);
+                        if record_stats {
+                            self.stats.cname_revalidated.fetch_add(1, Ordering::Relaxed);
+                            self.record_answer_outcome(&msg);
+                        }
                         return Ok(msg);
                     }
                     if let Some(unchecked) = &self.unchecked
@@ -581,12 +621,16 @@ impl LocalRecursor {
                         )
                         .await
                     {
-                        self.stats
-                            .dnssec_ds_fallback
-                            .fetch_add(1, Ordering::Relaxed);
+                        if record_stats {
+                            self.stats
+                                .dnssec_ds_fallback
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         return Ok(fallback);
                     }
-                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    if record_stats {
+                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(empty_response(&query, ResponseCode::ServFail, cd));
                 }
                 let mut msg = response.into_message();
@@ -600,7 +644,9 @@ impl LocalRecursor {
                 if !dnssec_ok {
                     strip_dnssec_records(&mut msg.authorities);
                 }
-                self.record_answer_outcome(&msg);
+                if record_stats {
+                    self.record_answer_outcome(&msg);
+                }
                 Ok(msg)
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::DnssecBogus))) => {
@@ -610,23 +656,31 @@ impl LocalRecursor {
                         retry_if_provably_insecure(rec, unchecked, &query, dnssec_ok, cd, deadline)
                             .await
                 {
-                    self.stats
-                        .dnssec_ds_fallback
-                        .fetch_add(1, Ordering::Relaxed);
+                    if record_stats {
+                        self.stats
+                            .dnssec_ds_fallback
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(fallback);
                 }
-                self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                if record_stats {
+                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(empty_response(&query, ResponseCode::ServFail, cd))
             }
             Err(RecursorError::Net(NetError::Dns(DnsError::ResponseCode(rc))))
                 if rc != ResponseCode::ServFail =>
             {
                 let out = empty_response(&query, rc, cd);
-                self.record_answer_outcome(&out);
+                if record_stats {
+                    self.record_answer_outcome(&out);
+                }
                 Ok(out)
             }
             Err(e) => {
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                if record_stats {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(anyhow!("recursive resolution failed: {e}"))
             }
         }

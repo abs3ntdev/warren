@@ -190,9 +190,12 @@ export interface LogSpool {
 }
 
 export type BreakerState = 'closed' | 'open' | 'half_open';
+export type UpstreamMode = 'forward' | 'recursive';
+export type UpstreamRole = 'primary' | 'fallback' | 'inactive';
 
 export interface UpstreamRow {
 	upstream: string;
+	role?: UpstreamRole;
 	state: BreakerState;
 	score: number;
 	latency_ms: number | null;
@@ -255,16 +258,20 @@ export interface RecursorSnapshot {
 
 export interface RecursorApiResp {
 	enabled: boolean;
-	mode: 'forward' | 'recursive';
+	mode: UpstreamMode;
 	snapshot: RecursorSnapshot | null;
 	cache_hit_ratio: number | null;
 }
+export type RecursorStatus = RecursorApiResp;
 
 export interface Upstreams {
+	mode?: UpstreamMode;
 	strategy: string;
 	divergence_total: number;
 	upstreams: UpstreamRow[];
 	pools?: string[];
+	forwarder_servers?: string[];
+	pool_servers?: string[];
 }
 
 export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';

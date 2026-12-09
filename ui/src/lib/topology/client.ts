@@ -2,7 +2,7 @@
 // it (404) get the same shape assembled from older read endpoints, flagged with `partial`.
 
 import { ApiError, BASE, getToken, handleUnauthorized, mockEnabled } from '../api';
-import type { BlockList, Device, Explain, Group, Rewrite, Status, TempRule, Upstreams } from '../types';
+import type { BlockList, Device, Explain, Group, RecursorStatus, Rewrite, Status, TempRule, Upstreams } from '../types';
 import type { ProviderStatus, TopoPlugin, Topology } from './types';
 
 async function get<T>(path: string): Promise<T> {
@@ -54,7 +54,7 @@ type Cfg = {
 
 async function assemble(): Promise<Topology> {
 	const opt = <T>(p: Promise<T>, d: T) => p.catch(() => d);
-	const [st, ups, groups, lists, rewrites, plugins, temp, cfgDoc] = await Promise.all([
+	const [st, ups, groups, lists, rewrites, plugins, temp, cfgDoc, rec] = await Promise.all([
 		get<Status & { rewrites_suppressed_by_provider?: Record<string, number> }>('/status'),
 		get<Upstreams>('/upstreams'),
 		get<Group[]>('/groups'),
@@ -62,7 +62,8 @@ async function assemble(): Promise<Topology> {
 		get<Rewrite[]>('/rewrites'),
 		opt(get<(TopoPlugin & Record<string, unknown>)[]>('/plugins'), []),
 		opt(get<TempRule[]>('/temp-rules'), []),
-		opt(get<{ text: string | null; files: Record<string, string> }>('/config'), null)
+		opt(get<{ text: string | null; files: Record<string, string> }>('/config'), null),
+		opt(get<RecursorStatus>('/recursor'), undefined)
 	]);
 	let cfg: Cfg = {};
 	for (const t of cfgDoc ? (cfgDoc.text ? [cfgDoc.text] : Object.values(cfgDoc.files)) : []) {
@@ -110,6 +111,7 @@ async function assemble(): Promise<Topology> {
 		blocklists: lists,
 		cache: { enabled: cfg.cache?.enabled ?? true, max_entries: cfg.cache?.max_entries ?? 0, ...st.cache },
 		upstream: ups,
+		recursor: rec,
 		plugins: plugins.map((p) => ({ name: p.name, enabled: p.enabled, provider: p.provider, exports: p.exports ?? [], load_error: p.load_error, status: p.status, breaker: p.breaker ?? null })),
 		querylog_plugin: st.querylog ? (plugins.find((p) => p.name.includes('querylog'))?.name ?? 'querylog') : null,
 		devices_plugin: st.devices ? 'devices' : null,

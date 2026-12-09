@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
-	import type { BlockList, BlockResponseMode, Group, GroupDefaultAction, SafeSearchConfig, SafeSearchYoutube, Schedule, Weekday } from '#lib/types.ts';
+	import type { BlockList, BlockResponseMode, Group, GroupDefaultAction, SafeSearchConfig, SafeSearchYoutube, Schedule, UpstreamMode, Weekday } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import TagInput from '#lib/components/TagInput.svelte';
@@ -22,6 +22,7 @@
 	let lists = $state<BlockList[]>([]);
 	let services = $state<string[]>([]);
 	let pools = $state<string[]>([]);
+	let upstreamMode = $state<UpstreamMode | null>(null);
 	let error = $state('');
 
 	let editOpen = $state(false);
@@ -51,6 +52,7 @@
 			lists = l;
 			services = s;
 			pools = u?.pools ?? [];
+			upstreamMode = u?.mode ?? null;
 		} catch (e) {
 			error = errText(e);
 		}
@@ -351,7 +353,7 @@
 						value={edit.upstream ?? ''}
 						onchange={(e) => edit && (edit.upstream = e.currentTarget.value || null)}
 					>
-						<option value="">Default upstreams</option>
+						<option value="">{upstreamMode === 'recursive' ? 'Default (recursive)' : 'Default resolver'}</option>
 						{#each poolOptions as p (p)}<option value={p}>{p}</option>{/each}
 					</select>
 				</label>

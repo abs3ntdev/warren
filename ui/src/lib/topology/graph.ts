@@ -345,18 +345,34 @@ export function buildGraph(cur: Sample, prev: Sample | null, devices: Device[]):
 		],
 		links: [{ label: 'Settings', href: '/settings' }, qlog({ result: 'cached' })]
 	});
+	const isRecursive = Boolean(t.recursor?.enabled || t.upstream.mode === 'recursive');
+	const recSnap = t.recursor?.enabled ? t.recursor.snapshot : null;
 	const ups = t.upstream.upstreams;
-	const healthy = ups.filter((u) => u.state === 'closed').length;
+	const activeUps = ups.filter((u) => u.role !== 'inactive');
+	const fallbackUps = activeUps.filter((u) => u.role === 'fallback' || (isRecursive && !u.role));
+	const inactiveUps = ups.filter((u) => u.role === 'inactive');
+	const healthy = activeUps.filter((u) => u.state === 'closed').length;
 	stage('upstream', {
-		title: 'Upstreams',
-		sub: `${t.upstream.strategy} · ${healthy}/${ups.length} healthy`,
+		title: isRecursive ? 'Resolution' : 'Upstreams',
+		sub: isRecursive
+			? `recursive · DNSSEC ${recSnap?.dnssec ? 'on' : 'off'}${fallbackUps.length ? ` · ${fallbackUps.length} fallback` : ''}`
+			: `${t.upstream.strategy} · ${healthy}/${activeUps.length} healthy`,
 		badge: lookRate !== undefined && hitRate !== undefined ? fmtRate(Math.max(0, lookRate - hitRate)) : undefined,
-		health: healthy === ups.length ? 'ok' : healthy ? 'warn' : 'error',
-		stats: [
-			['strategy', t.upstream.strategy],
-			['answer divergences', fmtN(t.upstream.divergence_total)],
-			['servfail since start', haveDecisions ? fmtN(decidedAction(t, 'upstream', /servfail/)) : 'n/a']
-		],
+		health: isRecursive ? (recSnap && !recSnap.primed ? 'warn' : 'ok') : healthy === activeUps.length ? 'ok' : healthy ? 'warn' : 'error',
+		stats: isRecursive
+			? [
+					['mode', 'recursive'],
+					['DNSSEC', recSnap ? (recSnap.dnssec ? 'on' : 'off') : 'n/a'],
+					...(recSnap ? ([['recursive queries', fmtN(recSnap.queries_total)], ['timeouts / errors', `${fmtN(recSnap.timeouts)} / ${fmtN(recSnap.errors)}`]] as [string, string][]) : []),
+					...(fallbackUps.length ? ([['fallback upstreams', `${fallbackUps.length} (${t.upstream.strategy})`]] as [string, string][]) : []),
+					...(inactiveUps.length ? ([['inactive servers', String(inactiveUps.length)]] as [string, string][]) : []),
+					['servfail since start', haveDecisions ? fmtN(decidedAction(t, 'upstream', /servfail/)) : 'n/a']
+				]
+			: [
+					['strategy', t.upstream.strategy],
+					['answer divergences', fmtN(t.upstream.divergence_total)],
+					['servfail since start', haveDecisions ? fmtN(decidedAction(t, 'upstream', /servfail/)) : 'n/a']
+				],
 		links: [{ label: 'Upstreams', href: '/upstreams' }, qlog({ result: 'allowed' }), qlog({ result: 'error' })].map((l, i) => (i === 2 ? { ...l, label: 'Query log (errors)' } : l))
 	});
 	for (let i = 0; i + 1 < SPINE.length; i++) {
@@ -455,22 +471,50 @@ export function buildGraph(cur: Sample, prev: Sample | null, devices: Device[]):
 		edge('forwarder', id, { dashed: true });
 	}
 
-	// ---- upstreams
+	// ---- upstreams (and built-in recursor in recursive mode)
+	if (isRecursive) {
+		const recRate = recSnap && prev?.t.recursor?.snapshot ? rate(recSnap.queries_total, prev.t.recursor.snapshot.queries_total) : undefined;
+		node({
+			id: 'up:recursive',
+			kind: 'upstream',
+			title: 'Built-in recursor',
+			sub: recSnap
+				? `iterative · DNSSEC ${recSnap.dnssec ? 'on' : 'off'}${recSnap.ipv4_only_mode && recSnap.ipv4_only_mode !== 'off' ? ' · IPv4-only' : ''}`
+				: 'iterative recursive resolver',
+			badge: recRate !== undefined ? fmtRate(recRate) : recSnap ? `${fmtN(recSnap.queries_total)} q` : undefined,
+			health: recSnap ? (recSnap.primed ? 'ok' : 'warn') : 'ok',
+			status: recSnap ? (recSnap.primed ? 'primed' : 'priming') : 'recursive',
+			stats: recSnap
+				? [
+						['queries', fmtN(recSnap.queries_total)],
+						['DNSSEC secure / insecure / bogus', `${fmtN(recSnap.dnssec_secure)} / ${fmtN(recSnap.dnssec_insecure)} / ${fmtN(recSnap.dnssec_bogus)}`],
+						['timeouts / errors', `${fmtN(recSnap.timeouts)} / ${fmtN(recSnap.errors)}`],
+						['roots primed', `${recSnap.prime_ok}/${recSnap.prime_ok + recSnap.prime_failed || recSnap.roots}`],
+						['caches (NS / rec / val)', `${fmtN(recSnap.ns_cache_size)} / ${fmtN(recSnap.record_cache_size)} / ${fmtN(recSnap.validation_cache_size)}`]
+					]
+				: [['mode', 'recursive']],
+			links: [{ label: 'Upstreams', href: '/upstreams' }, qlog({ result: 'allowed' })]
+		});
+		edge('upstream', 'up:recursive', { rate: recRate, label: recRate !== undefined ? fmtRate(recRate) : undefined });
+		edge('up:recursive', 'answer', { rate: recRate });
+	}
 	const pu = new Map((prev?.t.upstream.upstreams ?? []).map((u) => [u.upstream, u.queries]));
-	for (const u of ups) {
+	for (const u of activeUps) {
 		const r = pu.has(u.upstream) ? rate(u.queries, pu.get(u.upstream)!) : undefined;
+		const isFallback = u.role === 'fallback' || (isRecursive && !u.role);
 		const id = `up:${u.upstream}`;
 		node({
 			id,
 			kind: 'upstream',
 			title: u.upstream.replace(/^[a-z]+:\/\//, '').replace(/#.*/, ''),
-			sub: `${u.upstream.split(':')[0]}${u.upstream.includes('#') ? ` · ${u.upstream.split('#')[1]}` : ''}`,
-			badge: u.latency_ms != null ? `${u.latency_ms.toFixed(0)} ms` : undefined,
-			health: u.state === 'closed' ? 'ok' : u.state === 'half_open' ? 'warn' : 'error',
-			status: u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected (circuit open)' : 'half-open probe',
+			sub: `${isFallback ? 'fallback · ' : ''}${u.upstream.split(':')[0]}${u.upstream.includes('#') ? ` · ${u.upstream.split('#')[1]}` : ''}`,
+			badge: u.latency_ms != null ? `${u.latency_ms.toFixed(0)} ms` : isFallback ? 'fallback' : undefined,
+			health: u.state === 'closed' ? (isFallback && u.queries === 0 ? 'idle' : 'ok') : u.state === 'half_open' ? 'warn' : 'error',
+			status: `${isFallback ? 'fallback · ' : ''}${u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected (circuit open)' : 'half-open probe'}`,
 			stats: [
+				...(u.role || isFallback ? ([['role', isFallback ? 'fallback' : u.role ?? 'primary']] as [string, string][]) : []),
 				['latency', u.latency_ms != null ? `${u.latency_ms.toFixed(1)} ms` : 'n/a'],
-				['score', u.score.toFixed(3)],
+				['score', u.latency_ms != null ? u.score.toFixed(3) : 'n/a'],
 				['queries', fmtN(u.queries)],
 				['errors / timeouts', `${(u.error_rate * 100).toFixed(1)}% / ${(u.timeout_rate * 100).toFixed(1)}%`],
 				['ejections', String(u.ejections)],
@@ -479,8 +523,8 @@ export function buildGraph(cur: Sample, prev: Sample | null, devices: Device[]):
 			],
 			links: [{ label: 'Upstreams', href: '/upstreams' }, qlog({ result: 'allowed' })]
 		});
-		edge('upstream', id, { rate: r, label: r !== undefined ? fmtRate(r) : undefined });
-		edge(id, 'answer', { rate: r });
+		edge('upstream', id, { dashed: isFallback, rate: r, label: r !== undefined ? fmtRate(r) : isFallback ? 'fallback' : undefined });
+		edge(id, 'answer', { dashed: isFallback, rate: r });
 	}
 
 	// ---- plugins with log / control hooks (query-log sink, devices, insights ...)
@@ -559,6 +603,7 @@ export function tracePath(g: Graph, e: Explain): TracePath {
 		}
 		if (s.stage === 'forwarder' && s.rule && ids.has(`fwd:${s.rule}`)) extra.push(['forwarder', `fwd:${s.rule}`]);
 		if (s.stage === 'upstream' && s.rule && ids.has(`up:${s.rule}`)) extra.push(['upstream', `up:${s.rule}`]);
+		else if (s.stage === 'upstream' && !s.rule && s.decision === 'recursive' && ids.has('up:recursive')) extra.push(['upstream', 'up:recursive']);
 	}
 	// Spine stages the trace skipped (temp_rules has no step without a rule) still lie on the path.
 	const last = path.filter((p) => (SPINE as readonly string[]).includes(p)).map((p) => SPINE.indexOf(p as (typeof SPINE)[number]));

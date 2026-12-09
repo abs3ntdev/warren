@@ -80,16 +80,24 @@
 	// Core fallbacks (counters since process start)
 	const c = $derived(core?.cache ?? overview?.cache);
 	const lookups = $derived(c ? c.hits + c.stale_hits + c.misses : null);
-	const upFailures = $derived(ups ? ups.upstreams.reduce((a, u) => a + u.failures, 0) : null);
-	const upQueries = $derived(ups ? ups.upstreams.reduce((a, u) => a + u.queries, 0) : 0);
+	const isRecursive = $derived(Boolean(recursor?.enabled || ups?.mode === 'recursive'));
+	const recErrors = $derived(recursor?.enabled && recursor.snapshot ? recursor.snapshot.errors + recursor.snapshot.timeouts : 0);
+	const recQueries = $derived(recursor?.enabled && recursor.snapshot ? recursor.snapshot.queries_total : 0);
+	const upFailures = $derived(
+		ups || (recursor?.enabled && recursor.snapshot)
+			? (ups ? ups.upstreams.reduce((a, u) => a + u.failures, 0) : 0) + recErrors
+			: null
+	);
+	const upQueries = $derived((ups ? ups.upstreams.reduce((a, u) => a + u.queries, 0) : 0) + recQueries);
 	const blockedDomains = $derived(core?.blocklist.unique ?? overview?.lists.reduce((a, l) => a + l.entries, 0) ?? null);
 	const coreTop = $derived(
 		core ? [...core.top_names.reduce((m, r) => m.set(r.name, (m.get(r.name) ?? 0) + r.count), new Map<string, number>())].sort((a, b) => b[1] - a[1]).map(([key, count]) => ({ key, count })) : []
 	);
 	const qps = $derived(stats && stats.series.length ? stats.series.slice(-3).reduce((a, p) => a + p.total, 0) / (Math.min(3, stats.series.length) * stats.bucket_secs) : 0);
 	const cacheHit = $derived(c ? fmtPct(c.hits + c.stale_hits, c.hits + c.stale_hits + c.misses) : '–');
+	const recLatency = $derived(core?.query_latency?.by_source.upstream?.p50_ms ?? null);
 	const avgLatency = $derived.by(() => {
-		const rows = ups?.upstreams.filter((u) => u.latency_ms != null) ?? [];
+		const rows = ups?.upstreams.filter((u) => u.role !== 'inactive' && u.latency_ms != null) ?? [];
 		const q = rows.reduce((a, r) => a + r.queries, 0);
 		return q ? rows.reduce((a, r) => a + (r.latency_ms ?? 0) * r.queries, 0) / q : null;
 	});
@@ -128,11 +136,15 @@
 		<Stat label="Blocked" value={blockedDomains == null ? '–' : fmtCompact(blockedDomains)} sub="domains on blocklists" tone="text-block" />
 	{/if}
 	<Stat label="Cache hit" value={cacheHit} sub={c ? `${fmtCompact(c.entries)} entries` : ''} tone="text-cache" />
-	<Stat label="Upstream latency" value={avgLatency == null ? '–' : `${avgLatency.toFixed(1)} ms`} sub="query-weighted avg" />
+	{#if isRecursive}
+		<Stat label="Recursive latency" value={recLatency == null ? '–' : `${recLatency.toFixed(1)} ms`} sub="p50 uncached" />
+	{:else}
+		<Stat label="Upstream latency" value={avgLatency == null ? '–' : `${avgLatency.toFixed(1)} ms`} sub="query-weighted avg" />
+	{/if}
 	{#if t}
 		<Stat label="Errors" value={fmtInt(t.error)} sub={`${fmtPct(t.error, t.total, 2)} SERVFAIL/dropped`} tone={t.error ? 'text-warn' : 'text-fg'} />
 	{:else}
-		<Stat label="Errors" value={upFailures == null ? '–' : fmtInt(upFailures)} sub={ups ? `${fmtPct(upFailures ?? 0, upQueries, 2)} upstream failures` : ''} tone={upFailures ? 'text-warn' : 'text-fg'} />
+		<Stat label="Errors" value={upFailures == null ? '–' : fmtInt(upFailures)} sub={upFailures != null ? `${fmtPct(upFailures, upQueries, 2)} ${isRecursive ? 'resolver failures' : 'upstream failures'}` : ''} tone={upFailures ? 'text-warn' : 'text-fg'} />
 	{/if}
 </div>
 
@@ -185,26 +197,30 @@
 	</div>
 {/if}
 
-<div class="card mt-4 overflow-x-auto p-0" data-testid="upstreams-card">
-	<div class="flex items-center justify-between px-4 pt-4 pb-2">
-		<h3 class="label">Upstreams {ups ? `· ${ups.strategy}` : ''}</h3>
-		<a href="/upstreams" class="text-xs text-accent hover:underline">details →</a>
+{#if ups?.upstreams.length}
+	<div class="card mt-4 overflow-x-auto p-0" data-testid="upstreams-card">
+		<div class="flex items-center justify-between px-4 pt-4 pb-2">
+			<h3 class="label">{isRecursive ? 'Fallback upstreams' : 'Upstreams'} · {ups.strategy}</h3>
+			<a href="/upstreams" class="text-xs text-accent hover:underline">details →</a>
+		</div>
+		<table class="tbl">
+			<thead><tr><th>Upstream</th><th>State</th><th class="text-right">Latency</th><th class="text-right">Errors</th><th class="text-right">Queries</th></tr></thead>
+			<tbody>
+				{#each ups.upstreams as u (u.upstream)}
+					<tr class={u.role === 'inactive' ? 'opacity-65' : ''}>
+						<td class="font-mono text-xs">
+							{u.upstream}{#if u.role === 'inactive'}<span class="chip ml-1.5 font-sans bg-panel2 text-muted">inactive</span>{:else if u.role === 'fallback' && !isRecursive}<span class="chip ml-1.5 font-sans bg-warn/15 text-warn">fallback</span>{/if}
+						</td>
+						<td><span class="chip {u.state === 'closed' ? 'bg-accent/15 text-accent' : u.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected' : 'probing'}</span></td>
+						<td class="text-right tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms.toFixed(1)} ms`}</td>
+						<td class="text-right tabular-nums">{fmtInt(u.failures)} <span class="text-muted">({(u.error_rate * 100).toFixed(1)}%)</span></td>
+						<td class="text-right tabular-nums">{fmtInt(u.queries)}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
 	</div>
-	<table class="tbl">
-		<thead><tr><th>Upstream</th><th>State</th><th class="text-right">Latency</th><th class="text-right">Errors</th><th class="text-right">Queries</th></tr></thead>
-		<tbody>
-			{#each ups?.upstreams ?? [] as u (u.upstream)}
-				<tr>
-					<td class="font-mono text-xs">{u.upstream}</td>
-					<td><span class="chip {u.state === 'closed' ? 'bg-accent/15 text-accent' : u.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected' : 'probing'}</span></td>
-					<td class="text-right tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms.toFixed(1)} ms`}</td>
-					<td class="text-right tabular-nums">{fmtInt(u.failures)} <span class="text-muted">({(u.error_rate * 100).toFixed(1)}%)</span></td>
-					<td class="text-right tabular-nums">{fmtInt(u.queries)}</td>
-				</tr>
-			{/each}
-		</tbody>
-	</table>
-</div>
+{/if}
 
 {#if rl?.clients.length}
 	<div class="card mt-4 overflow-x-auto p-0" data-testid="ratelimit-card">

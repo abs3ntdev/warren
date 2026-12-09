@@ -52,6 +52,7 @@ fn safe_addr(addr: SocketAddr) -> bool {
 
 fn targets(cfg: &Config, listeners: &[SocketAddr]) -> Vec<Value> {
     let mut result = Vec::new();
+    let recursive = cfg.upstream.mode == crate::config::UpstreamMode::Recursive;
     let groups = std::iter::once((
         "upstream".to_string(),
         "Configured upstream".to_string(),
@@ -70,6 +71,7 @@ fn targets(cfg: &Config, listeners: &[SocketAddr]) -> Vec<Value> {
         )
     }));
     for (group, label, servers) in groups {
+        let inactive = recursive && group == "upstream";
         for (i, target) in servers.iter().enumerate() {
             if let Ok(up) = Upstream::parse(target)
                 && up.literal_addr().is_none_or(safe_addr)
@@ -81,7 +83,12 @@ fn targets(cfg: &Config, listeners: &[SocketAddr]) -> Vec<Value> {
                     up.label()
                 };
                 if target.len() <= 512 {
-                    result.push(json!({"id": format!("{group}-{i}"), "label": format!("{label} {}", i + 1), "target": target}));
+                    let entry_label = if inactive {
+                        format!("{label} {} (inactive in recursive mode)", i + 1)
+                    } else {
+                        format!("{label} {}", i + 1)
+                    };
+                    result.push(json!({"id": format!("{group}-{i}"), "label": entry_label, "target": target}));
                 }
             }
         }
@@ -97,7 +104,12 @@ fn targets(cfg: &Config, listeners: &[SocketAddr]) -> Vec<Value> {
         }
         if safe_addr(addr) {
             for scheme in ["udp", "tcp"] {
-                result.push(json!({"id": format!("local-{i}-{scheme}"), "label": format!("This node ({scheme})"), "target": format!("{scheme}://{addr}")}));
+                let label = if recursive {
+                    format!("This node (recursive, {scheme})")
+                } else {
+                    format!("This node ({scheme})")
+                };
+                result.push(json!({"id": format!("local-{i}-{scheme}"), "label": label, "target": format!("{scheme}://{addr}")}));
             }
         }
     }
