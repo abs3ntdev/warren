@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -403,6 +404,123 @@ struct FetchOpts {
     ecs: Option<IpNet>,
 }
 
+/// Canonical SHA-256 fingerprint (truncated to `u64` little-endian) of all resolution-affecting
+/// configuration fields. Used to invalidate cached entries across config reloads and restarts.
+pub fn cache_policy_hash(cfg: &Config) -> u64 {
+    #[derive(Serialize)]
+    struct ForwarderPolicy<'a> {
+        zone: String,
+        adguard: Option<warren_config::AdguardMatch>,
+        servers: &'a [String],
+    }
+
+    #[derive(Serialize)]
+    struct RebindingPolicy {
+        enabled: bool,
+        private_domains: Vec<String>,
+    }
+
+    #[derive(Serialize)]
+    struct CacheTtlPolicy {
+        min_ttl: u32,
+        max_ttl: u32,
+        negative_ttl: u32,
+        serve_stale_secs: u64,
+    }
+
+    #[derive(Serialize)]
+    struct ZonePolicy<'a> {
+        name: String,
+        kind: ZoneKind,
+        views: &'a [String],
+        clients: &'a [String],
+    }
+
+    #[derive(Serialize)]
+    struct PolicyFingerprint<'a> {
+        upstream_mode: UpstreamMode,
+        upstream_servers: &'a [String],
+        upstream_fallback_servers: &'a [String],
+        upstream_bootstrap_servers: &'a [String],
+        upstream_strategy: UpstreamStrategy,
+        upstream_pools: &'a BTreeMap<String, warren_config::UpstreamPoolConfig>,
+        upstream_ecs: &'a Option<EcsConfig>,
+        upstream_recursor: &'a warren_config::RecursorConfig,
+        upstream_dnssec_check: &'a warren_config::DnssecCheckConfig,
+        forwarders: Vec<ForwarderPolicy<'a>>,
+        rebinding: RebindingPolicy,
+        cache: CacheTtlPolicy,
+        enabled_zones: Vec<ZonePolicy<'a>>,
+    }
+
+    let forwarders = cfg
+        .forwarders
+        .iter()
+        .map(|f| ForwarderPolicy {
+            zone: normalize(&f.zone),
+            adguard: f.adguard,
+            servers: &f.servers,
+        })
+        .collect();
+    let rebinding = RebindingPolicy {
+        enabled: cfg.rebinding.enabled,
+        private_domains: cfg
+            .rebinding
+            .private_domains
+            .iter()
+            .map(|d| normalize(d))
+            .collect(),
+    };
+    let mut enabled_zones: Vec<ZonePolicy<'_>> = cfg
+        .zones
+        .iter()
+        .filter(|z| z.enabled)
+        .map(|z| ZonePolicy {
+            name: normalize(&z.name),
+            kind: z.kind,
+            views: &z.views,
+            clients: &z.clients,
+        })
+        .collect();
+    enabled_zones.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+            .then_with(|| a.views.cmp(b.views))
+            .then_with(|| a.clients.cmp(b.clients))
+    });
+
+    let fp = PolicyFingerprint {
+        upstream_mode: cfg.upstream.mode,
+        upstream_servers: &cfg.upstream.servers,
+        upstream_fallback_servers: &cfg.upstream.fallback_servers,
+        upstream_bootstrap_servers: &cfg.upstream.bootstrap_servers,
+        upstream_strategy: cfg.upstream.strategy,
+        upstream_pools: &cfg.upstream.pools,
+        upstream_ecs: &cfg.upstream.ecs,
+        upstream_recursor: &cfg.upstream.recursor,
+        upstream_dnssec_check: &cfg.upstream.dnssec_check,
+        forwarders,
+        rebinding,
+        cache: CacheTtlPolicy {
+            min_ttl: cfg.cache.min_ttl,
+            max_ttl: cfg.cache.max_ttl,
+            negative_ttl: cfg.cache.negative_ttl,
+            serve_stale_secs: cfg.cache.serve_stale_secs,
+        },
+        enabled_zones,
+    };
+
+    let bytes =
+        serde_json::to_vec(&fp).expect("cache policy fingerprint serialization is infallible");
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    u64::from_le_bytes(
+        digest.as_ref()[..8]
+            .try_into()
+            .expect("SHA-256 digest has 32 bytes"),
+    )
+}
+
 /// Config-derived parts swapped atomically on reload.
 type GroupResponseOverride = (String, Option<BlockResponseMode>, Vec<IpAddr>);
 
@@ -411,6 +529,10 @@ struct Runtime {
     /// The cache generation travels with this runtime snapshot, so lookups need no
     /// extra lock or atomic load. Reload changes policy by replacing this Arc.
     cache: Arc<Cache>,
+    /// Resolution-affecting policy fingerprint used for cache isolation across reloads/restarts.
+    pub policy_hash: u64,
+    /// Monotonic runtime generation bumped on every `reload` to isolate singleflight keys.
+    pub generation: u64,
     /// Pre-encoded `server.nsid` bytes (RFC 5001) so cache hits attach NSID with zero allocs.
     nsid_bytes: Option<Arc<[u8]>>,
     acl: Vec<IpNet>,
@@ -454,6 +576,8 @@ impl Runtime {
         cfg: &Config,
         cache: Arc<Cache>,
         reuse_recursor: Option<Arc<warren_upstream::recursor::LocalRecursor>>,
+        policy_hash: u64,
+        generation: u64,
     ) -> Result<Self> {
         upstream::set_idle_timeout(Duration::from_millis(cfg.upstream.idle_timeout_ms));
         upstream::score::configure(&cfg.upstream);
@@ -510,6 +634,8 @@ impl Runtime {
         Ok(Self {
             cfg: cfg.clone(),
             cache,
+            policy_hash,
+            generation,
             nsid_bytes: cfg
                 .server
                 .nsid
@@ -568,6 +694,8 @@ impl Runtime {
 
 struct Inner {
     rt: ArcSwap<Runtime>,
+    /// Monotonic counter bumped on every `reload` to populate `Runtime::generation`.
+    runtime_gen: AtomicU64,
     rewrites: RewriteStore,
     blocker: Blocker,
     temp: TempRules,
@@ -736,13 +864,17 @@ impl Resolver {
         let zones = ZoneStore::from_config(cfg)?;
         let tsig = TsigStore::from_config(&cfg.tsig_keys)?;
         init_zones_post_load(&zones, &cfg.server.state_dir)?;
+        let policy_hash = cache_policy_hash(cfg);
         let me = Self {
             inner: Arc::new(Inner {
                 rt: ArcSwap::from_pointee(Runtime::new(
                     cfg,
                     Arc::new(Cache::new(&cfg.cache)),
                     None,
+                    policy_hash,
+                    1,
                 )?),
+                runtime_gen: AtomicU64::new(1),
                 blocker: {
                     let b = Blocker::new(&cfg.blocking);
                     b.spawn_schedule_ticker();
@@ -817,12 +949,9 @@ impl Resolver {
         } else {
             None
         };
-        let cache = if current.cache.matches_policy(&cfg.cache)
-            && same_forwarders(&current.cfg.forwarders, &cfg.forwarders)
-            && same_rebinding(&current.cfg.rebinding, &cfg.rebinding)
-            && current.cfg.upstream.pools == cfg.upstream.pools
-            && current.cfg.upstream.ecs == cfg.upstream.ecs
-            && same_recursor
+        let new_policy_hash = cache_policy_hash(cfg);
+        let cache = if current.policy_hash == new_policy_hash
+            && current.cache.matches_policy(&cfg.cache)
             && !zones_changed
         {
             current.cache.clone()
@@ -834,7 +963,8 @@ impl Resolver {
         } else {
             None
         };
-        let rt = Runtime::new(cfg, cache, reuse_recursor)?;
+        let next_gen = self.inner.runtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let rt = Runtime::new(cfg, cache, reuse_recursor, new_policy_hash, next_gen)?;
         if zones_changed {
             self.inner.zones.reload(cfg)?;
             if !self.inner.sandbox {
@@ -884,6 +1014,15 @@ impl Resolver {
     /// Call again for subsequent management operations to observe the current policy.
     pub fn cache(&self) -> Arc<Cache> {
         self.rt().cache.clone()
+    }
+    /// Current cache policy fingerprint (computed from resolution-affecting config fields).
+    pub fn cache_policy_hash(&self) -> u64 {
+        self.rt().policy_hash
+    }
+    /// Atomically snapshot the active cache and its matching policy fingerprint from one runtime.
+    pub fn cache_and_policy(&self) -> (Arc<Cache>, u64) {
+        let rt = self.rt();
+        (rt.cache.clone(), rt.policy_hash)
     }
     /// Active native recursive resolver, if `upstream.mode` is `recursive`.
     pub fn recursor(&self) -> Option<Arc<warren_upstream::recursor::LocalRecursor>> {
@@ -1075,18 +1214,27 @@ impl Resolver {
 
     /// Detached resolver for `cfg` that shares nothing mutable with `self`:
     /// copies the live dynamic rewrites (non-static providers), downloaded lists
-    /// and temp rules. It reads the live cache but never writes it, never
-    /// prefetches and does not count queries.
+    /// and temp rules. Uses a fresh isolated cache so candidate diffs never mask
+    /// upstream changes with live cache hits or mutate live cache stats/entries,
+    /// never prefetches, and does not count queries.
     pub fn sandbox(&self, cfg: &Config) -> Result<Resolver> {
         let rewrites = self.inner.rewrites.detached_copy();
         let blocker = Blocker::new(&cfg.blocking);
         blocker.copy_lists_from(&self.inner.blocker);
         let zones = ZoneStore::from_config(cfg)?;
         let tsig = TsigStore::from_config(&cfg.tsig_keys)?;
+        let policy_hash = cache_policy_hash(cfg);
         let me = Self {
             inner: Arc::new(Inner {
-                // Read-only view of the live cache so both sides of a diff see the same upstream answers.
-                rt: ArcSwap::from_pointee(Runtime::new(cfg, self.cache(), None)?),
+                // Fresh isolated cache so candidate diffing neither mutates live stats nor hides upstream diffs.
+                rt: ArcSwap::from_pointee(Runtime::new(
+                    cfg,
+                    Arc::new(Cache::new(&cfg.cache)),
+                    None,
+                    policy_hash,
+                    1,
+                )?),
+                runtime_gen: AtomicU64::new(1),
                 blocker,
                 temp: self.inner.temp.detached_copy(),
                 flights: Default::default(),
@@ -3510,7 +3658,7 @@ impl Resolver {
     ) -> (Flight, bool) {
         let me = self.clone();
         let default_route = !local && route.is_empty();
-        let fkey = format!("{key}@{route}");
+        let fkey = format!("g{}:{key}@{route}", rt.generation);
         let (res, joined) = self
             .inner
             .flights
@@ -3579,7 +3727,11 @@ impl Resolver {
     ) {
         // Cheap pre-check; `run` dedups anyway if two refreshes race here.
         let route = route.to_string();
-        if self.inner.flights.in_flight(&format!("{key}@{route}")) {
+        if self
+            .inner
+            .flights
+            .in_flight(&format!("g{}:{key}@{route}", rt.generation))
+        {
             return;
         }
         let me = self.clone();
@@ -4058,27 +4210,6 @@ impl Resolver {
             answers,
         })
     }
-}
-
-fn same_forwarders(
-    a: &[warren_config::ForwarderConfig],
-    b: &[warren_config::ForwarderConfig],
-) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            normalize(&x.zone) == normalize(&y.zone)
-                && x.adguard == y.adguard
-                && x.servers == y.servers
-        })
-}
-
-fn same_rebinding(a: &warren_config::RebindingConfig, b: &warren_config::RebindingConfig) -> bool {
-    a.enabled == b.enabled
-        && a.private_domains.len() == b.private_domains.len()
-        && a.private_domains
-            .iter()
-            .zip(&b.private_domains)
-            .all(|(x, y)| normalize(x) == normalize(y))
 }
 
 fn strip_private_record(r: &mut Record, stripped: &mut Vec<String>) -> bool {
@@ -6536,5 +6667,91 @@ mod tests {
         assert_eq!(entries[1].name, "warm.example");
         assert_eq!(entries[1].qtype, "AAAA");
         assert!(top.len() <= 8);
+    }
+
+    #[test]
+    fn cache_policy_hash_tracks_resolution_fields_only() {
+        let base = Config::default();
+        let h0 = cache_policy_hash(&base);
+        assert_eq!(h0, cache_policy_hash(&base));
+
+        // Non-resolution persistence/metadata tweaks keep the same policy hash.
+        let mut same = base.clone();
+        same.cache.persist = !same.cache.persist;
+        same.cache.persist_interval_secs = 999;
+        same.server.nsid = Some("node-1".into());
+        assert_eq!(cache_policy_hash(&same), h0);
+
+        // Changing any resolution-affecting field changes the fingerprint.
+        let mut c = base.clone();
+        c.upstream.servers = vec!["udp://127.0.0.1:5353".into()];
+        assert_ne!(cache_policy_hash(&c), h0);
+
+        let mut c = base.clone();
+        c.upstream.fallback_servers = vec!["udp://127.0.0.1:5354".into()];
+        assert_ne!(cache_policy_hash(&c), h0);
+
+        let mut c = base.clone();
+        c.upstream.bootstrap_servers = vec!["1.1.1.1".into()];
+        assert_ne!(cache_policy_hash(&c), h0);
+
+        let mut c = base.clone();
+        c.upstream.strategy = UpstreamStrategy::StrictOrder;
+        assert_ne!(cache_policy_hash(&c), h0);
+
+        let mut c = base.clone();
+        c.rebinding.enabled = !c.rebinding.enabled;
+        assert_ne!(cache_policy_hash(&c), h0);
+
+        let mut c = base.clone();
+        c.cache.max_ttl += 1;
+        assert_ne!(cache_policy_hash(&c), h0);
+
+        let mut c = base.clone();
+        c.upstream.dnssec_check.enabled = !c.upstream.dnssec_check.enabled;
+        assert_ne!(cache_policy_hash(&c), h0);
+    }
+
+    #[test]
+    fn reload_retires_cache_on_upstream_change_and_sandbox_isolates_cache() {
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec!["udp://127.0.0.1:9".into()];
+        cfg.cache.enabled = true;
+        let r = Resolver::new(&cfg).unwrap();
+        let gen1 = r.rt().generation;
+
+        // Populate the live cache directly.
+        let mut ans = Message::response(1, OpCode::Query);
+        let qn = Name::from_ascii("isolated.test.").unwrap();
+        ans.add_query(Query::query(qn.clone(), RecordType::A));
+        ans.add_answer(Record::from_rdata(
+            qn,
+            120,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 10))),
+        ));
+        r.cache().insert("isolated.test|A".into(), &ans);
+        assert_eq!(r.cache().stats().entries, 1);
+
+        // Sandbox must use a fresh isolated cache and never share the live Arc<Cache>.
+        let sb = r.sandbox(&cfg).unwrap();
+        assert!(!Arc::ptr_eq(&r.cache(), &sb.cache()));
+        assert_eq!(sb.cache().stats().entries, 0);
+        assert!(sb.cache().get("isolated.test|A").is_none());
+        assert_eq!(r.cache().stats().hits, 0);
+        assert_eq!(r.cache().stats().misses, 0);
+
+        // Unchanged policy preserves the cache Arc while bumping runtime generation.
+        r.reload(&cfg).unwrap();
+        let gen2 = r.rt().generation;
+        assert_eq!(gen2, gen1 + 1);
+        assert_eq!(r.cache().stats().entries, 1);
+
+        // Changing upstream.servers retires the cache immediately.
+        let mut cfg2 = cfg.clone();
+        cfg2.upstream.servers = vec!["udp://127.0.0.1:10".into()];
+        r.reload(&cfg2).unwrap();
+        assert_eq!(r.rt().generation, gen2 + 1);
+        assert_eq!(r.cache().stats().entries, 0);
+        assert_ne!(r.cache_policy_hash(), cache_policy_hash(&cfg));
     }
 }

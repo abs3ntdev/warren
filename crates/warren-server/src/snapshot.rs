@@ -121,11 +121,27 @@ impl SnapshotStore {
             dir,
             files,
         };
-        std::fs::create_dir_all(&self.dir)
+        create_dir_private(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         let tmp = self.dir.join(format!("{id}.tmp"));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&snap)?)?;
-        std::fs::rename(&tmp, self.dir.join(format!("{id}.json")))?;
+        let bytes = serde_json::to_vec_pretty(&snap)?;
+        let write_result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut file =
+                create_private_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+            file.write_all(&bytes)
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("syncing {}", tmp.display()))?;
+            drop(file);
+            std::fs::rename(&tmp, self.dir.join(format!("{id}.json")))
+                .with_context(|| format!("renaming {} to snapshot", tmp.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_result?;
         // New snapshot is the newest 1 of `self.keep`; prune older entries from the already-read list.
         for old in existing.into_iter().skip(self.keep.saturating_sub(1)) {
             let _ = std::fs::remove_file(self.dir.join(format!("{}.json", old.id)));
@@ -249,6 +265,31 @@ impl Snapshot {
     }
 }
 
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn id_millis(id: &str) -> u128 {
     id.split('-')
         .next()
@@ -361,11 +402,20 @@ async fn answer(r: &Resolver, name: &str, qtype: RecordType, client: IpAddr) -> 
     }
 }
 
+/// Maximum number of concurrent config diff runs across HTTP and control socket callers.
+const MAX_CONCURRENT_DIFFS: usize = 2;
+
+static DIFF_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_DIFFS);
+
 /// Resolve the `limit` most-queried names through sandboxes of the current and
 /// candidate config and report every name whose answer differs. Neither
 /// sandbox writes the live cache, prefetches or counts queries; cache misses
 /// go to upstream like any normal lookup.
 pub async fn diff(live: &Resolver, candidate: &Config, limit: usize) -> Result<DiffReport> {
+    let _permit = DIFF_SEMAPHORE.try_acquire().map_err(|_| {
+        anyhow::anyhow!("too many concurrent config diffs (max {MAX_CONCURRENT_DIFFS})")
+    })?;
     let current = live.sandbox(&live.config())?;
     let cand = live.sandbox(candidate)?;
     let top = live.top_names().top(limit);
@@ -502,10 +552,34 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
+                std::fs::metadata(&store.dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "snapshot dir must be mode 0o700"
+            );
+            let snap_file = store.dir.join(format!("{}.json", list[0].id));
+            assert_eq!(
+                std::fs::metadata(&snap_file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "snapshot file must be mode 0o600"
+            );
+            assert_eq!(
                 std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn diff_rejects_when_concurrency_limit_is_reached() {
+        let _p1 = DIFF_SEMAPHORE.acquire().await.unwrap();
+        let _p2 = DIFF_SEMAPHORE.acquire().await.unwrap();
+        let cfg = Config::default();
+        let live = Resolver::new(&cfg).unwrap();
+        let err = diff(&live, &cfg, 10).await.unwrap_err();
+        assert!(
+            err.to_string().contains("too many concurrent config diffs"),
+            "unexpected error: {err:#}"
+        );
     }
 }

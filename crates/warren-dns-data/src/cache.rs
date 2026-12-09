@@ -4,6 +4,7 @@ pub mod management;
 pub mod predict;
 
 use std::fmt::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -414,7 +415,7 @@ const STACK_KEY_CAP: usize = 384;
 /// Borrowed cache key components for zero-allocation lookups via [`Cache::get_parts`].
 ///
 /// Formats identically to the canonical string cache key:
-/// `name|qtype[|CLASS][|do][|cd][|pool][|ecs=net]`.
+/// `name|qtype[|CLASS][|do][|cd][|pool=name][|ecs=net]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheKeyParts<'a> {
     pub name: &'a str,
@@ -541,7 +542,7 @@ impl<'a> CacheKeyParts<'a> {
             w.push_str("|cd");
         }
         if let Some(p) = self.pool {
-            w.push_byte(b'|');
+            w.push_str("|pool=");
             w.push_str(p);
         }
         if let Some(net) = self.ecs {
@@ -567,7 +568,7 @@ impl<'a> CacheKeyParts<'a> {
             k.push_str("|cd");
         }
         if let Some(p) = self.pool {
-            k.push('|');
+            k.push_str("|pool=");
             k.push_str(p);
         }
         if let Some(net) = self.ecs {
@@ -886,44 +887,102 @@ impl Cache {
         }
     }
 
-    /// Persist all entries. Format: magic, then repeated
-    /// `u16 keylen | key | u64 stored_at | u32 ttl | u32 len | bytes`.
+    /// Persist all entries with default policy fingerprint `0`.
     pub fn save(&self, path: &Path) -> Result<usize> {
+        self.save_with_policy(path, 0)
+    }
+
+    /// Persist all entries tagged with `policy_hash`.
+    ///
+    /// Format: `b"SDNSC2"` magic, 8-byte little-endian `policy_hash`, then repeated
+    /// `u16 keylen | key | u64 stored_at | u32 ttl | u32 len | bytes`.
+    /// Streams directly to a `0o600` temp file, fsyncs, and atomically renames.
+    pub fn save_with_policy(&self, path: &Path, policy_hash: u64) -> Result<usize> {
         let _guard = self.save_lock.lock().unwrap();
         let mono_now = now();
         let wall_now = unix_now();
-        let mut buf = b"SDNSC1".to_vec();
-        let mut n = 0;
-        for (k, e) in self.inner.iter() {
-            let bytes = &e.wire.bytes;
-            let age = mono_now.saturating_sub(e.stored_at);
-            let wall_stored_at = wall_now.saturating_sub(age);
-            buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
-            buf.extend_from_slice(k.as_bytes());
-            buf.extend_from_slice(&wall_stored_at.to_be_bytes());
-            buf.extend_from_slice(&e.ttl.to_be_bytes());
-            buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-            buf.extend_from_slice(bytes);
-            n += 1;
-        }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            create_dir_private(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path)) {
+        let write_result = (|| -> Result<usize> {
+            let file =
+                create_private_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+            let mut w = BufWriter::new(file);
+            w.write_all(CACHE_MAGIC_V2)?;
+            w.write_all(&policy_hash.to_le_bytes())?;
+            let mut n = 0;
+            for (k, e) in self.inner.iter() {
+                let Ok(kl) = u16::try_from(k.len()) else {
+                    continue;
+                };
+                let bytes = &e.wire.bytes;
+                let Ok(bl) = u32::try_from(bytes.len()) else {
+                    continue;
+                };
+                let age = mono_now.saturating_sub(e.stored_at);
+                let wall_stored_at = wall_now.saturating_sub(age);
+                w.write_all(&kl.to_be_bytes())?;
+                w.write_all(k.as_bytes())?;
+                w.write_all(&wall_stored_at.to_be_bytes())?;
+                w.write_all(&e.ttl.to_be_bytes())?;
+                w.write_all(&bl.to_be_bytes())?;
+                w.write_all(bytes)?;
+                n += 1;
+            }
+            w.flush()?;
+            let file = w.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+            Ok(n)
+        })();
+        if write_result.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
         }
-        Ok(n)
+        write_result
     }
 
-    /// Load persisted entries, skipping those beyond the serve-stale window.
+    /// Load persisted entries with default policy fingerprint `0`, skipping those beyond
+    /// the serve-stale window.
     pub fn load(&self, path: &Path) -> Result<usize> {
+        self.load_with_policy(path, 0)
+    }
+
+    /// Load persisted entries whose stored policy fingerprint matches `policy_hash`,
+    /// skipping entries beyond the serve-stale window. Legacy (`SDNSC1`), unrecognized,
+    /// or mismatched-policy cache files trigger a graceful cold start (`Ok(0)`).
+    pub fn load_with_policy(&self, path: &Path, policy_hash: u64) -> Result<usize> {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut rest = data
-            .strip_prefix(b"SDNSC1")
-            .context("bad cache file magic")?;
+        let Some(rest) = data.strip_prefix(CACHE_MAGIC_V2) else {
+            tracing::info!(
+                path = %path.display(),
+                "ignoring legacy or unrecognized cache file format; starting with cold cache"
+            );
+            return Ok(0);
+        };
+        if rest.len() < 8 {
+            tracing::info!(
+                path = %path.display(),
+                "ignoring truncated cache file header; starting with cold cache"
+            );
+            return Ok(0);
+        }
+        let (hash_bytes, mut rest) = rest.split_at(8);
+        let stored_hash = u64::from_le_bytes(hash_bytes.try_into().unwrap());
+        if stored_hash != policy_hash {
+            tracing::info!(
+                path = %path.display(),
+                stored_hash,
+                expected_hash = policy_hash,
+                "cache policy fingerprint mismatch; starting with cold cache"
+            );
+            return Ok(0);
+        }
         fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
             anyhow::ensure!(r.len() >= n, "truncated cache file");
             let (a, b) = r.split_at(n);
@@ -980,6 +1039,33 @@ impl Cache {
         }
         Ok(n)
     }
+}
+
+const CACHE_MAGIC_V2: &[u8; 6] = b"SDNSC2";
+
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 #[cfg(test)]
@@ -1140,14 +1226,14 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// A cache.bin written by the previous (moka, wire-bytes) build loads unchanged; corrupt
-    /// records are skipped instead of failing the load.
+    /// Corrupt records inside a valid SDNSC2 file are skipped instead of failing the load,
+    /// while legacy SDNSC1 files trigger a graceful cold start (`Ok(0)`).
     #[test]
-    fn loads_legacy_file_and_skips_corrupt_records() {
+    fn skips_corrupt_records_and_cold_starts_on_legacy_magic() {
         fn rec(buf: &mut Vec<u8>, k: &str, bytes: &[u8]) {
             buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
             buf.extend_from_slice(k.as_bytes());
-            buf.extend_from_slice(&now().to_be_bytes());
+            buf.extend_from_slice(&unix_now().to_be_bytes());
             buf.extend_from_slice(&300u32.to_be_bytes());
             buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             buf.extend_from_slice(bytes);
@@ -1155,7 +1241,18 @@ mod tests {
         let dir = tmp("legacy");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cache.bin");
-        let mut buf = b"SDNSC1".to_vec();
+
+        // Legacy SDNSC1 file must cold-start cleanly (Ok(0)).
+        let mut legacy = b"SDNSC1".to_vec();
+        rec(&mut legacy, "a|A", &msg(300).to_vec().unwrap());
+        std::fs::write(&path, &legacy).unwrap();
+        let c_legacy = Cache::new(&CacheConfig::default());
+        assert_eq!(c_legacy.load(&path).unwrap(), 0);
+        assert!(c_legacy.get("a|A").is_none());
+
+        // Valid SDNSC2 file skips corrupt records while loading good ones.
+        let mut buf = b"SDNSC2".to_vec();
+        buf.extend_from_slice(&0u64.to_le_bytes());
         rec(&mut buf, "a|A", &msg(300).to_vec().unwrap());
         rec(&mut buf, "bad|A", &[0xff; 5]);
         rec(&mut buf, "b|A|do", &msg(300).to_vec().unwrap());
@@ -1164,6 +1261,83 @@ mod tests {
         assert_eq!(c.load(&path).unwrap(), 2);
         assert!(c.get("a|A").is_some() && c.get("b|A|do").is_some() && c.get("bad|A").is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn load_with_policy_skips_mismatched_hash_and_loads_matching() {
+        let dir = tmp("policy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cache.bin");
+        let c = Cache::new(&CacheConfig::default());
+        c.insert("a|A".into(), &msg(300));
+        c.insert("b|A".into(), &msg(300));
+        let policy_a = 0x1122_3344_5566_7788u64;
+        let policy_b = 0x8877_6655_4433_2211u64;
+        assert_eq!(c.save_with_policy(&path, policy_a).unwrap(), 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "newly created cache dir should be 0o700");
+            assert_eq!(file_mode, 0o600, "persisted cache file should be 0o600");
+        }
+
+        // Mismatched policy hash -> graceful cold start (Ok(0)).
+        let wrong = Cache::new(&CacheConfig::default());
+        assert_eq!(wrong.load_with_policy(&path, policy_b).unwrap(), 0);
+        assert!(wrong.get("a|A").is_none());
+
+        // Matching policy hash -> entries load.
+        let right = Cache::new(&CacheConfig::default());
+        assert_eq!(right.load_with_policy(&path, policy_a).unwrap(), 2);
+        assert!(right.get("a|A").is_some());
+        assert!(right.get("b|A").is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pool_key_tag_prevents_flag_and_token_collisions() {
+        let c = Cache::new(&CacheConfig::default());
+        let dnssec_key = CacheKeyParts {
+            dnssec: true,
+            ..CacheKeyParts::new("example.com", RecordType::A)
+        };
+        let pool_do_key = CacheKeyParts {
+            pool: Some("do"),
+            ..CacheKeyParts::new("example.com", RecordType::A)
+        };
+        assert_eq!(dnssec_key.to_key_string(), "example.com|A|do");
+        assert_eq!(pool_do_key.to_key_string(), "example.com|A|pool=do");
+        assert_ne!(dnssec_key.to_key_string(), pool_do_key.to_key_string());
+
+        c.insert_parts(&dnssec_key, &msg(300));
+        assert!(c.get_parts(&dnssec_key).is_some());
+        assert!(
+            c.get_parts(&pool_do_key).is_none(),
+            "pool=\"do\" must not collide with dnssec=true"
+        );
+
+        let cd_key = CacheKeyParts {
+            cd: true,
+            ..CacheKeyParts::new("example.com", RecordType::A)
+        };
+        let pool_cd_key = CacheKeyParts {
+            pool: Some("cd"),
+            ..CacheKeyParts::new("example.com", RecordType::A)
+        };
+        assert_ne!(cd_key.to_key_string(), pool_cd_key.to_key_string());
+
+        let ecs_key = CacheKeyParts {
+            ecs: Some("198.51.100.0/24".parse().unwrap()),
+            ..CacheKeyParts::new("example.com", RecordType::A)
+        };
+        let pool_ecs_key = CacheKeyParts {
+            pool: Some("ecs=198.51.100.0/24"),
+            ..CacheKeyParts::new("example.com", RecordType::A)
+        };
+        assert_ne!(ecs_key.to_key_string(), pool_ecs_key.to_key_string());
     }
 
     #[test]
@@ -1440,7 +1614,7 @@ mod tests {
             pool: Some("corp"),
             ecs: Some("198.51.100.0/24".parse().unwrap()),
         };
-        let expected = "example.com|AAAA|CH|do|cd|corp|ecs=198.51.100.0/24";
+        let expected = "example.com|AAAA|CH|do|cd|pool=corp|ecs=198.51.100.0/24";
         assert_eq!(qualified.to_key_string(), expected);
         c.insert(expected.into(), &msg(90));
         assert!(c.get_parts(&qualified).is_some());

@@ -87,112 +87,150 @@ pub fn handle_update(
     let zquery = &req.queries[0];
     let zclass = zquery.query_class();
 
-    // 3. Look up enabled Primary zone matching the Zone section.
-    let Some(zone) = zones.get_zone_by_name(zquery.name()) else {
-        return build_outcome(
-            req,
-            ResponseCode::NotAuth,
-            None,
-            None,
-            verified.as_ref(),
-            now,
-        );
-    };
-    if !zone.config.enabled || zone.kind != ZoneKind::Primary || zclass != DNSClass::IN {
-        return build_outcome(
-            req,
-            ResponseCode::NotAuth,
-            None,
-            None,
-            verified.as_ref(),
-            now,
-        );
-    }
-    let zone_name = zone.apex.to_string();
-
-    // 4. Enforce `allow_update` ACL (deny by default).
-    if !acl_allows(&zone.config.allow_update, client, verified.as_ref()) {
-        return build_outcome(
-            req,
-            ResponseCode::Refused,
-            Some(zone_name),
-            None,
-            verified.as_ref(),
-            now,
-        );
+    // 3-8. Hold `ZoneStore::write_lock` across the entire RFC 2136 transaction:
+    // read latest zone -> ACL -> prerequisites -> prescan -> apply ops -> bump serial ->
+    // atomically persist BIND file (when file-backed) BEFORE publishing into `ZoneStore`.
+    enum UpdateTxError {
+        Rcode {
+            rcode: ResponseCode,
+            zone_name: Option<String>,
+        },
+        PersistFailed {
+            zone_name: String,
+            path: std::path::PathBuf,
+            err: anyhow::Error,
+        },
     }
 
-    // 5. Evaluate ALL Prerequisites (`req.answers`) atomically before any mutation.
-    if let Err(rcode) = check_prerequisites(&zone, zclass, &req.answers) {
-        return build_outcome(req, rcode, Some(zone_name), None, verified.as_ref(), now);
-    }
+    let tx_res = zones.mutate_zone_by_name_with_persist(
+        zquery.name(),
+        |maybe_zone| {
+            // 3. Look up enabled Primary zone matching the Zone section.
+            let Some(zone) = maybe_zone else {
+                return Err(UpdateTxError::Rcode {
+                    rcode: ResponseCode::NotAuth,
+                    zone_name: None,
+                });
+            };
+            if !zone.config.enabled || zone.kind != ZoneKind::Primary || zclass != DNSClass::IN {
+                return Err(UpdateTxError::Rcode {
+                    rcode: ResponseCode::NotAuth,
+                    zone_name: None,
+                });
+            }
+            let zone_name = zone.apex.to_string();
 
-    // 6. Prescan ALL Update records (`req.authorities`) before mutating.
-    if let Err(rcode) = prescan_updates(&zone, zclass, &req.authorities) {
-        return build_outcome(req, rcode, Some(zone_name), None, verified.as_ref(), now);
-    }
+            // 4. Enforce `allow_update` ACL (deny by default).
+            if !acl_allows(&zone.config.allow_update, client, verified.as_ref()) {
+                return Err(UpdateTxError::Rcode {
+                    rcode: ResponseCode::Refused,
+                    zone_name: Some(zone_name),
+                });
+            }
 
-    // 7. Apply mutations atomically to a cloned record set and compute net delta.
-    let mut working = zone.records.clone();
-    let mut explicit_soa: Option<Record> = None;
-    apply_update_ops(
-        &zone,
-        zclass,
-        &req.authorities,
-        &mut working,
-        &mut explicit_soa,
+            // 5. Evaluate ALL Prerequisites (`req.answers`) atomically before any mutation.
+            if let Err(rcode) = check_prerequisites(zone, zclass, &req.answers) {
+                return Err(UpdateTxError::Rcode {
+                    rcode,
+                    zone_name: Some(zone_name),
+                });
+            }
+
+            // 6. Prescan ALL Update records (`req.authorities`) before mutating.
+            if let Err(rcode) = prescan_updates(zone, zclass, &req.authorities) {
+                return Err(UpdateTxError::Rcode {
+                    rcode,
+                    zone_name: Some(zone_name),
+                });
+            }
+
+            // 7. Apply mutations atomically to a cloned record set and compute net delta.
+            let mut working = zone.records.clone();
+            let mut explicit_soa: Option<Record> = None;
+            apply_update_ops(
+                zone,
+                zclass,
+                &req.authorities,
+                &mut working,
+                &mut explicit_soa,
+            );
+
+            let (deleted, mut added) = diff_record_maps(&zone.apex_key, &zone.records, &working);
+            if let Some(soa_rec) = explicit_soa {
+                added.push(soa_rec);
+            }
+
+            let mut next_zone = zone.clone();
+            let changed = match next_zone.apply_delta_in_place(deleted, added) {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(zone = %zone_name, error = %e, "failed to apply UPDATE delta");
+                    return Err(UpdateTxError::Rcode {
+                        rcode: ResponseCode::ServFail,
+                        zone_name: Some(zone_name),
+                    });
+                }
+            };
+
+            if !changed {
+                return Ok((None, (zone_name, zone.serial)));
+            }
+
+            let new_serial = next_zone.serial;
+            Ok((Some(next_zone), (zone_name, new_serial)))
+        },
+        |next_zone| {
+            // 8. Persist BIND zone file atomically BEFORE publishing into live `ZoneStore`.
+            if let Some(path) = &next_zone.config.file {
+                write_zone_file_with_anames_atomic(
+                    path,
+                    &next_zone.apex,
+                    &next_zone.all_records(),
+                    &next_zone.anames,
+                )
+                .map_err(|err| UpdateTxError::PersistFailed {
+                    zone_name: next_zone.apex.to_string(),
+                    path: path.clone(),
+                    err,
+                })?;
+            }
+            Ok(())
+        },
     );
 
-    let (deleted, mut added) = diff_record_maps(&zone.apex_key, &zone.records, &working);
-    if let Some(soa_rec) = explicit_soa {
-        added.push(soa_rec);
-    }
-
-    let updated_zone = match zones.apply_delta(&zone_name, deleted, added) {
-        Ok(z) => z,
-        Err(e) => {
-            error!(zone = %zone_name, error = %e, "failed to apply UPDATE delta");
-            return build_outcome(
+    match tx_res {
+        Ok((_, (zone_name, serial))) => build_outcome(
+            req,
+            ResponseCode::NoError,
+            Some(zone_name),
+            Some(serial),
+            verified.as_ref(),
+            now,
+        ),
+        Err(UpdateTxError::Rcode { rcode, zone_name }) => {
+            build_outcome(req, rcode, zone_name, None, verified.as_ref(), now)
+        }
+        Err(UpdateTxError::PersistFailed {
+            zone_name,
+            path,
+            err,
+        }) => {
+            error!(
+                zone = %zone_name,
+                path = %path.display(),
+                error = %err,
+                "failed to persist updated BIND zone file"
+            );
+            build_outcome(
                 req,
                 ResponseCode::ServFail,
                 Some(zone_name),
                 None,
                 verified.as_ref(),
                 now,
-            );
+            )
         }
-    };
-
-    // 8. Persist BIND zone file atomically when configured and state changed.
-    if let Some(path) = &updated_zone.config.file
-        && updated_zone.serial != zone.serial
-        && let Err(e) =
-            write_zone_file_atomic(path, &updated_zone.apex, &updated_zone.all_records())
-    {
-        error!(
-            zone = %zone_name,
-            path = %path.display(),
-            error = %e,
-            "failed to persist updated BIND zone file"
-        );
-        return build_outcome(
-            req,
-            ResponseCode::ServFail,
-            Some(zone_name),
-            None,
-            verified.as_ref(),
-            now,
-        );
     }
-
-    build_outcome(
-        req,
-        ResponseCode::NoError,
-        Some(zone_name),
-        Some(updated_zone.serial),
-        verified.as_ref(),
-        now,
-    )
 }
 
 fn build_outcome(
@@ -575,6 +613,8 @@ pub fn write_zone_file_with_anames_atomic(
 }
 
 fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -583,12 +623,35 @@ fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
     }
 
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("zone");
-    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_name = format!(".{file_name}.{}.{nanos}.{seq}.tmp", std::process::id());
     let tmp_path = path.with_file_name(tmp_name);
 
-    std::fs::write(&tmp_path, content.as_bytes())
-        .with_context(|| format!("writing temporary zone file {}", tmp_path.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e)
+            .with_context(|| format!("writing temporary zone file {}", tmp_path.display()));
+    }
+
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e).with_context(|| {
@@ -1127,6 +1190,216 @@ mod tests {
         assert!(saved.contains("_acme-challenge"));
         assert!(saved.contains("token-xyz"));
         assert!(saved.contains(" 11 "));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&zone_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "persisted zone file must have 0600 permissions"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_write_failure_returns_servfail_and_leaves_live_zone_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-update-fail-test-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zone_file = dir.join("example.com.zone");
+        std::fs::write(
+            &zone_file,
+            "$ORIGIN example.com.\n@ 3600 IN NS ns1.example.com.\n",
+        )
+        .unwrap();
+
+        let client: IpAddr = "192.0.2.10".parse().unwrap();
+        let store = make_zone_store(
+            vec![ZoneAclEntry {
+                cidr: Some("192.0.2.0/24".into()),
+                tsig_key: None,
+            }],
+            Some(zone_file.clone()),
+        );
+        let original_zone = store.get_zone("example.com.").unwrap();
+        assert_eq!(original_zone.serial, 10);
+        let original_records = original_zone.all_records();
+
+        // Replace target zone file with a directory so atomic rename reliably fails even as root.
+        std::fs::remove_file(&zone_file).unwrap();
+        std::fs::create_dir(&zone_file).unwrap();
+
+        let mut msg = update_msg(400, "example.com.");
+        msg.add_authority(a_rec(
+            "should-not-commit.example.com.",
+            60,
+            Ipv4Addr::new(192, 0, 2, 99),
+        ));
+        let out = run_unsigned(&store, client, &msg);
+        assert_eq!(out.rcode, ResponseCode::ServFail);
+        assert_eq!(out.new_serial, None);
+
+        // Live in-memory zone must be completely untouched.
+        let after = store.get_zone("example.com.").unwrap();
+        assert_eq!(after.serial, 10);
+        assert!(after.journal.is_empty());
+        assert_eq!(after.all_records(), original_records);
+        assert!(
+            after
+                .get_rrset(
+                    &canonical_name(&Name::from_ascii("should-not-commit.example.com.").unwrap()),
+                    RecordType::A,
+                )
+                .is_none()
+        );
+
+        // Temporary file must have been cleaned up on failure.
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0], "example.com.zone");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_prerequisite_updates_serialize_per_rfc2136() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "warren-update-race-test-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zone_file = dir.join("example.com.zone");
+        std::fs::write(
+            &zone_file,
+            "$ORIGIN example.com.\n@ 3600 IN NS ns1.example.com.\n",
+        )
+        .unwrap();
+
+        let client: IpAddr = "192.0.2.10".parse().unwrap();
+        let store = make_zone_store(
+            vec![ZoneAclEntry {
+                cidr: Some("192.0.2.0/24".into()),
+                tsig_key: None,
+            }],
+            Some(zone_file.clone()),
+        );
+
+        // Round 1: 8 concurrent clients all require `claim.example.com.` NOT to exist
+        // (RFC 2136 §2.4.5 NONE/ANY) and attempt to insert a distinct A record.
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let ip = Ipv4Addr::new(192, 0, 2, 100 + i as u8);
+                let mut msg = update_msg(500 + i as u16, "example.com.");
+                msg.add_answer(prereq_update0(
+                    "claim.example.com.",
+                    DNSClass::NONE,
+                    RecordType::ANY,
+                ));
+                msg.add_authority(a_rec("claim.example.com.", 60, ip));
+                barrier.wait();
+                (ip, run_unsigned(&store, client, &msg))
+            }));
+        }
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<_> = results
+            .iter()
+            .filter(|(_, o)| o.rcode == ResponseCode::NoError)
+            .collect();
+        let yxdomains = results
+            .iter()
+            .filter(|(_, o)| o.rcode == ResponseCode::YXDomain)
+            .count();
+
+        assert_eq!(winners.len(), 1, "exactly one concurrent UPDATE must win");
+        assert_eq!(yxdomains, workers - 1);
+        assert_eq!(winners[0].1.new_serial, Some(11));
+        let winning_ip = winners[0].0;
+
+        let z = store.get_zone("example.com.").unwrap();
+        assert_eq!(z.serial, 11);
+        assert_eq!(z.journal.len(), 1);
+        let claim_rrset = z
+            .get_rrset(
+                &canonical_name(&Name::from_ascii("claim.example.com.").unwrap()),
+                RecordType::A,
+            )
+            .unwrap();
+        assert_eq!(claim_rrset.len(), 1);
+        assert_eq!(claim_rrset[0].data, RData::A(A(winning_ip)));
+
+        // Round 2: 8 concurrent compare-and-swap UPDATEs requiring exact value `winning_ip`
+        // and replacing it with a unique new IP.
+        let barrier2 = Arc::new(Barrier::new(workers));
+        let mut handles2 = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier2);
+            handles2.push(std::thread::spawn(move || {
+                let new_ip = Ipv4Addr::new(192, 0, 2, 200 + i as u8);
+                let mut msg = update_msg(600 + i as u16, "example.com.");
+                // Value-dependent prerequisite: exact match on `winning_ip`.
+                msg.add_answer(a_rec("claim.example.com.", 0, winning_ip));
+                // Delete old RRset and add new IP atomically.
+                msg.add_authority(prereq_update0(
+                    "claim.example.com.",
+                    DNSClass::ANY,
+                    RecordType::A,
+                ));
+                msg.add_authority(a_rec("claim.example.com.", 60, new_ip));
+                barrier.wait();
+                (new_ip, run_unsigned(&store, client, &msg))
+            }));
+        }
+
+        let results2: Vec<_> = handles2.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners2: Vec<_> = results2
+            .iter()
+            .filter(|(_, o)| o.rcode == ResponseCode::NoError)
+            .collect();
+        let nxrrsets = results2
+            .iter()
+            .filter(|(_, o)| o.rcode == ResponseCode::NXRRSet)
+            .count();
+
+        assert_eq!(winners2.len(), 1, "exactly one CAS UPDATE must win");
+        assert_eq!(nxrrsets, workers - 1);
+        assert_eq!(winners2[0].1.new_serial, Some(12));
+        let final_ip = winners2[0].0;
+
+        let z2 = store.get_zone("example.com.").unwrap();
+        assert_eq!(z2.serial, 12);
+        assert_eq!(z2.journal.len(), 2);
+        let claim_rrset2 = z2
+            .get_rrset(
+                &canonical_name(&Name::from_ascii("claim.example.com.").unwrap()),
+                RecordType::A,
+            )
+            .unwrap();
+        assert_eq!(claim_rrset2.len(), 1);
+        assert_eq!(claim_rrset2[0].data, RData::A(A(final_ip)));
+
+        let saved = std::fs::read_to_string(&zone_file).unwrap();
+        assert!(saved.contains(&final_ip.to_string()));
+        assert!(saved.contains(" 12 "));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

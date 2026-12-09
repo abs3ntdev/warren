@@ -205,7 +205,10 @@ impl Server {
             .set_local(Some(querylog.clone()));
         resolver.plugin_hot_set().logs.set_sse(events_tx.clone());
         if cfg.cache.persist {
-            match resolver.cache().load(&Self::cache_file(&cfg)) {
+            match resolver
+                .cache()
+                .load_with_policy(&Self::cache_file(&cfg), resolver.cache_policy_hash())
+            {
                 Ok(n) => tracing::info!("restored {n} cache entries"),
                 Err(e) => tracing::debug!("no cache restored: {e:#}"),
             }
@@ -505,7 +508,16 @@ impl Server {
 
     pub fn save_cache(&self) -> Result<usize> {
         let cfg = self.resolver.config();
-        self.resolver.cache().save(&Self::cache_file(&cfg))
+        let (cache, policy_hash) = self.resolver.cache_and_policy();
+        cache.save_with_policy(&Self::cache_file(&cfg), policy_hash)
+    }
+
+    pub async fn save_cache_async(&self) -> Result<usize> {
+        let path = Self::cache_file(&self.resolver.config());
+        let (cache, policy_hash) = self.resolver.cache_and_policy();
+        tokio::task::spawn_blocking(move || cache.save_with_policy(&path, policy_hash))
+            .await
+            .context("cache persist task panicked")?
     }
 
     /// Stop listeners, persist cache, remove control socket.
@@ -520,7 +532,7 @@ impl Server {
         tasks.abort_all();
         let cfg = self.resolver.config();
         if cfg.cache.enabled && cfg.cache.persist {
-            match self.save_cache() {
+            match self.save_cache_async().await {
                 Ok(n) => tracing::info!("persisted {n} cache entries"),
                 Err(e) => tracing::error!("cache persist failed: {e:#}"),
             }
@@ -1217,7 +1229,7 @@ async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
             _ = tokio::time::sleep(Duration::from_secs(secs)) => {
                 let cfg = server.resolver.config();
                 if cfg.cache.enabled && cfg.cache.persist
-                    && let Err(e) = server.save_cache()
+                    && let Err(e) = server.save_cache_async().await
                 {
                     tracing::warn!("periodic cache persist failed: {e:#}");
                 }

@@ -658,10 +658,11 @@ fn route_access(method: &str, p: &[&str]) -> Access {
         ("GET", ["onboarding", "apple", "profile"])
         | ("GET", ["history", "diff"])
         | ("GET", ["history", _])
-        | ("GET", ["cluster", "sync", "export"]) => Access::Admin,
+        | ("GET", ["cluster", "sync", "export"])
+        | ("POST", ["config", "diff"]) => Access::Admin,
         ("POST", ["settings", "dns", "preview"]) => Access::Read,
         ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
-        ("GET", _) | ("POST", ["auth", "logout"]) | ("POST", ["config", "diff"]) => Access::Read,
+        ("GET", _) | ("POST", ["auth", "logout"]) => Access::Read,
         _ => Access::Admin,
     }
 }
@@ -2063,41 +2064,97 @@ pub async fn refresh(state: &AppState) -> Vec<RefreshResult> {
     .collect()
 }
 
-/// Redact inline password hashes and secret string literals in raw JSONC config files for
-/// non-admin (`read`) callers while keeping comments, structure, and `{file/env}` pointers intact.
-fn redact_sensitive_node(node: &jsonc_parser::cst::CstNode) {
-    const SENSITIVE_KEYS: &[&str] = &[
-        "password_hash",
-        "password",
+fn is_sensitive_key(key: &str) -> bool {
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
         "secret",
-        "client_secret",
+        "password",
+        "token",
         "api_key",
         "private_key",
-        "token",
-        "access_token",
-        "refresh_token",
+        "hmac",
+        "authorization",
+        "dsn",
+        "credential",
     ];
-    if let Some(obj) = node.as_object() {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
+fn redact_url_credentials(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut changed = false;
+    let mut cursor = 0usize;
+    while let Some(rel) = s[cursor..].find("://") {
+        let sep = cursor + rel;
+        let scheme_start = s[..sep]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |i| i + 1);
+        let scheme = &s[scheme_start..sep];
+        let valid_scheme = scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
+        let auth_start = sep + 3;
+        let auth_end = s[auth_start..]
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .map_or(s.len(), |i| auth_start + i);
+        let authority = &s[auth_start..auth_end];
+        if valid_scheme && let Some(at_rel) = authority.rfind('@') {
+            let userinfo = &authority[..at_rel];
+            if userinfo.contains(':') {
+                out.push_str(&s[cursor..auth_start]);
+                out.push_str("REDACTED@");
+                out.push_str(&authority[at_rel + 1..]);
+                cursor = auth_end;
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(&s[cursor..auth_end]);
+        cursor = auth_end;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&s[cursor..]);
+    Some(out)
+}
+
+/// Redact inline password hashes, secret/credential string literals (including array elements
+/// under sensitive keys), and embedded URL credentials (`scheme://user:pass@host`) in raw JSONC
+/// config files for non-admin (`read`) callers while keeping comments, structure, and
+/// `{file/env}` pointers intact.
+fn redact_sensitive_node(node: &jsonc_parser::cst::CstNode, under_sensitive_key: bool) {
+    if let Some(s) = node.as_string_lit() {
+        if under_sensitive_key {
+            s.replace_with(jsonc_parser::cst::CstInputValue::String(
+                "<redacted>".into(),
+            ));
+        } else if let Ok(decoded) = s.decoded_value()
+            && let Some(redacted) = redact_url_credentials(&decoded)
+        {
+            s.replace_with(jsonc_parser::cst::CstInputValue::String(redacted));
+        }
+    } else if let Some(obj) = node.as_object() {
         for prop in obj.properties() {
             let key = prop
                 .name()
                 .and_then(|n| n.decoded_value().ok())
                 .unwrap_or_default();
+            let sensitive = is_sensitive_key(&key);
             if let Some(val) = prop.value() {
-                if SENSITIVE_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
-                    && val.as_string_lit().is_some()
-                {
+                if sensitive && val.as_string_lit().is_some() {
                     prop.set_value(jsonc_parser::cst::CstInputValue::String(
                         "<redacted>".into(),
                     ));
                 } else {
-                    redact_sensitive_node(&val);
+                    redact_sensitive_node(&val, sensitive);
                 }
             }
         }
     } else if let Some(arr) = node.as_array() {
         for el in arr.elements() {
-            redact_sensitive_node(&el);
+            redact_sensitive_node(&el, under_sensitive_key);
         }
     }
 }
@@ -2110,7 +2167,7 @@ fn redact_config_files(files: &BTreeMap<String, String>) -> BTreeMap<String, Str
             {
                 Ok(root) => {
                     if let Some(v) = root.value() {
-                        redact_sensitive_node(&v);
+                        redact_sensitive_node(&v, false);
                     }
                     root.to_string()
                 }

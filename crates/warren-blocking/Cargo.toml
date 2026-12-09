@@ -11,6 +11,7 @@ warren-observability.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
 flate2.workspace = true
+futures.workspace = true
 getrandom.workspace = true
 hickory-proto.workspace = true
 ipnet.workspace = true

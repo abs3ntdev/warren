@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -572,6 +573,8 @@ pub struct Blocker {
     active: Arc<ArcSwap<ActiveSet>>,
     /// Serializes rebuilds; holds the inputs that are not stored in the table.
     inputs: Arc<Mutex<Inputs>>,
+    /// Monotonically incremented on every [`Self::configure`] call to fence stale list refreshes.
+    config_gen: Arc<AtomicU64>,
 }
 
 impl Default for Blocker {
@@ -583,6 +586,7 @@ impl Default for Blocker {
                 prune: true,
                 ..Default::default()
             })),
+            config_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -839,9 +843,15 @@ impl Blocker {
     /// every group's `block`. Both go through the normal compiled table, so lookups pay nothing.
     pub fn configure(&self, cfg: &BlockingConfig) {
         let mut inp = self.inputs.lock().unwrap();
+        self.config_gen.fetch_add(1, Ordering::AcqRel);
         inp.groups = expand_builtins(cfg);
         let updates = builtin_updates(&inp);
         self.rebuild(&mut inp, updates, None);
+    }
+
+    /// Current configuration generation, incremented on every [`Self::configure`].
+    pub fn config_gen(&self) -> u64 {
+        self.config_gen.load(Ordering::Acquire)
     }
 
     /// Disable ancestor pruning (tests / comparisons).
@@ -895,6 +905,21 @@ impl Blocker {
     pub fn set_lists(&self, updates: Vec<ListUpdate>) {
         let mut inp = self.inputs.lock().unwrap();
         self.rebuild(&mut inp, updates, None);
+    }
+
+    /// Replace several lists with a single rebuild only if [`Self::config_gen`] still
+    /// matches `expected_gen`. Returns `false` and skips publication when a newer
+    /// [`Self::configure`] call has intervened.
+    pub fn set_lists_if_gen(&self, expected_gen: u64, updates: Vec<ListUpdate>) -> bool {
+        if self.config_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        let mut inp = self.inputs.lock().unwrap();
+        if self.config_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        self.rebuild(&mut inp, updates, None);
+        true
     }
 
     /// Share already-loaded list contents from `other` (keeps this blocker's groups).
@@ -1172,19 +1197,24 @@ impl Blocker {
         let cur = Arc::downgrade(&self.cur);
         let active = Arc::downgrade(&self.active);
         let inputs = Arc::downgrade(&self.inputs);
+        let config_gen = Arc::downgrade(&self.config_gen);
         rt.spawn(async move {
             loop {
                 let ms = jiff::Timestamp::now().as_millisecond().rem_euclid(60_000) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(60_000 - ms + 5)).await;
-                let (Some(cur), Some(active), Some(inputs)) =
-                    (cur.upgrade(), active.upgrade(), inputs.upgrade())
-                else {
+                let (Some(cur), Some(active), Some(inputs), Some(config_gen)) = (
+                    cur.upgrade(),
+                    active.upgrade(),
+                    inputs.upgrade(),
+                    config_gen.upgrade(),
+                ) else {
                     return;
                 };
                 Blocker {
                     cur,
                     active,
                     inputs,
+                    config_gen,
                 }
                 .refresh_schedules();
             }
@@ -2129,6 +2159,12 @@ pub fn parse_bytes(cfg: &ListConfig, bytes: &[u8]) -> Result<Parsed> {
     Ok(parse::parse(&text, cfg.format.into()))
 }
 
+async fn parse_bytes_blocking(cfg: ListConfig, bytes: Vec<u8>) -> Result<Parsed> {
+    tokio::task::spawn_blocking(move || parse_bytes(&cfg, &bytes))
+        .await
+        .context("blocklist parse task panicked")?
+}
+
 fn list_http_client() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
@@ -2141,13 +2177,15 @@ fn list_http_client() -> &'static reqwest::Client {
 }
 
 /// Fetch and parse one list. URLs are cached on disk (raw body) so a failed refresh falls back
-/// to the last copy.
+/// to the last copy. Decompression and line parsing run on Tokio's blocking thread pool.
 pub async fn fetch_list(name: &str, cfg: &ListConfig, state_dir: &Path) -> Result<Parsed> {
     if let Some(p) = &cfg.path {
         let bytes = tokio::fs::read(p)
             .await
             .with_context(|| format!("reading {}", p.display()))?;
-        return parse_bytes(cfg, &bytes).with_context(|| format!("list {name}"));
+        return parse_bytes_blocking(cfg.clone(), bytes)
+            .await
+            .with_context(|| format!("list {name}"));
     }
     let url = cfg.url.as_deref().context("list without url/path")?;
     let cache = cache_path(state_dir, name);
@@ -2177,7 +2215,13 @@ pub async fn fetch_list(name: &str, cfg: &ListConfig, state_dir: &Path) -> Resul
             }
             bytes.extend_from_slice(&chunk);
         }
-        let parsed = parse_bytes(cfg, &bytes)?;
+        let cfg_clone = cfg.clone();
+        let (bytes, parsed) = tokio::task::spawn_blocking(move || {
+            let parsed = parse_bytes(&cfg_clone, &bytes)?;
+            anyhow::Ok((bytes, parsed))
+        })
+        .await
+        .context("blocklist parse task panicked")??;
         anyhow::Ok((bytes, parsed))
     }
     .await;
@@ -2208,36 +2252,74 @@ pub async fn fetch_list(name: &str, cfg: &ListConfig, state_dir: &Path) -> Resul
             let bytes = tokio::fs::read(&cache)
                 .await
                 .with_context(|| format!("list {name}: {e:#}"))?;
-            parse_bytes(cfg, &bytes).with_context(|| format!("list {name} (cached copy)"))
+            parse_bytes_blocking(cfg.clone(), bytes)
+                .await
+                .with_context(|| format!("list {name} (cached copy)"))
         }
     }
 }
 
-/// Load every list, then compile them in one rebuild off the async runtime.
+/// Load every list with bounded concurrency, then compile them in one deterministic rebuild
+/// off the async runtime (skipping publication if `blocker.configure` ran concurrently).
 pub async fn refresh_all(
     blocker: &Blocker,
     cfg: &BlockingConfig,
     state_dir: &Path,
 ) -> Vec<(String, Result<usize>)> {
-    let mut out = Vec::new();
+    use futures::StreamExt;
+
+    const MAX_CONCURRENT_LIST_FETCHES: usize = 4;
+
+    let expected_gen = blocker.config_gen();
+    let items: Vec<(String, ListConfig)> = cfg
+        .lists
+        .iter()
+        .map(|(name, l)| (name.clone(), l.clone()))
+        .collect();
+    let state_dir = state_dir.to_path_buf();
+    let mut fetched: Vec<(String, Result<Parsed>)> = futures::stream::iter(items)
+        .map(move |(name, l)| {
+            let state_dir = state_dir.clone();
+            async move {
+                let res = fetch_list(&name, &l, &state_dir).await;
+                (name, res)
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_LIST_FETCHES)
+        .collect()
+        .await;
+    fetched.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(fetched.len());
     let mut updates = Vec::new();
-    for (name, l) in &cfg.lists {
-        match fetch_list(name, l, state_dir).await {
+    for (name, res) in fetched {
+        match res {
             Ok(p) => {
                 let n = p.entries.len() + p.regexes.len();
-                updates.push(ListUpdate::from_parsed(name, p));
-                out.push((name.clone(), Ok(n)));
+                updates.push(ListUpdate::from_parsed(&name, p));
+                out.push((name, Ok(n)));
             }
             Err(e) => {
                 tracing::error!(list = %name, "list refresh failed: {e:#}");
-                out.push((name.clone(), Err(e)));
+                out.push((name, Err(e)));
             }
         }
     }
     if !updates.is_empty() {
         let b = blocker.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || b.set_lists(updates)).await {
-            tracing::error!("blocklist build panicked: {e}");
+        match tokio::task::spawn_blocking(move || b.set_lists_if_gen(expected_gen, updates)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    expected_gen,
+                    current_gen = blocker.config_gen(),
+                    "discarding stale blocklist refresh after config reload"
+                );
+                return out;
+            }
+            Err(e) => {
+                tracing::error!("blocklist build panicked: {e}");
+            }
         }
     }
     // Report distinct domains per list after the build.
@@ -2877,5 +2959,112 @@ mod tests {
             Some(AnswerBlock::Cname { ref group, ref rule, .. })
                 if group == "lan" && rule == "tracker.example"
         ));
+    }
+
+    #[test]
+    fn config_gen_fences_stale_list_publication() {
+        let cfg1: BlockingConfig = warren_config::parse_jsonc(
+            r#"{
+              "groups": [{"name": "lan", "clients": ["0.0.0.0/0"], "lists": ["l1"]}]
+            }"#,
+            "test",
+        )
+        .unwrap();
+        let b = Blocker::new(&cfg1);
+        let gen1 = b.config_gen();
+        assert_eq!(gen1, 1);
+
+        // Matching generation publishes cleanly.
+        assert!(b.set_lists_if_gen(
+            gen1,
+            vec![ListUpdate::from_parsed(
+                "l1",
+                parse::parse("ads.example\n", parse::Format::Domains),
+            )]
+        ));
+        assert!(matches!(
+            b.check(Some("lan"), "ads.example"),
+            BlockDecision::Blocked { .. }
+        ));
+
+        // Reconfigure increments config_gen.
+        let cfg2: BlockingConfig = warren_config::parse_jsonc(
+            r#"{
+              "groups": [{"name": "lan", "clients": ["0.0.0.0/0"], "lists": ["l1"]}]
+            }"#,
+            "test",
+        )
+        .unwrap();
+        b.configure(&cfg2);
+        let gen2 = b.config_gen();
+        assert_eq!(gen2, gen1 + 1);
+
+        // Stale generation is rejected without mutating the table.
+        assert!(!b.set_lists_if_gen(
+            gen1,
+            vec![ListUpdate::from_parsed(
+                "l1",
+                parse::parse("stale.example\n", parse::Format::Domains),
+            )]
+        ));
+        assert!(matches!(
+            b.check(Some("lan"), "stale.example"),
+            BlockDecision::Pass { .. }
+        ));
+        assert!(matches!(
+            b.check(Some("lan"), "ads.example"),
+            BlockDecision::Blocked { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_all_fetches_bounded_concurrently_and_preserves_order() {
+        let dir =
+            std::env::temp_dir().join(format!("warren-blocking-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut list_entries = Vec::new();
+        for idx in 0..6 {
+            let name = format!("list-{idx}");
+            let path = dir.join(format!("{name}.txt"));
+            std::fs::write(&path, format!("d{idx}a.example\nd{idx}b.example\n")).unwrap();
+            list_entries.push((name, path));
+        }
+        let mut cfg = BlockingConfig::default();
+        let mut group = GroupConfig::new("lan");
+        group.clients = vec!["0.0.0.0/0".parse().unwrap()];
+        for (name, path) in &list_entries {
+            group.lists.push(name.clone());
+            cfg.lists.insert(
+                name.clone(),
+                ListConfig {
+                    url: None,
+                    path: Some(path.clone()),
+                    format: warren_config::ListFormat::Domains,
+                    max_bytes: 1024 * 1024,
+                },
+            );
+        }
+        cfg.groups.push(group);
+
+        let b = Blocker::new(&cfg);
+        let res = refresh_all(&b, &cfg, &dir).await;
+        let names: Vec<&str> = res.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["list-0", "list-1", "list-2", "list-3", "list-4", "list-5"]
+        );
+        for (name, count) in res {
+            assert_eq!(count.unwrap(), 2, "list {name} should have 2 domains");
+        }
+        for idx in 0..6 {
+            assert!(matches!(
+                b.check(Some("lan"), &format!("d{idx}a.example")),
+                BlockDecision::Blocked { .. }
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

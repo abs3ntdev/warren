@@ -26,6 +26,8 @@ use warren_observability::events::{LogRecord, TAG_SEARCH_LEAK, TAG_SYSTEM};
 /// Default JSONL persistence filename inside `server.state_dir`.
 pub const QUERYLOG_FILENAME: &str = "querylog.jsonl";
 
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Privacy filter applied before recording queries (locally or before dispatching
 /// to background query-log plugins).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -71,22 +73,21 @@ impl PrivacyFilter {
             && !self.anonymize_client_ip
     }
 
+    /// True when `domain` matches an entry in `exclude_domains`.
+    pub fn should_skip_domain(&self, domain: &str) -> bool {
+        if self.exclude_domains.is_empty() {
+            return false;
+        }
+        let norm = crate::rewrite::normalize(domain);
+        self.exclude_domains
+            .iter()
+            .any(|d| crate::rewrite::in_zone(&norm, d))
+    }
+
     /// True when a query from `client` for `domain` should be excluded from logging.
     pub fn should_skip(&self, client: IpAddr, domain: &str) -> bool {
-        if self.exclude_clients.iter().any(|net| net.contains(&client)) {
-            return true;
-        }
-        if !self.exclude_domains.is_empty() {
-            let norm = crate::rewrite::normalize(domain);
-            if self
-                .exclude_domains
-                .iter()
-                .any(|d| crate::rewrite::in_zone(&norm, d))
-            {
-                return true;
-            }
-        }
-        false
+        self.exclude_clients.iter().any(|net| net.contains(&client))
+            || self.should_skip_domain(domain)
     }
 
     /// Anonymize `client` when enabled: IPv4 `/24` (zero last octet), IPv6 `/48` (keep first 3 segments).
@@ -97,6 +98,30 @@ impl PrivacyFilter {
         }
         anonymize_ip(client)
     }
+}
+
+/// Apply `privacy` to a query-log entry in place.
+///
+/// Returns `false` if the entry should be dropped (excluded by client CIDR or domain
+/// suffix), or `true` after normalizing `qname` and anonymizing `client` if enabled.
+pub fn apply_privacy_entry(privacy: &PrivacyFilter, entry: &mut LocalQueryEvent) -> bool {
+    entry.qname = crate::rewrite::normalize(&entry.qname);
+    if privacy.is_noop() {
+        return true;
+    }
+    if privacy.should_skip_domain(&entry.qname) {
+        return false;
+    }
+    if let Ok(ip) = entry.client.parse::<IpAddr>() {
+        if privacy.exclude_clients.iter().any(|net| net.contains(&ip)) {
+            return false;
+        }
+        let anon = privacy.anonymize(ip);
+        if anon != ip {
+            entry.client = anon.to_string();
+        }
+    }
+    true
 }
 
 /// Zero host bits: IPv4 `/24`, IPv6 `/48`.
@@ -255,14 +280,18 @@ impl LocalQueryLog {
         self.privacy.load_full()
     }
 
-    /// Hot-reload configuration without discarding existing entries (truncating if `max_entries` shrank).
+    /// Hot-reload configuration, re-applying the new [`PrivacyFilter`] to all retained
+    /// entries and truncating if `max_entries` shrank.
     pub fn reconfigure(&self, cfg: &LocalQueryLogConfig) {
         self.enabled.store(cfg.enabled, Ordering::Relaxed);
         self.max_entries.store(cfg.max_entries, Ordering::Relaxed);
         self.persist.store(cfg.persist, Ordering::Relaxed);
-        self.privacy
-            .store(std::sync::Arc::new(PrivacyFilter::from_config(cfg)));
+        let filter = std::sync::Arc::new(PrivacyFilter::from_config(cfg));
+        self.privacy.store(std::sync::Arc::clone(&filter));
         let mut ring = self.ring.write().unwrap();
+        if !filter.is_noop() {
+            ring.retain_mut(|ev| apply_privacy_entry(&filter, ev));
+        }
         while ring.len() > cfg.max_entries {
             ring.pop_front();
         }
@@ -293,18 +322,9 @@ impl LocalQueryLog {
             return;
         }
         let filter = self.privacy.load();
-        if !filter.is_noop()
-            && let Ok(ip) = ev.client.parse::<IpAddr>()
-        {
-            if filter.should_skip(ip, &ev.qname) {
-                return;
-            }
-            let anon = filter.anonymize(ip);
-            if anon != ip {
-                ev.client = anon.to_string();
-            }
+        if !apply_privacy_entry(&filter, &mut ev) {
+            return;
         }
-        ev.qname = crate::rewrite::normalize(&ev.qname);
         if ev.id == 0 {
             ev.id = self.next_id.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -333,24 +353,31 @@ impl LocalQueryLog {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            create_dir_private(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let snapshot: Vec<LocalQueryEvent> = self.ring.read().unwrap().iter().cloned().collect();
-        let tmp = path.with_extension("jsonl.tmp");
-        {
-            let file = std::fs::File::create(&tmp)
-                .with_context(|| format!("creating {}", tmp.display()))?;
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("jsonl.{}.{seq}.tmp", std::process::id()));
+        let write_result = (|| -> Result<()> {
+            let file =
+                create_private_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
             let mut w = BufWriter::new(file);
             for ev in &snapshot {
                 serde_json::to_writer(&mut w, ev)?;
                 w.write_all(b"\n")?;
             }
             w.flush()?;
+            let file = w.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
-        Ok(())
+        write_result
     }
 
     /// Load persisted JSONL records from `<state_dir>/querylog.jsonl` on startup.
@@ -377,6 +404,7 @@ impl LocalQueryLog {
         if max == 0 {
             return Ok(0);
         }
+        let filter = self.privacy.load();
         let mut loaded = VecDeque::new();
         let mut max_id = 0u64;
         let mut bad_lines = 0usize;
@@ -388,11 +416,15 @@ impl LocalQueryLog {
             }
             match serde_json::from_str::<LocalQueryEvent>(t) {
                 Ok(mut ev) => {
+                    if ev.id > max_id {
+                        max_id = ev.id;
+                    }
+                    if !apply_privacy_entry(&filter, &mut ev) {
+                        continue;
+                    }
                     if ev.id == 0 {
                         max_id += 1;
                         ev.id = max_id;
-                    } else if ev.id > max_id {
-                        max_id = ev.id;
                     }
                     while loaded.len() >= max {
                         loaded.pop_front();
@@ -1559,6 +1591,31 @@ impl LocalQueryLog {
     }
 }
 
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn event_to_search_row(ev: &LocalQueryEvent) -> Value {
     let (stage, action, result) = classify(&ev.decision, ev.rcode);
     let upstream = if stage == "upstream" {
@@ -1985,6 +2042,86 @@ mod tests {
         let r = log2.search(&json!({}));
         assert_eq!(r["rows"][0]["name"], "persisted.example");
         assert_eq!(r["rows"][0]["result"], "rewrite");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reconfigure_and_load_from_scrub_and_mask_retained_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-qlog-privacy-{}-{}",
+            std::process::id(),
+            current_time_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut open_cfg = test_cfg(10);
+        open_cfg.persist = true;
+        let log = LocalQueryLog::new(&open_cfg, &dir);
+        log.record(make_ev(
+            1_700_000_001_000,
+            "10.0.0.42",
+            "public.example.com",
+            "cache:hit",
+            Some(0),
+        ));
+        log.record(make_ev(
+            1_700_000_002_000,
+            "192.168.1.55",
+            "app.secret.lan",
+            "upstream:noerror",
+            Some(0),
+        ));
+        log.record(make_ev(
+            1_700_000_003_000,
+            "192.168.1.99",
+            "keep.example.com",
+            "cache:hit",
+            Some(0),
+        ));
+        log.save().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(dir.join(QUERYLOG_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                dir_mode, 0o700,
+                "newly created querylog dir should be 0o700"
+            );
+            assert_eq!(file_mode, 0o600, "persisted querylog file should be 0o600");
+        }
+
+        // Tighten privacy via reconfigure(): excluded client & domain entries are dropped
+        // immediately, and remaining client IPs are anonymized in place.
+        let mut strict_cfg = test_cfg(10);
+        strict_cfg.persist = true;
+        strict_cfg.exclude_clients = vec!["10.0.0.0/24".parse().unwrap()];
+        strict_cfg.exclude_domains = vec!["secret.lan".into()];
+        strict_cfg.anonymize_client_ip = true;
+
+        log.reconfigure(&strict_cfg);
+        assert_eq!(log.len(), 1);
+        let r = log.search(&json!({ "limit": 10 }));
+        let rows = r["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "keep.example.com");
+        assert_eq!(rows[0]["client"], "192.168.1.0");
+
+        // Restoring the unredacted JSONL file under strict_cfg via load_from() must also
+        // drop excluded entries and mask client IPs.
+        let restored = LocalQueryLog::new(&strict_cfg, &dir);
+        assert_eq!(restored.load_from(&dir.join(QUERYLOG_FILENAME)).unwrap(), 1);
+        let r2 = restored.search(&json!({ "limit": 10 }));
+        let rows2 = r2["rows"].as_array().unwrap();
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0]["name"], "keep.example.com");
+        assert_eq!(rows2[0]["client"], "192.168.1.0");
 
         std::fs::remove_dir_all(&dir).ok();
     }

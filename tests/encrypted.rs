@@ -221,7 +221,7 @@ async fn dot_doh_doq_round_trips() {
 
     let (status, cc, m) = doh_h2_post(&t.roots, b.doh[0], "b.example.").await;
     assert_eq!(status, http::StatusCode::OK);
-    assert!(cc.unwrap().starts_with("max-age="));
+    assert!(cc.unwrap().starts_with("private, max-age="));
     assert_eq!(a_records(&m), vec!["203.0.113.7"]);
 
     let q = base64::engine::general_purpose::URL_SAFE_NO_PAD

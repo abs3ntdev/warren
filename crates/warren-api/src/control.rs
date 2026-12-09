@@ -29,6 +29,10 @@ use warren_server::server::Server;
 
 /// Max JSON-RPC request line length accepted on the control socket (4 MiB).
 const MAX_LINE_BYTES: usize = 4 << 20;
+/// Max concurrent client connections accepted on the Unix control socket.
+const MAX_CONTROL_CONNS: usize = 32;
+/// Per-line read and response write timeout on the Unix control socket.
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -68,12 +72,25 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
 }
 
 pub async fn serve(l: UnixListener, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
                 let Ok((s, _)) = r else { continue };
-                tokio::spawn(handle_conn(s, server.clone()));
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        max_conns = MAX_CONTROL_CONNS,
+                        "control socket connection limit reached; rejecting client"
+                    );
+                    drop(s);
+                    continue;
+                };
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_conn(s, server).await;
+                });
             }
         }
     }
@@ -129,27 +146,34 @@ async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
 }
 
 async fn handle_conn(s: UnixStream, server: Arc<Server>) {
+    handle_conn_with_timeout(s, server, CONTROL_IO_TIMEOUT).await;
+}
+
+async fn handle_conn_with_timeout(s: UnixStream, server: Arc<Server>, io_timeout: Duration) {
     let (r, mut w) = s.into_split();
     let mut reader = BufReader::new(r);
     loop {
-        let line = match read_capped_line(&mut reader, MAX_LINE_BYTES).await {
-            Ok(ReadLine::Line(l)) => l,
-            Ok(ReadLine::TooLong) => {
-                let mut out = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {
-                        "code": -32600,
-                        "message": format!("request line exceeds {MAX_LINE_BYTES} byte limit")
-                    }
-                })
-                .to_string();
-                out.push('\n');
-                let _ = w.write_all(out.as_bytes()).await;
-                return;
-            }
-            Ok(ReadLine::Eof) | Err(_) => return,
-        };
+        let line =
+            match tokio::time::timeout(io_timeout, read_capped_line(&mut reader, MAX_LINE_BYTES))
+                .await
+            {
+                Ok(Ok(ReadLine::Line(l))) => l,
+                Ok(Ok(ReadLine::TooLong)) => {
+                    let mut out = json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32600,
+                            "message": format!("request line exceeds {MAX_LINE_BYTES} byte limit")
+                        }
+                    })
+                    .to_string();
+                    out.push('\n');
+                    let _ = tokio::time::timeout(io_timeout, w.write_all(out.as_bytes())).await;
+                    return;
+                }
+                Ok(Ok(ReadLine::Eof)) | Ok(Err(_)) | Err(_) => return,
+            };
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(req) => match dispatch(&server, &req.method, req.params).await {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": req.id, "result": result}),
@@ -163,7 +187,10 @@ async fn handle_conn(s: UnixStream, server: Arc<Server>) {
         };
         let mut out = resp.to_string();
         out.push('\n');
-        if w.write_all(out.as_bytes()).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(io_timeout, w.write_all(out.as_bytes())).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
     }
@@ -257,7 +284,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
                 "upstreams": warren_upstream::score::board().rows(&labels),
             })
         }
-        "cache.save" => json!({"saved": server.save_cache()?}),
+        "cache.save" => json!({"saved": server.save_cache_async().await?}),
         "blocklist.stats" => serde_json::to_value(&*r.blocker().stats())?,
         "lists.refresh" => {
             let cfg = r.config();
@@ -588,5 +615,43 @@ mod tests {
             read_capped_line(&mut r, 16).await.unwrap(),
             ReadLine::TooLong
         );
+    }
+
+    #[tokio::test]
+    async fn handle_conn_closes_idle_client_after_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-ctrl-timeout-{}-{}",
+            std::process::id(),
+            warren_observability::events::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = warren_config::Config::default();
+        cfg.server.listen = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg.server.http_listen = None;
+        cfg.server.control_socket = dir.join("control.sock");
+        cfg.server.state_dir = dir.clone();
+        cfg.upstream.servers = vec!["udp://127.0.0.1:9".into()];
+        cfg.upstream.dnssec_check.enabled = false;
+        let server = crate::start_server(cfg, None, None).await.unwrap();
+
+        let (server_side, mut client_side) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_conn_with_timeout(
+            server_side,
+            server.clone(),
+            Duration::from_millis(50),
+        ));
+        // Client stays silent: handler should time out and close cleanly.
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("idle connection handler must exit on timeout")
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::io::AsyncReadExt::read(&mut client_side, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF after idle timeout");
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

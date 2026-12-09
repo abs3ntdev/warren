@@ -31,11 +31,16 @@ use warren_config::{ZoneKind, ZonePrimary, parse_addr_or_ip};
 
 /// Maximum encoded size per AXFR/IXFR DNS response message (leaving ample headroom for TSIG under 65535).
 pub const MAX_TRANSFER_MSG_BYTES: usize = 64_000;
+/// Maximum cumulative resource records accepted in a single inbound AXFR/IXFR transfer.
+pub const MAX_TRANSFER_RECORDS: usize = 500_000;
+/// Maximum cumulative wire bytes accepted in a single inbound AXFR/IXFR transfer (128 MiB).
+pub const MAX_TRANSFER_BYTES: usize = 128 * 1024 * 1024;
+/// Whole-transfer wall-clock deadline enforced across all frame reads.
+pub const TRANSFER_TOTAL_DEADLINE: Duration = Duration::from_secs(120);
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_TRANSFER_FRAMES: usize = 10_000;
 
 static TX_ID_SEQ: AtomicU16 = AtomicU16::new(1);
 
@@ -586,9 +591,18 @@ async fn pull_zone_with_tls(
 
         match transfer_res {
             Ok(TransferPayload::UpToDate(serial)) => {
-                let mut refreshed = (*zone).clone();
-                refreshed.last_refreshed_unix = Some(now_unix());
-                zones.put_zone_data(refreshed);
+                let _ = zones.mutate_zone_with_persist(
+                    zone_name,
+                    |cur| -> Result<_> {
+                        let Some(cur) = cur else {
+                            return Ok((None, ()));
+                        };
+                        let mut refreshed = cur.clone();
+                        refreshed.last_refreshed_unix = Some(now_unix());
+                        Ok((Some(refreshed), ()))
+                    },
+                    |_| Ok(()),
+                );
                 return Ok(serial);
             }
             Ok(TransferPayload::Full {
@@ -605,10 +619,10 @@ async fn pull_zone_with_tls(
                 )?;
                 new_zone.client_nets = zone.client_nets.clone();
                 new_zone.primary_endpoints = zone.primary_endpoints.clone();
-                let persist_records = new_zone.all_records();
                 let cache_path = secondary_cache_path(&zone, state_dir);
-                write_zone_file_atomic(&cache_path, &new_zone.apex, &persist_records)?;
-                zones.put_zone_data(new_zone);
+                zones.put_zone_data_with_persist(new_zone, |z| {
+                    write_zone_file_atomic(&cache_path, &z.apex, &z.all_records())
+                })?;
                 return Ok(new_serial);
             }
             Ok(TransferPayload::Incremental {
@@ -617,10 +631,10 @@ async fn pull_zone_with_tls(
                 deltas,
             }) => {
                 let updated = apply_ixfr_deltas(&zone, *new_soa, new_serial, deltas)?;
-                let persist_records = updated.all_records();
                 let cache_path = secondary_cache_path(&zone, state_dir);
-                write_zone_file_atomic(&cache_path, &updated.apex, &persist_records)?;
-                zones.put_zone_data(updated);
+                zones.put_zone_data_with_persist(updated, |z| {
+                    write_zone_file_atomic(&cache_path, &z.apex, &z.all_records())
+                })?;
                 return Ok(new_serial);
             }
             Err(e) => {
@@ -740,6 +754,8 @@ where
         ),
     };
 
+    let deadline = tokio::time::Instant::now() + TRANSFER_TOTAL_DEADLINE;
+
     let req_len = u16::try_from(req_wire.len())
         .map_err(|_| anyhow::anyhow!("transfer request exceeds TCP DNS frame limit"))?;
     tokio::time::timeout(TCP_IO_TIMEOUT, async {
@@ -752,24 +768,27 @@ where
     .with_context(|| format!("writing transfer request to {primary}"))?;
 
     let current_serial = current_soa.and_then(extract_soa_serial);
-    let mut all_answers: Vec<Record> = Vec::new();
+    let mut acc = TransferAccumulator::new(apex_key.clone(), qtype, current_serial);
+    let mut frame_idx: usize = 0;
 
-    for frame_idx in 0..MAX_TRANSFER_FRAMES {
+    loop {
         let mut len_buf = [0u8; 2];
-        tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut len_buf))
-            .await
-            .with_context(|| format!("reading transfer frame length from {primary} timed out"))?
-            .with_context(|| format!("reading transfer frame length from {primary}"))?;
+        read_exact_bounded(
+            stream,
+            &mut len_buf,
+            deadline,
+            primary,
+            "transfer frame length",
+        )
+        .await?;
         let frame_len = u16::from_be_bytes(len_buf) as usize;
         if frame_len < 12 {
             bail!("truncated DNS transfer frame ({frame_len} bytes) from {primary}");
         }
+        acc.account_wire_bytes(frame_len + 2)?;
 
         let mut frame = vec![0u8; frame_len];
-        tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut frame))
-            .await
-            .with_context(|| format!("reading transfer frame from {primary} timed out"))?
-            .with_context(|| format!("reading transfer frame from {primary}"))?;
+        read_exact_bounded(stream, &mut frame, deadline, primary, "transfer frame").await?;
 
         if let Some(key) = tsig_key {
             let pmac = prev_mac
@@ -778,6 +797,7 @@ where
             let next_mac = verify_chained_message(key, &frame, pmac, frame_idx == 0, now_unix())?;
             prev_mac = Some(next_mac);
         }
+        frame_idx += 1;
 
         let resp = Message::from_vec(&frame)
             .map_err(|e| anyhow::anyhow!("decoding transfer response from {primary}: {e}"))?;
@@ -794,109 +814,331 @@ where
             );
         }
 
-        all_answers.extend(resp.answers);
-
-        if let Some(payload) = try_finish_transfer(apex_key, qtype, current_serial, &all_answers)? {
+        if let Some(payload) = acc.push_answers(resp.answers)? {
             return Ok(payload);
         }
     }
-
-    bail!("transfer from {primary} exceeded maximum frame count ({MAX_TRANSFER_FRAMES})")
 }
 
-/// Inspect accumulated answer records and determine whether an AXFR/IXFR transfer is complete.
-fn try_finish_transfer(
-    apex_key: &CanonicalName,
-    qtype: RecordType,
-    current_serial: Option<u32>,
-    answers: &[Record],
-) -> Result<Option<TransferPayload>> {
-    if answers.is_empty() {
-        return Ok(None);
+async fn read_exact_bounded<S>(
+    stream: &mut S,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+    primary: &str,
+    what: &str,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        bail!(
+            "transfer from {primary} exceeded total deadline ({}s)",
+            TRANSFER_TOTAL_DEADLINE.as_secs()
+        );
     }
-
-    let first = &answers[0];
-    let Some(first_serial) = is_apex_soa(apex_key, first) else {
-        bail!("transfer response did not begin with apex SOA");
-    };
-
-    // Single-SOA response to IXFR when server serial <= client serial -> up to date.
-    if answers.len() == 1 {
-        if qtype == RecordType::IXFR
-            && let Some(cur) = current_serial
-            && (first_serial == cur || SerialNumber::from(first_serial) < SerialNumber::from(cur))
-        {
-            return Ok(Some(TransferPayload::UpToDate(cur)));
-        }
-        return Ok(None);
-    }
-
-    // Distinguish incremental IXFR from full AXFR by examining `answers[1]`:
-    // RFC 1995 §2: an incremental IXFR always starts with `[SOA(S_new), SOA(S_old != S_new), ...]`.
-    let is_incremental = qtype == RecordType::IXFR
-        && is_apex_soa(apex_key, &answers[1]).is_some_and(|s1| s1 != first_serial);
-
-    if !is_incremental {
-        // Full AXFR: completes when the 2nd apex SOA arrives as the last record.
-        let last = answers.last().unwrap();
-        if let Some(last_serial) = is_apex_soa(apex_key, last) {
-            if last_serial != first_serial {
+    let io_timeout = TCP_IO_TIMEOUT.min(deadline - now);
+    match tokio::time::timeout(io_timeout, stream.read_exact(buf)).await {
+        Ok(res) => res
+            .map(|_| ())
+            .with_context(|| format!("reading {what} from {primary}")),
+        Err(_) => {
+            if tokio::time::Instant::now() >= deadline {
                 bail!(
-                    "AXFR closing SOA serial {last_serial} does not match opening {first_serial}"
+                    "transfer from {primary} exceeded total deadline ({}s)",
+                    TRANSFER_TOTAL_DEADLINE.as_secs()
                 );
             }
-            let records = answers[..answers.len() - 1].to_vec();
-            return Ok(Some(TransferPayload::Full {
-                records,
-                new_serial: first_serial,
-            }));
-        }
-        return Ok(None);
-    }
-
-    // Incremental IXFR: count apex SOAs.
-    // Pattern: SOA(S_new) [1], (SOA(from_k) [2k], deleted..., SOA(to_k) [2k+1], added...)+, SOA(S_new) [2N+2].
-    // Closing SOA is at an EVEN SOA count >= 4 AND matches `first_serial` AND is the final record.
-    let mut soa_positions: Vec<(usize, u32)> = Vec::new();
-    for (idx, rec) in answers.iter().enumerate() {
-        if let Some(ser) = is_apex_soa(apex_key, rec) {
-            soa_positions.push((idx, ser));
+            bail!("reading {what} from {primary} timed out")
         }
     }
+}
 
-    let total_soas = soa_positions.len();
-    if total_soas >= 4 && total_soas.is_multiple_of(2) {
-        let &(last_pos, last_serial) = soa_positions.last().unwrap();
-        if last_serial == first_serial {
-            if last_pos != answers.len() - 1 {
-                bail!("unexpected trailing records after closing IXFR SOA");
+/// Incremental state machine for RFC 1995 IXFR responses.
+struct IxfrState {
+    opening_soa: Box<Record>,
+    opening_serial: u32,
+    deltas: Vec<ZoneDelta>,
+    phase: IxfrPhase,
+}
+
+enum IxfrPhase {
+    Deleting {
+        from_serial: u32,
+        deleted: Vec<Record>,
+    },
+    Adding {
+        from_serial: u32,
+        to_serial: u32,
+        deleted: Vec<Record>,
+        added: Vec<Record>,
+    },
+    Finished,
+}
+
+enum TransferState {
+    Empty,
+    Opened {
+        opening_soa: Box<Record>,
+        opening_serial: u32,
+    },
+    Full {
+        opening_serial: u32,
+        records: Vec<Record>,
+        finished: bool,
+    },
+    Incremental(IxfrState),
+}
+
+/// Single-pass O(1)-per-record accumulator for inbound AXFR/IXFR frames with cumulative
+/// record and wire-byte safety budgets.
+struct TransferAccumulator {
+    apex_key: CanonicalName,
+    qtype: RecordType,
+    current_serial: Option<u32>,
+    max_records: usize,
+    max_bytes: usize,
+    total_records: usize,
+    total_bytes: usize,
+    state: TransferState,
+}
+
+impl TransferAccumulator {
+    fn new(apex_key: CanonicalName, qtype: RecordType, current_serial: Option<u32>) -> Self {
+        Self::with_limits(
+            apex_key,
+            qtype,
+            current_serial,
+            MAX_TRANSFER_RECORDS,
+            MAX_TRANSFER_BYTES,
+        )
+    }
+
+    fn with_limits(
+        apex_key: CanonicalName,
+        qtype: RecordType,
+        current_serial: Option<u32>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            apex_key,
+            qtype,
+            current_serial,
+            max_records,
+            max_bytes,
+            total_records: 0,
+            total_bytes: 0,
+            state: TransferState::Empty,
+        }
+    }
+
+    fn account_wire_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if self.total_bytes > self.max_bytes {
+            bail!(
+                "transfer exceeded maximum cumulative byte budget ({} bytes)",
+                self.max_bytes
+            );
+        }
+        Ok(())
+    }
+
+    fn push_answers(&mut self, answers: Vec<Record>) -> Result<Option<TransferPayload>> {
+        if answers.is_empty() {
+            bail!("empty transfer frame (expected at least one answer record)");
+        }
+        for rec in answers {
+            self.total_records = self.total_records.saturating_add(1);
+            if self.total_records > self.max_records {
+                bail!(
+                    "transfer exceeded maximum record budget ({} records)",
+                    self.max_records
+                );
             }
-            let mut deltas = Vec::with_capacity((total_soas - 2) / 2);
-            let mut pair_idx = 1;
-            while pair_idx + 2 < total_soas {
-                let (del_soa_pos, from_serial) = soa_positions[pair_idx];
-                let (add_soa_pos, to_serial) = soa_positions[pair_idx + 1];
-                let (next_soa_pos, _) = soa_positions[pair_idx + 2];
-
-                let deleted = answers[del_soa_pos + 1..add_soa_pos].to_vec();
-                let added = answers[add_soa_pos + 1..next_soa_pos].to_vec();
-                deltas.push(ZoneDelta {
-                    from_serial,
-                    to_serial,
-                    deleted,
-                    added,
-                });
-                pair_idx += 2;
-            }
-            return Ok(Some(TransferPayload::Incremental {
-                new_soa: Box::new(first.clone()),
-                new_serial: first_serial,
-                deltas,
-            }));
+            self.push_record(rec)?;
         }
+        self.try_take_finished()
     }
 
-    Ok(None)
+    fn push_record(&mut self, rec: Record) -> Result<()> {
+        let soa_serial = is_apex_soa(&self.apex_key, &rec);
+        match std::mem::replace(&mut self.state, TransferState::Empty) {
+            TransferState::Empty => {
+                let Some(opening_serial) = soa_serial else {
+                    bail!("transfer response did not begin with apex SOA");
+                };
+                self.state = TransferState::Opened {
+                    opening_soa: Box::new(rec),
+                    opening_serial,
+                };
+            }
+            TransferState::Opened {
+                opening_soa,
+                opening_serial,
+            } => {
+                // RFC 1995 §2: incremental IXFR always starts with `[SOA(S_new), SOA(S_old != S_new), ...]`.
+                if self.qtype == RecordType::IXFR
+                    && let Some(from_serial) = soa_serial
+                    && from_serial != opening_serial
+                {
+                    self.state = TransferState::Incremental(IxfrState {
+                        opening_soa,
+                        opening_serial,
+                        deltas: Vec::new(),
+                        phase: IxfrPhase::Deleting {
+                            from_serial,
+                            deleted: Vec::new(),
+                        },
+                    });
+                } else if let Some(last_serial) = soa_serial {
+                    if last_serial != opening_serial {
+                        bail!(
+                            "AXFR closing SOA serial {last_serial} does not match opening {opening_serial}"
+                        );
+                    }
+                    self.state = TransferState::Full {
+                        opening_serial,
+                        records: vec![*opening_soa],
+                        finished: true,
+                    };
+                } else {
+                    self.state = TransferState::Full {
+                        opening_serial,
+                        records: vec![*opening_soa, rec],
+                        finished: false,
+                    };
+                }
+            }
+            TransferState::Full {
+                opening_serial,
+                mut records,
+                finished,
+            } => {
+                if finished {
+                    bail!("unexpected trailing records after closing AXFR SOA");
+                }
+                let now_finished = if let Some(last_serial) = soa_serial {
+                    if last_serial != opening_serial {
+                        bail!(
+                            "AXFR closing SOA serial {last_serial} does not match opening {opening_serial}"
+                        );
+                    }
+                    true
+                } else {
+                    records.push(rec);
+                    false
+                };
+                self.state = TransferState::Full {
+                    opening_serial,
+                    records,
+                    finished: now_finished,
+                };
+            }
+            TransferState::Incremental(mut ixfr) => {
+                match ixfr.phase {
+                    IxfrPhase::Finished => {
+                        bail!("unexpected trailing records after closing IXFR SOA");
+                    }
+                    IxfrPhase::Deleting {
+                        from_serial,
+                        mut deleted,
+                    } => {
+                        if let Some(to_serial) = soa_serial {
+                            ixfr.phase = IxfrPhase::Adding {
+                                from_serial,
+                                to_serial,
+                                deleted,
+                                added: Vec::new(),
+                            };
+                        } else {
+                            deleted.push(rec);
+                            ixfr.phase = IxfrPhase::Deleting {
+                                from_serial,
+                                deleted,
+                            };
+                        }
+                    }
+                    IxfrPhase::Adding {
+                        from_serial,
+                        to_serial,
+                        deleted,
+                        mut added,
+                    } => {
+                        if let Some(next_serial) = soa_serial {
+                            ixfr.deltas.push(ZoneDelta {
+                                from_serial,
+                                to_serial,
+                                deleted,
+                                added,
+                            });
+                            if next_serial == ixfr.opening_serial {
+                                ixfr.phase = IxfrPhase::Finished;
+                            } else {
+                                ixfr.phase = IxfrPhase::Deleting {
+                                    from_serial: next_serial,
+                                    deleted: Vec::new(),
+                                };
+                            }
+                        } else {
+                            added.push(rec);
+                            ixfr.phase = IxfrPhase::Adding {
+                                from_serial,
+                                to_serial,
+                                deleted,
+                                added,
+                            };
+                        }
+                    }
+                }
+                self.state = TransferState::Incremental(ixfr);
+            }
+        }
+        Ok(())
+    }
+
+    fn try_take_finished(&mut self) -> Result<Option<TransferPayload>> {
+        match &self.state {
+            TransferState::Opened { opening_serial, .. }
+                if self.qtype == RecordType::IXFR
+                    && self.current_serial.is_some_and(|cur| {
+                        *opening_serial == cur
+                            || SerialNumber::from(*opening_serial) < SerialNumber::from(cur)
+                    }) =>
+            {
+                let cur = self.current_serial.unwrap();
+                self.state = TransferState::Empty;
+                Ok(Some(TransferPayload::UpToDate(cur)))
+            }
+            TransferState::Full { finished: true, .. } => {
+                let TransferState::Full {
+                    opening_serial,
+                    records,
+                    ..
+                } = std::mem::replace(&mut self.state, TransferState::Empty)
+                else {
+                    unreachable!()
+                };
+                Ok(Some(TransferPayload::Full {
+                    records,
+                    new_serial: opening_serial,
+                }))
+            }
+            TransferState::Incremental(ixfr) if matches!(ixfr.phase, IxfrPhase::Finished) => {
+                let TransferState::Incremental(ixfr) =
+                    std::mem::replace(&mut self.state, TransferState::Empty)
+                else {
+                    unreachable!()
+                };
+                Ok(Some(TransferPayload::Incremental {
+                    new_soa: ixfr.opening_soa,
+                    new_serial: ixfr.opening_serial,
+                    deltas: ixfr.deltas,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 fn is_apex_soa(apex_key: &CanonicalName, rec: &Record) -> Option<u32> {
@@ -1788,5 +2030,121 @@ mod tests {
         let notify_outcome = recv_task.await.unwrap();
         assert_eq!(notify_outcome.rcode, ResponseCode::NoError);
         assert_eq!(notify_outcome.wake_zone.as_deref(), Some("example.com."));
+    }
+
+    #[test]
+    fn incremental_ixfr_accumulator_multiframe_and_budget_limits() {
+        let apex = Name::from_ascii("example.com.").unwrap();
+        let apex_key = canonical_name(&apex);
+        let mk_soa = |serial: u32| {
+            Record::from_rdata(
+                apex.clone(),
+                3600,
+                RData::SOA(SOA::new(
+                    Name::from_ascii("ns1.example.com.").unwrap(),
+                    Name::from_ascii("hostmaster.example.com.").unwrap(),
+                    serial,
+                    3600,
+                    600,
+                    604800,
+                    300,
+                )),
+            )
+        };
+        let mk_a = |owner: &str, ip: Ipv4Addr| {
+            Record::from_rdata(Name::from_ascii(owner).unwrap(), 300, RData::A(A(ip)))
+        };
+
+        let del1 = mk_a("old1.example.com.", Ipv4Addr::new(192, 0, 2, 1));
+        let add1 = mk_a("new1.example.com.", Ipv4Addr::new(192, 0, 2, 2));
+        let del2 = mk_a("old2.example.com.", Ipv4Addr::new(192, 0, 2, 3));
+        let add2a = mk_a("new2a.example.com.", Ipv4Addr::new(192, 0, 2, 4));
+        let add2b = mk_a("new2b.example.com.", Ipv4Addr::new(192, 0, 2, 5));
+
+        // Split a 2-delta IXFR (100 -> 101 -> 102) across 6 awkward frame boundaries
+        // (including single-SOA frames and mid-add/mid-delete splits).
+        let frames: Vec<Vec<Record>> = vec![
+            vec![mk_soa(102)],
+            vec![mk_soa(100), del1.clone()],
+            vec![mk_soa(101)],
+            vec![add1.clone(), mk_soa(101)],
+            vec![del2.clone(), mk_soa(102), add2a.clone()],
+            vec![add2b.clone(), mk_soa(102)],
+        ];
+
+        let mut acc = TransferAccumulator::new(apex_key.clone(), RecordType::IXFR, Some(100));
+        let mut finished = None;
+        for (i, frame) in frames.into_iter().enumerate() {
+            acc.account_wire_bytes(128).unwrap();
+            let res = acc.push_answers(frame).unwrap();
+            if i < 5 {
+                assert!(res.is_none(), "frame {i} should not finish IXFR early");
+            } else {
+                finished = res;
+            }
+        }
+
+        match finished.expect("IXFR should complete on closing SOA") {
+            TransferPayload::Incremental {
+                new_serial, deltas, ..
+            } => {
+                assert_eq!(new_serial, 102);
+                assert_eq!(deltas.len(), 2);
+                assert_eq!(deltas[0].from_serial, 100);
+                assert_eq!(deltas[0].to_serial, 101);
+                assert_eq!(deltas[0].deleted, vec![del1.clone()]);
+                assert_eq!(deltas[0].added, vec![add1.clone()]);
+                assert_eq!(deltas[1].from_serial, 101);
+                assert_eq!(deltas[1].to_serial, 102);
+                assert_eq!(deltas[1].deleted, vec![del2.clone()]);
+                assert_eq!(deltas[1].added, vec![add2a.clone(), add2b.clone()]);
+            }
+            _ => panic!("expected Incremental IXFR payload"),
+        }
+
+        // Trailing record after closing IXFR SOA must be rejected.
+        let mut trailing_acc =
+            TransferAccumulator::new(apex_key.clone(), RecordType::IXFR, Some(100));
+        let err = trailing_acc
+            .push_answers(vec![
+                mk_soa(101),
+                mk_soa(100),
+                del1.clone(),
+                mk_soa(101),
+                add1.clone(),
+                mk_soa(101),
+                add2a.clone(),
+            ])
+            .err()
+            .expect("trailing record after closing IXFR SOA should error");
+        assert!(err.to_string().contains("trailing records"));
+
+        // Cumulative record budget rejection.
+        let mut rec_limited =
+            TransferAccumulator::with_limits(apex_key.clone(), RecordType::AXFR, None, 3, 1024);
+        assert!(
+            rec_limited
+                .push_answers(vec![mk_soa(10), del1.clone(), add1.clone()])
+                .unwrap()
+                .is_none()
+        );
+        let rec_err = rec_limited
+            .push_answers(vec![mk_soa(10)])
+            .err()
+            .expect("4th record should exceed max_records=3");
+        assert!(rec_err.to_string().contains("maximum record budget"));
+
+        // Cumulative byte budget rejection.
+        let mut byte_limited =
+            TransferAccumulator::with_limits(apex_key, RecordType::AXFR, None, 100, 256);
+        byte_limited.account_wire_bytes(200).unwrap();
+        let byte_err = byte_limited
+            .account_wire_bytes(57)
+            .expect_err("257 cumulative bytes should exceed max_bytes=256");
+        assert!(
+            byte_err
+                .to_string()
+                .contains("maximum cumulative byte budget")
+        );
     }
 }

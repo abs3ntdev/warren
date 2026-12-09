@@ -401,6 +401,164 @@ impl ZoneData {
         self.has_delegations = compute_has_delegations(&self.apex_key, &self.records);
     }
 
+    /// Increment this primary zone's apex SOA serial per RFC 1982 and refresh its timestamp.
+    pub fn bump_serial_in_place(&mut self) -> Result<u32> {
+        if self.kind != ZoneKind::Primary {
+            bail!(
+                "zone `{}` is {:?} and cannot bump SOA serial locally",
+                self.apex,
+                self.kind
+            );
+        }
+        let new_serial = next_serial(self.serial);
+        bump_apex_soa_serial(self, new_serial)?;
+        self.serial = new_serial;
+        self.last_refreshed_unix = Some(now_unix());
+        Ok(new_serial)
+    }
+
+    /// Apply a batch of deletions and additions to this primary zone in place, bumping its SOA
+    /// serial per RFC 1982 and pushing a [`ZoneDelta`] onto its bounded IXFR journal when any
+    /// record or explicit SOA changed.
+    ///
+    /// Returns `Ok(true)` if the zone state changed, or `Ok(false)` if the delta was a no-op.
+    pub fn apply_delta_in_place(
+        &mut self,
+        deleted: Vec<Record>,
+        added: Vec<Record>,
+    ) -> Result<bool> {
+        if self.kind != ZoneKind::Primary {
+            bail!(
+                "zone `{}` is {:?} and cannot be mutated locally",
+                self.apex,
+                self.kind
+            );
+        }
+
+        let zone_key = self.apex_key.clone();
+        let from_serial = self.serial;
+        let mut actual_deleted = Vec::new();
+        let mut actual_added = Vec::new();
+        let mut explicit_soa: Option<Record> = None;
+
+        for mut rec in deleted {
+            rec.name.set_fqdn(true);
+            let owner = canonical_name(&rec.name);
+            if !zone_key.zone_of(&owner) {
+                bail!("record owner `{owner}` is outside zone `{zone_key}`");
+            }
+            let rtype = rec.record_type();
+            if rtype == RecordType::SOA && owner == zone_key {
+                // Never delete the apex SOA directly; it is updated/bumped below.
+                continue;
+            }
+            let target_map = if is_dnssec_overlay_type(rtype) {
+                &mut self.dnssec_records
+            } else {
+                &mut self.records
+            };
+            if let Some(by_type) = target_map.get_mut(&owner) {
+                if let Some(rrset) = by_type.get_mut(&rtype)
+                    && let Some(pos) = rrset.iter().position(|r| r == &rec)
+                {
+                    let removed = rrset.remove(pos);
+                    actual_deleted.push(removed);
+                    if rrset.is_empty() {
+                        by_type.remove(&rtype);
+                    }
+                }
+                if by_type.is_empty() {
+                    target_map.remove(&owner);
+                }
+            }
+        }
+
+        for mut rec in added {
+            rec.name.set_fqdn(true);
+            let owner = canonical_name(&rec.name);
+            if !zone_key.zone_of(&owner) {
+                bail!("record owner `{owner}` is outside zone `{zone_key}`");
+            }
+            let rtype = rec.record_type();
+            if rtype == RecordType::SOA && owner == zone_key {
+                explicit_soa = Some(rec);
+                continue;
+            }
+            let target_map = if is_dnssec_overlay_type(rtype) {
+                &mut self.dnssec_records
+            } else {
+                &mut self.records
+            };
+            let rrset = target_map
+                .entry(owner)
+                .or_default()
+                .entry(rtype)
+                .or_default();
+            if let Some(existing) = rrset.iter_mut().find(|r| *r == &rec) {
+                if existing.ttl != rec.ttl {
+                    actual_deleted.push(existing.clone());
+                    existing.ttl = rec.ttl;
+                    actual_added.push(rec);
+                }
+            } else {
+                rrset.push(rec.clone());
+                actual_added.push(rec);
+            }
+        }
+
+        let changed =
+            !actual_deleted.is_empty() || !actual_added.is_empty() || explicit_soa.is_some();
+        if changed {
+            let new_serial = if let Some(mut soa_rec) = explicit_soa {
+                let candidate = match &soa_rec.data {
+                    RData::SOA(s) => s.serial,
+                    _ => next_serial(from_serial),
+                };
+                let serial = if hickory_proto::rr::SerialNumber::from(candidate)
+                    > hickory_proto::rr::SerialNumber::from(from_serial)
+                {
+                    candidate
+                } else {
+                    let bumped = next_serial(from_serial);
+                    if let RData::SOA(s) = &soa_rec.data {
+                        soa_rec.data = RData::SOA(SOA::new(
+                            s.mname.clone(),
+                            s.rname.clone(),
+                            bumped,
+                            s.refresh,
+                            s.retry,
+                            s.expire,
+                            s.minimum,
+                        ));
+                    }
+                    bumped
+                };
+                insert_unique_record(&mut self.records, zone_key, RecordType::SOA, soa_rec);
+                serial
+            } else {
+                let bumped = next_serial(from_serial);
+                bump_apex_soa_serial(self, bumped)?;
+                bumped
+            };
+
+            self.serial = new_serial;
+            self.last_refreshed_unix = Some(now_unix());
+            self.recompute_has_delegations();
+
+            if self.journal.len() >= DEFAULT_MAX_JOURNAL_LEN {
+                self.journal.pop_front();
+            }
+            self.journal.push_back(ZoneDelta {
+                from_serial,
+                to_serial: new_serial,
+                deleted: actual_deleted,
+                added: actual_added,
+            });
+        }
+
+        Ok(changed)
+    }
+
     /// Resolve a DNS [`Query`] against this zone snapshot per RFC 1034 and RFC 4592.
     pub fn resolve(&self, query: &Query, dnssec_ok: bool) -> ZoneResolution {
         resolve_with_zone(self, query, None, dnssec_ok)
@@ -1163,18 +1321,18 @@ impl ZoneStore {
         }
     }
 
-    /// Atomically insert or replace a zone snapshot (used by AXFR/IXFR, DNSSEC signing, tests).
-    pub fn put_zone_data(&self, mut data: ZoneData) {
-        let _guard = self.write_lock.lock().unwrap();
-        let prev = self.index.load();
-        let mut next = (**prev).clone();
+    fn prepare_zone_for_publish(data: &mut ZoneData, views: &[ViewConfig]) {
         if data.client_nets.is_empty()
             && !data.config.views.is_empty()
-            && let Ok(nets) = resolve_zone_client_nets(&data.config, &next.views)
+            && let Ok(nets) = resolve_zone_client_nets(&data.config, views)
         {
             data.client_nets = nets;
         }
         data.recompute_has_delegations();
+    }
+
+    fn publish_zone_locked(&self, prev: &ZoneIndex, data: ZoneData) -> Arc<ZoneData> {
+        let mut next = prev.clone();
         let key = data.apex_key.clone();
         let target_key = zone_key(&data.config);
         let enabled = data.config.enabled;
@@ -1184,41 +1342,105 @@ impl ZoneStore {
         } else {
             next.remove_enabled(&key, &arc.apex, &target_key);
         }
-        upsert_variant(&mut next.all, key, arc);
+        upsert_variant(&mut next.all, key, Arc::clone(&arc));
         let is_active = !next.enabled.is_empty();
         self.index.store(Arc::new(next));
         self.active.store(is_active, Ordering::Release);
+        arc
+    }
+
+    /// Atomically insert or replace a zone snapshot (used by AXFR/IXFR, DNSSEC signing, tests).
+    pub fn put_zone_data(&self, data: ZoneData) {
+        let _ = self.put_zone_data_with_persist(data, |_| Ok(()));
+    }
+
+    /// Atomically persist and insert or replace a zone snapshot while holding the store's write lock.
+    ///
+    /// Runs `persist(&data)` before publishing into the live index. If `persist` returns an error,
+    /// the live store is left completely unchanged.
+    pub fn put_zone_data_with_persist(
+        &self,
+        mut data: ZoneData,
+        persist: impl FnOnce(&ZoneData) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.write_lock.lock().unwrap();
+        let prev = self.index.load();
+        Self::prepare_zone_for_publish(&mut data, &prev.views);
+        persist(&data)?;
+        self.publish_zone_locked(&prev, data);
+        Ok(())
+    }
+
+    /// Atomically inspect, transform, persist, and publish a zone (by exact [`zone_key`] or
+    /// canonical apex name) under the store's write lock.
+    ///
+    /// `mutate` receives the latest [`ZoneData`] snapshot (`None` if no matching zone exists) and
+    /// returns `(Some(next_zone), value)` when a new snapshot should be persisted and published,
+    /// or `(None, value)` when no state change is needed. When `Some(next_zone)` is returned,
+    /// `persist(&next_zone)` runs **before** publishing into the live index; if either `mutate`
+    /// or `persist` returns `Err`, the live store is left completely unchanged.
+    pub fn mutate_zone_with_persist<T, E>(
+        &self,
+        zone_name: &str,
+        mutate: impl FnOnce(Option<&ZoneData>) -> std::result::Result<(Option<ZoneData>, T), E>,
+        persist: impl FnOnce(&ZoneData) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(Option<Arc<ZoneData>>, T), E> {
+        let _guard = self.write_lock.lock().unwrap();
+        let prev = self.index.load();
+        let current = find_variant_by_name_or_key(&prev, zone_name).map(|(_, z)| Arc::clone(z));
+        let (maybe_next, val) = mutate(current.as_deref())?;
+        if let Some(mut next_zone) = maybe_next {
+            Self::prepare_zone_for_publish(&mut next_zone, &prev.views);
+            persist(&next_zone)?;
+            let arc = self.publish_zone_locked(&prev, next_zone);
+            Ok((Some(arc), val))
+        } else {
+            Ok((current, val))
+        }
+    }
+
+    /// Same as [`Self::mutate_zone_with_persist`], resolving the zone by exact apex [`Name`]
+    /// (preferring the unscoped default variant when multiple scopes exist).
+    pub fn mutate_zone_by_name_with_persist<T, E>(
+        &self,
+        name: &Name,
+        mutate: impl FnOnce(Option<&ZoneData>) -> std::result::Result<(Option<ZoneData>, T), E>,
+        persist: impl FnOnce(&ZoneData) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(Option<Arc<ZoneData>>, T), E> {
+        let key = canonical_name(name);
+        let _guard = self.write_lock.lock().unwrap();
+        let prev = self.index.load();
+        let current = prev.all.get(&key).and_then(|variants| {
+            variants
+                .iter()
+                .find(|z| !z.is_scoped())
+                .or_else(|| variants.first())
+                .cloned()
+        });
+        let (maybe_next, val) = mutate(current.as_deref())?;
+        if let Some(mut next_zone) = maybe_next {
+            Self::prepare_zone_for_publish(&mut next_zone, &prev.views);
+            persist(&next_zone)?;
+            let arc = self.publish_zone_locked(&prev, next_zone);
+            Ok((Some(arc), val))
+        } else {
+            Ok((current, val))
+        }
     }
 
     /// Increment the apex SOA serial of a primary zone per RFC 1982 (e.g. before periodic DNSSEC re-signing).
     pub fn bump_serial(&self, zone_name: &str) -> Result<Arc<ZoneData>> {
-        let _guard = self.write_lock.lock().unwrap();
-        let prev = self.index.load();
-        let (apex_key, old) = find_variant_by_name_or_key(&prev, zone_name)
-            .with_context(|| format!("unknown zone {zone_name:?}"))?;
-        let apex_key = apex_key.clone();
-        if old.kind != ZoneKind::Primary {
-            bail!(
-                "zone `{}` is {:?} and cannot bump SOA serial locally",
-                old.apex,
-                old.kind
-            );
-        }
-
-        let mut updated = (**old).clone();
-        let new_serial = next_serial(updated.serial);
-        bump_apex_soa_serial(&mut updated, new_serial)?;
-        updated.serial = new_serial;
-        updated.last_refreshed_unix = Some(now_unix());
-
-        let arc = Arc::new(updated);
-        let mut next = (**prev).clone();
-        if arc.config.enabled {
-            next.upsert_enabled(apex_key.clone(), Arc::clone(&arc));
-        }
-        upsert_variant(&mut next.all, apex_key, Arc::clone(&arc));
-        self.index.store(Arc::new(next));
-        Ok(arc)
+        let (arc, ()) = self.mutate_zone_with_persist(
+            zone_name,
+            |maybe_old| -> Result<_> {
+                let old = maybe_old.with_context(|| format!("unknown zone {zone_name:?}"))?;
+                let mut updated = old.clone();
+                updated.bump_serial_in_place()?;
+                Ok((Some(updated), ()))
+            },
+            |_| Ok(()),
+        )?;
+        arc.with_context(|| format!("unknown zone {zone_name:?}"))
     }
 
     /// Replace the DNSSEC overlay records (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`)
@@ -1287,14 +1509,25 @@ impl ZoneStore {
             }
         }
 
-        let existing = self
-            .get_zone_by_name(&apex)
-            .with_context(|| format!("unknown zone {zone_name:?}"))?
-            .get_rrset(&owner_key, rtype)
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-
-        self.apply_delta(zone_name, existing, records)
+        let (arc, ()) = self.mutate_zone_with_persist(
+            zone_name,
+            |maybe_old| -> Result<_> {
+                let old = maybe_old.with_context(|| format!("unknown zone {zone_name:?}"))?;
+                let existing = old
+                    .get_rrset(&owner_key, rtype)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                let mut updated = old.clone();
+                let changed = updated.apply_delta_in_place(existing, records)?;
+                if changed {
+                    Ok((Some(updated), ()))
+                } else {
+                    Ok((None, ()))
+                }
+            },
+            |_| Ok(()),
+        )?;
+        arc.with_context(|| format!("unknown zone {zone_name:?}"))
     }
 
     /// Atomically apply a batch of deletions and additions to a primary zone, bump its SOA serial
@@ -1305,155 +1538,36 @@ impl ZoneStore {
         deleted: Vec<Record>,
         added: Vec<Record>,
     ) -> Result<Arc<ZoneData>> {
-        let _guard = self.write_lock.lock().unwrap();
-        let prev = self.index.load();
-        let (apex_key, old) = find_variant_by_name_or_key(&prev, zone_name)
-            .with_context(|| format!("unknown zone {zone_name:?}"))?;
-        let zone_key = apex_key.clone();
-        if old.kind != ZoneKind::Primary {
-            bail!(
-                "zone `{}` is {:?} and cannot be mutated locally",
-                old.apex,
-                old.kind
-            );
-        }
+        self.apply_delta_with_persist(zone_name, deleted, added, |_| Ok(()))
+    }
 
-        let mut updated = (**old).clone();
-        let from_serial = updated.serial;
-        let mut actual_deleted = Vec::new();
-        let mut actual_added = Vec::new();
-        let mut explicit_soa: Option<Record> = None;
-
-        for mut rec in deleted {
-            rec.name.set_fqdn(true);
-            let owner = canonical_name(&rec.name);
-            if !zone_key.zone_of(&owner) {
-                bail!("record owner `{owner}` is outside zone `{zone_key}`");
-            }
-            let rtype = rec.record_type();
-            if rtype == RecordType::SOA && owner == zone_key {
-                // Never delete the apex SOA directly; it is updated/bumped below.
-                continue;
-            }
-            let target_map = if is_dnssec_overlay_type(rtype) {
-                &mut updated.dnssec_records
-            } else {
-                &mut updated.records
-            };
-            if let Some(by_type) = target_map.get_mut(&owner) {
-                if let Some(rrset) = by_type.get_mut(&rtype)
-                    && let Some(pos) = rrset.iter().position(|r| r == &rec)
-                {
-                    let removed = rrset.remove(pos);
-                    actual_deleted.push(removed);
-                    if rrset.is_empty() {
-                        by_type.remove(&rtype);
-                    }
-                }
-                if by_type.is_empty() {
-                    target_map.remove(&owner);
-                }
-            }
-        }
-
-        for mut rec in added {
-            rec.name.set_fqdn(true);
-            let owner = canonical_name(&rec.name);
-            if !zone_key.zone_of(&owner) {
-                bail!("record owner `{owner}` is outside zone `{zone_key}`");
-            }
-            let rtype = rec.record_type();
-            if rtype == RecordType::SOA && owner == zone_key {
-                explicit_soa = Some(rec);
-                continue;
-            }
-            let target_map = if is_dnssec_overlay_type(rtype) {
-                &mut updated.dnssec_records
-            } else {
-                &mut updated.records
-            };
-            let rrset = target_map
-                .entry(owner)
-                .or_default()
-                .entry(rtype)
-                .or_default();
-            if let Some(existing) = rrset.iter_mut().find(|r| *r == &rec) {
-                if existing.ttl != rec.ttl {
-                    actual_deleted.push(existing.clone());
-                    existing.ttl = rec.ttl;
-                    actual_added.push(rec);
-                }
-            } else {
-                rrset.push(rec.clone());
-                actual_added.push(rec);
-            }
-        }
-
-        let changed =
-            !actual_deleted.is_empty() || !actual_added.is_empty() || explicit_soa.is_some();
-        if changed {
-            let new_serial = if let Some(mut soa_rec) = explicit_soa {
-                let candidate = match &soa_rec.data {
-                    RData::SOA(s) => s.serial,
-                    _ => next_serial(from_serial),
-                };
-                let serial = if hickory_proto::rr::SerialNumber::from(candidate)
-                    > hickory_proto::rr::SerialNumber::from(from_serial)
-                {
-                    candidate
+    /// Atomically apply a batch of deletions and additions to a primary zone under the store's
+    /// write lock, invoking `persist` on the candidate snapshot before publishing.
+    ///
+    /// If the delta produces no changes, `persist` is not invoked and the current snapshot is
+    /// returned unchanged. If `persist` returns an error, the live store is left unchanged.
+    pub fn apply_delta_with_persist(
+        &self,
+        zone_name: &str,
+        deleted: Vec<Record>,
+        added: Vec<Record>,
+        persist: impl FnOnce(&ZoneData) -> Result<()>,
+    ) -> Result<Arc<ZoneData>> {
+        let (arc, ()) = self.mutate_zone_with_persist(
+            zone_name,
+            |maybe_old| {
+                let old = maybe_old.with_context(|| format!("unknown zone {zone_name:?}"))?;
+                let mut updated = old.clone();
+                let changed = updated.apply_delta_in_place(deleted, added)?;
+                if changed {
+                    Ok((Some(updated), ()))
                 } else {
-                    let bumped = next_serial(from_serial);
-                    if let RData::SOA(s) = &soa_rec.data {
-                        soa_rec.data = RData::SOA(SOA::new(
-                            s.mname.clone(),
-                            s.rname.clone(),
-                            bumped,
-                            s.refresh,
-                            s.retry,
-                            s.expire,
-                            s.minimum,
-                        ));
-                    }
-                    bumped
-                };
-                insert_unique_record(
-                    &mut updated.records,
-                    zone_key.clone(),
-                    RecordType::SOA,
-                    soa_rec,
-                );
-                serial
-            } else {
-                let bumped = next_serial(from_serial);
-                bump_apex_soa_serial(&mut updated, bumped)?;
-                bumped
-            };
-
-            updated.serial = new_serial;
-            updated.last_refreshed_unix = Some(now_unix());
-            updated.recompute_has_delegations();
-
-            if updated.journal.len() >= DEFAULT_MAX_JOURNAL_LEN {
-                updated.journal.pop_front();
-            }
-            updated.journal.push_back(ZoneDelta {
-                from_serial,
-                to_serial: new_serial,
-                deleted: actual_deleted,
-                added: actual_added,
-            });
-        }
-
-        let arc = Arc::new(updated);
-        let mut next = (**prev).clone();
-        if arc.config.enabled {
-            next.upsert_enabled(zone_key.clone(), Arc::clone(&arc));
-        }
-        upsert_variant(&mut next.all, zone_key, Arc::clone(&arc));
-        let is_active = !next.enabled.is_empty();
-        self.index.store(Arc::new(next));
-        self.active.store(is_active, Ordering::Release);
-        Ok(arc)
+                    Ok((None, ()))
+                }
+            },
+            persist,
+        )?;
+        arc.with_context(|| format!("unknown zone {zone_name:?}"))
     }
 
     /// Resolve a DNS [`Query`] against enabled unscoped authoritative zones per RFC 1034 and RFC 4592.

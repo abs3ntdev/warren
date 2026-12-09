@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -545,6 +546,136 @@ fn linker() -> Result<Linker<State>> {
     Ok(l)
 }
 
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Verify a plugin `.cwasm` cache directory is not a symlink and, on Unix, is owned by the
+/// current effective UID and neither group- nor world-writable.
+fn verify_cache_dir(dir: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("inspecting plugin cache dir {}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("plugin cache dir {} is a symlink", dir.display());
+    }
+    if !meta.is_dir() {
+        bail!("plugin cache dir {} is not a directory", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "plugin cache dir {} is owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                euid
+            );
+        }
+        if meta.mode() & 0o022 != 0 {
+            bail!(
+                "plugin cache dir {} is group/world-writable (mode {:04o})",
+                dir.display(),
+                meta.mode() & 0o7777
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verify a cached `.cwasm` file is a regular file (not a symlink) and, on Unix, is owned by
+/// the current effective UID and neither group- nor world-writable.
+fn verify_cache_file(file: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(file)
+        .with_context(|| format!("inspecting plugin cache file {}", file.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("plugin cache file {} is a symlink", file.display());
+    }
+    if !meta.is_file() {
+        bail!("plugin cache file {} is not a regular file", file.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "plugin cache file {} is owned by uid {} (expected {})",
+                file.display(),
+                meta.uid(),
+                euid
+            );
+        }
+        if meta.mode() & 0o022 != 0 {
+            bail!(
+                "plugin cache file {} is group/world-writable (mode {:04o})",
+                file.display(),
+                meta.mode() & 0o7777
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Safely attempt to deserialize a cached `.cwasm` artifact after validating directory and
+/// file ownership, permissions, and symlink status. Returns `None` on missing, untrusted,
+/// or incompatible cache entries so the caller falls back to fresh compilation.
+fn try_deserialize_cached(e: &Engine, cache_dir: &Path, file: &Path) -> Option<Component> {
+    match std::fs::symlink_metadata(file) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(
+                "inspecting plugin module cache {} failed, recompiling: {err}",
+                file.display()
+            );
+            return None;
+        }
+    }
+    if let Err(err) = verify_cache_dir(cache_dir).and_then(|()| verify_cache_file(file)) {
+        tracing::warn!(
+            "refusing to deserialize untrusted plugin module cache {}, recompiling: {err:#}",
+            file.display()
+        );
+        return None;
+    }
+    // SAFETY: both `cache_dir` and `file` were verified not to be symlinks and (on Unix) to be
+    // owned by the current effective UID without group/world write permissions; the filename
+    // binds the engine's precompile compatibility hash and the verified `.wasm` SHA-256.
+    match unsafe { Component::deserialize_file(e, file) } {
+        Ok(c) => Some(c),
+        Err(err) => {
+            tracing::warn!(
+                "plugin module cache {} unusable, recompiling: {err:#}",
+                file.display()
+            );
+            None
+        }
+    }
+}
+
 /// Compile (or load the precompiled artifact from `cache_dir`) a component.
 /// When `WARREN_PLUGIN_CACHE_DIR` is set (used in test harnesses), precompiled `.cwasm`
 /// artifacts are shared across processes and hard-linked into `cache_dir` so each plugin
@@ -552,6 +683,15 @@ fn linker() -> Result<Linker<State>> {
 fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component> {
     let env_cache = std::env::var_os("WARREN_PLUGIN_CACHE_DIR").map(PathBuf::from);
     let active_dir = env_cache.as_deref().unwrap_or(cache_dir);
+    load_component_in(bytes, sha, active_dir, cache_dir)
+}
+
+fn load_component_in(
+    bytes: &[u8],
+    sha: &str,
+    active_dir: &Path,
+    cache_dir: &Path,
+) -> Result<Component> {
     let e = engine();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     e.precompile_compatibility_hash().hash(&mut h);
@@ -561,25 +701,36 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
     let mirror = |src: &Path| {
         if active_dir != cache_dir {
             let dst = cache_dir.join(&name);
-            if !dst.exists() && std::fs::create_dir_all(cache_dir).is_ok() {
-                let _ =
-                    std::fs::hard_link(src, &dst).or_else(|_| std::fs::copy(src, &dst).map(|_| ()));
+            if !dst.exists()
+                && create_dir_private(cache_dir).is_ok()
+                && verify_cache_dir(cache_dir).is_ok()
+            {
+                let _ = std::fs::hard_link(src, &dst).or_else(|_| {
+                    static MIRROR_SEQ: AtomicU64 = AtomicU64::new(0);
+                    let seq = MIRROR_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = cache_dir.join(format!(
+                        ".{sha}-{compat:016x}.mirror.{}.{seq}.tmp",
+                        std::process::id()
+                    ));
+                    let res = (|| -> std::io::Result<()> {
+                        let data = std::fs::read(src)?;
+                        let mut f = create_private_file(&tmp)?;
+                        f.write_all(&data)?;
+                        f.sync_all()?;
+                        drop(f);
+                        std::fs::rename(&tmp, &dst)
+                    })();
+                    if res.is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    res
+                });
             }
         }
     };
-    if file.exists() {
-        // SAFETY: the file was produced by `Component::serialize` from this engine config
-        // (compatibility hash in the name) inside our own state dir.
-        match unsafe { Component::deserialize_file(e, &file) } {
-            Ok(c) => {
-                mirror(&file);
-                return Ok(c);
-            }
-            Err(err) => tracing::warn!(
-                "plugin module cache {} unusable, recompiling: {err:#}",
-                file.display()
-            ),
-        }
+    if let Some(c) = try_deserialize_cached(e, active_dir, &file) {
+        mirror(&file);
+        return Ok(c);
     }
     let c = Component::new(e, bytes)
         .map_err(anyhow::Error::from)
@@ -587,16 +738,21 @@ fn load_component(bytes: &[u8], sha: &str, cache_dir: &Path) -> Result<Component
     let store = || -> Result<()> {
         static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::fs::create_dir_all(active_dir)?;
+        create_dir_private(active_dir)?;
+        verify_cache_dir(active_dir)?;
+        let serialized = c.serialize()?;
         let tmp = active_dir.join(format!(
             ".{sha}-{compat:016x}.{}.{seq}.tmp",
             std::process::id()
         ));
-        if let Err(err) = std::fs::write(&tmp, c.serialize()?) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        if let Err(err) = std::fs::rename(&tmp, &file) {
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = create_private_file(&tmp)?;
+            f.write_all(&serialized)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &file)
+        })();
+        if let Err(err) = write_res {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
@@ -1262,5 +1418,81 @@ mod tests {
             Some(TlsMode::Pin(pin_b))
         );
         assert_eq!(al.tls_mode_for("other.local", 5432), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwasm_cache_rejects_world_writable_file_dir_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Minimal valid empty WebAssembly component binary (magic + version 0x000d + layer 0x0001).
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+
+        let root = std::env::temp_dir().join(format!(
+            "warren-cwasm-sec-{}-{}",
+            std::process::id(),
+            super::super::bg::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("modules");
+        let sha = hex::encode(Sha256::digest(EMPTY_COMPONENT));
+
+        // 1. Fresh compile creates 0o700 dir and 0o600 .cwasm file.
+        let _ = load_component_in(EMPTY_COMPONENT, &sha, &cache_dir, &cache_dir).unwrap();
+        let dir_mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "new cache dir must be 0o700");
+
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        engine().precompile_compatibility_hash().hash(&mut h);
+        let cwasm_path = cache_dir.join(format!("{sha}-{:016x}.cwasm", h.finish()));
+        let file_mode = std::fs::metadata(&cwasm_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "new .cwasm file must be 0o600");
+
+        // Trusted dir + file deserializes cleanly.
+        assert!(try_deserialize_cached(engine(), &cache_dir, &cwasm_path).is_some());
+
+        // 2. World-writable .cwasm file is refused rather than deserialized.
+        std::fs::set_permissions(&cwasm_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            try_deserialize_cached(engine(), &cache_dir, &cwasm_path).is_none(),
+            "world-writable .cwasm must be rejected"
+        );
+        // Group-writable .cwasm file is also refused.
+        std::fs::set_permissions(&cwasm_path, std::fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(
+            try_deserialize_cached(engine(), &cache_dir, &cwasm_path).is_none(),
+            "group-writable .cwasm must be rejected"
+        );
+
+        // Fallback load_component_in recompiles fresh and atomically replaces with 0o600.
+        let _ = load_component_in(EMPTY_COMPONENT, &sha, &cache_dir, &cache_dir).unwrap();
+        let replaced_mode = std::fs::metadata(&cwasm_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(replaced_mode, 0o600);
+
+        // 3. Symlink at .cwasm path is refused.
+        let real_copy = root.join("real.cwasm");
+        std::fs::rename(&cwasm_path, &real_copy).unwrap();
+        symlink(&real_copy, &cwasm_path).unwrap();
+        assert!(
+            try_deserialize_cached(engine(), &cache_dir, &cwasm_path).is_none(),
+            "symlink .cwasm must be rejected"
+        );
+        std::fs::remove_file(&cwasm_path).unwrap();
+        std::fs::rename(&real_copy, &cwasm_path).unwrap();
+
+        // 4. World-writable cache dir is refused for both deserialize and write.
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            try_deserialize_cached(engine(), &cache_dir, &cwasm_path).is_none(),
+            "world-writable cache dir must prevent deserialization"
+        );
+        std::fs::remove_file(&cwasm_path).unwrap();
+        let _ = load_component_in(EMPTY_COMPONENT, &sha, &cache_dir, &cache_dir).unwrap();
+        assert!(
+            !cwasm_path.exists(),
+            "must refuse to write .cwasm into world-writable dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

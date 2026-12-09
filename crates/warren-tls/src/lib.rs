@@ -786,10 +786,13 @@ fn is_dns_message_content_type(ct: &str) -> bool {
 
 type DohBody = http_body_util::Full<bytes::Bytes>;
 
-/// Format `max-age=<ttl>` into a stack buffer without heap allocation.
+/// Format `private, max-age=<ttl>` into a stack buffer without heap allocation.
+///
+/// `private` prevents shared HTTP caches and reverse proxies from serving one client's
+/// split-horizon or group-policy DNS response to another client (RFC 8484 §5.1, RFC 9111 §5.2.2.7).
 fn cache_control_header(ttl: u32) -> http::HeaderValue {
-    const PREFIX: &[u8] = b"max-age=";
-    let mut buf = [0u8; 24];
+    const PREFIX: &[u8] = b"private, max-age=";
+    let mut buf = [0u8; 32];
     buf[..PREFIX.len()].copy_from_slice(PREFIX);
     let mut digits = [0u8; 10];
     let mut n = ttl;
@@ -1665,7 +1668,7 @@ mod tests {
     fn cache_control_header_formats_ttl_without_alloc() {
         for ttl in [0u32, 1, 9, 10, 120, 86_400, u32::MAX] {
             let hdr = cache_control_header(ttl);
-            assert_eq!(hdr.to_str().unwrap(), format!("max-age={ttl}"));
+            assert_eq!(hdr.to_str().unwrap(), format!("private, max-age={ttl}"));
         }
         let resp = doh_resp(
             http::StatusCode::OK,
@@ -1677,7 +1680,7 @@ mod tests {
             resp.headers()
                 .get(http::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("max-age=300")
+            Some("private, max-age=300")
         );
     }
 
@@ -2214,7 +2217,7 @@ mod tests {
             resp.headers()
                 .get(http::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("max-age=120")
+            Some("private, max-age=120")
         );
         let mut body = Vec::new();
         while let Some(mut chunk) = stream.recv_data().await.unwrap() {

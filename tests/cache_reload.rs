@@ -331,7 +331,15 @@ async fn reload_isolates_inflight_writes_and_persists_current_generation() {
     );
     assert_eq!(h.server.save_cache().unwrap(), 1);
     let restored = warren::cache::Cache::new(&h.config.cache);
-    assert_eq!(restored.load(&h.dir.join("cache.bin")).unwrap(), 1);
+    assert_eq!(
+        restored
+            .load_with_policy(
+                &h.dir.join("cache.bin"),
+                h.server.resolver.cache_policy_hash(),
+            )
+            .unwrap(),
+        1
+    );
     assert!(restored.get("held.test|A").unwrap().remaining <= 30);
     h.stop().await;
 }
@@ -347,7 +355,9 @@ async fn wait_for_periodic_cache(h: &Harness, name: &str) {
     .await
     .expect("reloaded persistence schedule must save without waiting for its old 300s interval");
     let restored = warren::cache::Cache::new(&h.config.cache);
-    restored.load(&path).unwrap();
+    restored
+        .load_with_policy(&path, h.server.resolver.cache_policy_hash())
+        .unwrap();
     assert!(
         restored
             .get(&format!("{}|A", name.trim_end_matches('.')))

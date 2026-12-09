@@ -475,7 +475,14 @@ async fn reload_and_cache_persistence() {
     assert!(dir.join("cache.bin").exists());
     let cfg = Config::load(&path).unwrap();
     let c = warren::cache::Cache::new(&cfg.cache);
-    assert!(c.load(&dir.join("cache.bin")).unwrap() >= 1);
+    assert!(
+        c.load_with_policy(
+            &dir.join("cache.bin"),
+            warren::pipeline::cache_policy_hash(&cfg),
+        )
+        .unwrap()
+            >= 1
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 

@@ -866,12 +866,21 @@ async fn config_get_put_apply_rollback() {
     assert_eq!(st, 200, "{v}");
     let (_, snaps) = call(&s, "GET", "/snapshots", Some(READER), None).await;
     assert_eq!(snaps[0]["reason"], "import");
-    // Diff is read-only.
+    // Diff requires admin (candidate configs may reference local paths and trigger upstream replay).
     let (st, v) = call(
         &s,
         "POST",
         "/config/diff",
         Some(READER),
+        Some(json!({"text": text})),
+    )
+    .await;
+    assert_eq!(st, 403, "{v}");
+    let (st, v) = call(
+        &s,
+        "POST",
+        "/config/diff",
+        Some(ADMIN),
         Some(json!({"text": text})),
     )
     .await;
@@ -2490,4 +2499,60 @@ fn plugin_permissions_and_diff() {
     assert!(plugins::check_registry(&api, "localhost:5000/a/b:1").is_err());
     api.plugin_registries.push("localhost:5000".into());
     assert!(plugins::check_registry(&api, "oci://localhost:5000/a/b:1").is_ok());
+}
+
+#[test]
+fn redact_config_files_covers_sensitive_keys_arrays_and_url_credentials() {
+    let raw = r#"// header comment preserved
+{
+  "api": {
+    "tokens": [
+      { "name": "root", "role": "admin", "secret": { "env": "ADMIN_ENV" } }
+    ],
+    "users": [
+      { "name": "alice", "password_hash": "$argon2id$secret" }
+    ]
+  },
+  "custom": {
+    "hmac_key": "deadbeef",
+    "Authorization": "Bearer super-secret",
+    "db_dsn": "postgres://u:p@db.lan:5432/warren",
+    "client_credentials": ["cred-one", "cred-two"],
+    "backup_tokens": ["tok-1", "tok-2"],
+    "webhook_url": "https://user:p@ssword@ntfy.example/topic?ok=1",
+    "plain_url": "https://1.1.1.1/dns-query",
+    "my_private_key_pem": "-----BEGIN KEY-----"
+  }
+}
+"#;
+    let mut files = BTreeMap::new();
+    files.insert("warren.jsonc".into(), raw.into());
+    let redacted = redact_config_files(&files);
+    let out = &redacted["warren.jsonc"];
+
+    // Comments and {env} pointers remain intact.
+    assert!(out.contains("// header comment preserved"), "{out}");
+    assert!(out.contains("ADMIN_ENV"), "{out}");
+    assert!(out.contains("\"root\""), "{out}");
+    assert!(out.contains("https://1.1.1.1/dns-query"), "{out}");
+
+    // Inline secrets, expanded sensitive keys, and array elements under sensitive keys are redacted.
+    for leaked in [
+        "$argon2id$secret",
+        "deadbeef",
+        "Bearer super-secret",
+        "cred-one",
+        "cred-two",
+        "tok-1",
+        "tok-2",
+        "BEGIN KEY",
+        "user:p@ssword",
+        "u:p@db.lan",
+    ] {
+        assert!(!out.contains(leaked), "leaked {leaked:?} in:\n{out}");
+    }
+    assert!(
+        out.contains("https://REDACTED@ntfy.example/topic?ok=1"),
+        "{out}"
+    );
 }

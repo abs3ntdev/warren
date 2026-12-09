@@ -483,7 +483,7 @@ async fn diff_reports_changed_answers_without_side_effects() {
     h.query("127.0.0.1", "public.example.").await;
     h.query("127.0.0.1", "unchanged.example.").await;
     let hits_before = h.hits.load(Ordering::SeqCst);
-    let cache_before = h.server.resolver.cache().stats().entries;
+    let cache_before = h.server.resolver.cache().stats();
 
     let cand = h.dir.join("candidate.jsonc");
     let text = config_text(&h.dir, h.up, "10.0.0.9").replace(
@@ -504,9 +504,16 @@ async fn diff_reports_changed_answers_without_side_effects() {
     assert_eq!(diffs[1]["name"], "public.example");
     assert_eq!(diffs[1]["candidate"]["rcode"], "Non-Existent Domain");
 
-    // Names were already cached: no upstream traffic, no cache writes, no extra counting.
-    assert_eq!(h.hits.load(Ordering::SeqCst), hits_before);
-    assert_eq!(h.server.resolver.cache().stats().entries, cache_before);
+    // Sandboxes use fresh isolated caches (so upstream config diffs are never masked by live
+    // cache hits) without mutating live cache entries/counters or top-name counts.
+    assert!(
+        h.hits.load(Ordering::SeqCst) > hits_before,
+        "isolated sandbox caches must query upstream rather than reusing live cache hits"
+    );
+    let cache_after = h.server.resolver.cache().stats();
+    assert_eq!(cache_after.entries, cache_before.entries);
+    assert_eq!(cache_after.hits, cache_before.hits);
+    assert_eq!(cache_after.misses, cache_before.misses);
     let top = warren::control::call(&h.socket, "top", json!({"limit": 10}))
         .await
         .unwrap();

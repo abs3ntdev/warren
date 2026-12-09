@@ -277,15 +277,28 @@ pub fn url_key(url: &str) -> String {
 static BUILTIN: LazyLock<Arc<Catalog>> = LazyLock::new(|| {
     Arc::new(Catalog::parse(DATA, "catalog.jsonc").expect("embedded catalog.jsonc is valid"))
 });
+#[cfg(not(test))]
 static OVERRIDE: RwLock<Option<Arc<Catalog>>> = RwLock::new(None);
+
+// Tests run on separate threads and Config::load resets the catalog override, so keep it
+// per thread there to stop tests racing on it (mirrors services::OVERRIDE).
+#[cfg(test)]
+thread_local! {
+    static OVERRIDE: RwLock<Option<Arc<Catalog>>> = const { RwLock::new(None) };
+}
+
+#[cfg(not(test))]
+fn with_override<R>(f: impl FnOnce(&RwLock<Option<Arc<Catalog>>>) -> R) -> R {
+    f(&OVERRIDE)
+}
+#[cfg(test)]
+fn with_override<R>(f: impl FnOnce(&RwLock<Option<Arc<Catalog>>>) -> R) -> R {
+    OVERRIDE.with(f)
+}
 
 /// The active catalog (embedded, or embedded + `blocking.catalog_file`).
 pub fn get() -> Arc<Catalog> {
-    OVERRIDE
-        .read()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| BUILTIN.clone())
+    with_override(|o| o.read().unwrap().clone()).unwrap_or_else(|| BUILTIN.clone())
 }
 
 fn load_override(path: &Path) -> Result<Arc<Catalog>> {
@@ -315,7 +328,7 @@ pub fn set_override(path: Option<&Path>) -> Result<()> {
         None => None,
         Some(p) => Some(load_override(p)?),
     };
-    *OVERRIDE.write().unwrap() = next;
+    with_override(|o| *o.write().unwrap() = next);
     Ok(())
 }
 

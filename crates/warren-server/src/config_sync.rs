@@ -739,6 +739,9 @@ impl ConfigSync {
     /// Called after every successful (re)load. Records the hash and, in auto mode, schedules a
     /// push unless the change came from a peer.
     pub fn note_reload(&self, cfg: &Config, source: &str) {
+        if cfg.cluster.sync.mode != SyncMode::Off {
+            warn_plain_http_peers(&cfg.cluster.peers);
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.temp_target = TempSyncTarget {
@@ -1459,6 +1462,43 @@ pub async fn run(
     }
 }
 
+/// True when `url` uses plain `http://` targeting a non-loopback host.
+pub(crate) fn is_plain_http_non_loopback(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &trimmed[7..])
+    else {
+        return false;
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(after_open) = hostport.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+    true
+}
+
+fn warn_plain_http_peers(peers: &[String]) {
+    for peer in peers {
+        if is_plain_http_non_loopback(peer) {
+            tracing::warn!(
+                peer = %peer,
+                "cluster peer uses plain http:// over a non-loopback host; peer sync transmits admin bearer tokens, configs, and optional DNSSEC keys — use https:// or an encrypted private tunnel"
+            );
+        }
+    }
+}
+
 /// Validate a mode string (used by the API).
 pub fn parse_mode(s: &str) -> Result<SyncMode> {
     match s {
@@ -1973,5 +2013,19 @@ mod tests {
         assert_eq!(exported.hash, with_keys_hash);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plain_http_non_loopback_peer_detection() {
+        assert!(!is_plain_http_non_loopback("https://peer.lan:8053"));
+        assert!(!is_plain_http_non_loopback("http://127.0.0.1:8053"));
+        assert!(!is_plain_http_non_loopback("http://[::1]:8053"));
+        assert!(!is_plain_http_non_loopback("http://localhost:8053"));
+        assert!(!is_plain_http_non_loopback("http://LOCALHOST/api"));
+
+        assert!(is_plain_http_non_loopback("http://peer.lan:8053"));
+        assert!(is_plain_http_non_loopback("http://192.168.1.10:8053"));
+        assert!(is_plain_http_non_loopback("http://[fd00::10]:8053"));
+        assert!(is_plain_http_non_loopback("HTTP://dietpi:8053/path"));
     }
 }

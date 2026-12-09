@@ -19,7 +19,7 @@ Minimal `/etc/warren/config.jsonc`:
   "$schema": "./warren.schema.json",
   "server": {
     "listen": ["0.0.0.0:53", "[::]:53"],
-    "http_listen": "0.0.0.0:8053",
+    "http_listen": "127.0.0.1:8053",
     "control_socket": "/var/lib/warren/control.sock",
     "state_dir": "/var/lib/warren",
   },
@@ -56,6 +56,8 @@ Minimal `/etc/warren/config.jsonc`:
   },
 }
 ```
+
+`server.http_listen` binds to loopback (`127.0.0.1:8053`) by default so the management UI and `/api/v1` API are not exposed over plain HTTP. Put a TLS-terminating HTTPS reverse proxy (such as Caddy or nginx) in front—and set `api.trusted_proxies`—before exposing the UI/API on a LAN or untrusted network.
 
 Validate before starting:
 
@@ -261,7 +263,7 @@ Create a shared peer token file (`/etc/warren/peer.token`) and session secret (`
 
 ### 2. Node-Local Overlay (`/etc/warren/local.jsonc`)
 
-`local.jsonc` is merged last on each host and never leaves the node. Point each node at its peer:
+`local.jsonc` is merged last on each host and never leaves the node. Point each node at its peer over `https://` (via each node's TLS reverse proxy) so bearer tokens, synced configs, and optional DNSSEC keys are encrypted in transit:
 
 **Node 1 (`192.168.1.10`) `/etc/warren/local.jsonc`:**
 
@@ -269,7 +271,7 @@ Create a shared peer token file (`/etc/warren/peer.token`) and session secret (`
 {
   "cluster": {
     "node_name": "dns1",
-    "peers": ["http://192.168.1.11:8053"],
+    "peers": ["https://dns2.example.com"],
   },
 }
 ```
@@ -280,10 +282,12 @@ Create a shared peer token file (`/etc/warren/peer.token`) and session secret (`
 {
   "cluster": {
     "node_name": "dns2",
-    "peers": ["http://192.168.1.10:8053"],
+    "peers": ["https://dns1.example.com"],
   },
 }
 ```
+
+> **Note:** Only use plain `http://` peer URLs if inter-node traffic is already protected by an encrypted private tunnel (such as WireGuard or a tailnet).
 
 With `cluster.sync.mode: "auto"`, any config edit (Web UI, API, or file edit on disk) is pushed to the peer after `debounce_ms` (default 2000 ms). Sync is fast-forward only: if both nodes are edited independently, the receiver returns a conflict instead of silently overwriting changes.
 

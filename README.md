@@ -35,7 +35,7 @@ Create `/etc/warren/config.jsonc` (or `./config/config.jsonc` for Docker):
   "$schema": "./warren.schema.json",
   "server": {
     "listen": ["0.0.0.0:53", "[::]:53"],
-    "http_listen": "0.0.0.0:8053",
+    "http_listen": "127.0.0.1:8053",
     "control_socket": "/var/lib/warren/control.sock",
     "state_dir": "/var/lib/warren",
   },
@@ -65,6 +65,8 @@ Create `/etc/warren/config.jsonc` (or `./config/config.jsonc` for Docker):
   },
 }
 ```
+
+`server.http_listen` binds to loopback (`127.0.0.1:8053`) by default so the management UI and `/api/v1` API are not exposed over plain HTTP. Put a TLS-terminating HTTPS reverse proxy (such as Caddy or nginx) in front—and set `api.trusted_proxies`—before exposing the UI/API on a LAN or untrusted network.
 
 ### Docker
 
