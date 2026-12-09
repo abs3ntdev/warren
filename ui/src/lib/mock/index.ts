@@ -714,6 +714,7 @@ function upstreamRows(): UpstreamRow[] {
 		const open = i === 3;
 		return {
 			upstream: u,
+			role: recursorOn() ? 'inactive' : 'primary',
 			state: open ? 'open' : 'closed',
 			score: open ? 0 : Math.round((1 / (1 + (lat ?? 50) / 20)) * 1000) / 1000,
 			latency_ms: open ? null : lat && Math.round(lat * 10) / 10,
@@ -737,6 +738,8 @@ function upstreamRows(): UpstreamRow[] {
 
 // `localStorage['warren.mock.querylog'] = '0'` simulates a server without pg-querylog.
 const querylogOn = () => typeof localStorage === 'undefined' || localStorage.getItem('warren.mock.querylog') !== '0';
+// `localStorage['warren.mock.recursor'] = '1'` simulates recursive mode; default mock config is forward mode.
+const recursorOn = () => typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.recursor') === '1';
 
 const analyticsPath = (p: string) => ['/querylog/trends', '/querylog/upstreams', '/querylog/new-domains'].includes(p);
 
@@ -940,10 +943,15 @@ export async function handle(req: Request): Promise<Response> {
 				return json(anomalies(p));
 			}
 			case path === '/upstreams':
-				return json({ strategy: 'fastest_n', divergence_total: 10, pools: ['family', 'work'], upstreams: upstreamRows() });
+				return json({
+					mode: recursorOn() ? 'recursive' : 'forward',
+					strategy: 'fastest_n',
+					divergence_total: 10,
+					pools: ['family', 'work'],
+					upstreams: upstreamRows()
+				});
 			case path === '/recursor' && m === 'GET': {
-				const enabled = typeof localStorage === 'undefined' || localStorage.getItem('warren.mock.recursor') !== '0';
-				if (!enabled) {
+				if (!recursorOn()) {
 					return json({ enabled: false, mode: 'forward', snapshot: null, cache_hit_ratio: null });
 				}
 				return json({
