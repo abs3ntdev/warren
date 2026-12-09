@@ -384,3 +384,61 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+
+  release:
+    needs: [changes, test, clippy, build, plugins, build-maintenance, real-browser, format, ui]
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      needs.test.result == 'success' &&
+      needs.clippy.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.plugins.result == 'success' &&
+      needs.build-maintenance.result == 'success' &&
+      needs.format.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: warren-x86_64-unknown-linux-musl
+          path: release/x86_64
+      - uses: actions/download-artifact@v5
+        with:
+          name: warren-aarch64-unknown-linux-musl
+          path: release/aarch64
+      - name: Stage release binaries and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release/out
+          cp release/x86_64/warren release/out/warren-x86_64-unknown-linux-musl
+          cp release/aarch64/warren release/out/warren-aarch64-unknown-linux-musl
+          chmod +x release/out/warren-x86_64-unknown-linux-musl release/out/warren-aarch64-unknown-linux-musl
+          (cd release/out && sha256sum warren-x86_64-unknown-linux-musl warren-aarch64-unknown-linux-musl > SHA256SUMS)
+          cat release/out/SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release/out/warren-x86_64-unknown-linux-musl \
+              release/out/warren-aarch64-unknown-linux-musl \
+              release/out/SHA256SUMS \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release/out/warren-x86_64-unknown-linux-musl \
+              release/out/warren-aarch64-unknown-linux-musl \
+              release/out/SHA256SUMS \
+              --title "Warren $TAG" \
+              --generate-notes
+          fi
