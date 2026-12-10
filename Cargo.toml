@@ -58,7 +58,7 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring", 
 ipnet = { version = "2.12", features = ["serde"] }
 jiff = "1"
 jsonc-parser = { version = "0.34", features = ["serde", "cst", "serde_json"] }
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 libc = "0.2"
 liblzma = { version = "0.4.9", features = ["static"] }
 mime_guess = "2"
