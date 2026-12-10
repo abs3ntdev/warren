@@ -330,6 +330,9 @@ fn find_zone_index(zones: &[ZoneConfig], selector: &str) -> Option<usize> {
 }
 
 fn resolve_zone_from_store(store: &ZoneStore, selector: &str) -> Option<std::sync::Arc<ZoneData>> {
+    if let Some(z) = store.get_zone_by_key(selector) {
+        return Some(z);
+    }
     if selector.contains('|')
         && let Some(z) = store
             .list_zones()
@@ -489,7 +492,7 @@ pub fn zone_summaries(server: &Server) -> Vec<ZoneSummary> {
         .list_zones()
         .into_iter()
         .map(|z| {
-            let sync = sync_map.get(&z.apex_key.to_string());
+            let sync = sync_map.get(&z.zone_key());
             let last_sync_unix = sync.and_then(|s| s.last_sync_unix).or_else(|| {
                 if z.kind == ZoneKind::Secondary {
                     z.last_refreshed_unix
@@ -538,19 +541,17 @@ pub fn zone_detail_for_server(server: &Server, name: &str) -> ApiResult<ZoneDeta
     } else {
         None
     };
-    let sync = resolver
-        .zone_sync_status(&zone.apex.to_string())
-        .or_else(|| {
-            if zone.kind == ZoneKind::Secondary && zone.last_refreshed_unix.is_some() {
-                Some(ZoneSyncStatus {
-                    last_sync_unix: zone.last_refreshed_unix,
-                    last_error: None,
-                    last_notify_unix: None,
-                })
-            } else {
-                None
-            }
-        });
+    let sync = resolver.zone_sync_status(&zone.zone_key()).or_else(|| {
+        if zone.kind == ZoneKind::Secondary && zone.last_refreshed_unix.is_some() {
+            Some(ZoneSyncStatus {
+                last_sync_unix: zone.last_refreshed_unix,
+                last_error: None,
+                last_notify_unix: None,
+            })
+        } else {
+            None
+        }
+    });
     Ok(ZoneDetailResp {
         hash: current_hash_for_server(server),
         config: zone.config.clone(),
@@ -586,17 +587,17 @@ pub async fn transfer_for_server(server: &Server, name: &str) -> ApiResult<ZoneT
         )));
     }
     let zkey = zone_key(&zone.config);
-    let zname = zone.apex.to_string();
     let state_dir = resolver.config().server.state_dir;
     let tsig = resolver.tsig();
-    match warren_zones::transfer::pull_zone(resolver.zones(), &tsig, &zkey, &state_dir).await {
+    match warren_zones::transfer::pull_zone_by_key(resolver.zones(), &tsig, &zkey, &state_dir).await
+    {
         Ok(serial) => {
-            resolver.record_zone_sync(&zname, Some(now_unix()), None);
+            resolver.record_zone_sync(&zkey, Some(now_unix()), None);
             Ok(ZoneTransferResp { ok: true, serial })
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            resolver.record_zone_sync(&zname, None, Some(msg.clone()));
+            resolver.record_zone_sync(&zkey, None, Some(msg.clone()));
             Err(ApiError::new(502, "transfer_failed", msg))
         }
     }
@@ -610,7 +611,7 @@ pub async fn notify_for_server(server: &Server, name: &str) -> ApiResult<ZoneNot
     let tsig = resolver.tsig();
     let results = warren_zones::transfer::send_notify(&zone, &tsig).await;
     if !results.is_empty() {
-        resolver.record_zone_notify(&zone.apex.to_string(), now_unix());
+        resolver.record_zone_notify(&zone.zone_key(), now_unix());
     }
     let sent = results
         .into_iter()
@@ -651,11 +652,10 @@ pub fn dnssec_sign_for_server(server: &Server, name: &str) -> ApiResult<ZoneDnss
         )));
     }
     let zkey = zone_key(&zone.config);
-    let zname = zone.apex.to_string();
     let state_dir = resolver.config().server.state_dir;
-    let status = dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+    let status = dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey));
     Ok(status)
 }
 
@@ -691,10 +691,9 @@ pub fn dnssec_rollover_for_server(
         }
     }
     let zkey = zone_key(&zone.config);
-    let zname = zone.apex.to_string();
-    let status = dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+    let status = dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey));
     Ok(status)
 }
 
@@ -835,7 +834,6 @@ pub async fn add_record(
         )));
     }
     let zkey = zone_key(&zone.config);
-    let zname = zone.apex.to_string();
 
     if let Some((owner_name, target_name, ttl)) =
         parse_aname_config(&zone.apex, zone.config.default_ttl, &req.record)
@@ -885,7 +883,7 @@ pub async fn add_record(
                     maybe_updated.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
                 if updated.config.dnssec.enabled {
                     let state_dir = resolver.config().server.state_dir;
-                    dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                    dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
                         .map_err(ApiError::internal)?;
                 }
                 updated.serial
@@ -911,7 +909,7 @@ pub async fn add_record(
                 )
                 .await?;
             }
-            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
             return ok(zone_detail_for_server(&state.server, &zkey)?);
         }
 
@@ -935,7 +933,7 @@ pub async fn add_record(
             },
         )
         .await?;
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
         return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
@@ -973,7 +971,7 @@ pub async fn add_record(
                 })?;
             if updated.config.dnssec.enabled {
                 let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
                     .map_err(ApiError::internal)?;
             }
             updated
@@ -1000,7 +998,7 @@ pub async fn add_record(
             )
             .await?;
         }
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
         return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
@@ -1024,7 +1022,7 @@ pub async fn add_record(
         },
     )
     .await?;
-    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
     ok(zone_detail_for_server(&state.server, &zkey)?)
 }
 
@@ -1047,7 +1045,6 @@ pub async fn delete_record(
     let target_owner = resolve_owner(&zone.apex, &req.name)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     let zkey = zone_key(&zone.config);
-    let zname = zone.apex.to_string();
 
     if is_aname_type(&req.rtype) {
         let wanted_target: Option<CanonicalName> = req
@@ -1111,7 +1108,7 @@ pub async fn delete_record(
                     maybe_updated.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
                 if updated.config.dnssec.enabled {
                     let state_dir = resolver.config().server.state_dir;
-                    dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                    dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
                         .map_err(ApiError::internal)?;
                 }
                 updated.serial
@@ -1149,7 +1146,7 @@ pub async fn delete_record(
                 )
                 .await?;
             }
-            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
             return ok(zone_detail_for_server(&state.server, &zkey)?);
         }
 
@@ -1185,7 +1182,7 @@ pub async fn delete_record(
             },
         )
         .await?;
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
         return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
@@ -1264,7 +1261,7 @@ pub async fn delete_record(
                 maybe_updated.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
             if updated.config.dnssec.enabled {
                 let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
                     .map_err(ApiError::internal)?;
             }
             updated
@@ -1301,7 +1298,7 @@ pub async fn delete_record(
             )
             .await?;
         }
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
         return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
@@ -1335,7 +1332,7 @@ pub async fn delete_record(
         },
     )
     .await?;
-    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
     ok(zone_detail_for_server(&state.server, &zkey)?)
 }
 
@@ -1401,7 +1398,6 @@ pub async fn import(
 
     let replace = req.replace.unwrap_or(true);
     let zkey = zone_key(&zone.config);
-    let zname = zone.apex.to_string();
 
     if let Some(file_path) = zone.config.file.clone() {
         let mut final_records = Vec::new();
@@ -1480,7 +1476,7 @@ pub async fn import(
                 .map_err(ApiError::internal)?;
             if zone.config.dnssec.enabled {
                 let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply(resolver.zones(), &zkey, &state_dir, now_unix())
+                dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
                     .map_err(ApiError::internal)?;
             }
         }
@@ -1507,7 +1503,7 @@ pub async fn import(
             )
             .await?;
         }
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
         return ok(zone_detail_for_server(&state.server, &zkey)?);
     }
 
@@ -1562,7 +1558,7 @@ pub async fn import(
         },
     )
     .await?;
-    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zname));
+    resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
     ok(zone_detail_for_server(&state.server, &zkey)?)
 }
 
@@ -1954,7 +1950,7 @@ pub async fn replicate_peer(
     let notified = if let Some(live_zone) = resolve_zone_from_store(resolver.zones(), &zkey) {
         let results = warren_zones::transfer::send_notify(&live_zone, &resolver.tsig()).await;
         if !results.is_empty() {
-            resolver.record_zone_notify(&live_zone.apex.to_string(), now_unix());
+            resolver.record_zone_notify(&live_zone.zone_key(), now_unix());
         }
         results.iter().any(|(_, r)| r.is_ok())
     } else {

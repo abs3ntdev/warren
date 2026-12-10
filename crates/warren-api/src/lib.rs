@@ -1635,14 +1635,17 @@ async fn modify(
     }
     edit::write_sources(&path, dir, &new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     if let Err(e) = state.server.reload_with_reason(source).await {
-        let _ = edit::write_sources(&path, dir, &old);
+        let rb = edit::write_sources(&path, dir, &old);
         let _ = state
             .server
             .reload_with_reason("api: revert failed change")
             .await;
-        return Err(ApiError::bad_request(format!(
-            "reload failed, change reverted: {e:#}"
-        )));
+        return Err(match rb {
+            Ok(()) => ApiError::bad_request(format!("reload failed, change reverted: {e:#}")),
+            Err(rb_err) => ApiError::internal(anyhow::anyhow!(
+                "reload failed ({e:#}); additionally failed to revert config on disk: {rb_err:#}"
+            )),
+        });
     }
     Ok(state.cfg())
 }
@@ -2962,18 +2965,38 @@ fn sync_temp_rules(
             "temp rule sync is disabled on this node".into(),
         )));
     }
-    let (added, removed) =
-        warren_server::config_sync::apply_temp_rules(state.server.resolver.temp_rules(), p.rules);
+    let peer = p.node.clone();
+    let generation = p.generation;
+    let res = state
+        .server
+        .sync
+        .receive_temp_rules(state.server.resolver.temp_rules(), p);
+    if res.stale {
+        tracing::debug!(
+            peer = %peer,
+            generation = ?generation,
+            "ignoring stale temp rules sync from peer"
+        );
+        return ok(json!({
+            "applied": false,
+            "stale": true,
+            "added": 0,
+            "removed": 0,
+            "count": state.server.resolver.temp_rules().list().len(),
+        }));
+    }
     tracing::info!(
-        peer = %p.node,
-        added,
-        removed,
+        peer = %peer,
+        generation = ?generation,
+        added = res.added,
+        removed = res.removed,
         "temp rules synced from peer"
     );
     ok(json!({
         "applied": true,
-        "added": added,
-        "removed": removed,
+        "stale": false,
+        "added": res.added,
+        "removed": res.removed,
         "count": state.server.resolver.temp_rules().list().len(),
     }))
 }

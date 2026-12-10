@@ -258,8 +258,142 @@ impl Snapshot {
                 }
             }
         } else {
+            if path.is_dir() {
+                bail!(
+                    "snapshot is of a single config file but {} is a directory",
+                    path.display()
+                );
+            }
             let s = self.files.values().next().context("empty snapshot")?;
             write_atomic(path, s)?;
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of on-disk config bytes, existence, and permissions taken before a write so a failed
+/// apply or reload can restore the exact prior disk state.
+pub struct DiskBackup {
+    dir: bool,
+    single: Option<(Vec<u8>, std::fs::Permissions)>,
+    files: BTreeMap<String, (Vec<u8>, std::fs::Permissions)>,
+}
+
+impl DiskBackup {
+    /// Capture the current on-disk config file(s) at `path`.
+    pub fn capture(path: &Path, dir: bool) -> Result<Self> {
+        if dir {
+            if !path.is_dir() {
+                bail!("config path {} is not a directory", path.display());
+            }
+            let mut files = BTreeMap::new();
+            for e in std::fs::read_dir(path)
+                .with_context(|| format!("reading config dir {}", path.display()))?
+            {
+                let p = e?.path();
+                if warren_config::is_config_file(&p) {
+                    let name = p
+                        .file_name()
+                        .context("config entry has no file name")?
+                        .to_string_lossy()
+                        .into_owned();
+                    let bytes = std::fs::read(&p)
+                        .with_context(|| format!("reading prior config {}", p.display()))?;
+                    let perms = std::fs::metadata(&p)
+                        .with_context(|| format!("stat prior config {}", p.display()))?
+                        .permissions();
+                    files.insert(name, (bytes, perms));
+                }
+            }
+            Ok(Self {
+                dir: true,
+                single: None,
+                files,
+            })
+        } else {
+            if path.is_dir() {
+                bail!(
+                    "config path {} is a directory, expected a file",
+                    path.display()
+                );
+            }
+            let single = match std::fs::read(path) {
+                Ok(bytes) => {
+                    let perms = std::fs::metadata(path)
+                        .with_context(|| format!("stat prior config {}", path.display()))?
+                        .permissions();
+                    Some((bytes, perms))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("reading prior config {}", path.display()));
+                }
+            };
+            Ok(Self {
+                dir: false,
+                single,
+                files: BTreeMap::new(),
+            })
+        }
+    }
+
+    /// Atomically restore the captured prior on-disk config state (and remove newly created
+    /// config files that did not exist before the failed apply).
+    pub fn restore(&self, path: &Path) -> Result<()> {
+        if self.dir {
+            let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(self.files.len());
+            for (name, (bytes, perms)) in &self.files {
+                let dst = path.join(name);
+                match stage_temp_bytes(&dst, bytes, Some(perms)) {
+                    Ok(tmp) => staged.push((tmp, dst)),
+                    Err(e) => {
+                        cleanup_staged(&staged);
+                        return Err(e);
+                    }
+                }
+            }
+            for (i, (tmp, dst)) in staged.iter().enumerate() {
+                if let Err(e) = std::fs::rename(tmp, dst)
+                    .with_context(|| format!("restoring {}", dst.display()))
+                {
+                    cleanup_staged(&staged[i..]);
+                    return Err(e);
+                }
+            }
+            for e in std::fs::read_dir(path)
+                .with_context(|| format!("reading config dir {}", path.display()))?
+            {
+                let p = e?.path();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if warren_config::is_config_file(&p) && !self.files.contains_key(&name) {
+                    std::fs::remove_file(&p)
+                        .with_context(|| format!("removing newly created {}", p.display()))?;
+                }
+            }
+        } else {
+            match &self.single {
+                Some((bytes, perms)) => {
+                    let tmp = stage_temp_bytes(path, bytes, Some(perms))?;
+                    if let Err(e) = std::fs::rename(&tmp, path)
+                        .with_context(|| format!("restoring {}", path.display()))
+                    {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+                None => match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("removing newly created {}", path.display()));
+                    }
+                },
+            }
         }
         Ok(())
     }
@@ -311,21 +445,31 @@ fn unique_temp_path(p: &Path) -> PathBuf {
     }
 }
 
-fn stage_temp(dst: &Path, s: &str) -> Result<PathBuf> {
+fn stage_temp_bytes(
+    dst: &Path,
+    bytes: &[u8],
+    perms: Option<&std::fs::Permissions>,
+) -> Result<PathBuf> {
     use std::io::Write as _;
 
     let tmp = unique_temp_path(dst);
     let mut f = create_private_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    if let Err(e) = f.write_all(s.as_bytes()).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
         drop(f);
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("writing {}", tmp.display()));
     }
     drop(f);
-    if let Ok(md) = std::fs::metadata(dst) {
+    if let Some(p) = perms {
+        let _ = std::fs::set_permissions(&tmp, p.clone());
+    } else if let Ok(md) = std::fs::metadata(dst) {
         let _ = std::fs::set_permissions(&tmp, md.permissions());
     }
     Ok(tmp)
+}
+
+fn stage_temp(dst: &Path, s: &str) -> Result<PathBuf> {
+    stage_temp_bytes(dst, s.as_bytes(), None)
 }
 
 fn cleanup_staged(staged: &[(PathBuf, PathBuf)]) {

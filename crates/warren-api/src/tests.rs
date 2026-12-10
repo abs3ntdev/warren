@@ -63,7 +63,7 @@ async fn setup_cache(tag: &str, enabled: bool) -> (PathBuf, Arc<AppState>) {
     let text = if enabled {
         text.replace(
             "\"cache\": { \"enabled\": false }",
-            "\"cache\": { \"enabled\": true, \"min_ttl\": 0, \"negative_ttl\": 0 }",
+            "\"cache\": { \"enabled\": true, \"min_ttl\": 0, \"negative_ttl\": 1 }",
         )
     } else {
         text
@@ -143,6 +143,8 @@ async fn cache_inspection_and_exact_purge() {
         ));
     }
     cache.insert("text.example|TXT".into(), &large);
+    // Let the 1s negative entries cross into the stale window before inspection.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let before = serde_json::to_value(cache.stats()).unwrap();
     assert_eq!(call(&s, "GET", "/cache", None, None).await.0, 401);
     let (_, default_page) = call(&s, "GET", "/cache", Some(READER), None).await;

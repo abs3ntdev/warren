@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use hickory_proto::rr::rdata::svcb::{SVCB, SvcParamValue};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::txt::Parser;
+use sha2::{Digest as _, Sha256};
 
 use crate::canonical_name;
 use warren_config::ZoneRecordConfig;
@@ -46,10 +47,26 @@ pub fn parse_bind_zone_file_extended(
     origin: &Name,
     default_ttl: u32,
 ) -> Result<(Vec<Record>, Vec<AnameEntry>)> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading zone file {}", path.display()))?;
-    parse_bind_zone_inner(&text, Some(path.to_path_buf()), origin, default_ttl)
-        .with_context(|| format!("parsing zone file {}", path.display()))
+    let (records, anames, _) = parse_bind_zone_file_extended_with_hash(path, origin, default_ttl)?;
+    Ok((records, anames))
+}
+
+/// Parse a BIND master zone file on disk and return its raw SHA-256 digest alongside the
+/// parsed records and `ANAME`/`ALIAS` entries (single read, avoiding TOCTOU between read and hash).
+pub(crate) fn parse_bind_zone_file_extended_with_hash(
+    path: &Path,
+    origin: &Name,
+    default_ttl: u32,
+) -> Result<(Vec<Record>, Vec<AnameEntry>, [u8; 32])> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading zone file {}", path.display()))?;
+    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("reading zone file {} as UTF-8", path.display()))?;
+    let (records, anames) =
+        parse_bind_zone_inner(&text, Some(path.to_path_buf()), origin, default_ttl)
+            .with_context(|| format!("parsing zone file {}", path.display()))?;
+    Ok((records, anames, hash))
 }
 
 fn parse_bind_zone_inner(

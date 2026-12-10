@@ -131,6 +131,8 @@ pub struct Server {
     shutdown: watch::Sender<bool>,
     /// Wake the persistence loop on reload so interval changes do not wait out the old timer.
     cache_reconfigured: tokio::sync::Notify,
+    /// Wake the blocklist refresher on reload when blocking lists or refresh settings change.
+    list_refresh_notify: Arc<tokio::sync::Notify>,
     /// Wake the authoritative zone daemon on config reload.
     zones_reconfigured: Arc<tokio::sync::Notify>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
@@ -287,6 +289,7 @@ impl Server {
             reload_gen: AtomicU64::new(0),
             shutdown,
             cache_reconfigured: tokio::sync::Notify::new(),
+            list_refresh_notify: Arc::new(tokio::sync::Notify::new()),
             zones_reconfigured: Arc::new(tokio::sync::Notify::new()),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
@@ -387,8 +390,14 @@ impl Server {
             cfg.cache.persist,
             cfg.cache.persist_interval_secs,
         );
+        let lists_changed = cfg.blocking.lists != old.blocking.lists
+            || cfg.blocking.refresh_secs != old.blocking.refresh_secs
+            || (cfg.blocking.enabled && !old.blocking.enabled);
         self.resolver.reload(&cfg)?;
         self.zones_reconfigured.notify_one();
+        if lists_changed {
+            self.list_refresh_notify.notify_one();
+        }
         if cfg.upstream.mode == warren_config::UpstreamMode::Recursive
             && cfg.upstream.recursor.prime
             && let Some(rec) = self.resolver.recursor()
@@ -448,12 +457,16 @@ impl Server {
 
     /// Validate `files` as a config, write them to the config path (directory mode removes
     /// config files not in `files`), reload, and tag the change with `source`.
+    ///
+    /// Serialized via `sync.write_lock`; if writing or reloading fails, the prior on-disk
+    /// config files (bytes, existence, and permissions) are restored atomically.
     pub async fn apply_config(
         &self,
         dir: bool,
         files: std::collections::BTreeMap<String, String>,
         source: &str,
     ) -> Result<String> {
+        let _guard = self.sync.write_lock.lock().await;
         let path = self
             .config_path
             .as_ref()
@@ -469,8 +482,23 @@ impl Server {
             files,
         };
         snap.config().context("config does not validate")?;
-        snap.restore(path)?;
-        self.reload_with_reason(source).await?;
+        let backup = crate::snapshot::DiskBackup::capture(path, dir)?;
+        if let Err(write_err) = snap.restore(path) {
+            return Err(match backup.restore(path) {
+                Ok(()) => write_err,
+                Err(rb_err) => anyhow::anyhow!(
+                    "{write_err:#}; additionally failed to restore previous config on disk: {rb_err:#}"
+                ),
+            });
+        }
+        if let Err(reload_err) = self.reload_with_reason(source).await {
+            return Err(match backup.restore(path) {
+                Ok(()) => reload_err.context("reload failed; restored previous config on disk"),
+                Err(rb_err) => anyhow::anyhow!(
+                    "reload failed: {reload_err:#}; additionally failed to restore previous config on disk: {rb_err:#}"
+                ),
+            });
+        }
         Ok(crate::cluster::config_hash(&self.resolver.config()))
     }
 
@@ -1269,6 +1297,7 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
 }
 
 async fn list_refresher(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    let notify = server.list_refresh_notify.clone();
     loop {
         let cfg = server.resolver.config();
         blocking::refresh_all(
@@ -1277,9 +1306,11 @@ async fn list_refresher(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
             &cfg.server.state_dir,
         )
         .await;
+        let interval = Duration::from_secs(server.resolver.config().blocking.refresh_secs.max(60));
         tokio::select! {
             _ = stop.changed() => return,
-            _ = tokio::time::sleep(Duration::from_secs(cfg.blocking.refresh_secs.max(60))) => {}
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(interval) => {}
         }
     }
 }
@@ -1341,28 +1372,36 @@ async fn zone_daemon(
     let mut pending_pull: HashSet<String> = HashSet::new();
     let mut next_refresh: HashMap<String, u64> = HashMap::new();
 
-    let spawn_pull = |zone_name: String,
-                      in_flight: &mut HashSet<String>,
-                      pending_pull: &mut HashSet<String>| {
-        if !in_flight.insert(zone_name.clone()) {
-            pending_pull.insert(zone_name);
-            return;
-        }
-        let resolver = server.resolver.clone();
-        let done_tx = pull_done_tx.clone();
-        tokio::spawn(async move {
-            let state_dir = resolver.config().server.state_dir;
-            let tsig = resolver.tsig();
-            let res =
-                warren_zones::transfer::pull_zone(resolver.zones(), &tsig, &zone_name, &state_dir)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-            let _ = done_tx.send((zone_name, res));
-        });
-    };
+    let spawn_pull =
+        |zone_key: String, in_flight: &mut HashSet<String>, pending_pull: &mut HashSet<String>| {
+            if !in_flight.insert(zone_key.clone()) {
+                pending_pull.insert(zone_key);
+                return;
+            }
+            let resolver = server.resolver.clone();
+            let done_tx = pull_done_tx.clone();
+            tokio::spawn(async move {
+                let state_dir = resolver.config().server.state_dir;
+                let tsig = resolver.tsig();
+                let res = warren_zones::transfer::pull_zone_by_key(
+                    resolver.zones(),
+                    &tsig,
+                    &zone_key,
+                    &state_dir,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+                let _ = done_tx.send((zone_key, res));
+            });
+        };
 
-    let spawn_notify = |zone_name: String| {
-        let Some(zone) = server.resolver.zones().get_zone(&zone_name) else {
+    let spawn_notify = |zone_key: String| {
+        let Some(zone) = server
+            .resolver
+            .zones()
+            .get_zone_by_key(&zone_key)
+            .or_else(|| server.resolver.zones().get_zone(&zone_key))
+        else {
             return;
         };
         if !zone.config.enabled || zone.config.also_notify.is_empty() {
@@ -1372,7 +1411,7 @@ async fn zone_daemon(
         let resolver = server.resolver.clone();
         tokio::spawn(async move {
             let results = warren_zones::transfer::send_notify(&zone, &tsig).await;
-            resolver.record_zone_notify(&zone.apex.to_string(), now_unix());
+            resolver.record_zone_notify(&zone.zone_key(), now_unix());
             for (addr, res) in results {
                 match res {
                     Ok(()) => tracing::debug!(zone = %zone.apex, %addr, "NOTIFY acknowledged"),
@@ -1395,25 +1434,25 @@ async fn zone_daemon(
             if !warren_zones::dnssec::needs_resign(&zone, now) {
                 continue;
             }
-            let zname = zone.apex.to_string();
-            if bump_serial && let Err(e) = server.resolver.zones().bump_serial(&zname) {
-                tracing::warn!(zone = %zname, error = %e, "failed to bump SOA serial before DNSSEC re-sign");
+            let zkey = zone.zone_key();
+            if bump_serial && let Err(e) = server.resolver.zones().bump_serial_by_key(&zkey) {
+                tracing::warn!(zone = %zkey, error = %e, "failed to bump SOA serial before DNSSEC re-sign");
                 continue;
             }
-            match warren_zones::dnssec::sign_and_apply(
+            match warren_zones::dnssec::sign_and_apply_by_key(
                 server.resolver.zones(),
-                &zname,
+                &zkey,
                 &state_dir,
                 now,
             ) {
                 Ok(_) => {
-                    tracing::info!(zone = %zname, "re-signed DNSSEC primary zone");
+                    tracing::info!(zone = %zkey, "re-signed DNSSEC primary zone");
                     if bump_serial {
-                        spawn_notify(zname);
+                        spawn_notify(zkey);
                     }
                 }
                 Err(e) => {
-                    tracing::error!(zone = %zname, error = %e, "DNSSEC zone re-sign failed");
+                    tracing::error!(zone = %zkey, error = %e, "DNSSEC zone re-sign failed");
                 }
             }
         }
@@ -1427,7 +1466,7 @@ async fn zone_daemon(
         let active_secondaries: HashSet<String> = zones
             .iter()
             .filter(|z| z.config.enabled && z.kind == ZoneKind::Secondary)
-            .map(|z| z.apex.to_string())
+            .map(|z| z.zone_key())
             .collect();
         next_refresh.retain(|k, _| active_secondaries.contains(k));
 
@@ -1435,10 +1474,10 @@ async fn zone_daemon(
             if !zone.config.enabled || zone.kind != ZoneKind::Secondary {
                 continue;
             }
-            let zname = zone.apex.to_string();
+            let zkey = zone.zone_key();
             match zone.last_refreshed_unix {
                 None => {
-                    spawn_pull(zname, in_flight, pending_pull);
+                    spawn_pull(zkey, in_flight, pending_pull);
                 }
                 Some(ts) => {
                     let refresh = zone
@@ -1447,10 +1486,10 @@ async fn zone_daemon(
                         .unwrap_or(3600)
                         .max(10);
                     if now.saturating_sub(ts) >= refresh {
-                        spawn_pull(zname, in_flight, pending_pull);
+                        spawn_pull(zkey, in_flight, pending_pull);
                     } else {
                         next_refresh
-                            .entry(zname)
+                            .entry(zkey)
                             .or_insert_with(|| ts.saturating_add(refresh));
                     }
                 }
@@ -1474,46 +1513,46 @@ async fn zone_daemon(
             maybe_ev = events.recv() => {
                 let Some(ev) = maybe_ev else { return };
                 match ev {
-                    ZoneEvent::PullSecondary(zname) => {
-                        spawn_pull(zname, &mut in_flight, &mut pending_pull);
+                    ZoneEvent::PullSecondary(zkey) => {
+                        spawn_pull(zkey, &mut in_flight, &mut pending_pull);
                     }
-                    ZoneEvent::NotifySecondaries(zname) => {
-                        spawn_notify(zname);
+                    ZoneEvent::NotifySecondaries(zkey) => {
+                        spawn_notify(zkey);
                     }
                 }
             }
             maybe_done = pull_done_rx.recv() => {
-                let Some((zname, res)) = maybe_done else { return };
-                in_flight.remove(&zname);
+                let Some((zkey, res)) = maybe_done else { return };
+                in_flight.remove(&zkey);
                 let now = now_unix();
                 match res {
                     Ok(serial) => {
-                        tracing::info!(zone = %zname, serial, "secondary zone synced");
-                        server.resolver.record_zone_sync(&zname, Some(now), None);
+                        tracing::info!(zone = %zkey, serial, "secondary zone synced");
+                        server.resolver.record_zone_sync(&zkey, Some(now), None);
                         let refresh = server
                             .resolver
                             .zones()
-                            .get_zone(&zname)
+                            .get_zone_by_key(&zkey)
                             .and_then(|z| z.soa().map(|s| u64::try_from(s.refresh).unwrap_or(3600)))
                             .unwrap_or(3600)
                             .max(10);
-                        next_refresh.insert(zname.clone(), now.saturating_add(refresh));
+                        next_refresh.insert(zkey.clone(), now.saturating_add(refresh));
                     }
                     Err(err) => {
-                        tracing::warn!(zone = %zname, error = %err, "secondary zone pull failed");
-                        server.resolver.record_zone_sync(&zname, None, Some(err));
+                        tracing::warn!(zone = %zkey, error = %err, "secondary zone pull failed");
+                        server.resolver.record_zone_sync(&zkey, None, Some(err));
                         let retry = server
                             .resolver
                             .zones()
-                            .get_zone(&zname)
+                            .get_zone_by_key(&zkey)
                             .and_then(|z| z.soa().map(|s| u64::try_from(s.retry).unwrap_or(600)))
                             .unwrap_or(60)
                             .max(5);
-                        next_refresh.insert(zname.clone(), now.saturating_add(retry));
+                        next_refresh.insert(zkey.clone(), now.saturating_add(retry));
                     }
                 }
-                if pending_pull.remove(&zname) {
-                    spawn_pull(zname, &mut in_flight, &mut pending_pull);
+                if pending_pull.remove(&zkey) {
+                    spawn_pull(zkey, &mut in_flight, &mut pending_pull);
                 }
             }
             _ = tick.tick() => {
@@ -1522,9 +1561,9 @@ async fn zone_daemon(
                     if !zone.config.enabled || zone.kind != ZoneKind::Secondary {
                         continue;
                     }
-                    let zname = zone.apex.to_string();
-                    if next_refresh.get(&zname).copied().unwrap_or(0) <= now {
-                        spawn_pull(zname, &mut in_flight, &mut pending_pull);
+                    let zkey = zone.zone_key();
+                    if next_refresh.get(&zkey).copied().unwrap_or(0) <= now {
+                        spawn_pull(zkey, &mut in_flight, &mut pending_pull);
                     }
                 }
                 check_dnssec_resign(true);

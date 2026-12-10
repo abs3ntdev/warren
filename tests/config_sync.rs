@@ -243,3 +243,94 @@ async fn manual_mode_and_mode_toggle() {
     p.a.shutdown().await;
     p.b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn temp_rules_sync_ignores_stale_generation_and_preserves_newer() {
+    let p = pair("temp-gen", "auto", "auto").await;
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 1800;
+
+    // Deliver generation 11 first.
+    let (st11, body11) = api(
+        &p.b,
+        "POST",
+        "/cluster/sync/temp-rules",
+        Some(json!({
+            "node": "alpha",
+            "generation": 11,
+            "rules": [{
+                "id": 11,
+                "domain": "newer.example.com",
+                "action": "allow",
+                "expires_at": exp,
+                "reason": "gen-11"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st11, 200, "{body11}");
+    assert_eq!(body11["applied"], true);
+    assert_eq!(body11["stale"], false);
+    assert_eq!(body11["added"], 1);
+
+    // Now deliver an older generation 10 out of order: must be ignored as stale.
+    let (st10, body10) = api(
+        &p.b,
+        "POST",
+        "/cluster/sync/temp-rules",
+        Some(json!({
+            "node": "alpha",
+            "generation": 10,
+            "rules": [{
+                "id": 10,
+                "domain": "older.example.com",
+                "action": "block",
+                "expires_at": exp,
+                "reason": "gen-10"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st10, 200, "{body10}");
+    assert_eq!(body10["applied"], false);
+    assert_eq!(body10["stale"], true);
+    assert_eq!(body10["added"], 0);
+    assert_eq!(body10["removed"], 0);
+
+    // Generation 11's rules must remain completely intact.
+    let rules = p.b.resolver.temp_rules().list();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].domain, "newer.example.com");
+    assert_eq!(rules[0].reason.as_deref(), Some("gen-11"));
+
+    // A newer generation 12 must still be accepted.
+    let (st12, body12) = api(
+        &p.b,
+        "POST",
+        "/cluster/sync/temp-rules",
+        Some(json!({
+            "node": "alpha",
+            "generation": 12,
+            "rules": [{
+                "id": 12,
+                "domain": "newest.example.com",
+                "action": "allow",
+                "expires_at": exp,
+                "reason": "gen-12"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st12, 200, "{body12}");
+    assert_eq!(body12["applied"], true);
+    assert_eq!(body12["stale"], false);
+    let rules = p.b.resolver.temp_rules().list();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].domain, "newest.example.com");
+
+    p.a.shutdown().await;
+    p.b.shutdown().await;
+}

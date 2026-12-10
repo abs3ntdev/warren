@@ -723,7 +723,7 @@ impl Cache {
         verdict: Option<(u64, u64)>,
         predicted: bool,
     ) {
-        if !self.can_cache(m) {
+        if !self.can_cache(m) || self.ttl_of(m) == 0 {
             return;
         }
         let _ = self.insert_origin_owned(key, m.clone(), info, verdict, predicted);
@@ -733,7 +733,8 @@ impl Cache {
     ///
     /// Returns `Ok(CacheHit)` backed by the freshly-encoded [`Wire`] bytes and normalized
     /// `Arc<Message>` when stored (allowing cache misses to serve wire bytes without calling
-    /// `Message::to_vec()` a second time), or `Err(Box<Message>)` when uncacheable or encoding fails.
+    /// `Message::to_vec()` a second time), or `Err(Box<Message>)` when uncacheable, effective
+    /// TTL is zero (RFC 8767 §4), or encoding fails.
     pub fn insert_origin_owned(
         &self,
         key: String,
@@ -745,8 +746,12 @@ impl Cache {
         if !self.can_cache(&m) {
             return Err(Box::new(m));
         }
-        normalize_for_cache(&mut m);
+        // RFC 8767 §4: zero-TTL responses are transaction-only and must never be cached or served stale.
         let entry_ttl = self.ttl_of(&m);
+        if entry_ttl == 0 {
+            return Err(Box::new(m));
+        }
+        normalize_for_cache(&mut m);
         let negative = m.answers.is_empty();
         for r in m
             .answers
@@ -802,7 +807,7 @@ impl Cache {
         verdict: Option<(u64, u64)>,
         predicted: bool,
     ) -> std::result::Result<CacheHit, Box<Message>> {
-        if !self.can_cache(&m) {
+        if !self.can_cache(&m) || self.ttl_of(&m) == 0 {
             return Err(Box::new(m));
         }
         self.insert_origin_owned(key.to_key_string(), m, info, verdict, predicted)
@@ -842,7 +847,11 @@ impl Cache {
 
     fn eval_hit(&self, key: &str, e: Entry, age: u64) -> Option<CacheHit> {
         let ttl = e.ttl as u64;
-        let (freshness, remaining) = if age < ttl {
+        let (freshness, remaining) = if ttl == 0 {
+            self.inner.remove(key);
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        } else if age < ttl {
             let left = (ttl - age) as u32;
             (
                 if left <= self.cfg.prefetch_secs {
@@ -932,6 +941,9 @@ impl Cache {
             w.write_all(&policy_hash.to_le_bytes())?;
             let mut n = 0;
             for (k, e) in self.inner.iter() {
+                if e.ttl == 0 {
+                    continue;
+                }
                 let Ok(kl) = u16::try_from(k.len()) else {
                     continue;
                 };
@@ -1016,7 +1028,7 @@ impl Cache {
             let bl = u32::from_be_bytes(take(&mut rest, 4)?.try_into()?) as usize;
             let bytes = take(&mut rest, bl)?;
             let age = wall_now.saturating_sub(wall_stored_at);
-            if age < ttl as u64 + self.cfg.serve_stale_secs {
+            if ttl > 0 && age < ttl as u64 + self.cfg.serve_stale_secs {
                 // A corrupt record is skipped rather than failing the whole load.
                 let Ok(mut message) = Message::from_vec(bytes) else {
                     continue;
@@ -1743,5 +1755,71 @@ mod tests {
         let hit = inverted.get("inv.example|A").expect("cached inverted");
         assert_eq!(hit.remaining, 60);
         assert_eq!(hit.stored.answers[0].ttl, 60);
+    }
+
+    #[test]
+    fn zero_ttl_answer_is_not_cached_served_stale_or_loaded() {
+        let cfg = CacheConfig {
+            min_ttl: 0,
+            serve_stale_secs: 60,
+            stale_answer_ttl: 30,
+            ..Default::default()
+        };
+        let c = Cache::new(&cfg);
+
+        // Positive TTL-0 answer must not be admitted or served stale.
+        let m = msg(0);
+        let info = Arc::new(AnswerInfo::from_message(&m));
+        let returned = c
+            .insert_origin_owned("zero.example|A".into(), m, info, None, false)
+            .err()
+            .expect("effective TTL-0 answer must not be cached");
+        assert_eq!(returned.answers[0].ttl, 0);
+        c.insert("zero.example|A".into(), &msg(0));
+        assert_eq!(c.stats().entries, 0);
+        let t = now();
+        assert!(c.get_at("zero.example|A", t).is_none());
+        assert!(c.get_at("zero.example|A", t + 5).is_none());
+
+        // Negative answer with SOA minimum 0 must also stay uncached when min_ttl == 0.
+        let mut nx_zero = Message::response(1, OpCode::Query);
+        nx_zero.metadata.response_code = ResponseCode::NXDomain;
+        nx_zero.add_authority(Record::from_rdata(
+            Name::from_ascii("example.").unwrap(),
+            0,
+            RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                Name::from_ascii("ns1.example.").unwrap(),
+                Name::from_ascii("hostmaster.example.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                0,
+            )),
+        ));
+        c.insert("nx-zero.example|A".into(), &nx_zero);
+        assert!(c.get_at("nx-zero.example|A", t).is_none());
+
+        // Persisted SDNSC2 files containing a legacy ttl=0 entry must not load it into serve-stale.
+        let dir = tmp("zero-ttl-load");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin");
+        let mut buf = b"SDNSC2".to_vec();
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let bytes = msg(0).to_vec().unwrap();
+        let key = "persisted-zero.example|A";
+        buf.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        buf.extend_from_slice(key.as_bytes());
+        buf.extend_from_slice(&unix_now().to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&bytes);
+        std::fs::write(&path, &buf).unwrap();
+
+        let loaded = c.load(&path).unwrap();
+        assert_eq!(loaded, 0);
+        assert!(c.get(key).is_none());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

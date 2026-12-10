@@ -9,6 +9,7 @@ pub mod update;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use ipnet::IpNet;
+use sha2::{Digest as _, Sha256};
 
 use warren_config::{
     Config, ViewConfig, ZoneConfig, ZoneKind, ZonePrimary, ZoneSoaConfig, parse_zone_primary,
@@ -133,6 +135,9 @@ pub struct ZoneData {
     pub journal: VecDeque<ZoneDelta>,
     /// Unix timestamp (seconds) of the last successful load or transfer (used for secondary expiry).
     pub last_refreshed_unix: Option<u64>,
+    /// SHA-256 digest of the source BIND zone file on disk when this snapshot was loaded from a
+    /// file-backed `Primary` zone (used to detect out-of-band zone file edits across reloads).
+    pub source_file_hash: Option<[u8; 32]>,
 }
 
 fn resolve_zone_client_nets(zc: &ZoneConfig, all_views: &[ViewConfig]) -> Result<Vec<IpNet>> {
@@ -180,6 +185,11 @@ fn build_aname_map(
 }
 
 impl ZoneData {
+    /// Deterministic canonical key for this zone variant (distinguishing split-horizon views/clients).
+    pub fn zone_key(&self) -> String {
+        zone_key(&self.config)
+    }
+
     /// Whether this zone is scoped to specific views or client CIDRs (not the default unscoped zone).
     pub fn is_scoped(&self) -> bool {
         !self.config.views.is_empty()
@@ -195,6 +205,17 @@ impl ZoneData {
     /// Load a single zone snapshot from its [`ZoneConfig`], resolving any referenced `views[]`
     /// client networks against `all_views`.
     pub fn from_config_with_views(zc: &ZoneConfig, all_views: &[ViewConfig]) -> Result<Self> {
+        Self::from_config_with_views_and_state_dir(zc, all_views, None)
+    }
+
+    /// Load a single zone snapshot from its [`ZoneConfig`], resolving referenced `views[]`
+    /// client networks and (when `state_dir` is provided) preloading any default on-disk cache
+    /// file for `Secondary` zones without an explicit `file` path.
+    pub(crate) fn from_config_with_views_and_state_dir(
+        zc: &ZoneConfig,
+        all_views: &[ViewConfig],
+        state_dir: Option<&Path>,
+    ) -> Result<Self> {
         let apex =
             parse_fqdn(&zc.name).with_context(|| format!("invalid zone name {:?}", zc.name))?;
         let apex_key = canonical_name(&apex);
@@ -219,9 +240,17 @@ impl ZoneData {
                 None,
             )?,
             ZoneKind::Secondary => {
-                // If an on-disk cached zone file already exists for a secondary, load it;
-                // otherwise leave it empty until AXFR populates it via `put_zone_data`.
-                if let Some(path) = &zc.file
+                // If an on-disk cached zone file already exists for a secondary (either explicit
+                // `zc.file` or the default per-zone-key cache under `state_dir/zones/`), load it
+                // and derive `last_refreshed_unix` from its mtime; otherwise leave it empty until
+                // AXFR populates it via `put_zone_data`.
+                let explicit_file = zc.file.clone();
+                let default_cache = if explicit_file.is_none() {
+                    state_dir.map(|sd| transfer::secondary_cache_path_for_key(sd, &zone_key(zc)))
+                } else {
+                    None
+                };
+                if let Some(path) = explicit_file.as_deref()
                     && path.is_file()
                 {
                     let (recs, raw_anames) =
@@ -242,6 +271,65 @@ impl ZoneData {
                     )?;
                     z.anames = build_aname_map(&apex_key, raw_anames)?;
                     z
+                } else if let Some(path) = default_cache.as_deref()
+                    && path.is_file()
+                {
+                    match bind::parse_bind_zone_file_extended(path, &apex, zc.default_ttl) {
+                        Ok((recs, raw_anames)) => {
+                            let mtime = std::fs::metadata(path)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or_else(now_unix);
+                            match Self::from_records(
+                                apex.clone(),
+                                ZoneKind::Secondary,
+                                zc.clone(),
+                                primaries.clone(),
+                                recs,
+                                Some(mtime),
+                            ) {
+                                Ok(mut z) => {
+                                    z.anames =
+                                        build_aname_map(&apex_key, raw_anames).unwrap_or_default();
+                                    z
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        zone = %apex,
+                                        path = %path.display(),
+                                        error = %e,
+                                        "failed to load cached secondary zone"
+                                    );
+                                    Self::from_records(
+                                        apex,
+                                        ZoneKind::Secondary,
+                                        zc.clone(),
+                                        primaries,
+                                        Vec::new(),
+                                        None,
+                                    )?
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                zone = %apex,
+                                path = %path.display(),
+                                error = %e,
+                                "failed to parse cached secondary BIND zone file"
+                            );
+                            Self::from_records(
+                                apex,
+                                ZoneKind::Secondary,
+                                zc.clone(),
+                                primaries,
+                                Vec::new(),
+                                None,
+                            )?
+                        }
+                    }
                 } else {
                     Self::from_records(
                         apex,
@@ -256,11 +344,13 @@ impl ZoneData {
             ZoneKind::Primary => {
                 let mut all_records = Vec::new();
                 let mut raw_anames = Vec::new();
+                let mut source_file_hash = None;
                 if let Some(path) = &zc.file {
-                    let (file_records, file_anames) =
-                        bind::parse_bind_zone_file_extended(path, &apex, zc.default_ttl)?;
+                    let (file_records, file_anames, file_hash) =
+                        bind::parse_bind_zone_file_extended_with_hash(path, &apex, zc.default_ttl)?;
                     all_records.extend(file_records);
                     raw_anames.extend(file_anames);
+                    source_file_hash = Some(file_hash);
                 }
                 for rec_cfg in &zc.records {
                     if let Some(aname) = bind::parse_aname_config(&apex, zc.default_ttl, rec_cfg)? {
@@ -292,6 +382,7 @@ impl ZoneData {
                     Some(now_unix()),
                 )?;
                 z.anames = build_aname_map(&apex_key, raw_anames)?;
+                z.source_file_hash = source_file_hash;
                 z
             }
         };
@@ -393,6 +484,7 @@ impl ZoneData {
             dnssec_records,
             journal: VecDeque::new(),
             last_refreshed_unix,
+            source_file_hash: None,
         })
     }
 
@@ -1101,15 +1193,25 @@ fn select_unscoped_variant(variants: &[Arc<ZoneData>]) -> Option<Arc<ZoneData>> 
     variants.iter().find(|z| !z.is_scoped()).cloned()
 }
 
+fn find_variant_by_exact_key<'a>(
+    idx: &'a ZoneIndex,
+    target_key: &str,
+) -> Option<(&'a CanonicalName, &'a Arc<ZoneData>)> {
+    for (apex_key, variants) in &idx.all {
+        if let Some(z) = variants.iter().find(|z| zone_key(&z.config) == target_key) {
+            return Some((apex_key, z));
+        }
+    }
+    None
+}
+
 fn find_variant_by_name_or_key<'a>(
     idx: &'a ZoneIndex,
     name: &str,
 ) -> Option<(&'a CanonicalName, &'a Arc<ZoneData>)> {
     // 1. Exact `zone_key` match (supports targeting a specific scoped zone).
-    for (apex_key, variants) in &idx.all {
-        if let Some(z) = variants.iter().find(|z| zone_key(&z.config) == name) {
-            return Some((apex_key, z));
-        }
+    if let Some(found) = find_variant_by_exact_key(idx, name) {
+        return Some(found);
     }
     // 2. Canonical apex lookup (preferring unscoped default, else first configured variant).
     let fqdn = parse_fqdn(name).ok()?;
@@ -1175,7 +1277,11 @@ impl ZoneStore {
         };
 
         for zc in &cfg.zones {
-            let mut data = ZoneData::from_config_with_views(zc, &cfg.views)?;
+            let mut data = ZoneData::from_config_with_views_and_state_dir(
+                zc,
+                &cfg.views,
+                Some(&cfg.server.state_dir),
+            )?;
             let target_key = zone_key(&data.config);
             // Preserve live secondary zone data across config reloads so we don't drop into SERVFAIL.
             if data.kind == ZoneKind::Secondary
@@ -1187,6 +1293,7 @@ impl ZoneStore {
                 && old.last_refreshed_unix.is_some()
             {
                 data.records = old.records.clone();
+                data.anames = old.anames.clone();
                 data.dnssec_records = old.dnssec_records.clone();
                 data.serial = old.serial;
                 data.journal = old.journal.clone();
@@ -1208,6 +1315,40 @@ impl ZoneStore {
         Ok(())
     }
 
+    /// Return `true` if any enabled file-backed `Primary` zone in `cfg_zones` has changed on disk
+    /// since it was loaded into this store (content SHA-256 differs, zone/file newly appeared, or
+    /// the configured file disappeared / became unreadable so a reload can parse, validate, and
+    /// fail cleanly).
+    pub fn primary_files_changed(&self, cfg_zones: &[ZoneConfig]) -> bool {
+        let idx = self.index.load();
+        for zc in cfg_zones {
+            if !zc.enabled || zc.kind != ZoneKind::Primary {
+                continue;
+            }
+            let Some(path) = &zc.file else {
+                continue;
+            };
+            let target_key = zone_key(zc);
+            let Some((_, loaded)) = find_variant_by_exact_key(&idx, &target_key) else {
+                return true;
+            };
+            if loaded.config.file.as_deref() != Some(path.as_path()) {
+                return true;
+            }
+            let Some(stored_hash) = loaded.source_file_hash else {
+                return true;
+            };
+            let Ok(bytes) = std::fs::read(path) else {
+                return true;
+            };
+            let current_hash: [u8; 32] = Sha256::digest(&bytes).into();
+            if current_hash != stored_hash {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Fast O(1) check whether at least one authoritative zone is enabled.
     #[inline]
     pub fn is_active(&self) -> bool {
@@ -1222,6 +1363,13 @@ impl ZoneStore {
             .values()
             .flat_map(|variants| variants.iter().cloned())
             .collect()
+    }
+
+    /// Look up a configured zone by exact [`zone_key`] (strictly matching a single split-horizon
+    /// variant without falling back to another view or unscoped default).
+    pub fn get_zone_by_key(&self, zone_key: &str) -> Option<Arc<ZoneData>> {
+        let idx = self.index.load();
+        find_variant_by_exact_key(&idx, zone_key).map(|(_, z)| Arc::clone(z))
     }
 
     /// Look up a configured zone by exact [`zone_key`] or apex name string (case-insensitive,
@@ -1241,6 +1389,13 @@ impl ZoneStore {
             .find(|z| !z.is_scoped())
             .or_else(|| variants.first())
             .cloned()
+    }
+
+    /// List all configured zone variants (scoped and unscoped) sharing exact apex [`Name`].
+    pub fn get_zones_by_name(&self, name: &Name) -> Vec<Arc<ZoneData>> {
+        let key = canonical_name(name);
+        let idx = self.index.load();
+        idx.all.get(&key).cloned().unwrap_or_default()
     }
 
     /// Find the longest-matching enabled unscoped zone whose apex is an ancestor of (or equal to) `qname`.
@@ -1405,6 +1560,28 @@ impl ZoneStore {
         }
     }
 
+    /// Same as [`Self::mutate_zone_with_persist`], resolving the zone strictly by exact [`zone_key`]
+    /// without falling back to another split-horizon variant or unscoped default.
+    pub fn mutate_zone_by_key_with_persist<T, E>(
+        &self,
+        target_key: &str,
+        mutate: impl FnOnce(Option<&ZoneData>) -> std::result::Result<(Option<ZoneData>, T), E>,
+        persist: impl FnOnce(&ZoneData) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(Option<Arc<ZoneData>>, T), E> {
+        let _guard = self.write_lock.lock().unwrap();
+        let prev = self.index.load();
+        let current = find_variant_by_exact_key(&prev, target_key).map(|(_, z)| Arc::clone(z));
+        let (maybe_next, val) = mutate(current.as_deref())?;
+        if let Some(mut next_zone) = maybe_next {
+            Self::prepare_zone_for_publish(&mut next_zone, &prev.views);
+            persist(&next_zone)?;
+            let arc = self.publish_zone_locked(&prev, next_zone);
+            Ok((Some(arc), val))
+        } else {
+            Ok((current, val))
+        }
+    }
+
     /// Same as [`Self::mutate_zone_with_persist`], resolving the zone by exact apex [`Name`]
     /// (preferring the unscoped default variant when multiple scopes exist).
     pub fn mutate_zone_by_name_with_persist<T, E>(
@@ -1449,6 +1626,21 @@ impl ZoneStore {
         arc.with_context(|| format!("unknown zone {zone_name:?}"))
     }
 
+    /// Increment the apex SOA serial of a primary zone resolved strictly by exact [`zone_key`].
+    pub fn bump_serial_by_key(&self, target_key: &str) -> Result<Arc<ZoneData>> {
+        let (arc, ()) = self.mutate_zone_by_key_with_persist(
+            target_key,
+            |maybe_old| -> Result<_> {
+                let old = maybe_old.with_context(|| format!("unknown zone {target_key:?}"))?;
+                let mut updated = old.clone();
+                updated.bump_serial_in_place()?;
+                Ok((Some(updated), ()))
+            },
+            |_| Ok(()),
+        )?;
+        arc.with_context(|| format!("unknown zone {target_key:?}"))
+    }
+
     /// Replace the DNSSEC overlay records (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`)
     /// for an existing zone atomically without altering its authoritative records or SOA serial.
     pub fn set_dnssec_records(
@@ -1460,6 +1652,31 @@ impl ZoneStore {
         let prev = self.index.load();
         let (apex_key, old) = find_variant_by_name_or_key(&prev, zone_name)
             .with_context(|| format!("unknown zone {zone_name:?}"))?;
+        let apex_key = apex_key.clone();
+        let mut updated = (**old).clone();
+        updated.dnssec_records = dnssec_records;
+        let arc = Arc::new(updated);
+        let mut next = (**prev).clone();
+        if arc.config.enabled {
+            next.upsert_enabled(apex_key.clone(), Arc::clone(&arc));
+        }
+        upsert_variant(&mut next.all, apex_key, Arc::clone(&arc));
+        self.index.store(Arc::new(next));
+        Ok(arc)
+    }
+
+    /// Replace the DNSSEC overlay records (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`)
+    /// strictly for the zone variant matching exact [`zone_key`], without altering its
+    /// authoritative records, SOA serial, or any other split-horizon variant of the same apex.
+    pub fn set_dnssec_records_by_key(
+        &self,
+        target_key: &str,
+        dnssec_records: BTreeMap<CanonicalName, BTreeMap<RecordType, Vec<Record>>>,
+    ) -> Result<Arc<ZoneData>> {
+        let _guard = self.write_lock.lock().unwrap();
+        let prev = self.index.load();
+        let (apex_key, old) = find_variant_by_exact_key(&prev, target_key)
+            .with_context(|| format!("unknown zone {target_key:?}"))?;
         let apex_key = apex_key.clone();
         let mut updated = (**old).clone();
         updated.dnssec_records = dnssec_records;
@@ -3309,5 +3526,183 @@ mod tests {
         };
         assert_eq!(zname.as_ref(), "loop.example.");
         assert_eq!(message.answers.len(), 2);
+    }
+
+    #[test]
+    fn primary_files_changed_and_atomic_reload_on_file_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-zones-primary-file-hash-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file_one = dir.join("one.example.zone");
+        let file_two = dir.join("two.example.zone");
+        std::fs::write(
+            &file_one,
+            "$ORIGIN one.example.\n$TTL 300\n@ IN SOA ns1.one.example. hostmaster.one.example. 1 3600 600 604800 300\n@ IN NS ns1.one.example.\nwww IN A 192.0.2.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &file_two,
+            "$ORIGIN two.example.\n$TTL 300\n@ IN SOA ns1.two.example. hostmaster.two.example. 1 3600 600 604800 300\n@ IN NS ns1.two.example.\nwww IN A 198.51.100.1\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.server.state_dir = dir.join("state");
+        cfg.zones.push(ZoneConfig {
+            name: "one.example.".into(),
+            kind: ZoneKind::Primary,
+            enabled: true,
+            default_ttl: 300,
+            file: Some(file_one.clone()),
+            soa: None,
+            records: Vec::new(),
+            primaries: Vec::new(),
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+        cfg.zones.push(ZoneConfig {
+            name: "two.example.".into(),
+            kind: ZoneKind::Primary,
+            enabled: true,
+            default_ttl: 300,
+            file: Some(file_two.clone()),
+            soa: None,
+            records: Vec::new(),
+            primaries: Vec::new(),
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+
+        let store = ZoneStore::from_config(&cfg).unwrap();
+        let initial_hash = store
+            .get_zone("one.example.")
+            .unwrap()
+            .source_file_hash
+            .expect("source_file_hash should be recorded on file-backed primary");
+        assert!(!store.primary_files_changed(&cfg.zones));
+
+        // 1. Edit file_one on disk -> primary_files_changed detects edit, reload applies it.
+        std::fs::write(
+            &file_one,
+            "$ORIGIN one.example.\n$TTL 300\n@ IN SOA ns1.one.example. hostmaster.one.example. 2 3600 600 604800 300\n@ IN NS ns1.one.example.\nwww IN A 192.0.2.2\n",
+        )
+        .unwrap();
+        assert!(store.primary_files_changed(&cfg.zones));
+        store.reload(&cfg).unwrap();
+        assert!(!store.primary_files_changed(&cfg.zones));
+        let updated_hash = store
+            .get_zone("one.example.")
+            .unwrap()
+            .source_file_hash
+            .unwrap();
+        assert_ne!(initial_hash, updated_hash);
+
+        let resolve_a = |qname: &str| -> String {
+            let Some(ZoneResolution::Authoritative { message, .. }) =
+                store.resolve(&make_query(qname, RecordType::A), false)
+            else {
+                panic!("expected authoritative answer for {qname}");
+            };
+            message.answers[0].data.to_string()
+        };
+        assert_eq!(resolve_a("www.one.example."), "192.0.2.2");
+        assert_eq!(resolve_a("www.two.example."), "198.51.100.1");
+
+        // 2. Edit file_one validly AND corrupt file_two -> primary_files_changed returns true,
+        //    reload fails cleanly without publishing partial changes to file_one!
+        std::fs::write(
+            &file_one,
+            "$ORIGIN one.example.\n$TTL 300\n@ IN SOA ns1.one.example. hostmaster.one.example. 3 3600 600 604800 300\n@ IN NS ns1.one.example.\nwww IN A 192.0.2.3\n",
+        )
+        .unwrap();
+        std::fs::write(&file_two, "www IN A not-an-ip-address\n").unwrap();
+        assert!(store.primary_files_changed(&cfg.zones));
+        assert!(store.reload(&cfg).is_err());
+        assert_eq!(resolve_a("www.one.example."), "192.0.2.2");
+        assert_eq!(resolve_a("www.two.example."), "198.51.100.1");
+
+        // 3. Remove file_two completely -> primary_files_changed returns true, reload fails cleanly.
+        std::fs::remove_file(&file_two).unwrap();
+        assert!(store.primary_files_changed(&cfg.zones));
+        assert!(store.reload(&cfg).is_err());
+        assert_eq!(resolve_a("www.one.example."), "192.0.2.2");
+        assert_eq!(resolve_a("www.two.example."), "198.51.100.1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_horizon_by_key_lookups_and_mutations() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "zones": [
+                {
+                  "name": "split.test",
+                  "soa": { "mname": "ns1.split.test.", "rname": "hostmaster.split.test.", "serial": 10 },
+                  "records": [
+                    { "name": "www", "rtype": "A", "value": "192.0.2.10" }
+                  ]
+                },
+                {
+                  "name": "split.test",
+                  "clients": ["10.0.0.0/24"],
+                  "soa": { "mname": "ns1.split.test.", "rname": "hostmaster.split.test.", "serial": 50 },
+                  "records": [
+                    { "name": "www", "rtype": "A", "value": "10.0.0.10" }
+                  ]
+                }
+              ]
+            }"#,
+            "split-by-key.jsonc",
+        )
+        .unwrap();
+        let store = ZoneStore::from_config(&cfg).unwrap();
+
+        let default_key = zone_key(&cfg.zones[0]);
+        let lan_key = zone_key(&cfg.zones[1]);
+        assert_ne!(default_key, lan_key);
+
+        assert_eq!(store.get_zone_by_key(&default_key).unwrap().serial, 10);
+        assert_eq!(store.get_zone_by_key(&lan_key).unwrap().serial, 50);
+        assert!(
+            store
+                .get_zone_by_key("split.test.[views=missing;clients=]")
+                .is_none()
+        );
+        // Bare apex without trailing dot does not match exact `zone_key` ("split.test.").
+        assert!(store.get_zone_by_key("split.test").is_none());
+
+        // Bumping serial strictly on the LAN variant leaves default variant untouched.
+        let bumped = store.bump_serial_by_key(&lan_key).unwrap();
+        assert_eq!(bumped.serial, 51);
+        assert_eq!(store.get_zone_by_key(&lan_key).unwrap().serial, 51);
+        assert_eq!(store.get_zone_by_key(&default_key).unwrap().serial, 10);
+
+        // Missing key errors rather than falling back.
+        assert!(
+            store
+                .bump_serial_by_key("split.test.[views=nope;clients=]")
+                .is_err()
+        );
+        assert!(
+            store
+                .set_dnssec_records_by_key("split.test.[views=nope;clients=]", BTreeMap::new())
+                .is_err()
+        );
     }
 }

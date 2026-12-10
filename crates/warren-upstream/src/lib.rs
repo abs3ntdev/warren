@@ -586,6 +586,7 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
 const BIND_V4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 const BIND_V6: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
 const DEFAULT_UDP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+const INVALID_RESPONSE_GRACE: Duration = Duration::from_millis(250);
 
 async fn udp_exchange(
     addr: SocketAddr,
@@ -598,12 +599,16 @@ async fn udp_exchange(
     let sock = UdpSocket::bind(bind).await?;
     sock.connect(addr).await?;
     sock.send(bytes).await?;
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let mut last_invalid: Option<anyhow::Error> = None;
     let mut buf = [0u8; 4096];
     loop {
         let n = match tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await {
             Ok(res) => res?,
             Err(elapsed) => {
+                if let Some(err) = last_invalid {
+                    return Err(err);
+                }
                 return Err(anyhow::Error::new(elapsed).context(format!(
                     "UDP upstream {addr} timed out waiting for matching response"
                 )));
@@ -613,6 +618,10 @@ async fn udp_exchange(
             Ok(m) => m,
             Err(e) => {
                 tracing::debug!(upstream = %addr, error = %e, "ignoring malformed UDP datagram");
+                if last_invalid.is_none() {
+                    deadline = deadline.min(tokio::time::Instant::now() + INVALID_RESPONSE_GRACE);
+                }
+                last_invalid = Some(e.into());
                 continue;
             }
         };
@@ -625,6 +634,10 @@ async fn udp_exchange(
                     error = %e,
                     "ignoring mismatched UDP datagram"
                 );
+                if last_invalid.is_none() {
+                    deadline = deadline.min(tokio::time::Instant::now() + INVALID_RESPONSE_GRACE);
+                }
+                last_invalid = Some(e);
                 continue;
             }
         }
@@ -1346,8 +1359,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.is::<tokio::time::error::Elapsed>(),
-            "mismatched-ID datagram should be discarded until timeout: {err:#}"
+            err.is::<InvalidResponse>(),
+            "mismatched-ID datagram should surface InvalidResponse after deadline: {err:#}"
         );
     }
 

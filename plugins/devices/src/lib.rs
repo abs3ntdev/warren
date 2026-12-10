@@ -845,6 +845,10 @@ async fn fetch_unifi(cfg: &Cfg, u: &Unifi) -> Result<UnifiSnap, String> {
 /// `list` and every caller (insights, the API) see them. Leases from other sources win;
 /// stale `unifi` leases are removed.
 fn store_unifi(snap: &UnifiSnap) -> Result<(), String> {
+    // Persist the full client snapshot BEFORE writing `lease:*` entries so concurrent `list`
+    // readers (which read `lease:*` first, then `unifi:clients`) never observe a `source: unifi`
+    // row without its matching vendor/network/vlan/online metadata.
+    kv_put("unifi:clients", snap)?;
     let mut want: BTreeMap<String, Lease> = BTreeMap::new();
     for c in &snap.clients {
         for ip in &c.ips {
@@ -864,7 +868,7 @@ fn store_unifi(snap: &UnifiSnap) -> Result<(), String> {
             _ => kv_put(&k, &l)?,
         }
     }
-    kv_put("unifi:clients", snap)
+    Ok(())
 }
 
 /// DHCP name sync (`unifi.records`): plan names from the last good snapshot, persist the plan
@@ -893,7 +897,7 @@ fn reasons<'a>(out: &'a mut BTreeMap<String, Value>, acts: &BTreeMap<String, Act
         let q: u64 = ips.iter().filter_map(|i| acts.get(i)).map(|a| a.queries).sum();
         let lq = ips.iter().filter_map(|i| acts.get(i)).map(|a| a.last_seen).max();
         json!({
-            "ip": ip, "ips": ips, "mac": c.map(|c| c.mac.clone()).or(n.mac), "name": n.name,
+            "ip": ip, "ips": ips, "mac": c.map(|c| c.mac.clone()).or(n.mac), "name": n.name.or_else(|| c.and_then(|c| c.name.clone())),
             "vendor": c.and_then(|c| c.vendor.clone()), "network": c.and_then(|c| c.network.clone()),
             "vlan": c.and_then(|c| c.vlan), "online": c.map(|c| c.online),
             "queries": q, "last_query": lq, "reasons": [],
@@ -1237,16 +1241,25 @@ impl Plugin for Devices {
             let v = match method.as_str() {
                 "list" => {
                     // Devices seen in queries plus lease-only devices.
-                    let snap: Option<UnifiSnap> = kv_json("unifi:clients");
-                    let by_ip = unifi_by_ip(&snap);
                     let mut ips: BTreeSet<String> = acts.keys().cloned().collect();
                     ips.extend(kv::keys("lease:").into_iter().map(|k| k["lease:".len()..].to_string()));
                     ips.extend(kv::keys("label:").into_iter().map(|k| k["label:".len()..].to_string()));
-                    let mut out: Vec<Value> = ips
+                    let named: Vec<(String, Named)> = ips
                         .into_iter()
                         .map(|ip| {
-                            let a = acts.get(&ip).cloned().unwrap_or_default();
                             let n = name_of(&ip);
+                            (ip, n)
+                        })
+                        .collect();
+                    // Read `unifi:clients` AFTER `lease:*` (paired with `store_unifi` writing
+                    // `unifi:clients` before `lease:*`) so any UniFi lease seen above is
+                    // guaranteed to have its matching client metadata present.
+                    let snap: Option<UnifiSnap> = kv_json("unifi:clients");
+                    let by_ip = unifi_by_ip(&snap);
+                    let mut out: Vec<Value> = named
+                        .into_iter()
+                        .map(|(ip, n)| {
+                            let a = acts.get(&ip).cloned().unwrap_or_default();
                             let mut v = json!({
                                 "ip": ip, "mac": n.mac, "name": n.name, "source": n.source,
                                 "first_seen": (a.first_seen > 0).then_some(a.first_seen),

@@ -789,6 +789,9 @@ fn now_unix_secs() -> u64 {
 }
 
 fn canonical_zone_key(name: &str) -> String {
+    if name.contains('[') {
+        return name.trim().to_string();
+    }
     warren_zones::parse_fqdn(name)
         .map(|n| warren_zones::canonical_name(&n).to_string())
         .unwrap_or_else(|_| name.trim().to_ascii_lowercase())
@@ -848,9 +851,9 @@ fn init_zones_post_load(zones: &ZoneStore, state_dir: &Path) -> Result<()> {
                 }
             }
             ZoneKind::Primary if zone.config.dnssec.enabled => {
-                let zname = zone.apex.to_string();
-                warren_zones::dnssec::sign_and_apply(zones, &zname, state_dir, now)
-                    .with_context(|| format!("DNSSEC signing primary zone `{zname}`"))?;
+                let zkey = warren_zones::zone_key(&zone.config);
+                warren_zones::dnssec::sign_and_apply_by_key(zones, &zkey, state_dir, now)
+                    .with_context(|| format!("DNSSEC signing primary zone `{zkey}`"))?;
             }
             _ => {}
         }
@@ -942,7 +945,8 @@ impl Resolver {
             && current.cfg.upstream.recursor == cfg.upstream.recursor;
         let zones_changed = current.cfg.zones != cfg.zones
             || current.cfg.views != cfg.views
-            || current.cfg.server.state_dir != cfg.server.state_dir;
+            || current.cfg.server.state_dir != cfg.server.state_dir
+            || self.inner.zones.primary_files_changed(&cfg.zones);
         let tsig_changed = current.cfg.tsig_keys != cfg.tsig_keys;
         let new_tsig = if tsig_changed || !cfg.tsig_keys.is_empty() {
             Some(TsigStore::from_config(&cfg.tsig_keys)?)
@@ -967,8 +971,12 @@ impl Resolver {
         let rt = Runtime::new(cfg, cache, reuse_recursor, new_policy_hash, next_gen)?;
         if zones_changed {
             self.inner.zones.reload(cfg)?;
-            if !self.inner.sandbox {
-                init_zones_post_load(&self.inner.zones, &cfg.server.state_dir)?;
+            if !self.inner.sandbox
+                && let Err(e) = init_zones_post_load(&self.inner.zones, &cfg.server.state_dir)
+            {
+                let _ = self.inner.zones.reload(&current.cfg);
+                let _ = init_zones_post_load(&self.inner.zones, &current.cfg.server.state_dir);
+                return Err(e);
             }
         }
         if let Some(tsig) = new_tsig {
@@ -2819,22 +2827,27 @@ impl Resolver {
                     && let Some(ref zname) = outcome.zone
                     && !self.inner.sandbox
                 {
-                    if let Some(z) = self.inner.zones.get_zone(zname)
-                        && z.config.dnssec.enabled
-                        && let Err(e) = warren_zones::dnssec::sign_and_apply(
-                            &self.inner.zones,
-                            zname,
-                            &rt.cfg.server.state_dir,
-                            now_unix_secs(),
-                        )
-                    {
-                        tracing::error!(
-                            zone = %zname,
-                            error = %e,
-                            "failed to re-sign zone after dynamic UPDATE"
-                        );
-                    }
-                    self.emit_zone_event(ZoneEvent::NotifySecondaries(zname.clone()));
+                    let zkey = if let Some(z) = self.inner.zones.get_zone(zname) {
+                        let key = z.zone_key();
+                        if z.config.dnssec.enabled
+                            && let Err(e) = warren_zones::dnssec::sign_and_apply_by_key(
+                                &self.inner.zones,
+                                &key,
+                                &rt.cfg.server.state_dir,
+                                now_unix_secs(),
+                            )
+                        {
+                            tracing::error!(
+                                zone = %key,
+                                error = %e,
+                                "failed to re-sign zone after dynamic UPDATE"
+                            );
+                        }
+                        key
+                    } else {
+                        zname.clone()
+                    };
+                    self.emit_zone_event(ZoneEvent::NotifySecondaries(zkey));
                 }
                 meta.decide_if::<TRACE>(
                     Stage::Authoritative,

@@ -526,3 +526,129 @@ async fn diff_reports_changed_answers_without_side_effects() {
     h.server.shutdown().await;
     std::fs::remove_dir_all(&h.dir).ok();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_config_rolls_back_disk_on_reload_failure() {
+    let h = H::start("apply-rollback").await;
+    let orig_bytes = std::fs::read(&h.cfg).unwrap();
+    assert_eq!(
+        ips(&h.query("127.0.0.1", "app.test.").await),
+        vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+    );
+
+    // Syntactically valid JSONC config that fails runtime reload because the referenced primary
+    // BIND zone file does not exist.
+    let missing_zone = h.dir.join("does-not-exist.zone");
+    let bad_cfg = format!(
+        r#"{{
+  "server": {{
+    "listen": ["127.0.0.1:0"],
+    "http_listen": "127.0.0.1:0",
+    "control_socket": "{dir}/control.sock",
+    "state_dir": "{dir}/state"
+  }},
+  "acl": {{ "allow": ["127.0.0.0/8"] }},
+  "upstream": {{ "servers": ["udp://{up}"], "timeout_ms": 1000 }},
+  "rewrites": [{{ "name": "app.test", "answer": "10.0.0.99" }}],
+  "zones": [{{
+    "name": "broken.test",
+    "kind": "primary",
+    "file": "{zone}"
+  }}]
+}}
+"#,
+        dir = h.dir.display(),
+        up = h.up,
+        zone = missing_zone.display()
+    );
+    let mut files = std::collections::BTreeMap::new();
+    files.insert("config.jsonc".into(), bad_cfg);
+
+    let err = h
+        .server
+        .apply_config(false, files, "test-broken-apply")
+        .await
+        .expect_err("apply_config must fail when runtime reload fails");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("reload failed"),
+        "expected reload failure context, got: {msg}"
+    );
+
+    // On-disk file must be restored byte-for-byte to the original healthy config.
+    assert_eq!(
+        std::fs::read(&h.cfg).unwrap(),
+        orig_bytes,
+        "on-disk config must match original bytes after failed apply_config"
+    );
+
+    // Live server must still serve the original healthy config.
+    assert_eq!(
+        ips(&h.query("127.0.0.1", "app.test.").await),
+        vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+    );
+    h.server.shutdown().await;
+
+    // A fresh cold start from the restored on-disk file must succeed cleanly.
+    let reloaded_cfg = Config::load(&h.cfg).expect("restored config must load cleanly");
+    let restarted = warren::server::start(reloaded_cfg, Some(h.cfg.clone()))
+        .await
+        .expect("fresh cold start after failed apply_config must succeed");
+    restarted.shutdown().await;
+    std::fs::remove_dir_all(&h.dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_wakes_blocklist_refresher_for_new_local_list() {
+    let h = H::start("list-refresh-wake").await;
+    // Sanity: default refresh_secs is 86_400s (24h).
+    assert_eq!(h.server.resolver.config().blocking.refresh_secs, 86_400);
+
+    // Before adding the list, domain resolves via upstream.
+    let before = h.query("127.0.0.1", "ads.reload-wake.test.").await;
+    assert_eq!(before.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(
+        ips(&before),
+        vec!["93.184.216.34".parse::<IpAddr>().unwrap()]
+    );
+
+    // Write a new local blocklist and wire it into config WITHOUT calling lists.refresh.
+    let list_file = h.dir.join("extra.list");
+    std::fs::write(&list_file, "ads.reload-wake.test\n").unwrap();
+    let updated = config_text(&h.dir, h.up, "10.0.0.1")
+        .replace(
+            r#""groups": ["#,
+            &format!(
+                r#""lists": {{ "extra": {{ "path": "{}" }} }},
+    "groups": ["#,
+                list_file.display()
+            ),
+        )
+        .replace(
+            r#"{ "name": "default-lan", "clients": ["127.0.0.0/8"] }"#,
+            r#"{ "name": "default-lan", "clients": ["127.0.0.0/8"], "lists": ["extra"] }"#,
+        );
+    assert!(updated.contains("extra.list"));
+    std::fs::write(&h.cfg, updated).unwrap();
+
+    h.server.reload().await.unwrap();
+    assert_eq!(h.server.resolver.config().blocking.refresh_secs, 86_400);
+
+    // Poll briefly: list_refresher must wake immediately rather than waiting 86,400s.
+    let mut blocked = false;
+    for _ in 0..60 {
+        let resp = h.query("127.0.0.1", "ads.reload-wake.test.").await;
+        if resp.metadata.response_code == ResponseCode::NXDomain {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        blocked,
+        "new local blocklist must take effect promptly after reload without lists.refresh"
+    );
+
+    h.server.shutdown().await;
+    std::fs::remove_dir_all(&h.dir).ok();
+}

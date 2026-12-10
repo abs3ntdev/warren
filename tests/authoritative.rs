@@ -1842,3 +1842,445 @@ async fn pull_zone_xot_over_tls_axfr_and_ixfr_with_tsig() {
     tasks.abort_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_picks_up_primary_bind_file_edits() {
+    let dir = temp_dir("primary-bind-reload");
+    let zone_file = dir.join("reload.test.zone");
+    let cfg_file = dir.join("warren.jsonc");
+
+    let write_zone = |serial: u32, ip: &str| {
+        std::fs::write(
+            &zone_file,
+            format!(
+                "$ORIGIN reload.test.\n\
+                 $TTL 300\n\
+                 @ IN SOA ns1.reload.test. hostmaster.reload.test. {serial} 3600 600 86400 300\n\
+                 @ IN NS ns1.reload.test.\n\
+                 ns1 IN A 192.0.2.53\n\
+                 www IN A {ip}\n"
+            ),
+        )
+        .unwrap();
+    };
+    write_zone(2026010101, "192.0.2.1");
+
+    let mut cfg = base_config(&dir);
+    cfg.cache.enabled = true;
+    cfg.zones.push(ZoneConfig {
+        name: "reload.test.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        file: Some(zone_file.clone()),
+        default_ttl: 300,
+        soa: None,
+        records: Vec::new(),
+        primaries: Vec::new(),
+        primary_tsig: None,
+        allow_transfer: Vec::new(),
+        also_notify: Vec::new(),
+        allow_update: Vec::new(),
+        dnssec: Default::default(),
+        views: Vec::new(),
+        clients: Vec::new(),
+    });
+    std::fs::write(&cfg_file, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let server = warren::server::start(Config::load(&cfg_file).unwrap(), Some(cfg_file.clone()))
+        .await
+        .unwrap();
+    let dns_addr = server.dns_addrs[0];
+
+    let a1 = udp_query(dns_addr, "www.reload.test.", RecordType::A, false).await;
+    assert_eq!(a1.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(a1.answers[0].data, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
+    let soa1 = udp_query(dns_addr, "reload.test.", RecordType::SOA, false).await;
+    let serial1 = match &soa1.answers[0].data {
+        RData::SOA(s) => s.serial,
+        other => panic!("expected SOA, got {other:?}"),
+    };
+    assert_eq!(serial1, 2026010101);
+
+    // Edit ONLY the BIND zone file without touching the JSON config file.
+    write_zone(2026010102, "192.0.2.2");
+    server.reload().await.unwrap();
+
+    let a2 = udp_query(dns_addr, "www.reload.test.", RecordType::A, false).await;
+    assert_eq!(a2.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(a2.answers[0].data, RData::A(A(Ipv4Addr::new(192, 0, 2, 2))));
+    let soa2 = udp_query(dns_addr, "reload.test.", RecordType::SOA, false).await;
+    let serial2 = match &soa2.answers[0].data {
+        RData::SOA(s) => s.serial,
+        other => panic!("expected SOA, got {other:?}"),
+    };
+    assert_eq!(serial2, 2026010102);
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_horizon_primary_views_both_dnssec_signed_on_start_and_reload() {
+    let dir = temp_dir("split-dnssec-views");
+
+    let make_zone = |clients: Vec<String>, ip: &str, serial: u32| ZoneConfig {
+        name: "split-dnssec.test.".into(),
+        kind: ZoneKind::Primary,
+        enabled: true,
+        file: None,
+        default_ttl: 300,
+        soa: Some(ZoneSoaConfig {
+            mname: "ns1.split-dnssec.test.".into(),
+            rname: "hostmaster.split-dnssec.test.".into(),
+            serial,
+            refresh: 3600,
+            retry: 600,
+            expire: 86400,
+            minimum: 300,
+            ttl: None,
+        }),
+        records: vec![
+            ZoneRecordConfig {
+                name: "@".into(),
+                rtype: "NS".into(),
+                ttl: Some(300),
+                value: "ns1.split-dnssec.test.".into(),
+            },
+            ZoneRecordConfig {
+                name: "ns1".into(),
+                rtype: "A".into(),
+                ttl: Some(300),
+                value: "192.0.2.53".into(),
+            },
+            ZoneRecordConfig {
+                name: "www".into(),
+                rtype: "A".into(),
+                ttl: Some(300),
+                value: ip.into(),
+            },
+        ],
+        primaries: Vec::new(),
+        primary_tsig: None,
+        allow_transfer: Vec::new(),
+        also_notify: Vec::new(),
+        allow_update: Vec::new(),
+        dnssec: ZoneDnssecConfig {
+            enabled: true,
+            algorithm: DnssecAlgorithm::EcdsaP256Sha256,
+            ..Default::default()
+        },
+        views: Vec::new(),
+        clients,
+    };
+
+    let mut cfg = base_config(&dir);
+    cfg.acl.allow = vec!["0.0.0.0/0".parse().unwrap()];
+    cfg.zones
+        .push(make_zone(vec![], "203.0.113.10", 2026010101));
+    cfg.zones.push(make_zone(
+        vec!["10.1.0.0/24".into()],
+        "10.1.0.10",
+        2026010101,
+    ));
+
+    let resolver = warren::pipeline::Resolver::new(&cfg).unwrap();
+
+    let assert_signed_a = |resp: &Message, expected_ip: Ipv4Addr, dnskeys: &[DNSKEY]| {
+        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+        let a_recs: Vec<&Record> = resp
+            .answers
+            .iter()
+            .filter(|r| r.record_type() == RecordType::A)
+            .collect();
+        assert_eq!(
+            a_recs.len(),
+            1,
+            "expected 1 A record, got {:?}",
+            resp.answers
+        );
+        assert_eq!(a_recs[0].data, RData::A(A(expected_ip)));
+
+        let rrsigs: Vec<&RRSIG> = resp
+            .answers
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(sig)) => Some(sig),
+                _ => None,
+            })
+            .filter(|sig| sig.input().type_covered == RecordType::A)
+            .collect();
+        assert!(
+            !rrsigs.is_empty(),
+            "expected RRSIG covering A for {expected_ip}, got {:?}",
+            resp.answers
+        );
+        let sig = rrsigs[0];
+        let tbs = TBS::from_input(
+            &Name::from_ascii("www.split-dnssec.test.").unwrap(),
+            DNSClass::IN,
+            sig.input(),
+            a_recs.iter().copied(),
+        )
+        .unwrap();
+        let verified = dnskeys.iter().any(|k| {
+            k.calculate_key_tag().ok() == Some(sig.input().key_tag)
+                && k.public_key().verify(tbs.as_ref(), sig.sig()).is_ok()
+        });
+        assert!(
+            verified,
+            "RRSIG for {expected_ip} failed cryptographic verification"
+        );
+    };
+
+    async fn fetch_dnskeys(res: &warren::pipeline::Resolver, client: IpAddr) -> Vec<DNSKEY> {
+        let req = build_query(1, "split-dnssec.test.", RecordType::DNSKEY, true);
+        let (out, _) = res.handle(client, &req).await;
+        let msg = out.into_message().unwrap();
+        msg.answers
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::DNSKEY(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let lan_client: IpAddr = "10.1.0.5".parse().unwrap();
+    let default_client: IpAddr = "192.0.2.5".parse().unwrap();
+
+    // Startup: both views have distinct A answers and valid cryptographic RRSIGs.
+    let dnskeys = fetch_dnskeys(&resolver, default_client).await;
+    assert!(!dnskeys.is_empty());
+
+    let (lan_out, _) = resolver
+        .handle(
+            lan_client,
+            &build_query(2, "www.split-dnssec.test.", RecordType::A, true),
+        )
+        .await;
+    assert_signed_a(
+        &lan_out.into_message().unwrap(),
+        Ipv4Addr::new(10, 1, 0, 10),
+        &dnskeys,
+    );
+
+    let (def_out, _) = resolver
+        .handle(
+            default_client,
+            &build_query(3, "www.split-dnssec.test.", RecordType::A, true),
+        )
+        .await;
+    assert_signed_a(
+        &def_out.into_message().unwrap(),
+        Ipv4Addr::new(203, 0, 113, 10),
+        &dnskeys,
+    );
+
+    // Reload with updated records in both views: both must re-sign independently.
+    cfg.zones[0].records[2].value = "203.0.113.20".into();
+    cfg.zones[0].soa.as_mut().unwrap().serial = 2026010102;
+    cfg.zones[1].records[2].value = "10.1.0.20".into();
+    cfg.zones[1].soa.as_mut().unwrap().serial = 2026010102;
+    resolver.reload(&cfg).unwrap();
+
+    let (lan_out2, _) = resolver
+        .handle(
+            lan_client,
+            &build_query(4, "www.split-dnssec.test.", RecordType::A, true),
+        )
+        .await;
+    assert_signed_a(
+        &lan_out2.into_message().unwrap(),
+        Ipv4Addr::new(10, 1, 0, 20),
+        &dnskeys,
+    );
+
+    let (def_out2, _) = resolver
+        .handle(
+            default_client,
+            &build_query(5, "www.split-dnssec.test.", RecordType::A, true),
+        )
+        .await;
+    assert_signed_a(
+        &def_out2.into_message().unwrap(),
+        Ipv4Addr::new(203, 0, 113, 20),
+        &dnskeys,
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_horizon_secondary_views_sync_and_restore_independently() {
+    let dir = temp_dir("split-secondary-views");
+    let p1_dir = dir.join("primary-a");
+    let p2_dir = dir.join("primary-b");
+    let sec_dir = dir.join("secondary");
+    std::fs::create_dir_all(&p1_dir).unwrap();
+    std::fs::create_dir_all(&p2_dir).unwrap();
+    std::fs::create_dir_all(&sec_dir).unwrap();
+
+    let make_primary_cfg = |d: &Path, ip: &str, serial: u32| {
+        let mut cfg = base_config(d);
+        cfg.zones.push(ZoneConfig {
+            name: "split-sec.test.".into(),
+            kind: ZoneKind::Primary,
+            enabled: true,
+            file: None,
+            default_ttl: 300,
+            soa: Some(ZoneSoaConfig {
+                mname: "ns1.split-sec.test.".into(),
+                rname: "hostmaster.split-sec.test.".into(),
+                serial,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+                ttl: None,
+            }),
+            records: vec![
+                ZoneRecordConfig {
+                    name: "@".into(),
+                    rtype: "NS".into(),
+                    ttl: Some(300),
+                    value: "ns1.split-sec.test.".into(),
+                },
+                ZoneRecordConfig {
+                    name: "ns1".into(),
+                    rtype: "A".into(),
+                    ttl: Some(300),
+                    value: "127.0.0.1".into(),
+                },
+                ZoneRecordConfig {
+                    name: "www".into(),
+                    rtype: "A".into(),
+                    ttl: Some(300),
+                    value: ip.into(),
+                },
+            ],
+            primaries: Vec::new(),
+            primary_tsig: None,
+            allow_transfer: vec![ZoneAclEntry {
+                cidr: Some("127.0.0.0/8".into()),
+                tsig_key: None,
+            }],
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+        cfg
+    };
+
+    let primary_a = warren::server::start(make_primary_cfg(&p1_dir, "10.10.1.1", 1001), None)
+        .await
+        .unwrap();
+    let primary_b = warren::server::start(make_primary_cfg(&p2_dir, "10.20.2.2", 2002), None)
+        .await
+        .unwrap();
+    let addr_a = primary_a.dns_addrs[0];
+    let addr_b = primary_b.dns_addrs[0];
+
+    let make_sec_cfg = |prim_a: String, prim_b: String| {
+        let mut cfg = base_config(&sec_dir);
+        cfg.acl.allow = vec!["0.0.0.0/0".parse().unwrap()];
+        cfg.zones.push(ZoneConfig {
+            name: "split-sec.test.".into(),
+            kind: ZoneKind::Secondary,
+            enabled: true,
+            file: None,
+            default_ttl: 300,
+            soa: None,
+            records: Vec::new(),
+            primaries: vec![prim_a],
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: vec!["10.1.0.0/24".into()],
+        });
+        cfg.zones.push(ZoneConfig {
+            name: "split-sec.test.".into(),
+            kind: ZoneKind::Secondary,
+            enabled: true,
+            file: None,
+            default_ttl: 300,
+            soa: None,
+            records: Vec::new(),
+            primaries: vec![prim_b],
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+        cfg
+    };
+
+    let sec = warren::server::start(make_sec_cfg(addr_a.to_string(), addr_b.to_string()), None)
+        .await
+        .unwrap();
+
+    let lan_client: IpAddr = "10.1.0.5".parse().unwrap();
+    let def_client: IpAddr = "192.0.2.5".parse().unwrap();
+
+    async fn query_a(res: &warren::pipeline::Resolver, client: IpAddr) -> Option<Ipv4Addr> {
+        let req = build_query(9, "www.split-sec.test.", RecordType::A, false);
+        let (out, _) = res.handle(client, &req).await;
+        out.into_message().and_then(|m| {
+            if m.metadata.response_code != ResponseCode::NoError {
+                return None;
+            }
+            m.answers.into_iter().find_map(|r| match r.data {
+                RData::A(A(ip)) => Some(ip),
+                _ => None,
+            })
+        })
+    }
+
+    // Wait for background zone_daemon to sync BOTH split-horizon secondary variants independently.
+    let mut synced = false;
+    for _ in 0..60 {
+        let a = query_a(&sec.resolver, lan_client).await;
+        let b = query_a(&sec.resolver, def_client).await;
+        if a == Some(Ipv4Addr::new(10, 10, 1, 1)) && b == Some(Ipv4Addr::new(10, 20, 2, 2)) {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        synced,
+        "both split-horizon secondary variants must sync independently: lan={:?} default={:?}",
+        query_a(&sec.resolver, lan_client).await,
+        query_a(&sec.resolver, def_client).await
+    );
+
+    // Shut down secondary AND both primaries so restart must preload distinct disk caches.
+    sec.shutdown().await;
+    primary_a.shutdown().await;
+    primary_b.shutdown().await;
+
+    let restarted = warren::server::start(
+        make_sec_cfg("127.0.0.1:9".into(), "127.0.0.1:9".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        query_a(&restarted.resolver, lan_client).await,
+        Some(Ipv4Addr::new(10, 10, 1, 1))
+    );
+    assert_eq!(
+        query_a(&restarted.resolver, def_client).await,
+        Some(Ipv4Addr::new(10, 20, 2, 2))
+    );
+
+    restarted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

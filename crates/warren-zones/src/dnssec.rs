@@ -890,18 +890,22 @@ pub fn zone_status(zone: &ZoneData, state_dir: &Path, now_unix: u64) -> Result<Z
     })
 }
 
-/// Convenience helper: load or generate keys for `zone_name`, sign the zone, and atomically install
-/// the resulting DNSSEC records into `zones`.
-pub fn sign_and_apply(
+/// Convenience helper: load or generate apex keys for the zone matching exact [`crate::zone_key`],
+/// sign that specific split-horizon variant's RRsets, and atomically install the resulting DNSSEC
+/// overlay records strictly onto that variant in `zones`.
+///
+/// Split-horizon views of the same apex share the apex DNSSEC key pair (since the parent zone
+/// publishes a single `DS` record per apex), while each variant signs and stores its own distinct
+/// `RRSIG` and `NSEC`/`NSEC3` records independently.
+pub fn sign_and_apply_by_key(
     zones: &ZoneStore,
-    zone_name: &str,
+    zone_key: &str,
     state_dir: &Path,
     now_unix: u64,
 ) -> Result<ZoneDnssecStatus> {
-    let apex = parse_fqdn(zone_name)?;
     let zone = zones
-        .get_zone_by_name(&apex)
-        .with_context(|| format!("unknown zone {zone_name:?}"))?;
+        .get_zone_by_key(zone_key)
+        .with_context(|| format!("unknown zone {zone_key:?}"))?;
     if zone.kind != ZoneKind::Primary {
         bail!(
             "zone `{}` is {:?} and cannot be locally DNSSEC-signed",
@@ -912,8 +916,25 @@ pub fn sign_and_apply(
 
     let keys = load_or_generate_keys(&zone.apex, &zone.config.dnssec, state_dir)?;
     let bundle = sign_zone(&zone, &keys, now_unix)?;
-    zones.set_dnssec_records(zone_name, bundle.dnssec_records)?;
+    zones.set_dnssec_records_by_key(zone_key, bundle.dnssec_records)?;
     Ok(bundle.status)
+}
+
+/// Convenience helper: load or generate keys for `zone_name` (accepting either an exact
+/// [`crate::zone_key`] or a bare apex name), sign the resolved zone variant, and atomically
+/// install the resulting DNSSEC records into `zones`.
+pub fn sign_and_apply(
+    zones: &ZoneStore,
+    zone_name: &str,
+    state_dir: &Path,
+    now_unix: u64,
+) -> Result<ZoneDnssecStatus> {
+    let zone = zones
+        .get_zone_by_key(zone_name)
+        .or_else(|| zones.get_zone(zone_name))
+        .with_context(|| format!("unknown zone {zone_name:?}"))?;
+    let target_key = crate::zone_key(&zone.config);
+    sign_and_apply_by_key(zones, &target_key, state_dir, now_unix)
 }
 
 fn build_nsec_chain(
@@ -2132,6 +2153,131 @@ mod tests {
         assert_eq!(ds_after.len(), 2);
         let ksk2_tag = ksk_step2.active_ksks().next().unwrap().key_tag;
         assert!(ds_after.iter().all(|d| d.key_tag == ksk2_tag));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn split_horizon_views_sign_independently_with_shared_apex_keys() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "zones": [
+                {
+                  "name": "example.test",
+                  "dnssec": {
+                    "enabled": true,
+                    "algorithm": "ecdsa-p256-sha256",
+                    "nsec3": false
+                  },
+                  "records": [
+                    { "name": "@", "rtype": "NS", "value": "ns1.example.test." },
+                    { "name": "ns1", "rtype": "A", "value": "192.0.2.1" },
+                    { "name": "www", "rtype": "A", "value": "192.0.2.10" },
+                    { "name": "public-only", "rtype": "A", "value": "192.0.2.20" }
+                  ]
+                },
+                {
+                  "name": "example.test",
+                  "clients": ["10.0.0.0/24"],
+                  "dnssec": {
+                    "enabled": true,
+                    "algorithm": "ecdsa-p256-sha256",
+                    "nsec3": false
+                  },
+                  "records": [
+                    { "name": "@", "rtype": "NS", "value": "ns1.example.test." },
+                    { "name": "ns1", "rtype": "A", "value": "10.0.0.1" },
+                    { "name": "www", "rtype": "A", "value": "10.0.0.10" },
+                    { "name": "lan-only", "rtype": "A", "value": "10.0.0.20" }
+                  ]
+                }
+              ]
+            }"#,
+            "split-dnssec.jsonc",
+        )
+        .unwrap();
+        let store = ZoneStore::from_config(&cfg).unwrap();
+        let state_dir = temp_dir("split-horizon-dnssec");
+        let now = 1_770_000_000u64;
+
+        let default_key = crate::zone_key(&cfg.zones[0]);
+        let lan_key = crate::zone_key(&cfg.zones[1]);
+        assert_ne!(default_key, lan_key);
+
+        let default_status = sign_and_apply_by_key(&store, &default_key, &state_dir, now).unwrap();
+        let lan_status = sign_and_apply_by_key(&store, &lan_key, &state_dir, now).unwrap();
+
+        // Both split-horizon variants share the exact same apex keypair & DS records.
+        assert_eq!(default_status.ds_records, lan_status.ds_records);
+        assert_eq!(default_status.keys, lan_status.keys);
+
+        let default_zone = store.get_zone_by_key(&default_key).unwrap();
+        let lan_zone = store.get_zone_by_key(&lan_key).unwrap();
+        assert!(default_zone.is_signed());
+        assert!(lan_zone.is_signed());
+
+        let extract_dnskeys = |z: &ZoneData| -> Vec<DNSKEY> {
+            z.dnssec_records[&z.apex_key][&RecordType::DNSKEY]
+                .iter()
+                .filter_map(|r| match &r.data {
+                    RData::DNSSEC(DNSSECRData::DNSKEY(k)) => Some(k.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let default_dnskeys = extract_dnskeys(&default_zone);
+        let lan_dnskeys = extract_dnskeys(&lan_zone);
+        assert_eq!(default_dnskeys, lan_dnskeys);
+
+        let pub_ip: std::net::IpAddr = "198.51.100.5".parse().unwrap();
+        let lan_ip: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let resolve_for = |qname: &str, rtype: RecordType, ip: std::net::IpAddr| {
+            let q = Query::query(Name::from_ascii(qname).unwrap(), rtype);
+            match store
+                .resolve_for_client(&q, ip, true)
+                .expect("zone should match")
+            {
+                ZoneResolution::Authoritative { message, .. } => message,
+                other => panic!("expected authoritative resolution, got {other:?}"),
+            }
+        };
+
+        // Public client gets public A record + valid RRSIG over public RRset.
+        let pub_msg = resolve_for("www.example.test.", RecordType::A, pub_ip);
+        assert_eq!(pub_msg.response_code, ResponseCode::NoError);
+        assert!(
+            pub_msg
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::A && r.data.to_string() == "192.0.2.10")
+        );
+        assert!(verify_section_rrsigs(&pub_msg.answers, &default_dnskeys) >= 1);
+
+        // LAN client gets LAN A record + valid RRSIG over LAN RRset.
+        let lan_msg = resolve_for("www.example.test.", RecordType::A, lan_ip);
+        assert_eq!(lan_msg.response_code, ResponseCode::NoError);
+        assert!(
+            lan_msg
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::A && r.data.to_string() == "10.0.0.10")
+        );
+        assert!(verify_section_rrsigs(&lan_msg.answers, &lan_dnskeys) >= 1);
+
+        // Names unique to the other view return NXDOMAIN with valid signed NSEC proofs.
+        let pub_nx = resolve_for("lan-only.example.test.", RecordType::A, pub_ip);
+        assert_eq!(pub_nx.response_code, ResponseCode::NXDomain);
+        assert!(verify_section_rrsigs(&pub_nx.authorities, &default_dnskeys) >= 2);
+
+        let lan_nx = resolve_for("public-only.example.test.", RecordType::A, lan_ip);
+        assert_eq!(lan_nx.response_code, ResponseCode::NXDomain);
+        assert!(verify_section_rrsigs(&lan_nx.authorities, &lan_dnskeys) >= 2);
+
+        // `sign_and_apply` also accepts a scoped `zone_key` directly and resigns only that variant.
+        let lan_status2 = sign_and_apply(&store, &lan_key, &state_dir, now + 60).unwrap();
+        assert_eq!(lan_status2.sig_inception, Some((now + 60 - 3600) as u32));
+        let default_window = signature_window(&store.get_zone_by_key(&default_key).unwrap());
+        assert_eq!(default_window.unwrap().0, (now - 3600) as u32);
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

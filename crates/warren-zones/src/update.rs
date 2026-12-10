@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::tsig::TsigError;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordData, RecordType, SerialNumber};
+use sha2::{Digest as _, Sha256};
 use tracing::{debug, error};
 
 use crate::bind::format_bind_zone;
@@ -193,6 +194,15 @@ pub fn handle_update(
 
             if !changed {
                 return Ok((None, (zone_name, zone.serial)));
+            }
+
+            if next_zone.config.file.is_some() {
+                let rendered = crate::bind::format_bind_zone_with_anames(
+                    &next_zone.apex,
+                    &next_zone.all_records(),
+                    &next_zone.anames,
+                );
+                next_zone.source_file_hash = Some(Sha256::digest(rendered.as_bytes()).into());
             }
 
             let new_serial = next_zone.serial;

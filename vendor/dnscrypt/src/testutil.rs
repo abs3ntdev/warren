@@ -122,11 +122,30 @@ struct State {
     log: Arc<Mutex<Log>>,
 }
 
+async fn bind_udp_tcp_pair() -> std::io::Result<(UdpSocket, TcpListener, SocketAddr)> {
+    let mut last_err = None;
+    for _ in 0..32 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = udp.local_addr()?;
+        match TcpListener::bind(addr).await {
+            Ok(tcp) => return Ok((udp, tcp, addr)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "exhausted UDP/TCP port pair retries",
+        )
+    }))
+}
+
 impl MockServer {
     pub(crate) async fn spawn(behavior: Behavior) -> Self {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_tcp_pair().await.unwrap();
 
         let (signing, provider_pk) = signing_key();
         let secret = StaticSecret::from(rand::random::<[u8; 32]>());

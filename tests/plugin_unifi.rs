@@ -225,11 +225,18 @@ async fn devices_unifi_source_records_and_bypass() {
     );
 
     let mut list = Value::Null;
+    let expected_unifi_ips = [
+        "127.0.0.2",
+        "127.0.0.3",
+        "127.0.0.7",
+        "fd44:1169:b238:eaca::7",
+    ];
     for _ in 0..100 {
         list = call(&d, "list", Value::Null).await;
         if list.as_array().is_some_and(|l| {
-            l.iter()
-                .any(|x| x["ip"] == "127.0.0.7" && x["source"] == "unifi")
+            expected_unifi_ips
+                .iter()
+                .all(|ip| l.iter().any(|x| x["ip"] == *ip && x["source"] == "unifi"))
         }) {
             break;
         }

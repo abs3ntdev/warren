@@ -22,8 +22,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -519,6 +519,18 @@ pub struct TempRulesPayload {
     /// Active temporary rules on the sender.
     #[schemars(with = "Vec<serde_json::Value>")]
     pub rules: Vec<warren_dns_data::temp_rules::TempRule>,
+    /// Monotonically increasing sender generation; receivers ignore stale generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+}
+
+/// Outcome of applying a peer temporary-rules sync payload on the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TempRulesReceiveResult {
+    pub applied: bool,
+    pub stale: bool,
+    pub added: usize,
+    pub removed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq)]
@@ -646,11 +658,27 @@ impl SyncState {
     }
 }
 
+struct PendingTempPush {
+    peers: Vec<String>,
+    token: String,
+    payload: TempRulesPayload,
+}
+
 pub struct ConfigSync {
     path: Option<PathBuf>,
     state: Mutex<SyncState>,
     /// Serializes config writes (API edits, peer pushes, pulls).
     pub write_lock: tokio::sync::Mutex<()>,
+    /// Monotonic generation counter for outbound `temp_rules` pushes (seeded from wall-clock ms).
+    temp_rules_gen: AtomicU64,
+    /// Highest `temp_rules` generation applied from a peer on this node (`0` = none yet).
+    last_received_temp_gen: AtomicU64,
+    /// Serializes inbound `temp_rules` generation checks and store reconciliation.
+    temp_receive_lock: Mutex<()>,
+    /// Serializes outbound `temp_rules` fan-outs so older pushes cannot overtake newer ones.
+    temp_push_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Coalesced latest outbound `temp_rules` snapshot waiting for the serialized push worker.
+    temp_push_pending: Arc<Mutex<Option<PendingTempPush>>>,
     client: reqwest::Client,
 }
 
@@ -659,6 +687,14 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn initial_temp_gen() -> u64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    ms.wrapping_shl(16).max(1)
 }
 
 /// Node name: `cluster.node_name`, else the hostname.
@@ -718,8 +754,17 @@ impl ConfigSync {
             path,
             state: Mutex::default(),
             write_lock: Default::default(),
+            temp_rules_gen: AtomicU64::new(initial_temp_gen()),
+            last_received_temp_gen: AtomicU64::new(0),
+            temp_receive_lock: Mutex::new(()),
+            temp_push_lock: Arc::new(tokio::sync::Mutex::new(())),
+            temp_push_pending: Arc::new(Mutex::new(None)),
             client,
         }
+    }
+
+    fn next_temp_gen(&self) -> u64 {
+        self.temp_rules_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn state_file(cfg: &Config) -> PathBuf {
@@ -928,6 +973,9 @@ impl ConfigSync {
     /// Replicate the current active `temp_rules` snapshot to every peer in the background.
     /// No-op when `cluster.sync.sync_temp_rules` is false, `cluster.sync.mode == off`,
     /// `cluster.peers` is empty, or no peer token is available.
+    ///
+    /// Outbound pushes are serialized and coalesced so an older snapshot can never overtake a
+    /// newer one on the sender side.
     pub fn push_temp_rules(&self, rules: Vec<warren_dns_data::temp_rules::TempRule>) {
         let target = self.state.lock().unwrap().temp_target.clone();
         if !target.enabled || target.peers.is_empty() {
@@ -938,17 +986,42 @@ impl ConfigSync {
             tracing::debug!("temp_rules sync skipped: cluster.peer_token_file is not set or empty");
             return;
         };
-        let payload = TempRulesPayload {
-            node: target.node,
-            rules,
+        let generation = self.next_temp_gen();
+        let job = PendingTempPush {
+            peers: target.peers,
+            token,
+            payload: TempRulesPayload {
+                node: target.node,
+                rules,
+                generation: Some(generation),
+            },
         };
+        {
+            let mut slot = self.temp_push_pending.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_none_or(|cur| cur.payload.generation.unwrap_or(0) < generation)
+            {
+                *slot = Some(job);
+            }
+        }
+        let lock = self.temp_push_lock.clone();
+        let pending = self.temp_push_pending.clone();
         let client = self.client.clone();
-        let peers = target.peers;
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                for (peer, res) in fan_out_temp_rules(&client, &peers, &token, &payload).await {
-                    if let Err(e) = res {
-                        tracing::warn!(peer, "temp_rules sync push failed: {e}");
+                let _guard = lock.lock().await;
+                loop {
+                    let next = pending.lock().unwrap().take();
+                    let Some(job) = next else {
+                        break;
+                    };
+                    for (peer, res) in
+                        fan_out_temp_rules(&client, &job.peers, &job.token, &job.payload).await
+                    {
+                        if let Err(e) = res {
+                            tracing::warn!(peer, "temp_rules sync push failed: {e}");
+                        }
                     }
                 }
             });
@@ -970,11 +1043,62 @@ impl ConfigSync {
         let Some(token) = peer_token(cfg, self.path.as_deref()) else {
             return vec![];
         };
+        let _guard = self.temp_push_lock.lock().await;
+        let generation = self.next_temp_gen();
+        {
+            let mut slot = self.temp_push_pending.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|cur| cur.payload.generation.unwrap_or(0) <= generation)
+            {
+                *slot = None;
+            }
+        }
         let payload = TempRulesPayload {
             node: node_name(cfg),
             rules,
+            generation: Some(generation),
         };
         fan_out_temp_rules(&self.client, &cfg.cluster.peers, &token, &payload).await
+    }
+
+    /// Apply an incoming peer `temp_rules` snapshot if its generation is newer than the last
+    /// applied generation (or if `generation` is omitted for backwards compatibility).
+    pub fn receive_temp_rules(
+        &self,
+        store: &warren_dns_data::temp_rules::TempRules,
+        payload: TempRulesPayload,
+    ) -> TempRulesReceiveResult {
+        let _guard = self.temp_receive_lock.lock().unwrap();
+        if let Some(generation) = payload.generation {
+            let last = self.last_received_temp_gen.load(Ordering::Acquire);
+            if last > 0 && generation <= last {
+                return TempRulesReceiveResult {
+                    applied: false,
+                    stale: true,
+                    added: 0,
+                    removed: 0,
+                };
+            }
+            let (added, removed) = apply_temp_rules(store, payload.rules);
+            self.last_received_temp_gen
+                .store(generation, Ordering::Release);
+            self.temp_rules_gen.fetch_max(generation, Ordering::AcqRel);
+            TempRulesReceiveResult {
+                applied: true,
+                stale: false,
+                added,
+                removed,
+            }
+        } else {
+            let (added, removed) = apply_temp_rules(store, payload.rules);
+            TempRulesReceiveResult {
+                applied: true,
+                stale: false,
+                added,
+                removed,
+            }
+        }
     }
 
     /// Push the shared config to every peer now.
@@ -1978,12 +2102,90 @@ mod tests {
         );
         assert!(raw_req.contains("ads.example.com"));
         assert!(raw_req.contains("node-a"));
+        assert!(raw_req.contains("\"generation\":"));
 
         // Disabled -> no-op.
         cfg.cluster.sync.sync_temp_rules = false;
         assert!(sync.push_temp_rules_now(&cfg, rules).await.is_empty());
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn receive_temp_rules_rejects_stale_and_duplicate_generations() {
+        let sync = ConfigSync::new(None);
+        let store = warren_dns_data::temp_rules::TempRules::default();
+        let exp = now() + 600;
+        let rule = |domain: &str| warren_dns_data::temp_rules::TempRule {
+            id: 1,
+            domain: domain.into(),
+            action: warren_dns_data::temp_rules::TempAction::Allow,
+            group: None,
+            client: None,
+            expires_at: exp,
+            reason: None,
+        };
+
+        let r11 = sync.receive_temp_rules(
+            &store,
+            TempRulesPayload {
+                node: "alpha".into(),
+                rules: vec![rule("gen11.example")],
+                generation: Some(11),
+            },
+        );
+        assert_eq!(
+            r11,
+            TempRulesReceiveResult {
+                applied: true,
+                stale: false,
+                added: 1,
+                removed: 0,
+            }
+        );
+
+        let r10 = sync.receive_temp_rules(
+            &store,
+            TempRulesPayload {
+                node: "alpha".into(),
+                rules: vec![rule("gen10.example")],
+                generation: Some(10),
+            },
+        );
+        assert_eq!(
+            r10,
+            TempRulesReceiveResult {
+                applied: false,
+                stale: true,
+                added: 0,
+                removed: 0,
+            }
+        );
+        let live = store.list();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].domain, "gen11.example");
+
+        let r11_dup = sync.receive_temp_rules(
+            &store,
+            TempRulesPayload {
+                node: "alpha".into(),
+                rules: vec![rule("gen11-dup.example")],
+                generation: Some(11),
+            },
+        );
+        assert!(r11_dup.stale && !r11_dup.applied);
+        assert_eq!(store.list()[0].domain, "gen11.example");
+
+        let r12 = sync.receive_temp_rules(
+            &store,
+            TempRulesPayload {
+                node: "alpha".into(),
+                rules: vec![rule("gen12.example")],
+                generation: Some(12),
+            },
+        );
+        assert!(r12.applied && !r12.stale);
+        assert_eq!(store.list()[0].domain, "gen12.example");
     }
 
     #[test]

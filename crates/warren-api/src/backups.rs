@@ -1,6 +1,7 @@
 //! Portable, allowlisted DNS configuration. Uploaded paths are never interpreted.
 //! Deliberately excludes identity, credentials, opaque plugin config and file references.
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,11 +39,19 @@ pub struct PortableList {
 pub struct PortableBlocking {
     pub enabled: bool,
     pub nxdomain_ttl: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_mode: Option<config::BlockResponseMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_ip: Option<Vec<IpAddr>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ede: Option<bool>,
     pub adaptive_ttl: Option<config::AdaptiveTtl>,
     pub refresh_secs: u64,
     pub lists: BTreeMap<String, PortableList>,
     pub groups: Vec<config::GroupConfig>,
     pub firefox_canary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icloud_private_relay: Option<bool>,
 }
 
 /// Explicit top-level allowlist. New config sections are excluded until reviewed.
@@ -263,11 +272,15 @@ fn portable(cfg: &Config) -> Backup {
             blocking: PortableBlocking {
                 enabled: cfg.blocking.enabled,
                 nxdomain_ttl: cfg.blocking.nxdomain_ttl,
+                response_mode: Some(cfg.blocking.response_mode),
+                response_ip: Some(cfg.blocking.response_ip.clone()),
+                ede: Some(cfg.blocking.ede),
                 adaptive_ttl: cfg.blocking.adaptive_ttl.clone(),
                 refresh_secs: cfg.blocking.refresh_secs,
                 lists,
                 groups: cfg.blocking.groups.clone(),
                 firefox_canary: cfg.blocking.firefox_canary,
+                icloud_private_relay: Some(cfg.blocking.icloud_private_relay),
             },
             ratelimit: cfg.ratelimit.clone(),
             health: cfg.health.clone(),
@@ -438,7 +451,12 @@ pub async fn preview(state: &AppState, req: PreviewReq) -> ApiResult<ApiResponse
     excluded.dedup();
     ok(PreviewResp {
         hash: files_hash(&files), candidate_hash: files_hash(&next), changes,
-        included: vec!["Resolver upstreams, forwarding, cache, ACL, rate limiting and health policy".into(), "Full group definitions, clients, schedules, services and list references".into(), "Reviewed HTTP(S) list definitions without userinfo, query or fragment (merged by name)".into(), "Rewrites including per-view answers, view definitions, rebinding and search-leak policy".into()],
+        included: vec![
+            "Resolver upstreams, forwarding, cache, ACL, rate limiting and health policy".into(),
+            "Global blocking policy (response mode, custom IPs, EDE, TTLs, canaries) and full group definitions, clients, schedules, services and list references".into(),
+            "Reviewed HTTP(S) list definitions without userinfo, query or fragment (merged by name)".into(),
+            "Rewrites including per-view answers, view definitions, rebinding and search-leak policy".into(),
+        ],
         excluded, warnings,
     })
 }
@@ -476,4 +494,226 @@ pub async fn restore(state: &AppState, req: RestoreReq) -> ApiResult<ApiResponse
         restored: true,
         config_hash: warren_server::cluster::config_hash(&state.cfg()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ApiRequest, handle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn api_post(state: &AppState, route: &str, body: Value) -> (u16, Value) {
+        let resp = handle(
+            state,
+            ApiRequest::new("POST", &format!("/api/v1/backups/{route}"))
+                .bearer("backup-test-admin")
+                .json(body),
+        )
+        .await;
+        (resp.status, resp.body.unwrap_or(Value::Null))
+    }
+
+    async fn start_node(blocking_json: Value) -> (std::path::PathBuf, std::sync::Arc<AppState>) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "warren-backup-unit-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("admin.token"), "backup-test-admin").unwrap();
+        let policy = json!({
+            "upstream": {
+                "servers": ["udp://127.0.0.1:9"],
+                "timeout_ms": 50,
+                "dnssec_check": { "enabled": false }
+            },
+            "blocking": blocking_json
+        });
+        std::fs::write(dir.join("10-policy.jsonc"), format!("{policy}\n")).unwrap();
+        let local = json!({
+            "server": {
+                "listen": ["127.0.0.1:0"],
+                "http_listen": null,
+                "state_dir": dir.join("state"),
+                "control_socket": dir.join("control.sock")
+            },
+            "api": {
+                "tokens": [{
+                    "name": "admin",
+                    "role": "admin",
+                    "secret": { "file": "admin.token" }
+                }]
+            }
+        });
+        std::fs::write(dir.join("local.jsonc"), format!("{local}\n")).unwrap();
+        let cfg = Config::load(&dir).unwrap();
+        let server = crate::start_server(cfg, Some(dir.clone()), None)
+            .await
+            .unwrap();
+        (dir, AppState::new(server))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn portable_backup_roundtrips_global_blocking_policy_and_accepts_legacy_v1() {
+        let (dir_a, node_a) = start_node(json!({
+            "enabled": true,
+            "nxdomain_ttl": 90,
+            "response_mode": "custom_ip",
+            "response_ip": ["192.0.2.10", "2001:db8::10"],
+            "icloud_private_relay": true,
+            "ede": true,
+            "adaptive_ttl": {
+                "threshold_per_hour": 50,
+                "ttl": 600,
+                "max_entries": 1000
+            }
+        }))
+        .await;
+        let (dir_b, node_b) = start_node(json!({
+            "enabled": true,
+            "nxdomain_ttl": 30,
+            "response_mode": "zero_ip",
+            "icloud_private_relay": false,
+            "ede": false
+        }))
+        .await;
+
+        // 1. Export from Node A and confirm global blocking policy fields are present.
+        let (status, backup_a) = api_post(&node_a, "export", Value::Null).await;
+        assert_eq!(status, 200, "{backup_a}");
+        let blk_a = &backup_a["config"]["blocking"];
+        assert_eq!(blk_a["response_mode"], "custom_ip");
+        assert_eq!(blk_a["response_ip"], json!(["192.0.2.10", "2001:db8::10"]));
+        assert_eq!(blk_a["icloud_private_relay"], true);
+        assert_eq!(blk_a["ede"], true);
+        assert_eq!(blk_a["nxdomain_ttl"], 90);
+        assert_eq!(blk_a["adaptive_ttl"]["ttl"], 600);
+
+        // 2. Preview on Node B and confirm blocking diff reports before/after global policy.
+        let (status, preview) = api_post(&node_b, "preview", json!({ "backup": backup_a })).await;
+        assert_eq!(status, 200, "{preview}");
+        let blocking_diff = preview["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["section"] == "blocking")
+            .expect("blocking section diff");
+        assert_eq!(blocking_diff["before"]["response_mode"], "zero_ip");
+        assert_eq!(blocking_diff["before"]["response_ip"], json!([]));
+        assert_eq!(blocking_diff["before"]["icloud_private_relay"], false);
+        assert_eq!(blocking_diff["before"]["ede"], false);
+        assert_eq!(blocking_diff["after"]["response_mode"], "custom_ip");
+        assert_eq!(
+            blocking_diff["after"]["response_ip"],
+            json!(["192.0.2.10", "2001:db8::10"])
+        );
+        assert_eq!(blocking_diff["after"]["icloud_private_relay"], true);
+        assert_eq!(blocking_diff["after"]["ede"], true);
+
+        // 3. Restore onto Node B and confirm Node B adopts every global blocking policy field.
+        let (status, restored) = api_post(
+            &node_b,
+            "restore",
+            json!({
+                "backup": backup_a,
+                "hash": preview["hash"],
+                "candidate_hash": preview["candidate_hash"],
+                "confirmed": true
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{restored}");
+        let cfg_b = node_b.cfg();
+        assert_eq!(
+            cfg_b.blocking.response_mode,
+            config::BlockResponseMode::CustomIp
+        );
+        assert_eq!(
+            cfg_b.blocking.response_ip,
+            vec![
+                "192.0.2.10".parse::<IpAddr>().unwrap(),
+                "2001:db8::10".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert!(cfg_b.blocking.icloud_private_relay);
+        assert!(cfg_b.blocking.ede);
+        assert_eq!(cfg_b.blocking.nxdomain_ttl, 90);
+        let adaptive = cfg_b.blocking.adaptive_ttl.as_ref().expect("adaptive_ttl");
+        assert_eq!(adaptive.threshold_per_hour, 50);
+        assert_eq!(adaptive.ttl, 600);
+        assert_eq!(adaptive.max_entries, 1000);
+
+        // 4. Legacy v1 archive without the new optional fields still previews and restores cleanly,
+        //    preserving Node B's existing global blocking policy while applying legacy fields.
+        let mut legacy = backup_a.clone();
+        let legacy_blk = legacy["config"]["blocking"].as_object_mut().unwrap();
+        legacy_blk.remove("response_mode");
+        legacy_blk.remove("response_ip");
+        legacy_blk.remove("icloud_private_relay");
+        legacy_blk.remove("ede");
+        legacy_blk.insert("nxdomain_ttl".into(), json!(77));
+
+        let (status, legacy_preview) =
+            api_post(&node_b, "preview", json!({ "backup": legacy })).await;
+        assert_eq!(status, 200, "{legacy_preview}");
+        let (status, legacy_restored) = api_post(
+            &node_b,
+            "restore",
+            json!({
+                "backup": legacy,
+                "hash": legacy_preview["hash"],
+                "candidate_hash": legacy_preview["candidate_hash"],
+                "confirmed": true
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{legacy_restored}");
+        let cfg_b = node_b.cfg();
+        assert_eq!(cfg_b.blocking.nxdomain_ttl, 77);
+        assert_eq!(
+            cfg_b.blocking.response_mode,
+            config::BlockResponseMode::CustomIp
+        );
+        assert_eq!(cfg_b.blocking.response_ip.len(), 2);
+        assert!(cfg_b.blocking.icloud_private_relay);
+        assert!(cfg_b.blocking.ede);
+
+        // 5. Restoring a backup with refused/false/empty clears prior custom IPs and flags.
+        let mut reset = backup_a.clone();
+        reset["config"]["blocking"]["response_mode"] = json!("refused");
+        reset["config"]["blocking"]["response_ip"] = json!([]);
+        reset["config"]["blocking"]["icloud_private_relay"] = json!(false);
+        reset["config"]["blocking"]["ede"] = json!(false);
+        reset["config"]["blocking"]["adaptive_ttl"] = Value::Null;
+        let (status, reset_preview) =
+            api_post(&node_b, "preview", json!({ "backup": reset })).await;
+        assert_eq!(status, 200, "{reset_preview}");
+        let (status, reset_restored) = api_post(
+            &node_b,
+            "restore",
+            json!({
+                "backup": reset,
+                "hash": reset_preview["hash"],
+                "candidate_hash": reset_preview["candidate_hash"],
+                "confirmed": true
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{reset_restored}");
+        let cfg_b = node_b.cfg();
+        assert_eq!(
+            cfg_b.blocking.response_mode,
+            config::BlockResponseMode::Refused
+        );
+        assert!(cfg_b.blocking.response_ip.is_empty());
+        assert!(!cfg_b.blocking.icloud_private_relay);
+        assert!(!cfg_b.blocking.ede);
+        assert!(cfg_b.blocking.adaptive_ttl.is_none());
+
+        node_a.server.shutdown().await;
+        node_b.server.shutdown().await;
+        std::fs::remove_dir_all(dir_a).ok();
+        std::fs::remove_dir_all(dir_b).ok();
+    }
 }

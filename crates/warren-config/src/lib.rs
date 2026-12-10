@@ -1315,7 +1315,7 @@ impl Default for BlockingConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListConfig {
     /// HTTP(S) URL of a domain list (gzip / zstd / xz bodies are decompressed).

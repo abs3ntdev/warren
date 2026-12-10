@@ -27,18 +27,21 @@ pub fn import_pihole(dir: &Path) -> Result<Import> {
     let mut default_block: Vec<String> = Vec::new();
     let mut found_any = false;
 
+    let mut v6_defined_upstreams = false;
+
     // 1. Pi-hole v6 `pihole.toml` (root or `etc-pihole/`).
     if let Some(toml_path) = find_file(dir, &["pihole.toml", "etc-pihole/pihole.toml"]) {
         found_any = true;
         let text = std::fs::read_to_string(&toml_path)
             .with_context(|| format!("reading {}", toml_path.display()))?;
-        import_pihole_toml(
+        v6_defined_upstreams = import_pihole_toml(
             &text,
+            &toml_path,
             &mut out,
             &mut upstreams,
             &mut host_answers,
             &mut cnames,
-        );
+        )?;
     }
 
     // 2. Pi-hole v5 `setupVars.conf` (fallback upstreams / blocking toggle).
@@ -46,7 +49,7 @@ pub fn import_pihole(dir: &Path) -> Result<Import> {
         found_any = true;
         let text = std::fs::read_to_string(&vars_path)
             .with_context(|| format!("reading {}", vars_path.display()))?;
-        import_setup_vars(&text, &mut out, &mut upstreams);
+        import_setup_vars(&text, v6_defined_upstreams, &mut out, &mut upstreams);
     }
 
     // 3. `adlists.list` (v5 or exported list).
@@ -201,6 +204,11 @@ pub fn import_pihole(dir: &Path) -> Result<Import> {
 
     if !upstreams.is_empty() {
         out.config.upstream.servers = upstreams;
+    } else {
+        let defaults = out.config.upstream.servers.join(", ");
+        out.todos.push(format!(
+            "upstream.servers: no valid Pi-hole upstreams were found; kept warren default fallback upstreams ({defaults}) — replace with your intended upstreams or set upstream.mode = \"recursive\""
+        ));
     }
 
     // Emit host rewrites.
@@ -359,7 +367,13 @@ fn parse_cname_spec(
     }
 }
 
-fn import_setup_vars(text: &str, out: &mut Import, upstreams: &mut Vec<String>) {
+fn import_setup_vars(
+    text: &str,
+    skip_upstreams: bool,
+    out: &mut Import,
+    upstreams: &mut Vec<String>,
+) {
+    let mut skipped_legacy_upstreams = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -371,41 +385,78 @@ fn import_setup_vars(text: &str, out: &mut Import, upstreams: &mut Vec<String>) 
         let k = k.trim();
         let v = v.trim().trim_matches('"').trim_matches('\'');
         if k.starts_with("PIHOLE_DNS_") && !v.is_empty() {
-            push_upstream(v, out, upstreams);
+            if skip_upstreams {
+                skipped_legacy_upstreams.push(v.to_string());
+            } else {
+                push_upstream(v, out, upstreams);
+            }
         } else if k == "BLOCKING_ENABLED" && v.eq_ignore_ascii_case("false") {
             out.config.blocking.enabled = false;
         }
     }
+    if !skipped_legacy_upstreams.is_empty() {
+        out.todos.push(format!(
+            "setupVars.conf: skipped {} legacy PIHOLE_DNS_* upstream(s) ({}) because pihole.toml [dns].upstreams took precedence",
+            skipped_legacy_upstreams.len(),
+            skipped_legacy_upstreams.join(", ")
+        ));
+    }
 }
 
+/// Returns `true` when `pihole.toml` explicitly defines `[dns].upstreams`.
 fn import_pihole_toml(
     text: &str,
+    source_path: &Path,
     out: &mut Import,
     upstreams: &mut Vec<String>,
     hosts: &mut BTreeMap<String, Vec<IpAddr>>,
     cnames: &mut BTreeMap<String, (String, Option<u32>)>,
-) {
-    let map = parse_simple_toml(text);
+) -> Result<bool> {
+    let doc: toml::Value =
+        toml::from_str(text).with_context(|| format!("parsing {}", source_path.display()))?;
 
-    if let Some(TomlVal::Arr(arr)) = map.get("dns.upstreams") {
+    let defined_upstreams = if let Some(arr) = toml_string_array(
+        &doc,
+        &["dns", "upstreams"],
+        "pihole.toml dns.upstreams",
+        &mut out.todos,
+    ) {
         for s in arr {
             push_upstream(s, out, upstreams);
         }
-    }
+        true
+    } else {
+        false
+    };
 
-    if let Some(TomlVal::Arr(arr)) = map.get("dns.hosts") {
+    if let Some(arr) = toml_string_array(
+        &doc,
+        &["dns", "hosts"],
+        "pihole.toml dns.hosts",
+        &mut out.todos,
+    ) {
         for line in arr {
             parse_host_line(line, "pihole.toml dns.hosts", hosts, &mut out.todos);
         }
     }
 
-    if let Some(TomlVal::Arr(arr)) = map.get("dns.cnameRecords") {
+    if let Some(arr) = toml_string_array(
+        &doc,
+        &["dns", "cnameRecords"],
+        "pihole.toml dns.cnameRecords",
+        &mut out.todos,
+    ) {
         for spec in arr {
             parse_cname_spec(spec, "pihole.toml dns.cnameRecords", cnames, &mut out.todos);
         }
     }
 
-    if let Some(TomlVal::Arr(arr)) = map.get("dns.revServers") {
+    if let Some(arr) = toml_string_array(
+        &doc,
+        &["dns", "revServers"],
+        "pihole.toml dns.revServers",
+        &mut out.todos,
+    ) {
         for spec in arr {
             let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
             if parts.len() < 3 {
@@ -444,14 +495,14 @@ fn import_pihole_toml(
         }
     }
 
-    if let Some(TomlVal::Bool(true)) = map.get("dns.domainNeeded") {
+    if toml_path(&doc, &["dns", "domainNeeded"]).and_then(toml::Value::as_bool) == Some(true) {
         out.todos.push(
             "pihole.toml dns.domainNeeded=true: warren forwards single-label names unless handled by rewrites or a single_label forwarder".into(),
         );
     }
 
-    if let Some(TomlVal::Bool(b)) = map.get("dns.bogusPriv") {
-        out.config.rebinding.enabled = *b;
+    if let Some(b) = toml_path(&doc, &["dns", "bogusPriv"]).and_then(toml::Value::as_bool) {
+        out.config.rebinding.enabled = b;
         if !b {
             out.todos.push(
                 "pihole.toml dns.bogusPriv=false: disabled warren rebinding protection; review if unintended".into(),
@@ -460,227 +511,75 @@ fn import_pihole_toml(
     }
 
     // Pi-hole v6 supports both `dns.blockICloudPR` and `dns.specialDomains.iCloudPrivateRelay`.
-    if let Some(TomlVal::Bool(b)) = map
-        .get("dns.specialDomains.iCloudPrivateRelay")
-        .or_else(|| map.get("dns.blockICloudPR"))
+    if let Some(b) = toml_path(&doc, &["dns", "specialDomains", "iCloudPrivateRelay"])
+        .or_else(|| toml_path(&doc, &["dns", "blockICloudPR"]))
+        .and_then(toml::Value::as_bool)
     {
-        out.config.blocking.icloud_private_relay = *b;
+        out.config.blocking.icloud_private_relay = b;
     }
 
-    if let Some(TomlVal::Bool(b)) = map.get("dns.specialDomains.mozillaCanary") {
-        out.config.blocking.firefox_canary = *b;
+    if let Some(b) =
+        toml_path(&doc, &["dns", "specialDomains", "mozillaCanary"]).and_then(toml::Value::as_bool)
+    {
+        out.config.blocking.firefox_canary = b;
     }
 
-    if let Some(TomlVal::Int(sz)) = map.get("dns.cache.size")
-        && *sz > 0
+    if let Some(sz) = toml_path(&doc, &["dns", "cache", "size"]).and_then(toml::Value::as_integer)
+        && sz > 0
     {
-        out.config.cache.max_entries = *sz as u64;
+        out.config.cache.max_entries = sz as u64;
     }
 
-    if let (Some(TomlVal::Int(count)), Some(TomlVal::Int(interval))) = (
-        map.get("dns.rateLimit.count"),
-        map.get("dns.rateLimit.interval"),
-    ) && *count > 0
-        && *interval > 0
+    if let (Some(count), Some(interval)) = (
+        toml_path(&doc, &["dns", "rateLimit", "count"]).and_then(toml::Value::as_integer),
+        toml_path(&doc, &["dns", "rateLimit", "interval"]).and_then(toml::Value::as_integer),
+    ) && count > 0
+        && interval > 0
     {
-        let qps = (*count as f64) / (*interval as f64);
+        let qps = (count as f64) / (interval as f64);
         out.config.ratelimit.enabled = true;
         out.config.ratelimit.qps = qps;
         out.config.ratelimit.burst = (qps * 2.0).max(1.0);
     }
 
-    if let Some(TomlVal::Bool(true)) = map.get("dhcp.active") {
+    if toml_path(&doc, &["dhcp", "active"]).and_then(toml::Value::as_bool) == Some(true) {
         out.todos.push(
             "pihole.toml dhcp.active=true: warren is DNS-only and does not run a DHCP server"
                 .into(),
         );
     }
+
+    Ok(defined_upstreams)
 }
 
-// ---------------------------------------------------------------------------
-// Minimal TOML subset parser for `pihole.toml`
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TomlVal {
-    Bool(bool),
-    Int(i64),
-    Arr(Vec<String>),
+fn toml_path<'a>(root: &'a toml::Value, path: &[&str]) -> Option<&'a toml::Value> {
+    let mut cur = root;
+    for key in path {
+        cur = cur.as_table()?.get(*key)?;
+    }
+    Some(cur)
 }
 
-fn parse_simple_toml(text: &str) -> BTreeMap<String, TomlVal> {
-    let mut out = BTreeMap::new();
-    let mut section = String::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let stripped = strip_toml_comment(lines[i]).trim();
-        i += 1;
-        if stripped.is_empty() {
-            continue;
-        }
-        if stripped.starts_with('[') && stripped.ends_with(']') && !stripped.starts_with("[[") {
-            section = stripped[1..stripped.len() - 1].trim().to_string();
-            continue;
-        }
-        let Some((k, rhs)) = stripped.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let full_key = if section.is_empty() {
-            key.to_string()
+fn toml_string_array<'a>(
+    doc: &'a toml::Value,
+    path: &[&str],
+    label: &str,
+    todos: &mut Vec<String>,
+) -> Option<Vec<&'a str>> {
+    let val = toml_path(doc, path)?;
+    let Some(arr) = val.as_array() else {
+        todos.push(format!("{label}: expected array of strings, got {val}"));
+        return Some(Vec::new());
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            items.push(s);
         } else {
-            format!("{section}.{key}")
-        };
-        let mut val_text = rhs.trim().to_string();
-        if val_text.starts_with('[') && !array_closed(&val_text) {
-            while i < lines.len() {
-                let next = strip_toml_comment(lines[i]).trim();
-                i += 1;
-                val_text.push(' ');
-                val_text.push_str(next);
-                if array_closed(&val_text) {
-                    break;
-                }
-            }
-        }
-        if let Some(v) = parse_toml_value(&val_text) {
-            out.insert(full_key, v);
+            todos.push(format!("{label}: skipped non-string entry {item}"));
         }
     }
-    out
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_double && !in_single => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn array_closed(s: &str) -> bool {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    let mut depth = 0i32;
-    for ch in s.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '[' if !in_double && !in_single => depth += 1,
-            ']' if !in_double && !in_single => depth -= 1,
-            _ => {}
-        }
-    }
-    depth <= 0
-}
-
-fn parse_toml_value(raw: &str) -> Option<TomlVal> {
-    let s = raw.trim();
-    if s == "true" {
-        return Some(TomlVal::Bool(true));
-    }
-    if s == "false" {
-        return Some(TomlVal::Bool(false));
-    }
-    if let Ok(n) = s.replace('_', "").parse::<i64>() {
-        return Some(TomlVal::Int(n));
-    }
-    if s.starts_with('[') && s.ends_with(']') {
-        let inner = &s[1..s.len() - 1];
-        let mut items = Vec::new();
-        for tok in split_toml_array(inner) {
-            let tok = tok.trim();
-            if tok.is_empty() {
-                continue;
-            }
-            if let Some(u) = unquote_toml_str(tok) {
-                items.push(u);
-            } else {
-                items.push(tok.to_string());
-            }
-        }
-        return Some(TomlVal::Arr(items));
-    }
-    None
-}
-
-fn unquote_toml_str(s: &str) -> Option<String> {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let inner = &s[1..s.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return Some(out);
-    }
-    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        return Some(s[1..s.len() - 1].to_string());
-    }
-    None
-}
-
-fn split_toml_array(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            ',' if !in_double && !in_single => {
-                parts.push(&s[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    parts
+    Some(items)
 }
 
 #[cfg(test)]
@@ -848,5 +747,154 @@ mod tests {
         assert!(imp.todos.iter().any(|t| t.contains("DHCP")));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pihole_v6_toml_key_forms_parse_identically() {
+        let cases = [
+            (
+                "bare",
+                "[dns]\nupstreams = [\"127.0.0.1#5335\"]\n[dns.cache]\nsize = 12_345\n",
+            ),
+            (
+                "quoted",
+                "[\"dns\"]\n\"upstreams\" = [\"127.0.0.1#5335\"]\n\"cache\".\"size\" = 12345\n",
+            ),
+            (
+                "dotted_multiline",
+                "dns.upstreams = [\n  \"\\u003127.0.0.1#5335\", # unbound ]\"\n]\ndns.cache.size = 12345\n",
+            ),
+        ];
+
+        for (label, content) in cases {
+            let dir = temp_dir(&format!("toml-{label}"));
+            std::fs::write(dir.join("pihole.toml"), content).unwrap();
+            let imp = import_pihole(&dir).unwrap();
+            assert_eq!(
+                imp.config.upstream.servers,
+                vec!["127.0.0.1:5335"],
+                "case {label}"
+            );
+            assert_eq!(imp.config.cache.max_entries, 12_345, "case {label}");
+            assert!(
+                !imp.todos.iter().any(|t| t.contains("default fallback")),
+                "case {label} unexpectedly emitted fallback TODO: {:?}",
+                imp.todos
+            );
+            imp.config.validate().unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn pihole_v6_upstreams_take_precedence_over_legacy_setup_vars() {
+        // v6 pihole.toml defines [dns].upstreams -> must NOT merge setupVars.conf PIHOLE_DNS_*.
+        let dir = temp_dir("mixed-precedence");
+        std::fs::write(
+            dir.join("pihole.toml"),
+            "[dns]\nupstreams = [\"127.0.0.1#5335\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("setupVars.conf"),
+            "PIHOLE_DNS_1=9.9.9.9\nBLOCKING_ENABLED=false\n",
+        )
+        .unwrap();
+
+        let imp = import_pihole(&dir).unwrap();
+        assert_eq!(imp.config.upstream.servers, vec!["127.0.0.1:5335"]);
+        assert!(!imp.config.blocking.enabled);
+        assert!(
+            imp.todos
+                .iter()
+                .any(|t| t.contains("setupVars.conf") && t.contains("precedence")),
+            "expected skipped legacy setupVars TODO, got: {:?}",
+            imp.todos
+        );
+        imp.config.validate().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        // v6 pihole.toml omits [dns].upstreams -> falls back to setupVars.conf PIHOLE_DNS_*.
+        let fallback_dir = temp_dir("mixed-fallback");
+        std::fs::write(
+            fallback_dir.join("pihole.toml"),
+            "[dns]\nbogusPriv = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fallback_dir.join("setupVars.conf"),
+            "PIHOLE_DNS_1=9.9.9.9\n",
+        )
+        .unwrap();
+
+        let imp = import_pihole(&fallback_dir).unwrap();
+        assert_eq!(imp.config.upstream.servers, vec!["9.9.9.9"]);
+        assert!(
+            !imp.todos.iter().any(|t| t.contains("default fallback")),
+            "unexpected fallback TODO: {:?}",
+            imp.todos
+        );
+        imp.config.validate().unwrap();
+        std::fs::remove_dir_all(&fallback_dir).ok();
+    }
+
+    #[test]
+    fn pihole_empty_unparseable_upstreams_emit_todo_and_invalid_toml_errors() {
+        // Empty [dns].upstreams -> keeps valid warren defaults AND emits explicit TODO.
+        let empty_dir = temp_dir("empty-upstreams");
+        std::fs::write(empty_dir.join("pihole.toml"), "[dns]\nupstreams = []\n").unwrap();
+
+        let imp = import_pihole(&empty_dir).unwrap();
+        assert!(!imp.config.upstream.servers.is_empty());
+        assert!(
+            imp.todos
+                .iter()
+                .any(|t| t.contains("upstream.servers") && t.contains("default fallback")),
+            "expected fallback TODO for empty upstreams, got: {:?}",
+            imp.todos
+        );
+        imp.config.validate().unwrap();
+        std::fs::remove_dir_all(&empty_dir).ok();
+
+        // Unparseable upstream entries -> emits per-entry TODO + fallback TODO, still validates.
+        let bad_dir = temp_dir("bad-upstreams");
+        std::fs::write(
+            bad_dir.join("pihole.toml"),
+            "[dns]\nupstreams = [\"not-a-valid-upstream\"]\n",
+        )
+        .unwrap();
+
+        let imp = import_pihole(&bad_dir).unwrap();
+        assert!(
+            imp.todos
+                .iter()
+                .any(|t| t.contains("not-a-valid-upstream") && t.contains("not imported")),
+            "expected invalid upstream TODO, got: {:?}",
+            imp.todos
+        );
+        assert!(
+            imp.todos
+                .iter()
+                .any(|t| t.contains("upstream.servers") && t.contains("default fallback")),
+            "expected fallback TODO for unparseable upstreams, got: {:?}",
+            imp.todos
+        );
+        imp.config.validate().unwrap();
+        std::fs::remove_dir_all(&bad_dir).ok();
+
+        // Malformed TOML syntax -> returns a clear error mentioning pihole.toml.
+        let invalid_toml_dir = temp_dir("invalid-toml");
+        std::fs::write(
+            invalid_toml_dir.join("pihole.toml"),
+            "[dns\nupstreams = [\"1.1.1.1\"\n",
+        )
+        .unwrap();
+
+        let err = import_pihole(&invalid_toml_dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("pihole.toml"),
+            "expected clear parse error mentioning pihole.toml, got: {err:#}"
+        );
+        std::fs::remove_dir_all(&invalid_toml_dir).ok();
     }
 }

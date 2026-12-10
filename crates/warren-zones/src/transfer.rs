@@ -14,6 +14,7 @@ use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{Name, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
 use rustls::pki_types::ServerName;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::debug;
@@ -23,7 +24,7 @@ use crate::tsig::{
     normalize_key_name, sign_request, sign_response, sign_response_with_mac, sign_transfer_chunk,
     verify_chained_message, verify_message,
 };
-use crate::update::write_zone_file_atomic;
+use crate::update::write_zone_file_with_anames_atomic;
 use crate::{
     CanonicalName, DEFAULT_MAX_JOURNAL_LEN, ZoneData, ZoneDelta, ZoneStore, canonical_name,
 };
@@ -463,13 +464,26 @@ fn default_xot_tls_connector() -> tokio_rustls::TlsConnector {
 /// Pull a `Secondary` zone from its configured `primaries` via `IXFR` (when warm) or `AXFR`
 /// (when cold or on fallback) over plain TCP or RFC 9103 XFR-over-TLS (`tls://`), publish into
 /// `zones`, persist a BIND cache file atomically, and return the resulting SOA serial.
+/// Pull updates for a configured `Secondary` zone (`zone_name` may be an exact [`crate::zone_key`]
+/// or a bare apex name), persisting the updated BIND cache file atomically before publishing.
 pub async fn pull_zone(
     zones: &ZoneStore,
     tsig: &TsigStore,
     zone_name: &str,
     state_dir: &Path,
 ) -> Result<u32> {
-    pull_zone_with_tls(zones, tsig, zone_name, state_dir, None).await
+    pull_zone_with_tls(zones, tsig, zone_name, state_dir, None, false).await
+}
+
+/// Pull updates for a `Secondary` zone resolved strictly by exact [`crate::zone_key`],
+/// never falling back to another split-horizon variant of the same apex.
+pub async fn pull_zone_by_key(
+    zones: &ZoneStore,
+    tsig: &TsigStore,
+    zone_key: &str,
+    state_dir: &Path,
+) -> Result<u32> {
+    pull_zone_with_tls(zones, tsig, zone_key, state_dir, None, true).await
 }
 
 /// Same as [`pull_zone`], using a custom [`rustls::ClientConfig`] for `tls://` primaries
@@ -487,20 +501,67 @@ pub async fn pull_zone_with_tls_config(
         zone_name,
         state_dir,
         Some(tokio_rustls::TlsConnector::from(tls_config)),
+        false,
     )
     .await
+}
+
+/// Same as [`pull_zone_by_key`], using a custom [`rustls::ClientConfig`] for `tls://` primaries.
+pub async fn pull_zone_by_key_with_tls_config(
+    zones: &ZoneStore,
+    tsig: &TsigStore,
+    zone_key: &str,
+    state_dir: &Path,
+    tls_config: Arc<rustls::ClientConfig>,
+) -> Result<u32> {
+    pull_zone_with_tls(
+        zones,
+        tsig,
+        zone_key,
+        state_dir,
+        Some(tokio_rustls::TlsConnector::from(tls_config)),
+        true,
+    )
+    .await
+}
+
+fn touch_or_write_secondary_cache(cache_path: &Path, zone: &ZoneData) -> Result<()> {
+    match std::fs::OpenOptions::new().write(true).open(cache_path) {
+        Ok(file) => file.set_modified(SystemTime::now()).with_context(|| {
+            format!(
+                "updating mtime on secondary zone cache {}",
+                cache_path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_zone_file_with_anames_atomic(
+            cache_path,
+            &zone.apex,
+            &zone.all_records(),
+            &zone.anames,
+        ),
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "opening secondary zone cache {} to refresh mtime",
+            cache_path.display()
+        ))),
+    }
 }
 
 async fn pull_zone_with_tls(
     zones: &ZoneStore,
     tsig: &TsigStore,
-    zone_name: &str,
+    zone_selector: &str,
     state_dir: &Path,
     tls_connector: Option<tokio_rustls::TlsConnector>,
+    strict_key: bool,
 ) -> Result<u32> {
-    let zone = zones
-        .get_zone(zone_name)
-        .with_context(|| format!("unknown zone {zone_name:?}"))?;
+    let zone = if strict_key {
+        zones.get_zone_by_key(zone_selector)
+    } else {
+        zones
+            .get_zone_by_key(zone_selector)
+            .or_else(|| zones.get_zone(zone_selector))
+    }
+    .with_context(|| format!("unknown zone {zone_selector:?}"))?;
     if zone.kind != ZoneKind::Secondary {
         bail!(
             "zone `{}` has kind {:?}, expected Secondary",
@@ -508,6 +569,8 @@ async fn pull_zone_with_tls(
             zone.kind
         );
     }
+    let target_key = crate::zone_key(&zone.config);
+    let cache_path = secondary_cache_path(&zone, state_dir);
     let endpoints: Vec<ZonePrimary> = if !zone.primary_endpoints.is_empty() {
         zone.primary_endpoints.clone()
     } else {
@@ -591,8 +654,8 @@ async fn pull_zone_with_tls(
 
         match transfer_res {
             Ok(TransferPayload::UpToDate(serial)) => {
-                let _ = zones.mutate_zone_with_persist(
-                    zone_name,
+                zones.mutate_zone_by_key_with_persist(
+                    &target_key,
                     |cur| -> Result<_> {
                         let Some(cur) = cur else {
                             return Ok((None, ()));
@@ -601,8 +664,8 @@ async fn pull_zone_with_tls(
                         refreshed.last_refreshed_unix = Some(now_unix());
                         Ok((Some(refreshed), ()))
                     },
-                    |_| Ok(()),
-                );
+                    |z| touch_or_write_secondary_cache(&cache_path, z),
+                )?;
                 return Ok(serial);
             }
             Ok(TransferPayload::Full {
@@ -619,9 +682,13 @@ async fn pull_zone_with_tls(
                 )?;
                 new_zone.client_nets = zone.client_nets.clone();
                 new_zone.primary_endpoints = zone.primary_endpoints.clone();
-                let cache_path = secondary_cache_path(&zone, state_dir);
                 zones.put_zone_data_with_persist(new_zone, |z| {
-                    write_zone_file_atomic(&cache_path, &z.apex, &z.all_records())
+                    write_zone_file_with_anames_atomic(
+                        &cache_path,
+                        &z.apex,
+                        &z.all_records(),
+                        &z.anames,
+                    )
                 })?;
                 return Ok(new_serial);
             }
@@ -631,9 +698,13 @@ async fn pull_zone_with_tls(
                 deltas,
             }) => {
                 let updated = apply_ixfr_deltas(&zone, *new_soa, new_serial, deltas)?;
-                let cache_path = secondary_cache_path(&zone, state_dir);
                 zones.put_zone_data_with_persist(updated, |z| {
-                    write_zone_file_atomic(&cache_path, &z.apex, &z.all_records())
+                    write_zone_file_with_anames_atomic(
+                        &cache_path,
+                        &z.apex,
+                        &z.all_records(),
+                        &z.anames,
+                    )
                 })?;
                 return Ok(new_serial);
             }
@@ -1292,20 +1363,51 @@ fn insert_or_update_record(
     }
 }
 
+/// Resolve the default on-disk BIND cache file path for a `Secondary` zone key under
+/// `<state_dir>/zones/`.
+///
+/// Unscoped bare apex keys preserve the legacy `<apex>.zone` (or `root.zone`) filename, while
+/// split-horizon scoped keys map to `<sanitized_apex>__<short_sha256>.zone` so two views of the
+/// same apex never overwrite each other on disk.
+pub fn secondary_cache_path_for_key(state_dir: &Path, zone_key: &str) -> PathBuf {
+    let trimmed = zone_key.trim();
+    let scoped_sep = trimmed.find(['[', '@', '#']);
+    let (raw_apex, is_scoped) = match scoped_sep {
+        Some(idx) => (&trimmed[..idx], true),
+        None => (trimmed, false),
+    };
+    let clean_apex = raw_apex.trim_end_matches('.').to_ascii_lowercase();
+    let stem = if clean_apex.is_empty() {
+        "root".to_string()
+    } else {
+        clean_apex
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let filename = if !is_scoped {
+        format!("{stem}.zone")
+    } else {
+        let digest = Sha256::digest(trimmed.as_bytes());
+        let short_hash = hex::encode(&digest[..8]);
+        format!("{stem}__{short_hash}.zone")
+    };
+    state_dir.join("zones").join(filename)
+}
+
 /// Resolve the on-disk BIND cache file path for a `Secondary` zone
-/// (`zone.config.file` or `<state_dir>/zones/<zone>.zone`).
+/// (`zone.config.file` or `<state_dir>/zones/<cache>.zone`).
 pub fn secondary_cache_path(zone: &ZoneData, state_dir: &Path) -> PathBuf {
     if let Some(path) = &zone.config.file {
         return path.clone();
     }
-    let stem = zone.apex.to_string();
-    let clean = stem.trim_end_matches('.').to_ascii_lowercase();
-    let filename = if clean.is_empty() {
-        "root.zone".to_string()
-    } else {
-        format!("{clean}.zone")
-    };
-    state_dir.join("zones").join(filename)
+    secondary_cache_path_for_key(state_dir, &crate::zone_key(&zone.config))
 }
 
 /// Result of processing an inbound RFC 1996 DNS `NOTIFY` message.
@@ -1359,34 +1461,44 @@ pub fn handle_notify(
     }
     let query = &req.queries[0];
 
-    // 3. Look up enabled Secondary zone.
-    let Some(zone) = zones.get_zone_by_name(query.name()) else {
-        return build_notify_outcome(req, ResponseCode::NotAuth, None, verified.as_ref(), now);
-    };
-    if !zone.config.enabled || zone.kind != ZoneKind::Secondary {
+    // 3. Look up enabled Secondary zone variant(s) matching the notified apex.
+    let candidates: Vec<_> = zones
+        .get_zones_by_name(query.name())
+        .into_iter()
+        .filter(|z| z.config.enabled && z.kind == ZoneKind::Secondary)
+        .collect();
+    if candidates.is_empty() {
         return build_notify_outcome(req, ResponseCode::NotAuth, None, verified.as_ref(), now);
     }
 
     // 4. Confirm sender IP matches one of `zone.primaries`.
-    if !zone.primaries.iter().any(|p| p.ip() == client) {
+    let sender_matches: Vec<_> = candidates
+        .into_iter()
+        .filter(|z| z.primaries.iter().any(|p| p.ip() == client))
+        .collect();
+    if sender_matches.is_empty() {
         return build_notify_outcome(req, ResponseCode::Refused, None, verified.as_ref(), now);
     }
 
     // 5. If `primary_tsig` is configured, require a matching verified TSIG key.
-    if let Some(expected_key) = &zone.config.primary_tsig {
-        let expected_norm = normalize_key_name(expected_key);
-        let key_matches = verified
-            .as_ref()
-            .is_some_and(|v| normalize_key_name(&v.key_name) == expected_norm);
-        if !key_matches {
-            return build_notify_outcome(req, ResponseCode::NotAuth, None, verified.as_ref(), now);
+    let matched = sender_matches.into_iter().find(|zone| {
+        if let Some(expected_key) = &zone.config.primary_tsig {
+            let expected_norm = normalize_key_name(expected_key);
+            verified
+                .as_ref()
+                .is_some_and(|v| normalize_key_name(&v.key_name) == expected_norm)
+        } else {
+            true
         }
-    }
+    });
+    let Some(zone) = matched else {
+        return build_notify_outcome(req, ResponseCode::NotAuth, None, verified.as_ref(), now);
+    };
 
     build_notify_outcome(
         req,
         ResponseCode::NoError,
-        Some(zone.apex.to_string()),
+        Some(crate::zone_key(&zone.config)),
         verified.as_ref(),
         now,
     )
@@ -2146,5 +2258,327 @@ mod tests {
                 .to_string()
                 .contains("maximum cumulative byte budget")
         );
+    }
+
+    #[tokio::test]
+    async fn split_horizon_secondaries_preserve_distinct_cache_files_and_variants() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "warren-split-secondary-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        // Legacy bare apex keys keep exact `<apex>.zone` / `root.zone` filenames.
+        assert_eq!(
+            secondary_cache_path_for_key(&state_dir, "example.com."),
+            state_dir.join("zones/example.com.zone")
+        );
+        assert_eq!(
+            secondary_cache_path_for_key(&state_dir, "."),
+            state_dir.join("zones/root.zone")
+        );
+        let scoped_a_path =
+            secondary_cache_path_for_key(&state_dir, "example.com.[views=lan;clients=10.0.0.0/24]");
+        let scoped_b_path = secondary_cache_path_for_key(
+            &state_dir,
+            "example.com.[views=wan;clients=198.51.100.0/24]",
+        );
+        assert_ne!(scoped_a_path, state_dir.join("zones/example.com.zone"));
+        assert_ne!(scoped_a_path, scoped_b_path);
+        let fname_a = scoped_a_path.file_name().unwrap().to_str().unwrap();
+        assert!(fname_a.starts_with("example.com__") && fname_a.ends_with(".zone"));
+        assert!(!fname_a.contains('/') && !fname_a.contains('['));
+
+        // Two distinct primaries serving different contents for `example.com.`.
+        let make_pri = |ip: &str, serial: u32| {
+            let mut cfg = Config::default();
+            cfg.zones.push(ZoneConfig {
+                name: "example.com.".into(),
+                kind: ZoneKind::Primary,
+                enabled: true,
+                default_ttl: 300,
+                file: None,
+                soa: Some(ZoneSoaConfig {
+                    mname: "ns1.example.com.".into(),
+                    rname: "hostmaster.example.com.".into(),
+                    serial,
+                    refresh: 3600,
+                    retry: 600,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: Some(300),
+                }),
+                records: vec![
+                    ZoneRecordConfig {
+                        name: "@".into(),
+                        rtype: "NS".into(),
+                        ttl: Some(300),
+                        value: "ns1.example.com.".into(),
+                    },
+                    ZoneRecordConfig {
+                        name: "www".into(),
+                        rtype: "A".into(),
+                        ttl: Some(300),
+                        value: ip.into(),
+                    },
+                ],
+                primaries: Vec::new(),
+                primary_tsig: None,
+                allow_transfer: vec![ZoneAclEntry {
+                    cidr: Some("127.0.0.1/32".into()),
+                    tsig_key: None,
+                }],
+                also_notify: Vec::new(),
+                allow_update: Vec::new(),
+                dnssec: Default::default(),
+                views: Vec::new(),
+                clients: Vec::new(),
+            });
+            ZoneStore::from_config(&cfg).unwrap()
+        };
+
+        let pri_default = make_pri("192.0.2.10", 100);
+        let pri_lan = make_pri("10.0.0.10", 200);
+        let empty_tsig = TsigStore::default();
+        let (addr_default, task_default) =
+            spawn_mock_primary(pri_default, empty_tsig.clone()).await;
+        let (addr_lan, task_lan) = spawn_mock_primary(pri_lan, empty_tsig.clone()).await;
+
+        let mut sec_cfg = Config::default();
+        sec_cfg.server.state_dir = state_dir.clone();
+        sec_cfg.zones.push(ZoneConfig {
+            name: "example.com.".into(),
+            kind: ZoneKind::Secondary,
+            enabled: true,
+            default_ttl: 300,
+            file: None,
+            soa: None,
+            records: Vec::new(),
+            primaries: vec![addr_default.to_string()],
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+        sec_cfg.zones.push(ZoneConfig {
+            name: "example.com.".into(),
+            kind: ZoneKind::Secondary,
+            enabled: true,
+            default_ttl: 300,
+            file: None,
+            soa: None,
+            records: Vec::new(),
+            primaries: vec![addr_lan.to_string()],
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: vec!["10.0.0.0/24".into()],
+        });
+
+        let default_key = crate::zone_key(&sec_cfg.zones[0]);
+        let lan_key = crate::zone_key(&sec_cfg.zones[1]);
+        assert_eq!(default_key, "example.com.");
+        assert_ne!(default_key, lan_key);
+
+        let sec_store = ZoneStore::from_config(&sec_cfg).unwrap();
+        let s1 = pull_zone_by_key(&sec_store, &empty_tsig, &default_key, &state_dir)
+            .await
+            .unwrap();
+        let s2 = pull_zone_by_key(&sec_store, &empty_tsig, &lan_key, &state_dir)
+            .await
+            .unwrap();
+        assert_eq!(s1, 100);
+        assert_eq!(s2, 200);
+
+        let default_cache = secondary_cache_path_for_key(&state_dir, &default_key);
+        let lan_cache = secondary_cache_path_for_key(&state_dir, &lan_key);
+        assert_ne!(default_cache, lan_cache);
+        assert!(default_cache.is_file());
+        assert!(lan_cache.is_file());
+
+        // Both views serve their own distinct records in memory.
+        let q = Query::query(Name::from_ascii("www.example.com.").unwrap(), RecordType::A);
+        let pub_ip: IpAddr = "198.51.100.5".parse().unwrap();
+        let lan_ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let answer_ip = |store: &ZoneStore, ip: IpAddr| -> String {
+            match store.resolve_for_client(&q, ip, false).unwrap() {
+                crate::ZoneResolution::Authoritative { message, .. } => {
+                    message.answers[0].data.to_string()
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(answer_ip(&sec_store, pub_ip), "192.0.2.10");
+        assert_eq!(answer_ip(&sec_store, lan_ip), "10.0.0.10");
+
+        // Fresh restart from config reloads both distinct cache files into their respective variants.
+        let restarted = ZoneStore::from_config(&sec_cfg).unwrap();
+        assert_eq!(restarted.get_zone_by_key(&default_key).unwrap().serial, 100);
+        assert_eq!(restarted.get_zone_by_key(&lan_key).unwrap().serial, 200);
+        assert_eq!(answer_ip(&restarted, pub_ip), "192.0.2.10");
+        assert_eq!(answer_ip(&restarted, lan_ip), "10.0.0.10");
+
+        task_default.abort();
+        task_lan.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn secondary_up_to_date_refresh_persists_mtime_across_restart() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "warren-up-to-date-mtime-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        // Primary with a short SOA expire (60s) so backdating the cache file by 1 hour expires it.
+        let mut pri_cfg = Config::default();
+        pri_cfg.zones.push(ZoneConfig {
+            name: "expire.test.".into(),
+            kind: ZoneKind::Primary,
+            enabled: true,
+            default_ttl: 300,
+            file: None,
+            soa: Some(ZoneSoaConfig {
+                mname: "ns1.expire.test.".into(),
+                rname: "hostmaster.expire.test.".into(),
+                serial: 42,
+                refresh: 30,
+                retry: 10,
+                expire: 60,
+                minimum: 30,
+                ttl: Some(300),
+            }),
+            records: vec![
+                ZoneRecordConfig {
+                    name: "@".into(),
+                    rtype: "NS".into(),
+                    ttl: Some(300),
+                    value: "ns1.expire.test.".into(),
+                },
+                ZoneRecordConfig {
+                    name: "www".into(),
+                    rtype: "A".into(),
+                    ttl: Some(300),
+                    value: "192.0.2.42".into(),
+                },
+            ],
+            primaries: Vec::new(),
+            primary_tsig: None,
+            allow_transfer: vec![ZoneAclEntry {
+                cidr: Some("127.0.0.1/32".into()),
+                tsig_key: None,
+            }],
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+        let primary_store = ZoneStore::from_config(&pri_cfg).unwrap();
+        let tsig = TsigStore::default();
+        let (primary_addr, server_task) = spawn_mock_primary(primary_store, tsig.clone()).await;
+
+        let mut sec_cfg = Config::default();
+        sec_cfg.server.state_dir = state_dir.clone();
+        sec_cfg.zones.push(ZoneConfig {
+            name: "expire.test.".into(),
+            kind: ZoneKind::Secondary,
+            enabled: true,
+            default_ttl: 300,
+            file: None,
+            soa: None,
+            records: Vec::new(),
+            primaries: vec![primary_addr.to_string()],
+            primary_tsig: None,
+            allow_transfer: Vec::new(),
+            also_notify: Vec::new(),
+            allow_update: Vec::new(),
+            dnssec: Default::default(),
+            views: Vec::new(),
+            clients: Vec::new(),
+        });
+
+        let sec_store = ZoneStore::from_config(&sec_cfg).unwrap();
+        let serial = pull_zone(&sec_store, &tsig, "expire.test.", &state_dir)
+            .await
+            .unwrap();
+        assert_eq!(serial, 42);
+
+        let cache_file = secondary_cache_path_for_key(&state_dir, "expire.test.");
+        assert!(cache_file.is_file());
+
+        // Backdate the cache file's mtime well past SOA EXPIRE (60s).
+        let stale_time = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        // Sanity check: restarting with the stale mtime sees the secondary as expired.
+        let stale_restart = ZoneStore::from_config(&sec_cfg).unwrap();
+        assert!(
+            stale_restart
+                .get_zone("expire.test.")
+                .unwrap()
+                .is_expired(now_unix()),
+            "stale cache file mtime should appear expired before UpToDate refresh"
+        );
+
+        // Trigger IXFR when primary serial is unchanged -> UpToDate must refresh mtime on disk!
+        let serial2 = pull_zone(&sec_store, &tsig, "expire.test.", &state_dir)
+            .await
+            .unwrap();
+        assert_eq!(serial2, 42);
+
+        let refreshed_mtime = std::fs::metadata(&cache_file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            now_unix().saturating_sub(refreshed_mtime) < 10,
+            "cache file mtime should be refreshed on UpToDate"
+        );
+
+        // Fresh restart from config must now see the secondary as NON-expired!
+        let restarted = ZoneStore::from_config(&sec_cfg).unwrap();
+        let restarted_zone = restarted.get_zone("expire.test.").unwrap();
+        assert_eq!(restarted_zone.serial, 42);
+        assert!(
+            !restarted_zone.is_expired(now_unix()),
+            "secondary should remain non-expired after restart following UpToDate refresh"
+        );
+
+        // Also verify UpToDate recreates the cache file if it was missing on disk.
+        std::fs::remove_file(&cache_file).unwrap();
+        assert!(!cache_file.exists());
+        let serial3 = pull_zone(&sec_store, &tsig, "expire.test.", &state_dir)
+            .await
+            .unwrap();
+        assert_eq!(serial3, 42);
+        assert!(cache_file.is_file());
+        let restarted_after_recreate = ZoneStore::from_config(&sec_cfg).unwrap();
+        assert!(
+            !restarted_after_recreate
+                .get_zone("expire.test.")
+                .unwrap()
+                .is_expired(now_unix())
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

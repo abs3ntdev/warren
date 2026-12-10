@@ -3723,6 +3723,12 @@
             }
           ]
         },
+        "ede": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -3734,6 +3740,12 @@
             "$ref": "#/$defs/GroupConfig"
           },
           "type": "array"
+        },
+        "icloud_private_relay": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "lists": {
           "additionalProperties": {
@@ -3750,6 +3762,26 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "response_ip": {
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "response_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockResponseMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
