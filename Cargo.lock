@@ -4778,7 +4778,7 @@ name = "warren"
 version = "0.2.5"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "clap",
@@ -4836,7 +4836,7 @@ name = "warren-api"
 version = "0.2.5"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cms",
  "flate2",
  "form_urlencoded",
@@ -4882,7 +4882,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "getrandom 0.3.4",
  "hex",
  "http",
@@ -4930,7 +4930,7 @@ name = "warren-config"
 version = "0.2.5"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "dns-stamp-parser",
  "getrandom 0.3.4",
  "hex",
@@ -5067,7 +5067,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "hickory-proto",
  "http",
@@ -5100,7 +5100,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "h3",
  "h3-quinn",
@@ -5131,7 +5131,7 @@ dependencies = [
 name = "warren-ui"
 version = "0.2.5"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "hex",
  "http",
@@ -5149,7 +5149,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "dns-stamp-parser",
  "dnscrypt",
@@ -5189,7 +5189,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "hex",
  "hickory-proto",
