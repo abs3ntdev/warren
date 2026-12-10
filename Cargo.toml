@@ -31,7 +31,6 @@ arc-swap = "1.9.5"
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.23"
 bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 cms = { version = "0.2", features = ["std"] }
 criterion = "0.8"
@@ -62,7 +61,6 @@ jsonschema = { version = "0.65", default-features = false }
 libc = "0.2"
 liblzma = { version = "0.4.9", features = ["static"] }
 mime_guess = "2"
-openidconnect = { version = "4", default-features = false }
 plist = "1"
 proptest = "1"
 psl = "2"
@@ -127,7 +125,6 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 base64.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 criterion.workspace = true
 dnscrypt = { workspace = true, features = ["loopback-test"] }
 flate2.workspace = true
@@ -143,7 +140,6 @@ hyper-util.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
 liblzma.workspace = true
-openidconnect.workspace = true
 plist.workspace = true
 proptest.workspace = true
 quinn.workspace = true

@@ -6,20 +6,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use openidconnect::core::{
-    CoreEdDsaPrivateSigningKey, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
-    CoreJwsSigningAlgorithm,
-};
-use openidconnect::{
-    Audience, EndUserUsername, IdToken, IdTokenClaims, IssuerUrl, JsonWebKeyId, Nonce,
-    PrivateSigningKey, StandardClaims, SubjectIdentifier,
-};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Value, json};
-use warren::api::oidc::Extra;
 use warren::config::Config;
 use warren::server::Server;
 
@@ -43,29 +37,54 @@ struct Login {
     challenge: String,
 }
 
+struct SigningKey {
+    kid: String,
+    kp: Ed25519KeyPair,
+}
+
+impl SigningKey {
+    fn jwk(&self) -> Value {
+        json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "use": "sig",
+            "alg": "EdDSA",
+            "kid": self.kid,
+            "x": B64_URL.encode(self.kp.public_key().as_ref()),
+        })
+    }
+
+    fn sign_jwt(&self, claims: &Value) -> String {
+        let header = json!({
+            "alg": "EdDSA",
+            "typ": "JWT",
+            "kid": self.kid,
+        });
+        let h = B64_URL.encode(serde_json::to_vec(&header).unwrap());
+        let p = B64_URL.encode(serde_json::to_vec(claims).unwrap());
+        let signing_input = format!("{h}.{p}");
+        let sig = self.kp.sign(signing_input.as_bytes());
+        format!("{signing_input}.{}", B64_URL.encode(sig.as_ref()))
+    }
+}
+
 struct Provider {
     issuer: String,
-    key: CoreEdDsaPrivateSigningKey,
+    key: SigningKey,
     /// Signs tokens with this key instead (not in the JWKS) when set.
-    rogue: Option<CoreEdDsaPrivateSigningKey>,
+    rogue: Option<SigningKey>,
     codes: HashMap<String, Login>,
     token_calls: usize,
 }
 
-fn ed25519(kid: &str) -> CoreEdDsaPrivateSigningKey {
+fn ed25519(kid: &str) -> SigningKey {
     let rng = ring::rand::SystemRandom::new();
-    let der = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-    let lines: Vec<&str> = b64
-        .as_bytes()
-        .chunks(64)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect();
-    let pem = format!(
-        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        lines.join("\n")
-    );
-    CoreEdDsaPrivateSigningKey::from_ed25519_pem(&pem, Some(JsonWebKeyId::new(kid.into()))).unwrap()
+    let der = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+    SigningKey {
+        kid: kid.into(),
+        kp,
+    }
 }
 
 fn form(body: &[u8]) -> HashMap<String, String> {
@@ -139,10 +158,7 @@ fn handle(st: &Mutex<Provider>, path: &str, body: &[u8]) -> (u16, Value) {
                 "id_token_signing_alg_values_supported": ["EdDSA"], "code_challenge_methods_supported": ["S256"],
             }),
         ),
-        "/jwks" => (
-            200,
-            json!({"keys": [serde_json::to_value(p.key.as_verification_key()).unwrap()]}),
-        ),
+        "/jwks" => (200, json!({"keys": [p.key.jwk()]})),
         "/token" => {
             p.token_calls += 1;
             let f = form(body);
@@ -159,29 +175,25 @@ fn handle(st: &Mutex<Provider>, path: &str, body: &[u8]) -> (u16, Value) {
                     json!({"error": "invalid_grant", "error_description": "pkce"}),
                 );
             }
-            let now = chrono::Utc::now();
-            let mut extra = serde_json::Map::new();
-            extra.insert("groups".into(), json!(login.groups));
-            let claims = IdTokenClaims::<Extra, CoreGenderClaim>::new(
-                IssuerUrl::new(iss.clone()).unwrap(),
-                vec![Audience::new("warren".into())],
-                now + chrono::Duration::minutes(5),
-                now,
-                StandardClaims::new(SubjectIdentifier::new(format!("sub-{}", login.user)))
-                    .set_preferred_username(Some(EndUserUsername::new(login.user.clone()))),
-                Extra { claims: extra },
-            )
-            .set_nonce(Some(Nonce::new(login.nonce.clone())));
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let claims = json!({
+                "iss": iss,
+                "sub": format!("sub-{}", login.user),
+                "aud": ["warren"],
+                "exp": now + 300,
+                "iat": now,
+                "nonce": login.nonce,
+                "preferred_username": login.user,
+                "groups": login.groups,
+            });
             let key = p.rogue.as_ref().unwrap_or(&p.key);
-            let id: IdToken<
-                Extra,
-                CoreGenderClaim,
-                CoreJweContentEncryptionAlgorithm,
-                CoreJwsSigningAlgorithm,
-            > = IdToken::new(claims, key, CoreJwsSigningAlgorithm::EdDsa, None, None).unwrap();
+            let id = key.sign_jwt(&claims);
             (
                 200,
-                json!({"access_token": "at-1", "token_type": "Bearer", "expires_in": 300, "id_token": id.to_string()}),
+                json!({"access_token": "at-1", "token_type": "Bearer", "expires_in": 300, "id_token": id}),
             )
         }
         _ => (404, json!({"error": "not_found"})),
@@ -491,6 +503,14 @@ async fn oidc_login_against_mock_issuer() {
     let r = login_flow(&c, &base1, &p, "bob", &["warren-admins"], false).await;
     assert_eq!(location(&r), "/?oidc_error=invalid_id_token");
     p.lock().unwrap().rogue = None;
+
+    // Key rotation: provider switches to a new signing key in JWKS; cached JWKS fails once,
+    // triggers a single discovery+JWKS refresh, and login succeeds on the retry.
+    p.lock().unwrap().key = ed25519("k2");
+    let r = login_flow(&c, &base1, &p, "bob", &["warren-admins"], false).await;
+    assert_eq!(r.status(), 302);
+    assert_eq!(location(&r), "/?oidc=ok");
+    assert!(cookie_pair(&cookies(&r), "warren_handoff").is_some());
 
     // Wrong nonce (replayed / injected token) -> rejected.
     let r = c
