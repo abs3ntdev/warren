@@ -36,7 +36,9 @@ use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::config::{FailurePolicy, PluginConfig};
 use super::net::NetAllow;
-use super::runtime::{AllowList, PluginEnv, TICK, engine};
+use super::runtime::{
+    AllowList, DEFAULT_BG_FUEL, MAX_WASM_TABLE_ELEMENTS, MAX_WASM_TABLES, PluginEnv, TICK, engine,
+};
 use warren_dns_data::rewrite::{RewriteRule, RewriteTarget, in_zone, normalize};
 
 pub(crate) mod bindings {
@@ -848,6 +850,8 @@ impl HotPlugin {
             limits: StoreLimitsBuilder::new()
                 .memory_size((self.cfg.limits.memory_mb as usize) << 20)
                 .instances(64)
+                .tables(MAX_WASM_TABLES)
+                .table_elements(MAX_WASM_TABLE_ELEMENTS)
                 .trap_on_grow_failure(true)
                 .build(),
             env: self.env.clone(),
@@ -863,7 +867,7 @@ impl HotPlugin {
         };
         let mut store = Store::new(engine(), state);
         store.limiter(|s| &mut s.limits);
-        store.set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX))?;
+        store.set_fuel(self.cfg.limits.fuel.unwrap_or(DEFAULT_BG_FUEL))?;
         store.set_epoch_deadline(timeout_ticks.max(1));
         store.epoch_deadline_trap();
         Ok(store)
@@ -1130,11 +1134,9 @@ impl HotPlugin {
             },
         };
         live.store.set_epoch_deadline(self.hot_ticks());
-        if self.cfg.limits.fuel.is_some() {
-            let _ = live
-                .store
-                .set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX));
-        }
+        let _ = live
+            .store
+            .set_fuel(self.cfg.limits.fuel.unwrap_or(DEFAULT_BG_FUEL));
         // The tokio timeout covers awaited host I/O (dns.resolve); the epoch covers CPU.
         let r = {
             let Live { store, g } = &mut live;
@@ -1335,9 +1337,9 @@ impl HotPlugin {
         live.store.data_mut().nested = xcall;
         live.store
             .set_epoch_deadline(limit_ms.div_ceil(TICK.as_millis() as u64).max(1));
-        if let Some(f) = self.cfg.limits.fuel {
-            let _ = live.store.set_fuel(f);
-        }
+        let _ = live
+            .store
+            .set_fuel(self.cfg.limits.fuel.unwrap_or(DEFAULT_BG_FUEL));
         let r = {
             let Live { store, g } = live;
             tokio::time::timeout(
@@ -1642,6 +1644,9 @@ fn placeholder_state(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> S
         hooks: AllowList::new(Arc::new(vec![])),
         limits: StoreLimitsBuilder::new()
             .memory_size((cfg.limits.memory_mb as usize) << 20)
+            .instances(64)
+            .tables(MAX_WASM_TABLES)
+            .table_elements(MAX_WASM_TABLE_ELEMENTS)
             .trap_on_grow_failure(true)
             .build(),
         env: Arc::new(PluginEnv::new(cfg, base_dir, state_dir)),
@@ -1718,9 +1723,10 @@ async fn probe_exports(
         let limit_ms = cfg.limits.bg_timeout_ms;
         let ticks = limit_ms.div_ceil(TICK.as_millis() as u64).max(1);
         let mut store = Store::new(engine(), placeholder_state(cfg, base_dir, state_dir));
+        store.limiter(|s| &mut s.limits);
         store.set_epoch_deadline(ticks);
         store.epoch_deadline_trap();
-        store.set_fuel(u64::MAX)?;
+        store.set_fuel(cfg.limits.fuel.unwrap_or(DEFAULT_BG_FUEL))?;
         let fut = async {
             let inst = pre
                 .instantiate_async(&mut store)
@@ -1787,9 +1793,10 @@ pub(crate) async fn inspect(
     let (pre, exports) = probe_exports(&cfg, component, sandbox, sandbox).await?;
     let idx = ex::lifecycle::GuestIndices::new(&pre)?;
     let mut store = Store::new(engine(), placeholder_state(&cfg, sandbox, sandbox));
+    store.limiter(|s| &mut s.limits);
     store.set_epoch_deadline(2000);
     store.epoch_deadline_trap();
-    store.set_fuel(10_000_000_000)?;
+    store.set_fuel(DEFAULT_BG_FUEL)?;
     let fut = async {
         let inst = pre
             .instantiate_async(&mut store)

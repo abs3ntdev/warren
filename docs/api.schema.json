@@ -467,6 +467,7 @@
         },
         "max_ttl": {
           "default": 86400,
+          "description": "Maximum cached TTL in seconds (`0` = unlimited).",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

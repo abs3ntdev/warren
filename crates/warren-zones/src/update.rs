@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, OpCode, ResponseCode};
+use hickory_proto::rr::rdata::tsig::TsigError;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordData, RecordType, SerialNumber};
 use tracing::{debug, error};
 
@@ -72,6 +73,24 @@ pub fn handle_update(
             };
         }
     };
+
+    // 1b. Reject replayed TSIG-signed UPDATE packets within the server fudge window.
+    if let Some(ref v) = verified
+        && !zones
+            .update_replay_cache()
+            .check_and_record(&v.key_name, &v.request_mac, now)
+    {
+        debug!(%client, key = %v.key_name, "UPDATE TSIG replay detected");
+        let mut resp = Message::response(req.id, OpCode::Update);
+        resp.metadata.response_code = ResponseCode::NotAuth;
+        attach_tsig_error(&mut resp, req, Some(u16::from(TsigError::BadTime)), now);
+        return UpdateOutcome {
+            wire: resp.to_vec().unwrap_or_default(),
+            zone: None,
+            new_serial: None,
+            rcode: ResponseCode::NotAuth,
+        };
+    }
 
     // 2. Validate Zone section (RFC 2136 §2.3 / §3.1): exactly 1 SOA question.
     if req.queries.len() != 1 || req.queries[0].query_type() != RecordType::SOA {
@@ -1402,5 +1421,80 @@ mod tests {
         assert!(saved.contains(" 12 "));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replayed_tsig_update_is_rejected() {
+        let tsig = TsigStore::from_config(&[TsigKeyConfig {
+            name: "ddns.example.com.".into(),
+            algorithm: TsigAlgorithm::HmacSha256,
+            secret: Some(BASE64_STANDARD.encode(b"replay-protection-secret")),
+            secret_env: None,
+            secret_file: None,
+        }])
+        .unwrap();
+        let key = tsig.get("ddns.example.com.").unwrap();
+
+        let store = make_zone_store(
+            vec![ZoneAclEntry {
+                cidr: None,
+                tsig_key: Some("ddns.example.com.".into()),
+            }],
+            None,
+        );
+
+        let client: IpAddr = "203.0.113.9".parse().unwrap();
+        let now = now_unix();
+
+        // First signed UPDATE adds `replay.example.com.` -> succeeds.
+        let mut add_msg = update_msg(700, "example.com.");
+        add_msg.add_authority(a_rec(
+            "replay.example.com.",
+            60,
+            Ipv4Addr::new(192, 0, 2, 55),
+        ));
+        let (add_wire, _) = sign_request(&key, &add_msg, now).unwrap();
+        let add_parsed = Message::from_vec(&add_wire).unwrap();
+
+        let first = handle_update(&store, &tsig, client, &add_wire, &add_parsed);
+        assert_eq!(first.rcode, ResponseCode::NoError);
+        assert_eq!(first.new_serial, Some(11));
+
+        // Immediate replay of the exact same signed packet -> rejected with NOTAUTH + BADTIME.
+        let replay = handle_update(&store, &tsig, client, &add_wire, &add_parsed);
+        assert_eq!(replay.rcode, ResponseCode::NotAuth);
+        assert_eq!(replay.new_serial, None);
+        let replay_resp = Message::from_vec(&replay.wire).unwrap();
+        assert_eq!(
+            replay_resp.signature().and_then(|s| s.data.error),
+            Some(TsigError::BadTime)
+        );
+        assert_eq!(store.get_zone("example.com.").unwrap().serial, 11);
+
+        // Fresh signed UPDATE deleting the record succeeds (distinct ID & MAC).
+        let mut del_msg = update_msg(701, "example.com.");
+        del_msg.add_authority(prereq_update0(
+            "replay.example.com.",
+            DNSClass::ANY,
+            RecordType::A,
+        ));
+        let (del_wire, _) = sign_request(&key, &del_msg, now).unwrap();
+        let del_parsed = Message::from_vec(&del_wire).unwrap();
+        let del_out = handle_update(&store, &tsig, client, &del_wire, &del_parsed);
+        assert_eq!(del_out.rcode, ResponseCode::NoError);
+        assert_eq!(del_out.new_serial, Some(12));
+
+        // Replaying the captured add packet still fails and cannot resurrect the deleted record.
+        let replay2 = handle_update(&store, &tsig, client, &add_wire, &add_parsed);
+        assert_eq!(replay2.rcode, ResponseCode::NotAuth);
+        let z = store.get_zone("example.com.").unwrap();
+        assert_eq!(z.serial, 12);
+        assert!(
+            z.get_rrset(
+                &canonical_name(&Name::from_ascii("replay.example.com.").unwrap()),
+                RecordType::A,
+            )
+            .is_none()
+        );
     }
 }

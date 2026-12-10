@@ -20,15 +20,20 @@ fn write_cfg(d: &Path, body: &Value) -> PathBuf {
     p
 }
 
+const API_TOKEN: &str = "insights-test-token";
+
 async fn start(d: &Path) -> Arc<Server> {
     let up = fake_upstream().await;
     std::fs::write(d.join("bl.txt"), "ads.test\n").unwrap();
+    let token_path = d.join("api.token");
+    std::fs::write(&token_path, format!("{API_TOKEN}\n")).unwrap();
     let cfg = json!({
         "server": { "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0",
                     "control_socket": d.join("control.sock"), "state_dir": d },
         "upstream": { "servers": [format!("udp://{up}")], "timeout_ms": 500 },
         "blocking": { "lists": { "bl": { "path": d.join("bl.txt") } },
                       "groups": [{ "name": "lan", "clients": ["127.0.0.0/8"], "lists": ["bl"] }] },
+        "api": { "tokens": [{ "name": "test", "role": "read", "secret": { "file": token_path } }] },
         "plugins": [
             { "name": "devices", "path": build_plugin("devices"), "capabilities": { "kv": true } },
             {
@@ -56,11 +61,16 @@ async fn call(d: &Path, method: &str, params: Value) -> Value {
     .unwrap()
 }
 
-async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, Value) {
+async fn http_get(addr: std::net::SocketAddr, path: &str, token: Option<&str>) -> (u16, Value) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: a\r\n{auth}Connection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
     let status = out[9..12].parse().unwrap();
@@ -140,17 +150,29 @@ async fn insights_top_why_and_http_route() {
     let j: Value = serde_json::from_str(&out).unwrap();
     assert!(j.get("suggestion").is_none(), "{j}");
 
-    // Generic HTTP route to plugin control.
+    // Generic HTTP route to plugin control (requires bearer auth when API auth is enabled).
     let http = server.http_addr.unwrap();
-    let (st, j) = http_get(http, "/plugins/insights/summary?since=1h&limit=2").await;
+    let (st, j) = http_get(http, "/plugins/insights/summary?since=1h&limit=2", None).await;
+    assert_eq!(st, 401, "{j}");
+    let (st, j) = http_get(
+        http,
+        "/plugins/insights/summary?since=1h&limit=2",
+        Some(API_TOKEN),
+    )
+    .await;
     assert_eq!(st, 200, "{j}");
     assert_eq!(j["queries"], 9);
     assert_eq!(j["top_domains"][0]["domain"], "popular.test");
-    let (st, _) = http_get(http, "/plugins/insights/client?client=127.0.0.1").await;
+    let (st, _) = http_get(
+        http,
+        "/plugins/insights/client?client=127.0.0.1",
+        Some(API_TOKEN),
+    )
+    .await;
     assert_eq!(st, 200);
-    let (st, j) = http_get(http, "/plugins/nope/top").await;
+    let (st, j) = http_get(http, "/plugins/nope/top", Some(API_TOKEN)).await;
     assert_eq!(st, 404, "{j}");
-    let (st, j) = http_get(http, "/plugins/insights/bogus").await;
+    let (st, j) = http_get(http, "/plugins/insights/bogus", Some(API_TOKEN)).await;
     assert_eq!(st, 403, "{j}");
 
     assert_eq!(call(&d, "stats", Value::Null).await["events"], 9);

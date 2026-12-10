@@ -368,6 +368,87 @@ pub fn write_dnssec_keys(state_dir: &Path, keys: &BTreeMap<String, String>) -> R
     Ok(changed)
 }
 
+/// Capture the pre-existing state of every DNSSEC key target path that `keys` would write, so
+/// failed config sync reloads can roll back overwritten or newly created peer key files.
+fn snapshot_dnssec_key_targets(
+    state_dir: &Path,
+    keys: &BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
+    let root = state_dir.join("dnssec");
+    let mut prior = Vec::with_capacity(keys.len());
+    for rel in keys.keys() {
+        let (zone, file) = validate_dnssec_rel_path(rel)?;
+        let target = root.join(zone).join(file);
+        let prev = match std::fs::symlink_metadata(&target) {
+            Ok(md) if md.file_type().is_file() => Some(
+                std::fs::read(&target)
+                    .with_context(|| format!("reading existing DNSSEC key {}", target.display()))?,
+            ),
+            _ => None,
+        };
+        prior.push((target, prev));
+    }
+    Ok(prior)
+}
+
+/// Roll back DNSSEC key files to a prior snapshot captured by [`snapshot_dnssec_key_targets`].
+fn restore_dnssec_key_targets(state_dir: &Path, prior: &[(PathBuf, Option<Vec<u8>>)]) {
+    use std::io::Write as _;
+
+    for (target, prev) in prior {
+        match prev {
+            Some(bytes) => {
+                let Some(zone_dir) = target.parent() else {
+                    continue;
+                };
+                let file = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "key".into());
+                let seq = DNSSEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp =
+                    zone_dir.join(format!(".{file}.{}.{seq}.rollback.tmp", std::process::id()));
+                #[cfg(unix)]
+                let opened = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&tmp)
+                };
+                #[cfg(not(unix))]
+                let opened = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp);
+                let Ok(mut f) = opened else { continue };
+                if f.write_all(bytes).and_then(|_| f.sync_all()).is_err() {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+                drop(f);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                if std::fs::rename(&tmp, target).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(target);
+                if let Some(zone_dir) = target.parent() {
+                    let _ = std::fs::remove_dir(zone_dir);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(state_dir.join("dnssec"));
+}
+
 /// The synced part of the config at `path`: `(dir, files)` without `local.jsonc`. A single
 /// file is keyed as `config.jsonc`.
 pub fn shared_files(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
@@ -1151,6 +1232,7 @@ impl ConfigSync {
         warren_config::edit::validate(&check).map_err(|e| {
             SyncError::Invalid(format!("peer config does not validate here: {e:#}"))
         })?;
+        let mut prior_dnssec_keys = None;
         if cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty() {
             for (rel, b64) in &p.dnssec_keys {
                 validate_dnssec_rel_path(rel).map_err(|e| SyncError::Invalid(format!("{e:#}")))?;
@@ -1158,22 +1240,39 @@ impl ConfigSync {
                     SyncError::Invalid(format!("invalid base64 for DNSSEC key {rel:?}: {e}"))
                 })?;
             }
+            prior_dnssec_keys = Some(
+                snapshot_dnssec_key_targets(&cfg.server.state_dir, &p.dnssec_keys).map_err(
+                    |e| SyncError::Invalid(format!("snapshotting local DNSSEC keys: {e:#}")),
+                )?,
+            );
         }
         let (_, old) = crate::snapshot::read_sources(&path)?;
         let write_set = if dir { check.clone() } else { new.clone() };
         warren_config::edit::write_sources(&path, dir, &write_set)?;
-        if cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty() {
-            let keys_changed = write_dnssec_keys(&cfg.server.state_dir, &p.dnssec_keys)
-                .map_err(|e| SyncError::Invalid(format!("writing synced DNSSEC keys: {e:#}")))?;
-            if keys_changed {
-                tracing::info!(
-                    peer = p.node,
-                    files = p.dnssec_keys.len(),
-                    "synced DNSSEC key files from peer"
-                );
+        if let Some(prior) = &prior_dnssec_keys {
+            match write_dnssec_keys(&cfg.server.state_dir, &p.dnssec_keys) {
+                Ok(keys_changed) => {
+                    if keys_changed {
+                        tracing::info!(
+                            peer = p.node,
+                            files = p.dnssec_keys.len(),
+                            "synced DNSSEC key files from peer"
+                        );
+                    }
+                }
+                Err(e) => {
+                    restore_dnssec_key_targets(&cfg.server.state_dir, prior);
+                    let _ = warren_config::edit::write_sources(&path, dir, &old);
+                    return Err(SyncError::Invalid(format!(
+                        "writing synced DNSSEC keys: {e:#}"
+                    )));
+                }
             }
         }
         if let Err(e) = server.reload_with_reason(source).await {
+            if let Some(prior) = &prior_dnssec_keys {
+                restore_dnssec_key_targets(&cfg.server.state_dir, prior);
+            }
             let _ = warren_config::edit::write_sources(&path, dir, &old);
             let _ = server.reload_with_reason("peer: revert failed sync").await;
             return Err(SyncError::Invalid(format!(
@@ -2027,5 +2126,51 @@ mod tests {
         assert!(is_plain_http_non_loopback("http://192.168.1.10:8053"));
         assert!(is_plain_http_non_loopback("http://[fd00::10]:8053"));
         assert!(is_plain_http_non_loopback("HTTP://dietpi:8053/path"));
+    }
+
+    #[test]
+    fn dnssec_key_rollback_restores_existing_and_removes_new_files() {
+        let base =
+            std::env::temp_dir().join(format!("warren-dnssec-rb-{}-{}", std::process::id(), now()));
+        let _ = std::fs::remove_dir_all(&base);
+        let zone_dir = base.join("dnssec").join("example.com");
+        std::fs::create_dir_all(&zone_dir).unwrap();
+        let existing = zone_dir.join("ksk.pkcs8");
+        std::fs::write(&existing, b"original-local-ksk").unwrap();
+
+        let mut incoming = BTreeMap::new();
+        incoming.insert(
+            "example.com/ksk.pkcs8".into(),
+            BASE64_STANDARD.encode(b"peer-overwritten-ksk"),
+        );
+        incoming.insert(
+            "newzone.test/zsk.pkcs8".into(),
+            BASE64_STANDARD.encode(b"peer-new-zsk"),
+        );
+
+        let prior = snapshot_dnssec_key_targets(&base, &incoming).unwrap();
+        assert!(write_dnssec_keys(&base, &incoming).unwrap());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"peer-overwritten-ksk");
+        let created = base.join("dnssec").join("newzone.test").join("zsk.pkcs8");
+        assert!(created.exists());
+
+        restore_dnssec_key_targets(&base, &prior);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-local-ksk");
+        assert!(
+            !created.exists(),
+            "newly synced key file must be removed on rollback"
+        );
+        assert!(
+            !base.join("dnssec").join("newzone.test").exists(),
+            "empty newly created zone dir must be cleaned up on rollback"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "rolled-back key file must stay mode 0o600");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

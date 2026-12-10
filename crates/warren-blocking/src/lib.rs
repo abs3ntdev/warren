@@ -1577,15 +1577,36 @@ fn compute_active(groups: &[Group], t: jiff::Timestamp) -> Box<[u64]> {
         .collect()
 }
 
+/// Maximum compiled NFA/DFA size for the combined blocklist regex set (10 MiB).
+const REGEX_SET_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+
+fn build_regex_set(
+    patterns: &[String],
+    size_limit: usize,
+) -> std::result::Result<regex::RegexSet, regex::Error> {
+    regex::RegexSetBuilder::new(patterns)
+        .size_limit(size_limit)
+        .build()
+}
+
 fn compile_regexes(
     patterns: Vec<String>,
     source: Vec<usize>,
     sources: &[Source],
 ) -> Option<Arc<Regexes>> {
+    compile_regexes_with_limit(patterns, source, sources, REGEX_SET_SIZE_LIMIT)
+}
+
+fn compile_regexes_with_limit(
+    patterns: Vec<String>,
+    source: Vec<usize>,
+    sources: &[Source],
+    size_limit: usize,
+) -> Option<Arc<Regexes>> {
     if patterns.is_empty() {
         return None;
     }
-    if let Ok(set) = regex::RegexSet::new(&patterns) {
+    if let Ok(set) = build_regex_set(&patterns, size_limit) {
         return Some(Arc::new(Regexes {
             set,
             source,
@@ -1596,7 +1617,7 @@ fn compile_regexes(
     let mut valid_patterns = Vec::with_capacity(patterns.len());
     let mut valid_source = Vec::with_capacity(source.len());
     for (p, s) in patterns.into_iter().zip(source) {
-        match regex::Regex::new(&p) {
+        match regex::RegexBuilder::new(&p).size_limit(size_limit).build() {
             Ok(_) => {
                 valid_patterns.push(p);
                 valid_source.push(s);
@@ -1610,34 +1631,47 @@ fn compile_regexes(
     if valid_patterns.is_empty() {
         return None;
     }
-    if let Ok(set) = regex::RegexSet::new(&valid_patterns) {
+    if let Ok(set) = build_regex_set(&valid_patterns, size_limit) {
         return Some(Arc::new(Regexes {
             set,
             source: valid_source,
             patterns: valid_patterns,
         }));
     }
-    // Combined set still failed (e.g. compiled size limit): keep as many valid patterns as fit.
-    let mut kept_patterns = Vec::new();
-    let mut kept_source = Vec::new();
-    for (p, s) in valid_patterns.into_iter().zip(valid_source) {
-        kept_patterns.push(p);
-        if regex::RegexSet::new(&kept_patterns).is_ok() {
-            kept_source.push(s);
-        } else {
-            let dropped = kept_patterns.pop().unwrap();
-            let list = sources.get(s).map(|x| x.name.as_str()).unwrap_or("?");
-            tracing::warn!(list, pattern = %dropped, "skipping oversized blocklist regex");
+    // Combined set still failed (compiled size limit): binary-search (O(log N) compiles) for the
+    // largest prefix that fits within `size_limit`.
+    let mut lo = 1usize;
+    let mut hi = valid_patterns.len() - 1;
+    let mut best_set: Option<regex::RegexSet> = None;
+    let mut best_len = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        match build_regex_set(&valid_patterns[..mid], size_limit) {
+            Ok(set) => {
+                best_set = Some(set);
+                best_len = mid;
+                lo = mid + 1;
+            }
+            Err(_) => {
+                hi = mid - 1;
+            }
         }
     }
-    (!kept_patterns.is_empty()).then(|| {
-        let set = regex::RegexSet::new(&kept_patterns).expect("validated subset");
-        Arc::new(Regexes {
-            set,
-            source: kept_source,
-            patterns: kept_patterns,
-        })
-    })
+    let skipped = valid_patterns.len() - best_len;
+    tracing::warn!(
+        kept = best_len,
+        skipped,
+        size_limit,
+        "combined blocklist regex set exceeded size limit; truncated to largest fitting prefix"
+    );
+    let set = best_set?;
+    valid_patterns.truncate(best_len);
+    valid_source.truncate(best_len);
+    Some(Arc::new(Regexes {
+        set,
+        source: valid_source,
+        patterns: valid_patterns,
+    }))
 }
 
 /// Merge `base`'s table (minus replaced lists and old group rules) with new list entries and
@@ -3066,5 +3100,43 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_regexes_binary_searches_largest_fitting_prefix() {
+        let sources = vec![Source {
+            name: "test-list".into(),
+            kind: SourceKind::List,
+        }];
+        // Each pattern compiles cleanly individually, and together they exceed a tight limit.
+        let patterns: Vec<String> = (0..64)
+            .map(|i| format!(r"^ad{i}-[a-z0-9]{{2,6}}\.tracker{i}\.example$"))
+            .collect();
+        let source = vec![0usize; patterns.len()];
+
+        // Pick a tight limit where the first pattern fits, the full set fails, and an exact
+        // maximal prefix exists.
+        let tight_limit = 64 * 1024;
+        assert!(build_regex_set(&patterns[..1], tight_limit).is_ok());
+        assert!(build_regex_set(&patterns, tight_limit).is_err());
+
+        let compiled = compile_regexes_with_limit(patterns.clone(), source, &sources, tight_limit)
+            .expect("non-empty prefix must compile");
+        let kept = compiled.patterns.len();
+        assert!(kept > 0 && kept < patterns.len(), "kept={kept}");
+        assert_eq!(compiled.patterns, patterns[..kept]);
+        assert_eq!(compiled.source.len(), kept);
+
+        // Verify maximality: kept fits and kept + 1 does not.
+        assert!(build_regex_set(&patterns[..kept], tight_limit).is_ok());
+        assert!(build_regex_set(&patterns[..=kept], tight_limit).is_err());
+
+        // Verify matching works for a kept pattern and not for a dropped one.
+        assert!(compiled.set.is_match("ad0-ab1.tracker0.example"));
+        assert!(
+            !compiled
+                .set
+                .is_match(&format!("ad{kept}-ab1.tracker{kept}.example"))
+        );
     }
 }

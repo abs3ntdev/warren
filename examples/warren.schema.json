@@ -430,7 +430,7 @@
           }
         },
         "cors_origins": {
-          "description": "Origins allowed by CORS (`Access-Control-Allow-Origin`). Empty = CORS off (same-origin only).",
+          "description": "Explicit origins allowed by CORS (`Access-Control-Allow-Origin`), e.g.\n`https://warren.example.com` or `http://localhost:5173`. Wildcards (`*`) are rejected.\nEmpty = CORS off (same-origin only).",
           "type": "array",
           "default": [],
           "items": {
@@ -831,6 +831,7 @@
           "minimum": 0
         },
         "max_ttl": {
+          "description": "Maximum cached TTL in seconds (`0` = unlimited).",
           "type": "integer",
           "format": "uint32",
           "default": 86400,

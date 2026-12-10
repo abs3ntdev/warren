@@ -746,12 +746,18 @@ fn base32hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Maximum NSEC3 hash iterations accepted per RFC 9276 §3.2.
+const MAX_NSEC3_ITERATIONS: u16 = 150;
+
 fn hash_name_to_nsec3_label(
     alg: Nsec3HashAlgorithm,
     salt: &[u8],
     iterations: u16,
     name: &Name,
 ) -> Result<Label> {
+    if iterations > MAX_NSEC3_ITERATIONS {
+        bail!("NSEC3 iteration count {iterations} exceeds RFC 9276 limit {MAX_NSEC3_ITERATIONS}");
+    }
     let digest = alg
         .hash(salt, name, iterations)
         .map_err(|e| anyhow!("hashing NSEC3 owner {name}: {e}"))?;
@@ -849,6 +855,15 @@ fn has_secure_insecure_delegation_proof(
     let salt = first_nsec3.salt();
     let iterations = first_nsec3.iterations();
     let parent_zone = nsec3s[0].0.name.base_name();
+    if iterations > MAX_NSEC3_ITERATIONS {
+        tracing::debug!(
+            zone = %parent_zone,
+            iterations,
+            limit = MAX_NSEC3_ITERATIONS,
+            "rejecting NSEC3 proof with excessive iteration count"
+        );
+        return false;
+    }
     if nsec3s.iter().any(|(r, n)| {
         n.hash_algorithm() != alg
             || n.salt() != salt
@@ -1679,6 +1694,68 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         assert_eq!(
             label,
             Label::from_ascii("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom").unwrap()
+        );
+    }
+
+    #[test]
+    fn nsec3_excessive_iterations_rejected_without_hashing() {
+        use hickory_resolver::net::NoRecords;
+
+        let zone = Name::from_ascii("high-iter.example.").unwrap();
+        let parent = Name::from_ascii("example.").unwrap();
+
+        // Exactly at the RFC 9276 cap (150) is allowed; above it is rejected immediately.
+        assert!(
+            hash_name_to_nsec3_label(Nsec3HashAlgorithm::SHA1, &[], MAX_NSEC3_ITERATIONS, &zone)
+                .is_ok()
+        );
+        assert!(
+            hash_name_to_nsec3_label(
+                Nsec3HashAlgorithm::SHA1,
+                &[],
+                MAX_NSEC3_ITERATIONS + 1,
+                &zone
+            )
+            .is_err()
+        );
+
+        let t0 = Instant::now();
+        assert!(hash_name_to_nsec3_label(Nsec3HashAlgorithm::SHA1, &[], u16::MAX, &zone).is_err());
+
+        // Construct a Secure opt-out NSEC3 with iterations = 65535 covering the entire hash space.
+        let owner_name =
+            Name::from_ascii(format!("00000000000000000000000000000000.{parent}")).unwrap();
+        let mut nsec3_rec = Record::from_rdata(
+            owner_name,
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC3(
+                NSEC3::try_new(
+                    Nsec3HashAlgorithm::SHA1,
+                    true,
+                    u16::MAX,
+                    vec![],
+                    vec![0xff; 20],
+                    std::iter::empty(),
+                )
+                .unwrap(),
+            )),
+        );
+        nsec3_rec.proof = Proof::Secure;
+        let ds_query = Query::query(zone.clone(), RecordType::DS);
+        let mut nr = NoRecords::new(ds_query, ResponseCode::NoError);
+        nr.authorities = Some(vec![nsec3_rec].into());
+
+        let result = classify_ds_result(
+            &zone,
+            &Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(
+                nr,
+            )))),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(result, DsCheck::Inconclusive);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "NSEC3 with 65535 iterations should return immediately without hashing, took {elapsed:?}"
         );
     }
 

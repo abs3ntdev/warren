@@ -22,9 +22,11 @@ use warren_pipeline::{Resolver, SyncWireOutcome, WireResponse};
 
 const MAX_UDP_INFLIGHT: usize = 4096;
 const MAX_TCP_CONNS: usize = 1024;
+const MAX_TCP_CONNS_PER_IP: usize = 32;
 const TCP_MAX_INFLIGHT: usize = 64;
 const SSE_CHANNEL_CAPACITY: usize = 512;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_IDLE_TIMEOUT_BUSY: Duration = Duration::from_secs(5);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Optional HTTP server hook invoked when `server.http_listen` is bound.
@@ -1096,19 +1098,94 @@ async fn write_tcp_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, resp: &[u8]) 
     matches!(res, Ok(Ok(())))
 }
 
+/// Tracks active TCP connections per client IP so a single host cannot exhaust the global cap.
+struct PerIpTcpLimiter {
+    counts: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+    max_per_ip: usize,
+}
+
+struct PerIpTcpGuard {
+    limiter: Arc<PerIpTcpLimiter>,
+    ip: IpAddr,
+}
+
+impl PerIpTcpLimiter {
+    fn new(max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_per_ip,
+        })
+    }
+
+    fn normalize_ip(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            c => c,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PerIpTcpGuard> {
+        let ip = Self::normalize_ip(ip);
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(PerIpTcpGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for PerIpTcpGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            if *count <= 1 {
+                counts.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+fn tcp_idle_timeout(global_sem: &Semaphore) -> Duration {
+    // RFC 7766 §6.2.3: shorten idle timeout under load when active connections exceed half the cap.
+    if global_sem.available_permits() < MAX_TCP_CONNS / 2 {
+        TCP_IDLE_TIMEOUT_BUSY
+    } else {
+        TCP_IDLE_TIMEOUT
+    }
+}
+
 async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver<bool>) {
     let sem = Arc::new(Semaphore::new(MAX_TCP_CONNS));
+    let per_ip = PerIpTcpLimiter::new(MAX_TCP_CONNS_PER_IP);
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             r = l.accept() => {
                 let Ok((s, peer)) = r else { continue };
+                let Some(ip_guard) = per_ip.try_acquire(peer.ip()) else {
+                    drop(s);
+                    continue;
+                };
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(ip_guard);
                     drop(s);
                     continue;
                 };
                 let resolver = resolver.clone();
+                let global_sem = Arc::clone(&sem);
                 tokio::spawn(async move {
+                    let _ip_guard = ip_guard;
                     let _permit = permit;
                     // RFC 7766 §6.2.1.1: pipeline queries concurrently and write responses
                     // out-of-order as soon as each query resolves. Multi-frame AXFR/IXFR
@@ -1138,7 +1215,8 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                         if wtx.is_closed() {
                             break;
                         }
-                        let Ok(Ok(len)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_u16()).await else {
+                        let idle_timeout = tcp_idle_timeout(&global_sem);
+                        let Ok(Ok(len)) = tokio::time::timeout(idle_timeout, reader.read_u16()).await else {
                             break;
                         };
                         if len < 12 {
@@ -1160,7 +1238,14 @@ async fn serve_tcp(l: TcpListener, resolver: Resolver, mut stop: watch::Receiver
                         tokio::spawn(async move {
                             let _q_permit = q_permit;
                             if resolver.zones().is_active() && Resolver::is_transfer_query(&buf) {
-                                if let Some(frames) = resolver.handle_transfer(peer.ip(), &buf) {
+                                let ip = peer.ip();
+                                let frames = tokio::task::spawn_blocking(move || {
+                                    resolver.handle_transfer(ip, &buf)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(frames) = frames {
                                     let _ = wtx.send(TcpOut::Batch(frames)).await;
                                 }
                                 return;
@@ -2003,5 +2088,67 @@ mod tests {
         let rec_out = render_metrics_with(&m, Some(&rec_resolver), &[], "h", 0);
         assert!(rec_out.contains("warren_recursor_queries_total 0\n"));
         assert!(rec_out.contains("warren_recursor_ipv4_only 1\n"));
+    }
+
+    #[test]
+    fn per_ip_tcp_limiter_enforces_cap_isolates_peers_and_decrements_on_drop() {
+        let limiter = PerIpTcpLimiter::new(MAX_TCP_CONNS_PER_IP);
+        let ip_a: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip_a_mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let ip_b: IpAddr = "192.0.2.11".parse().unwrap();
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_TCP_CONNS_PER_IP {
+            guards.push(
+                limiter
+                    .try_acquire(ip_a)
+                    .expect("connections up to cap must succeed"),
+            );
+        }
+        assert!(
+            limiter.try_acquire(ip_a).is_none(),
+            "connection #33 from the same IP must be rejected"
+        );
+        assert!(
+            limiter.try_acquire(ip_a_mapped).is_none(),
+            "IPv4-mapped IPv6 form of capped IP must share the same bucket"
+        );
+
+        let guard_b = limiter
+            .try_acquire(ip_b)
+            .expect("different IP must remain allowed while ip_a is capped");
+
+        // Dropping one guard frees one slot for ip_a.
+        guards.pop();
+        let replacement = limiter
+            .try_acquire(ip_a)
+            .expect("slot must be available after dropping a guard");
+        assert!(limiter.try_acquire(ip_a).is_none());
+
+        drop(replacement);
+        drop(guards);
+        drop(guard_b);
+        assert!(
+            limiter.counts.lock().unwrap().is_empty(),
+            "map entry must be pruned once all connections for an IP close"
+        );
+    }
+
+    #[test]
+    fn adaptive_tcp_idle_timeout_drops_under_load() {
+        let sem = Semaphore::new(MAX_TCP_CONNS);
+        assert_eq!(tcp_idle_timeout(&sem), TCP_IDLE_TIMEOUT);
+
+        // Exactly half active => available_permits == MAX_TCP_CONNS / 2 => still normal timeout.
+        let half = sem.try_acquire_many((MAX_TCP_CONNS / 2) as u32).unwrap();
+        assert_eq!(tcp_idle_timeout(&sem), TCP_IDLE_TIMEOUT);
+
+        // One more connection pushes active > half => short busy timeout.
+        let one_more = sem.try_acquire().unwrap();
+        assert_eq!(tcp_idle_timeout(&sem), TCP_IDLE_TIMEOUT_BUSY);
+
+        drop(one_more);
+        drop(half);
+        assert_eq!(tcp_idle_timeout(&sem), TCP_IDLE_TIMEOUT);
     }
 }

@@ -49,7 +49,7 @@ async fn test_default_and_custom_resolvers_reuse_one_client() {
         for domain in ["github.com", "quad9.net"] {
             let ips = client.lookup(domain).await.unwrap();
             println!("{domain} => {ips:?}");
-            assert!(!ips.is_empty());
+            assert_ne!(ips, Vec::<IpAddr>::new());
         }
     }
 }
@@ -118,7 +118,7 @@ async fn test_lookup_through_anonymizing_relays() {
         )
         .build();
     match client.lookup("github.com").await {
-        Ok(ips) => assert!(!ips.is_empty()),
+        Ok(ips) => assert_ne!(ips, Vec::<IpAddr>::new()),
         Err(e) if is_network_failure(&e) => println!("skipping (relay unreachable): {e}"),
         Err(e) => panic!("relayed lookup failed: {e}"),
     }

@@ -37,6 +37,14 @@ use bindings::warren::plugin::{host, kv, types};
 /// Epoch tick used for CPU deadlines (hot-hook deadlines round up to this granularity).
 pub(crate) const TICK: Duration = Duration::from_millis(1);
 
+/// Generous finite default fuel budget when `limits.fuel` is unset, ensuring infinite loops trap
+/// cleanly without tripping legitimate plugins or short epoch-timeout tests.
+pub(crate) const DEFAULT_BG_FUEL: u64 = 10_000_000_000;
+/// Maximum number of WebAssembly tables per plugin store (guards against table-grow OOM).
+pub(crate) const MAX_WASM_TABLES: usize = 16;
+/// Maximum elements per WebAssembly table in a plugin store (guards against table-grow OOM).
+pub(crate) const MAX_WASM_TABLE_ELEMENTS: usize = 100_000;
+
 /// Shared engine: async, fuel metering and epoch interruption enabled.
 pub fn engine() -> &'static Engine {
     static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
@@ -341,6 +349,32 @@ pub fn validate_config(schema: &serde_json::Value, config: &serde_json::Value) -
     Ok(())
 }
 
+/// Returns `true` if `ip` is a loopback, private, link-local, unspecified, broadcast, or
+/// multicast address that a plugin HTTP hostname must not resolve to (SSRF / DNS-rebinding guard).
+pub(crate) fn is_forbidden_resolved_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.octets()[0] == 0
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_resolved_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+        }
+    }
+}
+
 impl WasiHttpHooks for AllowList {
     fn send_request(
         &mut self,
@@ -376,16 +410,65 @@ impl WasiHttpHooks for AllowList {
             }
             return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
         }
-        if let Some(mode) = self.tls_mode(request.uri()) {
-            return Box::new(super::tls_pin::send(request, options, mode));
-        }
+        let Some(auth) = request.uri().authority() else {
+            return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestUriInvalid) });
+        };
+        let is_https = match request.uri().scheme() {
+            Some(s) if *s == http::uri::Scheme::HTTPS => true,
+            Some(s) if *s == http::uri::Scheme::HTTP => false,
+            _ => {
+                return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestUriInvalid) });
+            }
+        };
+        let host = auth
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = auth.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+        let tls = if is_https {
+            match self.tls_mode(request.uri()) {
+                Some(mode) => super::tls_pin::TransportTls::Custom(mode),
+                None => super::tls_pin::TransportTls::WebPki,
+            }
+        } else {
+            super::tls_pin::TransportTls::None
+        };
         Box::new(async move {
-            use http_body_util::BodyExt;
-            let (res, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
-            Ok((
-                res.map(BodyExt::boxed_unsync),
-                Box::new(io) as Box<dyn Future<Output = _> + Send>,
-            ))
+            let ct = options
+                .and_then(|o| o.connect_timeout)
+                .unwrap_or(Duration::from_secs(30));
+            let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+                // Literal IP already matched `capabilities.allow_http` explicitly (e.g. LAN
+                // appliances or loopback test servers).
+                vec![std::net::SocketAddr::new(ip, port)]
+            } else {
+                let resolved =
+                    tokio::time::timeout(ct, tokio::net::lookup_host((host.as_str(), port)))
+                        .await
+                        .map_err(|_| wasmtime_wasi_http::Error::ConnectionTimeout)?
+                        .map_err(wasmtime_wasi_http::Error::Connect)?;
+                let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+                if addrs.is_empty() {
+                    return Err(wasmtime_wasi_http::Error::Connect(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "hostname resolved to no addresses",
+                    )));
+                }
+                for sa in &addrs {
+                    if is_forbidden_resolved_ip(sa.ip()) {
+                        tracing::warn!(
+                            target: "warren::plugin",
+                            host = %host,
+                            resolved_ip = %sa.ip(),
+                            "plugin http request denied (hostname resolved to forbidden private/local IP)"
+                        );
+                        return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
+                    }
+                }
+                addrs
+            };
+            super::tls_pin::send_pinned(request, options, addrs, tls).await
         })
     }
 }
@@ -442,7 +525,23 @@ impl PluginEnv {
                     self.base_dir.join(f)
                 };
                 std::fs::read_to_string(&p)
-                    .map_err(|e| tracing::warn!(target: "warren::plugin", plugin = %self.name, "secret {name}: reading {}: {e}", p.display()))
+                    .map_err(|e| {
+                        tracing::debug!(
+                            target: "warren::plugin",
+                            plugin = %self.name,
+                            secret = %name,
+                            path = %p.display(),
+                            error = %e,
+                            "plugin secret file read failed"
+                        );
+                        tracing::warn!(
+                            target: "warren::plugin",
+                            plugin = %self.name,
+                            secret = %name,
+                            kind = ?e.kind(),
+                            "failed to load plugin secret"
+                        );
+                    })
                     .ok()?
             }
             (None, Some(e)) => std::env::var(e).ok()?,
@@ -499,21 +598,44 @@ impl PluginEnv {
         if text.len() > 16 << 20 {
             return Err("kv store exceeds 16 MiB".into());
         }
-        // Persist atomically before committing in memory so write failures never diverge state.
+        // Persist atomically with private permissions before committing in memory so write
+        // failures never diverge state and KV data is never exposed to other local users.
         let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            let tmp = path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, &text) {
+            use std::io::Write as _;
+            static KV_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+            let dir = path.parent().unwrap();
+            create_dir_private(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let seq = KV_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!(".kv.{}.{seq}.tmp", std::process::id()));
+            let mut f = create_private_file(&tmp)?;
+            if let Err(e) = f.write_all(&text).and_then(|_| f.sync_all()) {
+                drop(f);
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
+            drop(f);
             if let Err(e) = std::fs::rename(&tmp, path) {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
             Ok(())
         };
-        write().map_err(|e| format!("kv write: {e}"))?;
+        write().map_err(|e| {
+            tracing::warn!(
+                target: "warren::plugin",
+                plugin = %self.name,
+                path = %path.display(),
+                error = %e,
+                "plugin kv persistence failed"
+            );
+            format!("kv write failed: {}", e.kind())
+        })?;
         *m = next;
         Ok(())
     }
@@ -1178,13 +1300,15 @@ impl Instance {
             limits: StoreLimitsBuilder::new()
                 .memory_size((self.cfg.limits.memory_mb as usize) << 20)
                 .instances(64)
+                .tables(MAX_WASM_TABLES)
+                .table_elements(MAX_WASM_TABLE_ELEMENTS)
                 .trap_on_grow_failure(true)
                 .build(),
             plugin: self.env.clone(),
         };
         let mut store = Store::new(engine(), state);
         store.limiter(|s| &mut s.limits);
-        store.set_fuel(self.cfg.limits.fuel.unwrap_or(u64::MAX))?;
+        store.set_fuel(self.cfg.limits.fuel.unwrap_or(DEFAULT_BG_FUEL))?;
         let ticks = self
             .cfg
             .limits
@@ -1493,6 +1617,81 @@ mod tests {
             "must refuse to write .cwasm into world-writable dir"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forbidden_resolved_ips_are_rejected_and_public_ips_allowed() {
+        for bad in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(
+                is_forbidden_resolved_ip(ip),
+                "expected {bad} to be rejected as forbidden resolved IP"
+            );
+        }
+
+        for good in [
+            "93.184.216.34",
+            "1.1.1.1",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            let ip: IpAddr = good.parse().unwrap();
+            assert!(
+                !is_forbidden_resolved_ip(ip),
+                "expected public IP {good} to be allowed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kv_update_creates_private_dir_and_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "warren-kv-perms-{}-{}",
+            std::process::id(),
+            super::super::bg::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let kv_dir = root.join("plugins").join("kvperm");
+        let kv_file = kv_dir.join("kv.json");
+        let env = PluginEnv {
+            name: "kvperm".into(),
+            secrets: Default::default(),
+            base_dir: root.clone(),
+            kv_file: Some(kv_file.clone()),
+            kv: Mutex::new(None),
+        };
+        env.kv_update(|m| {
+            m.insert("token".into(), "secret".into());
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&kv_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&kv_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

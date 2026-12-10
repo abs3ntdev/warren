@@ -626,6 +626,69 @@ async fn api_disabled_without_tokens() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cors_never_reflects_origin_on_wildcard() {
+    let d = tmp("cors-wildcard");
+    let path = d.join("w.jsonc");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{
+  "server": {{"listen": ["127.0.0.1:0"], "http_listen": null, "control_socket": "{0}/c.sock", "state_dir": "{0}"}}
+}}"#,
+            d.display()
+        ),
+    )
+    .unwrap();
+    // Bypass config-load validation to verify defense-in-depth inside `cors_headers`.
+    let mut cfg = Config::load(&path).unwrap();
+    cfg.api.cors_origins = vec!["*".into(), "https://ui.example".into()];
+    let s = AppState::new(crate::start_server(cfg, None, None).await.unwrap());
+    assert!(
+        cors_headers(&s, Some("https://evil.example")).is_empty(),
+        "wildcard `*` must never reflect arbitrary origins"
+    );
+    assert!(
+        cors_headers(&s, Some("*")).is_empty(),
+        "literal `*` origin must never match wildcard entry"
+    );
+    let exact = cors_headers(&s, Some("https://ui.example"));
+    assert!(
+        exact
+            .iter()
+            .any(|(k, v)| *k == "access-control-allow-origin" && v == "https://ui.example"),
+        "{exact:?}"
+    );
+    s.server.shutdown().await;
+    std::fs::remove_dir_all(d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_server_rejects_short_session_secret() {
+    let d = tmp("short-sess");
+    std::fs::write(d.join("session.key"), "short-secret\n").unwrap();
+    let path = d.join("w.jsonc");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{
+  "server": {{"listen": ["127.0.0.1:0"], "http_listen": null, "control_socket": "{0}/c.sock", "state_dir": "{0}"}},
+  "api": {{"session_secret": {{"file": "session.key"}}}}
+}}"#,
+            d.display()
+        ),
+    )
+    .unwrap();
+    let err = crate::start_server(Config::load(&path).unwrap(), Some(path), None)
+        .await
+        .err()
+        .expect("short session_secret must fail startup");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("32 bytes"), "{msg}");
+    assert!(!msg.contains("session.key"), "{msg}");
+    std::fs::remove_dir_all(d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn groups_allow_lists_rewrites_edit_config_preserving_comments() {
     let (d, s) = setup("groups").await;
     let path = d.join("warren.jsonc");

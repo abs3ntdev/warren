@@ -89,6 +89,12 @@ struct Claims {
     pv: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sub: Option<String>,
+    /// Verified email from the OIDC ID token (`email_verified == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    /// Explicitly configured custom `username_claim` `(claim_name, value)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cid: Option<(String, String)>,
 }
 
 pub struct Auth {
@@ -142,7 +148,10 @@ pub fn read_secret(s: &SecretSource, base_dir: &Path, what: &str) -> Option<Stri
                 base_dir.join(f)
             };
             std::fs::read_to_string(&p)
-                .map_err(|e| tracing::warn!("{what}: reading {}: {e}", p.display()))
+                .map_err(|e| {
+                    tracing::warn!("{what}: failed to read secret file ({})", e.kind());
+                    tracing::debug!("{what}: reading {}: {e}", p.display());
+                })
                 .ok()
         }
         (None, Some(e)) => std::env::var(e)
@@ -309,15 +318,36 @@ fn pv(hash: &str) -> String {
 }
 
 impl Auth {
+    /// Fail-closed empty auth state (no tokens, users, or OIDC; management API stays disabled).
+    pub fn disabled() -> Self {
+        Self {
+            tokens: vec![],
+            users: vec![],
+            keys: Keys::process(),
+            ttl: Duration::from_secs(60),
+            oidc: None,
+            max_failures: 1,
+            lockout: Duration::from_secs(1),
+            revoked_file: None,
+        }
+    }
+
     /// Resolve token secrets and the session key. Tokens whose secret is missing or empty are
     /// skipped with a warning (the token value itself is never logged).
-    pub fn new(cfg: &ApiConfig, base_dir: &Path) -> Self {
+    ///
+    /// Fails closed with an error if `api.session_secret` is configured but unreadable, empty,
+    /// or shorter than 32 bytes after trimming.
+    pub fn new(cfg: &ApiConfig, base_dir: &Path) -> anyhow::Result<Self> {
         Self::with_state_dir(cfg, base_dir, None)
     }
 
     /// Like [`Auth::new`], also loading/persisting `state_dir/revoked_sessions.json` when a
     /// shared `api.session_secret` is configured so restarts do not resurrect logged-out sessions.
-    pub fn with_state_dir(cfg: &ApiConfig, base_dir: &Path, state_dir: Option<&Path>) -> Self {
+    pub fn with_state_dir(
+        cfg: &ApiConfig,
+        base_dir: &Path,
+        state_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let mut tokens = vec![];
         for t in &cfg.tokens {
             if let Some(v) = read_secret(&t.secret, base_dir, &format!("api token {}", t.name)) {
@@ -340,17 +370,15 @@ impl Auth {
                 pv: pv(&u.password_hash),
             })
             .collect();
-        let keys = match cfg
-            .session_secret
-            .as_ref()
-            .and_then(|s| read_secret(s, base_dir, "api.session_secret"))
-        {
-            Some(s) if s.len() >= 32 => Keys::derive(s.as_bytes(), true),
-            Some(_) => {
-                tracing::warn!(
-                    "api.session_secret is shorter than 32 bytes, using a random node-local key"
-                );
-                Keys::process()
+        let keys = match cfg.session_secret.as_ref() {
+            Some(src) => {
+                let Some(s) = read_secret(src, base_dir, "api.session_secret") else {
+                    anyhow::bail!("api.session_secret is configured but unreadable or empty");
+                };
+                if s.len() < 32 {
+                    anyhow::bail!("api.session_secret must be at least 32 bytes");
+                }
+                Keys::derive(s.as_bytes(), true)
             }
             None => Keys::process(),
         };
@@ -367,7 +395,7 @@ impl Auth {
         } else {
             None
         };
-        Self {
+        Ok(Self {
             tokens,
             users,
             keys,
@@ -376,7 +404,7 @@ impl Auth {
             max_failures: cfg.login_max_failures.max(1),
             lockout: Duration::from_secs(cfg.login_lockout_secs.max(1)),
             revoked_file,
-        }
+        })
     }
 
     /// No way to authenticate: the API stays disabled (`404`).
@@ -433,14 +461,18 @@ impl Auth {
             }
             AuthMethod::Oidc => {
                 let o = self.oidc.as_ref()?;
-                if !o.cfg.allowed_users.is_empty()
-                    && !o
-                        .cfg
-                        .allowed_users
-                        .iter()
-                        .any(|a| a == &c.u || c.sub.as_deref() == Some(a.as_str()))
-                {
-                    return None;
+                if !o.cfg.allowed_users.is_empty() {
+                    let allowed = o.cfg.allowed_users.iter().any(|a| {
+                        c.sub.as_deref() == Some(a.as_str())
+                            || c.email.as_deref() == Some(a.as_str())
+                            || (crate::oidc::is_custom_username_claim(&o.cfg.username_claim)
+                                && c.cid.as_ref().is_some_and(|(claim, val)| {
+                                    claim == &o.cfg.username_claim && val == a
+                                }))
+                    });
+                    if !allowed {
+                        return None;
+                    }
                 }
                 c.r
             }
@@ -467,18 +499,39 @@ impl Auth {
 
     /// Mint a signed session token.
     pub fn issue(&self, user: &str, role: ApiRole, method: AuthMethod) -> (String, Principal) {
-        self.issue_with_sub(user, None, role, method)
+        self.issue_with_claims(user, None, None, None, role, method)
     }
 
     /// Mint a signed OIDC session token carrying the provider `sub` claim.
     pub fn issue_oidc(&self, user: &str, sub: &str, role: ApiRole) -> (String, Principal) {
-        self.issue_with_sub(user, Some(sub.to_string()), role, AuthMethod::Oidc)
+        self.issue_with_claims(
+            user,
+            Some(sub.to_string()),
+            None,
+            None,
+            role,
+            AuthMethod::Oidc,
+        )
     }
 
-    fn issue_with_sub(
+    /// Mint a signed OIDC session token carrying immutable/verified identity claims.
+    pub fn issue_oidc_login(&self, login: &crate::oidc::OidcLogin) -> (String, Principal) {
+        self.issue_with_claims(
+            &login.user,
+            Some(login.sub.clone()),
+            login.verified_email.clone(),
+            login.custom_claim.clone(),
+            login.role,
+            AuthMethod::Oidc,
+        )
+    }
+
+    fn issue_with_claims(
         &self,
         user: &str,
         sub: Option<String>,
+        email: Option<String>,
+        cid: Option<(String, String)>,
         role: ApiRole,
         method: AuthMethod,
     ) -> (String, Principal) {
@@ -504,6 +557,8 @@ impl Auth {
             jti: random_hex(16),
             pv,
             sub,
+            email,
+            cid,
         };
         let tok = format!(
             "ws1.{}",
@@ -761,7 +816,8 @@ mod tests {
                 password_hash: h.clone(),
             }]),
             Path::new("."),
-        );
+        )
+        .unwrap();
         assert_eq!(
             a.verify_login("alice", "pw1"),
             Some((ApiRole::Admin, AuthMethod::Password))
@@ -793,7 +849,8 @@ mod tests {
                 password_hash: hash_password("pw2").unwrap(),
             }]),
             Path::new("."),
-        );
+        )
+        .unwrap();
         assert_eq!(a2.check(Some(&format!("Bearer {tok}"))), None);
         // A demoted user's session drops to read.
         let a3 = Auth::new(
@@ -803,7 +860,8 @@ mod tests {
                 password_hash: h,
             }]),
             Path::new("."),
-        );
+        )
+        .unwrap();
         assert_eq!(
             a3.check(Some(&format!("Bearer {tok}"))).unwrap().role,
             ApiRole::Read
@@ -835,9 +893,15 @@ mod tests {
             env: None,
         });
         c.oidc = Some(oidc_cfg(vec![]));
-        let (n1, n2) = (Auth::new(&c, &d), Auth::new(&c, &d));
+        let (n1, n2) = (Auth::new(&c, &d).unwrap(), Auth::new(&c, &d).unwrap());
         assert!(n1.keys.shared);
-        let (tok, _) = n1.issue_oidc("pid-user", "sub-pid", ApiRole::Read);
+        let (tok, _) = n1.issue_oidc_login(&crate::oidc::OidcLogin {
+            user: "pid-user".into(),
+            sub: "sub-pid".into(),
+            verified_email: Some("pid@example.test".into()),
+            custom_claim: None,
+            role: ApiRole::Read,
+        });
         assert_eq!(
             n2.check(Some(&format!("Bearer {tok}"))).unwrap().user,
             "pid-user"
@@ -846,29 +910,100 @@ mod tests {
         let mut no_oidc = c.clone();
         no_oidc.oidc = None;
         assert_eq!(
-            Auth::new(&no_oidc, &d).check(Some(&format!("Bearer {tok}"))),
+            Auth::new(&no_oidc, &d)
+                .unwrap()
+                .check(Some(&format!("Bearer {tok}"))),
             None
         );
         // Restricting allowed_users invalidates OIDC sessions for users not listed.
         let mut restricted = c.clone();
         restricted.oidc = Some(oidc_cfg(vec!["other-user"]));
         assert_eq!(
-            Auth::new(&restricted, &d).check(Some(&format!("Bearer {tok}"))),
+            Auth::new(&restricted, &d)
+                .unwrap()
+                .check(Some(&format!("Bearer {tok}"))),
             None
+        );
+        // Mutable display username alone does NOT match allowed_users on session check.
+        let mut by_display_name = c.clone();
+        by_display_name.oidc = Some(oidc_cfg(vec!["pid-user"]));
+        assert_eq!(
+            Auth::new(&by_display_name, &d)
+                .unwrap()
+                .check(Some(&format!("Bearer {tok}"))),
+            None
+        );
+        // Verified email matches allowed_users on session check.
+        let mut by_email = c.clone();
+        by_email.oidc = Some(oidc_cfg(vec!["pid@example.test"]));
+        assert!(
+            Auth::new(&by_email, &d)
+                .unwrap()
+                .check(Some(&format!("Bearer {tok}")))
+                .is_some()
         );
         let mut allowed_by_sub = c.clone();
         allowed_by_sub.oidc = Some(oidc_cfg(vec!["sub-pid"]));
         assert!(
             Auth::new(&allowed_by_sub, &d)
+                .unwrap()
                 .check(Some(&format!("Bearer {tok}")))
                 .is_some()
         );
         // A node with another secret rejects it.
         std::fs::write(d.join("s.key"), "another-secret-another-secret-another").unwrap();
         assert_eq!(
-            Auth::new(&c, &d).check(Some(&format!("Bearer {tok}"))),
+            Auth::new(&c, &d)
+                .unwrap()
+                .check(Some(&format!("Bearer {tok}"))),
             None
         );
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn short_or_missing_session_secret_fails_closed_without_leaking_path() {
+        let d = std::env::temp_dir().join(format!(
+            "warren-auth-secret-failclosed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        let missing_path = d.join("secret-missing.key");
+        let mut c = cfg(vec![]);
+        c.session_secret = Some(SecretSource {
+            file: Some(missing_path.clone()),
+            env: None,
+        });
+        let err = Auth::new(&c, &d).err().expect("missing secret must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("secret-missing.key"),
+            "error must not leak filesystem path: {msg}"
+        );
+
+        let short_path = d.join("secret-short.key");
+        std::fs::write(&short_path, "too-short-key\n   ").unwrap();
+        c.session_secret = Some(SecretSource {
+            file: Some(short_path),
+            env: None,
+        });
+        let err = Auth::new(&c, &d).err().expect("short secret must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("32 bytes"), "{msg}");
+        assert!(
+            !msg.contains("secret-short.key"),
+            "error must not leak filesystem path: {msg}"
+        );
+
+        std::fs::write(d.join("secret-empty.key"), "   \n").unwrap();
+        c.session_secret = Some(SecretSource {
+            file: Some("secret-empty.key".into()),
+            env: None,
+        });
+        assert!(Auth::new(&c, &d).is_err());
+
         std::fs::remove_dir_all(d).ok();
     }
 
@@ -888,12 +1023,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let a1 = Auth::new(&c, &d);
+        let a1 = Auth::new(&c, &d).unwrap();
         let (tok, _) = a1.issue("bot", ApiRole::Admin, AuthMethod::Exchange);
         assert!(a1.authenticate(Some(&format!("Bearer {tok}"))).is_some());
         // Rotate the static token secret file (same token name, different secret).
         std::fs::write(d.join("bot.tok"), "secret-v2\n").unwrap();
-        let a2 = Auth::new(&c, &d);
+        let a2 = Auth::new(&c, &d).unwrap();
         assert_eq!(
             a2.authenticate(Some(&format!("Bearer {tok}"))),
             None,
@@ -918,7 +1053,7 @@ mod tests {
             env: None,
         });
         c.oidc = Some(oidc_cfg(vec![]));
-        let a1 = Auth::with_state_dir(&c, &d, Some(&d));
+        let a1 = Auth::with_state_dir(&c, &d, Some(&d)).unwrap();
         let (tok, _) = a1.issue_oidc("alice", "sub-alice", ApiRole::Admin);
         assert!(a1.check(Some(&format!("Bearer {tok}"))).is_some());
         assert!(a1.logout(Some(&format!("Bearer {tok}"))));
@@ -929,7 +1064,7 @@ mod tests {
         let claims: Claims = serde_json::from_slice(&a1.keys.open(false, body).unwrap()).unwrap();
         revoked().write().unwrap().remove(&claims.jti);
         assert!(a1.check(Some(&format!("Bearer {tok}"))).is_some());
-        let a2 = Auth::with_state_dir(&c, &d, Some(&d));
+        let a2 = Auth::with_state_dir(&c, &d, Some(&d)).unwrap();
         assert_eq!(
             a2.check(Some(&format!("Bearer {tok}"))),
             None,

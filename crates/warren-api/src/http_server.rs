@@ -133,8 +133,9 @@ pub fn upstreams_down(cfg: &warren_config::Config) -> Option<String> {
 }
 
 /// `GET /plugins/<name>/<method>?k=v&...` -> plugin `control.call(method, {"k": "v", ...})`.
-/// Restricted to `GET` and read-only methods (`crate::read_allowed`), and authenticated via
-/// `Authorization: Bearer <token>` whenever management API auth is configured.
+/// Disabled (`404`) when management API auth is not configured; otherwise restricted to `GET`,
+/// authenticated via `Authorization: Bearer <token>`, and limited to read-only methods
+/// (`crate::read_allowed`).
 pub async fn plugin_route(
     server: &Server,
     api: Option<&AppState>,
@@ -145,16 +146,19 @@ pub async fn plugin_route(
 ) -> HttpResponse {
     let json = "application/json";
     let err = |status, m: String| (status, json, serde_json::json!({ "error": m }).to_string());
+    let Some(api) = api.filter(|a| a.enabled()) else {
+        return err(
+            http::StatusCode::NOT_FOUND,
+            "management API disabled (no api.tokens, api.users or api.oidc configured)".into(),
+        );
+    };
     if *http_method != http::Method::GET {
         return err(
             http::StatusCode::METHOD_NOT_ALLOWED,
             "method not allowed; use GET".into(),
         );
     }
-    if let Some(api) = api
-        && api.enabled()
-        && api.auth().authenticate(authorization).is_none()
-    {
+    if api.auth().authenticate(authorization).is_none() {
         return err(
             http::StatusCode::UNAUTHORIZED,
             "missing or invalid bearer token".into(),
@@ -595,7 +599,7 @@ mod tests {
         }
 
         // Allowlisted read method passes gate and reaches plugin dispatch (404 not running).
-        let (st, _, _) = plugin_route(
+        let (st, _, body) = plugin_route(
             &server,
             Some(&api),
             &http::Method::GET,
@@ -605,6 +609,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, http::StatusCode::NOT_FOUND);
+        assert!(body.contains("not running"), "{body}");
 
         // Secret rotation on disk takes effect immediately after `server.reload()` even though
         // `ApiConfig` itself is unchanged.
@@ -621,18 +626,19 @@ mod tests {
                 .is_some()
         );
 
-        // Without API auth configured, GET + read_allowed is still enforced.
-        let (st, _, _) = plugin_route(
+        // Without API state / auth configured, `/plugins/*` is disabled (404).
+        let (st, _, body) = plugin_route(
             &server,
             None,
             &http::Method::GET,
-            "devices/forget",
+            "insights/summary",
             None,
             None,
         )
         .await;
-        assert_eq!(st, http::StatusCode::FORBIDDEN);
-        let (st, _, _) = plugin_route(
+        assert_eq!(st, http::StatusCode::NOT_FOUND);
+        assert!(body.contains("disabled"), "{body}");
+        let (st, _, body) = plugin_route(
             &server,
             None,
             &http::Method::POST,
@@ -641,7 +647,55 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st, http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(st, http::StatusCode::NOT_FOUND);
+        assert!(body.contains("disabled"), "{body}");
+
+        // Real HTTP server with no API auth configured returns 404 for `/plugins/*`.
+        let d_noauth = std::env::temp_dir().join(format!(
+            "warren-srv-plugroute-noauth-{}-{}",
+            std::process::id(),
+            crate::auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&d_noauth);
+        std::fs::create_dir_all(&d_noauth).unwrap();
+        let noauth_cfg = d_noauth.join("warren.jsonc");
+        std::fs::write(
+            &noauth_cfg,
+            format!(
+                r#"{{
+  "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/c.sock", "state_dir": "{d}" }},
+  "upstream": {{ "servers": ["udp://127.0.0.1:9"], "timeout_ms": 200 }},
+  "cache": {{ "enabled": false }}
+}}"#,
+                d = d_noauth.display()
+            ),
+        )
+        .unwrap();
+        let noauth_server =
+            crate::start_server(Config::load(&noauth_cfg).unwrap(), Some(noauth_cfg), None)
+                .await
+                .unwrap();
+        let noauth_api = crate::AppState::new(noauth_server.clone());
+        assert!(!noauth_api.enabled());
+        let (st, _, body) = plugin_route(
+            &noauth_server,
+            Some(&noauth_api),
+            &http::Method::GET,
+            "pg-querylog/search",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::NOT_FOUND);
+        assert!(body.contains("disabled"), "{body}");
+        let raw_resp = roundtrip(
+            noauth_server.http_addr.unwrap(),
+            &["GET /plugins/pg-querylog/search HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"],
+        )
+        .await;
+        assert!(raw_resp.starts_with("HTTP/1.1 404 "), "{raw_resp}");
+        noauth_server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&d_noauth);
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&d);

@@ -547,7 +547,9 @@ pub struct ApiConfig {
     pub tokens: Vec<ApiToken>,
     /// Lifetime of session tokens from `POST /api/v1/auth/login`.
     pub session_ttl_secs: u64,
-    /// Origins allowed by CORS (`Access-Control-Allow-Origin`). Empty = CORS off (same-origin only).
+    /// Explicit origins allowed by CORS (`Access-Control-Allow-Origin`), e.g.
+    /// `https://warren.example.com` or `http://localhost:5173`. Wildcards (`*`) are rejected.
+    /// Empty = CORS off (same-origin only).
     pub cors_origins: Vec<String>,
     /// Plugin serving `/querylog/*` (pg-querylog). Default: the first plugin named `querylog`
     /// or whose path/source mentions `pg-querylog`.
@@ -1002,6 +1004,7 @@ pub struct CacheConfig {
     pub enabled: bool,
     pub max_entries: u64,
     pub min_ttl: u32,
+    /// Maximum cached TTL in seconds (`0` = unlimited).
     pub max_ttl: u32,
     /// TTL for cached negative answers without SOA.
     pub negative_ttl: u32,
@@ -2090,10 +2093,19 @@ impl Config {
                 );
             }
         }
-        if let Some(s) = &self.api.session_secret
-            && s.file.is_some() == s.env.is_some()
-        {
-            bail!("api.session_secret: set exactly one of `file` or `env`");
+        for origin in &self.api.cors_origins {
+            validate_cors_origin(origin)?;
+        }
+        if let Some(s) = &self.api.session_secret {
+            if s.file.is_some() == s.env.is_some() {
+                bail!("api.session_secret: set exactly one of `file` or `env`");
+            }
+            if s.file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+                bail!("api.session_secret: `file` must not be empty");
+            }
+            if s.env.as_ref().is_some_and(|e| e.trim().is_empty()) {
+                bail!("api.session_secret: `env` must not be empty");
+            }
         }
         if let Some(o) = &self.api.oidc {
             if o.issuer.is_empty() || o.client_id.is_empty() || o.redirect_url.is_empty() {
@@ -3118,4 +3130,115 @@ mod zone_config_tests {
             );
         }
     }
+
+    #[test]
+    fn validates_api_cors_origins_and_session_secret() {
+        for ok_origin in [
+            "https://warren.example.com",
+            "https://warren.example.com:8443",
+            "http://localhost:5173",
+            "http://127.0.0.1:8053",
+            "http://[::1]:8053",
+            "http://ui.example",
+        ] {
+            let cfg = format!(r#"{{"api":{{"cors_origins":[{ok_origin:?}]}}}}"#);
+            Config::from_jsonc(&cfg, "ok.jsonc")
+                .unwrap_or_else(|e| panic!("expected valid cors_origin {ok_origin:?}: {e}"));
+        }
+
+        for bad_origin in [
+            "*",
+            "https://*.example.com",
+            "http://*",
+            "",
+            "null",
+            "example.com",
+            "https://",
+            "https://example.com/",
+            "https://example.com/path",
+            "https://user@example.com",
+            "https://example.com:0",
+            "https://example.com:notaport",
+            "http://[not-ipv6]:8053",
+        ] {
+            let cfg = format!(r#"{{"api":{{"cors_origins":[{bad_origin:?}]}}}}"#);
+            let err = Config::from_jsonc(&cfg, "bad.jsonc").expect_err(&format!(
+                "expected cors_origin {bad_origin:?} to be rejected"
+            ));
+            assert!(
+                format!("{err:#}").contains("api.cors_origins"),
+                "unexpected error for {bad_origin:?}: {err:#}"
+            );
+        }
+
+        for bad_secret in [
+            r#"{"api":{"session_secret":{}}}"#,
+            r#"{"api":{"session_secret":{"file":"a","env":"B"}}}"#,
+            r#"{"api":{"session_secret":{"file":""}}}"#,
+            r#"{"api":{"session_secret":{"env":"   "}}}"#,
+            r#"{"api":{"session_secret":"inline-secret"}}"#,
+        ] {
+            assert!(
+                Config::from_jsonc(bad_secret, "bad-secret.jsonc").is_err(),
+                "expected error for: {bad_secret}"
+            );
+        }
+    }
+}
+
+fn validate_cors_origin(origin: &str) -> Result<()> {
+    if origin.contains('*') {
+        bail!(
+            "api.cors_origins: wildcard origin {origin:?} is not allowed; specify explicit origins (e.g. `https://example.com`, or `http://localhost:5173` / `http://127.0.0.1:8053` / `http://[::1]:8053` for local dev)"
+        );
+    }
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        bail!(
+            "api.cors_origins: invalid origin {origin:?}; expected an explicit `https://` or `http://` origin (e.g. `https://example.com`, or `http://localhost:5173` for local dev)"
+        );
+    };
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        bail!(
+            "api.cors_origins: invalid origin {origin:?}; must be `scheme://host[:port]` with no path, query, fragment, or whitespace"
+        );
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            bail!("api.cors_origins: invalid IPv6 host in origin {origin:?}");
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("api.cors_origins: invalid IPv6 host in origin {origin:?}");
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            bail!("api.cors_origins: invalid authority in origin {origin:?}");
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        bail!("api.cors_origins: missing host in origin {origin:?}");
+    }
+    if let Some(p) = port {
+        let parsed: u16 = p
+            .parse()
+            .map_err(|_| anyhow::anyhow!("api.cors_origins: invalid port in origin {origin:?}"))?;
+        if parsed == 0 {
+            bail!("api.cors_origins: port must be non-zero in origin {origin:?}");
+        }
+    }
+    Ok(())
 }

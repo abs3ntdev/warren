@@ -85,6 +85,17 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
+/// How TLS is configured for an outgoing plugin HTTP connection.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TransportTls {
+    /// Plaintext HTTP.
+    None,
+    /// Standard HTTPS verified against `webpki_roots`.
+    WebPki,
+    /// HTTPS with a per-host `tls_pins` or `insecure_tls` override.
+    Custom(TlsMode),
+}
+
 pub(crate) fn client_config(mode: TlsMode) -> rustls::ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -93,6 +104,24 @@ pub(crate) fn client_config(mode: TlsMode) -> rustls::ClientConfig {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier { mode, provider }))
         .with_no_client_auth()
+}
+
+fn default_client_config() -> Arc<rustls::ClientConfig> {
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("ring supports default versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    })
+    .clone()
 }
 
 type Io = Box<dyn Future<Output = Result<(), Error>> + Send>;
@@ -164,11 +193,14 @@ where
     }
 }
 
-/// Send one HTTPS request with `mode` verification (HTTP/1.1, same timeouts as wasmtime's sender).
-pub(crate) async fn send(
+/// Send one HTTP or HTTPS request directly to pre-validated `addrs` (avoiding any second DNS
+/// lookup so DNS rebinding cannot redirect the connection), using the original URI hostname for
+/// TLS SNI and the `Host` header.
+pub(crate) async fn send_pinned(
     mut req: http::Request<WasiBody>,
     options: Option<RequestOptions>,
-    mode: TlsMode,
+    addrs: Vec<std::net::SocketAddr>,
+    tls: TransportTls,
 ) -> Result<(http::Response<WasiBody>, Io), Error> {
     let auth = req
         .uri()
@@ -179,8 +211,8 @@ pub(crate) async fn send(
         .host()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_string();
-    let addr = format!("{}:{}", auth.host(), auth.port_u16().unwrap_or(443));
     let ct = options
         .and_then(|o| o.connect_timeout)
         .unwrap_or(Duration::from_secs(30));
@@ -190,27 +222,55 @@ pub(crate) async fn send(
     let bb = options
         .and_then(|o| o.between_bytes_timeout)
         .unwrap_or(Duration::from_secs(60));
-    let name = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ServerName::from(ip),
-        Err(_) => ServerName::try_from(host).map_err(|_| Error::HttpRequestUriInvalid)?,
-    };
     let connect = async {
-        let tcp = tokio::net::TcpStream::connect(&addr)
+        let tcp = tokio::net::TcpStream::connect(addrs.as_slice())
             .await
             .map_err(Error::Connect)?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(client_config(mode)))
-            .connect(name, tcp)
-            .await
-            .map_err(Error::Tls)?;
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
-            .await
-            .map_err(Error::from)
+        match tls {
+            TransportTls::None => {
+                let (sender, conn) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+                        .await
+                        .map_err(Error::from)?;
+                Ok::<_, Error>((
+                    sender,
+                    AbortOnDrop(Some(tokio::spawn(async move {
+                        conn.await.map_err(Error::from)
+                    }))),
+                ))
+            }
+            TransportTls::WebPki | TransportTls::Custom(_) => {
+                let name = match host.parse::<std::net::IpAddr>() {
+                    Ok(ip) => ServerName::from(ip),
+                    Err(_) => {
+                        ServerName::try_from(host).map_err(|_| Error::HttpRequestUriInvalid)?
+                    }
+                };
+                let cfg = match tls {
+                    TransportTls::Custom(mode) => Arc::new(client_config(mode)),
+                    TransportTls::WebPki => default_client_config(),
+                    TransportTls::None => unreachable!(),
+                };
+                let tls_stream = tokio_rustls::TlsConnector::from(cfg)
+                    .connect(name, tcp)
+                    .await
+                    .map_err(Error::Tls)?;
+                let (sender, conn) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls_stream))
+                        .await
+                        .map_err(Error::from)?;
+                Ok((
+                    sender,
+                    AbortOnDrop(Some(tokio::spawn(async move {
+                        conn.await.map_err(Error::from)
+                    }))),
+                ))
+            }
+        }
     };
-    let (mut sender, conn) = tokio::time::timeout(ct, connect)
+    let (mut sender, mut conn) = tokio::time::timeout(ct, connect)
         .await
         .map_err(|_| Error::ConnectionTimeout)??;
-    // Aborted automatically if request setup/send fails, times out, or the caller drops early.
-    let mut conn = AbortOnDrop(Some(tokio::spawn(conn)));
     let pq = req
         .uri()
         .path_and_query()
@@ -234,9 +294,8 @@ pub(crate) async fn send(
         let Some(h) = conn.0.take() else {
             return Ok(());
         };
-        let r = h.await;
-        match r {
-            Ok(r) => r.map_err(Error::from),
+        match h.await {
+            Ok(r) => r,
             Err(_) => Ok(()),
         }
     });

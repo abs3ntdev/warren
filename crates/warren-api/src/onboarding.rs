@@ -737,7 +737,7 @@ pub async fn download(state: &AppState, token: &str) -> ApiResult<ApiResponse> {
         let mut t = tokens().lock().unwrap();
         let now = Instant::now();
         t.retain(|_, (exp, _)| *exp > now);
-        t.get(token).map(|(_, r)| r.clone())
+        t.remove(token).map(|(_, r)| r)
     };
     let r = r.ok_or_else(|| {
         ApiError::new(
@@ -1264,6 +1264,9 @@ mod tests {
                 .len(),
             2
         );
+        // token is single-use: a second download with the same token is rejected
+        let dl2 = call(&s, "GET", &path, None, None).await;
+        assert_eq!(dl2.status, 410);
         let bad = call(
             &s,
             "GET",

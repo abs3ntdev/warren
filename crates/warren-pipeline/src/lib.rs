@@ -1092,6 +1092,9 @@ impl Resolver {
         if !rt.deny.is_empty() && rt.deny.iter().any(|n| n.contains(&client)) {
             return None;
         }
+        if !rt.acl.iter().any(|n| n.contains(&client)) {
+            return None;
+        }
         let req = Message::from_vec(raw).ok()?;
         if req.metadata.message_type != MessageType::Query
             || req.metadata.op_code != OpCode::Query
@@ -2714,12 +2717,6 @@ impl Resolver {
             );
             return Some(Outcome::Drop);
         }
-        if zones_active
-            && req.metadata.message_type == MessageType::Query
-            && matches!(req.metadata.op_code, OpCode::Update | OpCode::Notify)
-        {
-            return Some(self.handle_update_or_notify::<TRACE>(rt, client, req, raw_wire, meta));
-        }
         if !rt.acl.iter().any(|n| n.contains(&client)) {
             meta.decide_if::<TRACE>(
                 Stage::Acl,
@@ -2728,6 +2725,12 @@ impl Resolver {
                 || Some("client not in acl.allow".into()),
             );
             return Some(Outcome::Drop);
+        }
+        if zones_active
+            && req.metadata.message_type == MessageType::Query
+            && matches!(req.metadata.op_code, OpCode::Update | OpCode::Notify)
+        {
+            return Some(self.handle_update_or_notify::<TRACE>(rt, client, req, raw_wire, meta));
         }
         let Some(q) = q else {
             meta.decide_if::<TRACE>(Stage::Acl, "drop", || None, || Some("no question".into()));
@@ -6753,5 +6756,95 @@ mod tests {
         assert_eq!(r.rt().generation, gen2 + 1);
         assert_eq!(r.cache().stats().entries, 0);
         assert_ne!(r.cache_policy_hash(), cache_policy_hash(&cfg));
+    }
+
+    #[tokio::test]
+    async fn acl_allow_enforced_before_update_notify_and_transfer() {
+        let mut cfg = Config::default();
+        cfg.acl.allow = vec!["10.0.0.0/8".parse().unwrap()];
+        cfg.zones.push(warren_config::ZoneConfig {
+            name: "acltest.example.".into(),
+            kind: warren_config::ZoneKind::Primary,
+            enabled: true,
+            default_ttl: 300,
+            file: None,
+            soa: None,
+            records: vec![warren_config::ZoneRecordConfig {
+                name: "www".into(),
+                rtype: "A".into(),
+                ttl: Some(300),
+                value: "192.0.2.1".into(),
+            }],
+            allow_transfer: vec![warren_config::ZoneAclEntry {
+                cidr: Some("0.0.0.0/0".into()),
+                tsig_key: None,
+            }],
+            allow_update: vec![warren_config::ZoneAclEntry {
+                cidr: Some("0.0.0.0/0".into()),
+                tsig_key: None,
+            }],
+            also_notify: vec![],
+            primaries: vec![],
+            primary_tsig: None,
+            dnssec: Default::default(),
+            views: vec![],
+            clients: vec![],
+        });
+        let r = Resolver::new(&cfg).unwrap();
+        let disallowed = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let allowed = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+
+        // AXFR/IXFR: disallowed IP dropped before zone/TSIG handling; allowed IP succeeds.
+        let mut axfr = Message::query();
+        axfr.metadata.id = 10;
+        axfr.add_query(Query::query(
+            Name::from_ascii("acltest.example.").unwrap(),
+            RecordType::AXFR,
+        ));
+        let axfr_raw = axfr.to_vec().unwrap();
+        assert!(
+            r.handle_transfer(disallowed, &axfr_raw).is_none(),
+            "AXFR from client outside acl.allow must be dropped"
+        );
+        assert!(
+            r.handle_transfer(allowed, &axfr_raw).is_some(),
+            "AXFR from client inside acl.allow should proceed"
+        );
+
+        // UPDATE: disallowed IP dropped before update dispatch.
+        let mut upd = Message::query();
+        upd.metadata.id = 11;
+        upd.metadata.op_code = OpCode::Update;
+        upd.add_query(Query::query(
+            Name::from_ascii("acltest.example.").unwrap(),
+            RecordType::SOA,
+        ));
+        let upd_raw = upd.to_vec().unwrap();
+        assert!(
+            r.handle_bytes(disallowed, &upd_raw).await.is_none(),
+            "UPDATE from client outside acl.allow must be dropped"
+        );
+        assert!(
+            r.handle_bytes(allowed, &upd_raw).await.is_some(),
+            "UPDATE from client inside acl.allow should be processed"
+        );
+
+        // NOTIFY: disallowed IP dropped before notify dispatch.
+        let mut ntfy = Message::query();
+        ntfy.metadata.id = 12;
+        ntfy.metadata.op_code = OpCode::Notify;
+        ntfy.add_query(Query::query(
+            Name::from_ascii("acltest.example.").unwrap(),
+            RecordType::SOA,
+        ));
+        let ntfy_raw = ntfy.to_vec().unwrap();
+        assert!(
+            r.handle_bytes(disallowed, &ntfy_raw).await.is_none(),
+            "NOTIFY from client outside acl.allow must be dropped"
+        );
+        assert!(
+            r.handle_bytes(allowed, &ntfy_raw).await.is_some(),
+            "NOTIFY from client inside acl.allow should be processed"
+        );
     }
 }

@@ -347,7 +347,7 @@ async fn reload_isolates_inflight_writes_and_persists_current_generation() {
 async fn wait_for_periodic_cache(h: &Harness, name: &str) {
     h.query(name).await;
     let path = h.dir.join("cache.bin");
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

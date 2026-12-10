@@ -105,7 +105,8 @@ pub fn check_name(n: &str) -> Result<()> {
 }
 
 /// Stage `content` into a unique temp file next to `dest`, preserving `dest`'s permissions when
-/// it already exists, and `sync_all()` before returning the temp path.
+/// it already exists (or creating newly created files with Unix mode `0o600`), and `sync_all()`
+/// before returning the temp path.
 fn stage_file(dest: &Path, content: &str) -> Result<PathBuf> {
     let existing_perms = std::fs::metadata(dest).ok().map(|m| m.permissions());
     let mut tmp_os = dest.as_os_str().to_owned();
@@ -115,16 +116,17 @@ fn stage_file(dest: &Path, content: &str) -> Result<PathBuf> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        if let Some(perms) = &existing_perms {
+        {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            opts.mode(perms.mode());
+            let mode = existing_perms.as_ref().map_or(0o600, |p| p.mode());
+            opts.mode(mode);
         }
         let mut f = opts.open(&tmp)?;
         f.write_all(content.as_bytes())?;
-        f.sync_all()?;
         if let Some(perms) = existing_perms {
             f.set_permissions(perms)?;
         }
+        f.sync_all()?;
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -631,6 +633,44 @@ mod tests {
         .unwrap();
         let mode = std::fs::metadata(&frag).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "directory-mode permissions must be preserved");
+
+        // Newly created config files default to 0o600 (single-file and directory mode).
+        let fresh_file = d.join("fresh.jsonc");
+        write_sources(
+            &fresh_file,
+            false,
+            &BTreeMap::from([("fresh.jsonc".to_string(), "{}".to_string())]),
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&fresh_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "newly created single-file config must be 0o600"
+        );
+
+        write_sources(
+            &sub,
+            true,
+            &BTreeMap::from([
+                ("10-main.jsonc".to_string(), "{}".to_string()),
+                ("20-new.jsonc".to_string(), "{}".to_string()),
+            ]),
+        )
+        .unwrap();
+        let mode_existing = std::fs::metadata(&frag).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_existing, 0o640,
+            "existing fragment permissions must remain 0o640"
+        );
+        let mode_new = std::fs::metadata(sub.join("20-new.jsonc"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode_new, 0o600,
+            "newly created directory fragment must be 0o600"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 }

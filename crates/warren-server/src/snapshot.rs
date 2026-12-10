@@ -312,8 +312,16 @@ fn unique_temp_path(p: &Path) -> PathBuf {
 }
 
 fn stage_temp(dst: &Path, s: &str) -> Result<PathBuf> {
+    use std::io::Write as _;
+
     let tmp = unique_temp_path(dst);
-    std::fs::write(&tmp, s).with_context(|| format!("writing {}", tmp.display()))?;
+    let mut f = create_private_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    if let Err(e) = f.write_all(s.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    drop(f);
     if let Ok(md) = std::fs::metadata(dst) {
         let _ = std::fs::set_permissions(&tmp, md.permissions());
     }
@@ -547,6 +555,8 @@ mod tests {
         let list = store.list().unwrap();
         assert_eq!(list.len(), 2, "pruned to keep=2");
         let older = store.get(&list[1].id).unwrap();
+        // Remove the live file first to verify newly restored files default to mode 0o600.
+        std::fs::remove_file(&f).unwrap();
         older.restore(&cfgdir).unwrap();
         #[cfg(unix)]
         {
@@ -564,7 +574,16 @@ mod tests {
             );
             assert_eq!(
                 std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-                0o600
+                0o600,
+                "newly restored config file must be mode 0o600"
+            );
+            // Pre-existing file permissions are preserved on subsequent restores.
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+            older.restore(&cfgdir).unwrap();
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "pre-existing config file permissions must be preserved"
             );
         }
         std::fs::remove_dir_all(&base).ok();

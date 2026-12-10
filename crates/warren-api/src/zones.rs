@@ -1697,12 +1697,26 @@ pub async fn replicate_peer(
 
     let cfg = state.cfg();
     let peer_url = match req.peer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => p.trim_end_matches('/').to_string(),
+        Some(p) => {
+            let norm = p.trim_end_matches('/');
+            cfg.cluster
+                .peers
+                .iter()
+                .map(|u| u.trim().trim_end_matches('/'))
+                .find(|u| *u == norm)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "peer {p:?} is not configured in `cluster.peers`"
+                    ))
+                })?
+        }
         None => cfg
             .cluster
             .peers
             .first()
-            .map(|p| p.trim_end_matches('/').to_string())
+            .map(|p| p.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ApiError::bad_request("no cluster peer configured in `cluster.peers`")
             })?,
@@ -3164,12 +3178,16 @@ mail    IN A    192.0.2.20
         );
 
         // 3. Second replicate-peer call is idempotent (updates existing secondary, no duplicate ACL/notify).
+        // Trailing slash on a configured peer URL normalizes to the configured peer.
         let (st, r2) = req(
             &pri_state,
             "POST",
             "/zones/ha.test/replicate-peer",
             shared_tok,
-            Some(json!({"primary_addr": pri_dns.to_string()})),
+            Some(json!({
+                "peer": format!("{peer_url}/"),
+                "primary_addr": pri_dns.to_string()
+            })),
         )
         .await;
         assert_eq!(st, 200, "{r2}");
@@ -3180,6 +3198,86 @@ mail    IN A    192.0.2.20
 
         pri_server.shutdown().await;
         peer_server.shutdown().await;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicate_peer_rejects_unlisted_peer_without_contacting_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = std::env::temp_dir().join(format!(
+            "warren-api-repl-unlisted-{}-{}",
+            std::process::id(),
+            warren_plugins::bg::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let shared_tok = "ha-unlisted-admin-secret";
+        std::fs::write(base.join("admin.tok"), format!("{shared_tok}\n")).unwrap();
+
+        // Bind a rogue listener that records whether anything ever connects to it.
+        let rogue_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let contacted = std::sync::Arc::new(AtomicBool::new(false));
+        let contacted_bg = contacted.clone();
+        let rogue_task = tokio::spawn(async move {
+            if rogue_listener.accept().await.is_ok() {
+                contacted_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let cfg_path = base.join("config.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{"listen": ["127.0.0.1:0"], "http_listen": null, "state_dir": {state}, "control_socket": {sock}}},
+  "upstream": {{"servers": ["udp://127.0.0.1:9"], "dnssec_check": {{"enabled": false}}}},
+  "cluster": {{"peers": ["http://127.0.0.1:19999"], "peer_token_file": "admin.tok"}},
+  "api": {{"tokens": [{{"name": "admin", "role": "admin", "secret": {{"file": "admin.tok"}}}}]}},
+  "zones": [{{
+    "name": "ha.test",
+    "kind": "primary",
+    "records": [{{"name": "www", "rtype": "A", "value": "192.0.2.80"}}]
+  }}]
+}}"#,
+                state = json!(base.join("state")),
+                sock = json!(base.join("control.sock")),
+            ),
+        )
+        .unwrap();
+        let server = crate::start_server(Config::load(&cfg_path).unwrap(), Some(cfg_path), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+
+        let (st, body) = req(
+            &state,
+            "POST",
+            "/zones/ha.test/replicate-peer",
+            shared_tok,
+            Some(json!({"peer": format!("http://{rogue_addr}")})),
+        )
+        .await;
+        assert_eq!(st, 400, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cluster.peers"),
+            "{body}"
+        );
+        // Must reject before creating local TSIG key or contacting the unlisted peer.
+        assert!(server.resolver.tsig().get("ha-zone-sync").is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !contacted.load(Ordering::SeqCst),
+            "unlisted peer URL must never be contacted"
+        );
+
+        rogue_task.abort();
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(base);
     }
 

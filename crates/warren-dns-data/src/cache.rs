@@ -636,6 +636,22 @@ impl Cache {
         )
     }
 
+    /// Effective upper TTL bound (`max_ttl == 0` means unlimited).
+    fn effective_max_ttl(&self) -> u32 {
+        if self.cfg.max_ttl == 0 {
+            u32::MAX
+        } else {
+            self.cfg.max_ttl
+        }
+    }
+
+    /// Clamp `ttl` within `[min(min_ttl, max), max]` so misconfigured or unlimited bounds never panic.
+    fn clamp_ttl(&self, ttl: u32, min_ttl: u32) -> u32 {
+        let max = self.effective_max_ttl();
+        let min = min_ttl.min(max);
+        ttl.clamp(min, max)
+    }
+
     fn ttl_of(&self, m: &Message) -> u32 {
         let ttl = if m.answers.is_empty() {
             // Negative answer: SOA minimum (RFC 2308), else min authority/additional TTL,
@@ -666,7 +682,7 @@ impl Cache {
                 .min()
                 .unwrap_or(0)
         };
-        ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl)
+        self.clamp_ttl(ttl, self.cfg.min_ttl)
     }
 
     fn can_cache(&self, m: &Message) -> bool {
@@ -746,7 +762,7 @@ impl Cache {
             } else {
                 r.ttl
             };
-            r.ttl = base.clamp(entry_ttl, self.cfg.max_ttl);
+            r.ttl = self.clamp_ttl(base, entry_ttl);
         }
         let Some(wire) = m.to_vec().ok().and_then(Wire::new) else {
             return Err(Box::new(m));
@@ -1668,5 +1684,64 @@ mod tests {
             .expect("ServFail must not be cached");
         assert_eq!(err_msg.metadata.response_code, ResponseCode::ServFail);
         assert!(c.get("sf.example|A").is_none());
+    }
+
+    #[test]
+    fn max_ttl_zero_means_unlimited_and_never_panics_with_min_ttl() {
+        let c = Cache::new(&CacheConfig {
+            min_ttl: 30,
+            max_ttl: 0,
+            negative_ttl: 15,
+            ..Default::default()
+        });
+
+        // Positive answer below min_ttl is floored to 30; large TTL is kept uncapped.
+        c.insert("small.example|A".into(), &msg(5));
+        let hit = c.get("small.example|A").expect("cached small positive");
+        assert_eq!(hit.remaining, 30);
+        assert_eq!(hit.stored.answers[0].ttl, 30);
+
+        c.insert("large.example|A".into(), &msg(200_000));
+        let hit = c.get("large.example|A").expect("cached large positive");
+        assert_eq!(hit.remaining, 200_000);
+        assert_eq!(hit.stored.answers[0].ttl, 200_000);
+
+        // Negative answer (NXDOMAIN) with SOA minimum below min_ttl and without SOA.
+        let mut nx_soa = Message::response(1, OpCode::Query);
+        nx_soa.metadata.response_code = ResponseCode::NXDomain;
+        nx_soa.add_authority(Record::from_rdata(
+            Name::from_ascii("example.").unwrap(),
+            20,
+            RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                Name::from_ascii("ns1.example.").unwrap(),
+                Name::from_ascii("hostmaster.example.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                10,
+            )),
+        ));
+        c.insert("nx-soa.example|A".into(), &nx_soa);
+        let hit = c.get("nx-soa.example|A").expect("cached nxdomain with soa");
+        assert_eq!(hit.remaining, 30);
+        assert_eq!(hit.stored.authorities[0].ttl, 30);
+
+        let mut nx_plain = Message::response(2, OpCode::Query);
+        nx_plain.metadata.response_code = ResponseCode::NXDomain;
+        c.insert("nx-plain.example|A".into(), &nx_plain);
+        let hit = c.get("nx-plain.example|A").expect("cached plain nxdomain");
+        assert_eq!(hit.remaining, 30);
+
+        // Defensive: even direct construction with min_ttl > max_ttl > 0 must not panic.
+        let inverted = Cache::new(&CacheConfig {
+            min_ttl: 120,
+            max_ttl: 60,
+            ..Default::default()
+        });
+        inverted.insert("inv.example|A".into(), &msg(10));
+        let hit = inverted.get("inv.example|A").expect("cached inverted");
+        assert_eq!(hit.remaining, 60);
+        assert_eq!(hit.stored.answers[0].ttl, 60);
     }
 }

@@ -50,6 +50,11 @@ pub async fn start_server(
     config_path: Option<std::path::PathBuf>,
     ui: Option<http_server::UiHandler>,
 ) -> anyhow::Result<Arc<Server>> {
+    Auth::with_state_dir(
+        &cfg.api,
+        &warren_plugins::base_dir(config_path.as_deref()),
+        Some(&cfg.server.state_dir),
+    )?;
     Server::start_with(cfg, config_path, server_hooks(ui)).await
 }
 
@@ -215,15 +220,25 @@ pub struct AppState {
     auth: Mutex<(ApiConfig, u64, Arc<Auth>)>,
 }
 
+fn build_auth(cfg: &Config, config_path: Option<&std::path::Path>) -> Arc<Auth> {
+    match Auth::with_state_dir(
+        &cfg.api,
+        &warren_plugins::base_dir(config_path),
+        Some(&cfg.server.state_dir),
+    ) {
+        Ok(auth) => Arc::new(auth),
+        Err(e) => {
+            tracing::error!("refusing to initialize management API auth: {e:#}");
+            Arc::new(Auth::disabled())
+        }
+    }
+}
+
 impl AppState {
     pub fn new(server: Arc<Server>) -> Arc<Self> {
         let cfg = server.resolver.config();
         let rev = server.reload_generation();
-        let auth = Arc::new(Auth::with_state_dir(
-            &cfg.api,
-            &warren_plugins::base_dir(server.config_path.as_deref()),
-            Some(&cfg.server.state_dir),
-        ));
+        let auth = build_auth(&cfg, server.config_path.as_deref());
         Arc::new(Self {
             server,
             auth: Mutex::new((cfg.api, rev, auth)),
@@ -239,15 +254,8 @@ impl AppState {
         let rev = self.server.reload_generation();
         let mut g = self.auth.lock().unwrap();
         if g.0 != cfg.api || g.1 != rev {
-            *g = (
-                cfg.api.clone(),
-                rev,
-                Arc::new(Auth::with_state_dir(
-                    &cfg.api,
-                    &warren_plugins::base_dir(self.server.config_path.as_deref()),
-                    Some(&cfg.server.state_dir),
-                )),
-            );
+            let auth = build_auth(&cfg, self.server.config_path.as_deref());
+            *g = (cfg.api, rev, auth);
         }
         g.2.clone()
     }
@@ -286,13 +294,15 @@ pub fn is_preflight(method: &str) -> bool {
 
 /// CORS response headers for `origin`, if it is listed in `api.cors_origins` (off by default).
 pub fn cors_headers(state: &AppState, origin: Option<&str>) -> Vec<(&'static str, String)> {
-    let Some(o) = origin else { return vec![] };
+    let Some(o) = origin.filter(|o| *o != "*") else {
+        return vec![];
+    };
     if !state
         .cfg()
         .api
         .cors_origins
         .iter()
-        .any(|a| a == o || a == "*")
+        .any(|a| a != "*" && a == o)
     {
         return vec![];
     }
@@ -1251,8 +1261,8 @@ async fn oidc_callback(auth: &Auth, req: &ApiRequest) -> ApiResponse {
         return redirect(&ui_error("state_mismatch"), vec![clear]);
     };
     match o.finish(flow, code, st).await {
-        Ok((user, sub, role)) => {
-            let (token, _) = auth.issue_oidc(&user, &sub, role);
+        Ok(login) => {
+            let (token, _) = auth.issue_oidc_login(&login);
             let hand = auth.keys().seal(
                 true,
                 &serde_json::to_vec(
@@ -1610,7 +1620,16 @@ async fn modify(
         )
     })?;
     let new = f(&cur, &old, dir)?;
-    edit::validate(&new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    {
+        let validated =
+            edit::validate(&new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        Auth::with_state_dir(
+            &validated.api,
+            &warren_plugins::base_dir(Some(path.as_path())),
+            Some(&validated.server.state_dir),
+        )
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    }
     if new == old {
         return Ok(state.cfg());
     }

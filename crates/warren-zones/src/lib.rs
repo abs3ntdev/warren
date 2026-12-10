@@ -1131,6 +1131,7 @@ pub struct ZoneStore {
     index: Arc<ArcSwap<ZoneIndex>>,
     active: Arc<AtomicBool>,
     write_lock: Arc<Mutex<()>>,
+    update_replay_cache: Arc<tsig::TsigReplayCache>,
 }
 
 impl Default for ZoneStore {
@@ -1146,7 +1147,12 @@ impl ZoneStore {
             index: Arc::new(ArcSwap::from_pointee(ZoneIndex::default())),
             active: Arc::new(AtomicBool::new(false)),
             write_lock: Arc::new(Mutex::new(())),
+            update_replay_cache: Arc::new(tsig::TsigReplayCache::default()),
         }
+    }
+
+    pub(crate) fn update_replay_cache(&self) -> &tsig::TsigReplayCache {
+        &self.update_replay_cache
     }
 
     /// Build a [`ZoneStore`] from all zones in `cfg`.

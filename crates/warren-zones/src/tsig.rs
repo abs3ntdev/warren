@@ -1,9 +1,9 @@
 //! RFC 8945 TSIG authentication and message signing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -23,6 +23,97 @@ use warren_config::{TsigAlgorithm, TsigKeyConfig, ZoneAclEntry};
 
 /// Default TSIG fudge window in seconds (RFC 8945 §10 recommends 300 seconds).
 pub const DEFAULT_TSIG_FUDGE: u16 = 300;
+
+/// Maximum server-accepted TSIG fudge window in seconds (RFC 8945 §5.2.3).
+///
+/// Prevents a client from specifying `fudge = 65535` (~18 hours) to extend the replay window.
+pub const MAX_SERVER_FUDGE_SECS: u64 = 300;
+
+/// Default maximum number of TSIG MAC entries retained in a [`TsigReplayCache`].
+pub const DEFAULT_REPLAY_CACHE_CAP: usize = 4096;
+
+type ReplayKey = (String, Vec<u8>);
+
+#[derive(Debug, Default)]
+struct ReplayCacheInner {
+    /// Maps `(canonical_key_name, mac)` to expiration Unix timestamp (seconds).
+    seen: HashMap<ReplayKey, u64>,
+    /// Insertion-ordered `(expiration_unix, key)` queue for pruning and bounded eviction.
+    order: VecDeque<(u64, ReplayKey)>,
+}
+
+/// Lightweight bounded replay cache tracking recently accepted TSIG `(key_name, mac)` pairs.
+///
+/// Entries expire after [`MAX_SERVER_FUDGE_SECS`] and total cardinality is capped at
+/// `max_entries` (default [`DEFAULT_REPLAY_CACHE_CAP`]).
+#[derive(Debug)]
+pub struct TsigReplayCache {
+    max_entries: usize,
+    inner: Mutex<ReplayCacheInner>,
+}
+
+impl Default for TsigReplayCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_REPLAY_CACHE_CAP)
+    }
+}
+
+impl TsigReplayCache {
+    /// Create a replay cache retaining at most `max_entries` entries.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            inner: Mutex::new(ReplayCacheInner::default()),
+        }
+    }
+
+    /// Check whether `(key_name, mac)` has already been seen within the active replay window,
+    /// recording it if fresh.
+    ///
+    /// Returns `true` when the entry is fresh (recorded) and `false` when it is a replay.
+    pub fn check_and_record(&self, key_name: &str, mac: &[u8], now_unix: u64) -> bool {
+        if self.max_entries == 0 {
+            return true;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // Prune expired entries past MAX_SERVER_FUDGE_SECS.
+        while let Some((exp, _)) = inner.order.front() {
+            if *exp < now_unix {
+                if let Some((exp, old_key)) = inner.order.pop_front()
+                    && inner.seen.get(&old_key) == Some(&exp)
+                {
+                    inner.seen.remove(&old_key);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let key = (normalize_key_name(key_name), mac.to_vec());
+        if let Some(&exp) = inner.seen.get(&key)
+            && exp >= now_unix
+        {
+            return false;
+        }
+
+        // Enforce bounded capacity by evicting oldest entries first.
+        while inner.seen.len() >= self.max_entries {
+            let Some((old_exp, old_key)) = inner.order.pop_front() else {
+                inner.seen.clear();
+                break;
+            };
+            if inner.seen.get(&old_key) == Some(&old_exp) {
+                inner.seen.remove(&old_key);
+            }
+        }
+
+        let expires_at = now_unix.saturating_add(MAX_SERVER_FUDGE_SECS);
+        inner.seen.insert(key.clone(), expires_at);
+        inner.order.push_back((expires_at, key));
+        true
+    }
+}
 
 /// Loaded TSIG shared-secret key.
 ///
@@ -298,12 +389,13 @@ pub fn verify_message(
         }
     };
 
-    if now_unix.abs_diff(time_signed) > u64::from(fudge) {
+    let effective_fudge = u64::from(fudge).min(MAX_SERVER_FUDGE_SECS);
+    if now_unix.abs_diff(time_signed) > effective_fudge {
         return TsigVerifyOutcome::Invalid {
             rcode: ResponseCode::NotAuth,
             tsig_error: Some(u16::from(TsigError::BadTime)),
             detail: format!(
-                "TSIG time out of window for `{}`: signed={time_signed}, now={now_unix}, fudge={fudge}",
+                "TSIG time out of window for `{}`: signed={time_signed}, now={now_unix}, fudge={fudge}, effective_fudge={effective_fudge}",
                 key.name
             ),
         };
@@ -335,9 +427,10 @@ pub fn verify_chained_message(
         verify_wire_mac(&signer, raw_wire, Some(prev_mac), first_message)
             .with_context(|| format!("TSIG verification failed for `{}`", key.name))?;
 
-    if now_unix.abs_diff(time_signed) > u64::from(fudge) {
+    let effective_fudge = u64::from(fudge).min(MAX_SERVER_FUDGE_SECS);
+    if now_unix.abs_diff(time_signed) > effective_fudge {
         bail!(
-            "TSIG response time out of window for `{}`: signed={time_signed}, now={now_unix}, fudge={fudge}",
+            "TSIG response time out of window for `{}`: signed={time_signed}, now={now_unix}, fudge={fudge}, effective_fudge={effective_fudge}",
             key.name
         );
     }
@@ -962,5 +1055,79 @@ mod tests {
             tsig_key: None,
         }];
         assert!(!acl_allows(&empty_entry, client_ok, Some(&verified)));
+    }
+
+    #[test]
+    fn verify_caps_client_fudge_at_max_server_fudge_secs() {
+        let now = 1_700_000_000u64;
+        let store = TsigStore::from_config(&[key_cfg(
+            "cap.example.com.",
+            TsigAlgorithm::HmacSha256,
+            b"server-fudge-cap-secret",
+        )])
+        .unwrap();
+        let key = store.get("cap.example.com.").unwrap();
+
+        // Client sets maximum possible fudge (65535s ~= 18.2 hours).
+        let mut msg = sample_query(1234, "example.com.", RecordType::SOA);
+        let signer = key.to_signer(u16::MAX).unwrap();
+        let stub = TSIG::new(
+            to_proto_algorithm(key.algorithm),
+            now,
+            u16::MAX,
+            Vec::new(),
+            msg.id,
+            None,
+            Vec::new(),
+        );
+        let tbs = message_tbs(&msg, &stub, &key.name).unwrap();
+        let mac = signer.sign(&tbs).unwrap();
+        msg.set_signature(Box::new(make_tsig_record(
+            key.name.clone(),
+            stub.set_mac(mac),
+        )));
+        let wire = msg.to_vec().unwrap();
+        let parsed = Message::from_vec(&wire).unwrap();
+
+        // Within MAX_SERVER_FUDGE_SECS (300s) -> accepted.
+        assert!(matches!(
+            verify_message(&store, &wire, &parsed, now + MAX_SERVER_FUDGE_SECS),
+            TsigVerifyOutcome::Verified(_)
+        ));
+
+        // Beyond MAX_SERVER_FUDGE_SECS (diff = 400s) -> rejected with BADTIME despite fudge = 65535.
+        for check_now in [now + 400, now - 400] {
+            match verify_message(&store, &wire, &parsed, check_now) {
+                TsigVerifyOutcome::Invalid {
+                    rcode, tsig_error, ..
+                } => {
+                    assert_eq!(rcode, ResponseCode::NotAuth);
+                    assert_eq!(tsig_error, Some(u16::from(TsigError::BadTime)));
+                }
+                other => panic!("expected Invalid BADTIME at {check_now}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn replay_cache_rejects_duplicates_prunes_expired_and_enforces_cap() {
+        let cache = TsigReplayCache::new(2);
+        let t0 = 1_700_000_000u64;
+
+        // Fresh entry is accepted; duplicate (even with different key casing) within window is rejected.
+        assert!(cache.check_and_record("ddns.example.com.", b"mac-1", t0));
+        assert!(!cache.check_and_record("DDNS.EXAMPLE.COM", b"mac-1", t0 + 10));
+        assert!(!cache.check_and_record("ddns.example.com.", b"mac-1", t0 + MAX_SERVER_FUDGE_SECS));
+
+        // Once expired past MAX_SERVER_FUDGE_SECS, the entry is pruned and accepted again.
+        let t1 = t0 + MAX_SERVER_FUDGE_SECS + 1;
+        assert!(cache.check_and_record("ddns.example.com.", b"mac-1", t1));
+
+        // Capacity bound (2 entries): inserting a 3rd evicts the oldest entry (`mac-1`).
+        assert!(cache.check_and_record("ddns.example.com.", b"mac-2", t1 + 1));
+        assert!(cache.check_and_record("ddns.example.com.", b"mac-3", t1 + 2));
+        assert!(!cache.check_and_record("ddns.example.com.", b"mac-2", t1 + 3));
+        assert!(!cache.check_and_record("ddns.example.com.", b"mac-3", t1 + 3));
+        assert!(cache.check_and_record("ddns.example.com.", b"mac-1", t1 + 3));
     }
 }

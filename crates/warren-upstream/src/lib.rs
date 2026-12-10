@@ -327,6 +327,11 @@ impl Upstream {
     }
 
     pub async fn query(&self, req: &Message) -> Result<Message> {
+        self.query_with_timeout(req, DEFAULT_UDP_EXCHANGE_TIMEOUT)
+            .await
+    }
+
+    async fn query_with_timeout(&self, req: &Message, timeout: Duration) -> Result<Message> {
         if let Self::Named {
             host,
             port,
@@ -344,7 +349,7 @@ impl Upstream {
                     }
                     transport
                         .endpoint(*addr, host.clone())
-                        .literal_query(req)
+                        .literal_query_with_timeout(req, timeout)
                         .await
                 };
                 let result = if i + 1 < addrs.len() {
@@ -362,10 +367,19 @@ impl Upstream {
             }
             return Err(last);
         }
-        self.literal_query(req).await
+        self.literal_query_with_timeout(req, timeout).await
     }
 
     async fn literal_query(&self, req: &Message) -> Result<Message> {
+        self.literal_query_with_timeout(req, DEFAULT_UDP_EXCHANGE_TIMEOUT)
+            .await
+    }
+
+    async fn literal_query_with_timeout(
+        &self,
+        req: &Message,
+        timeout: Duration,
+    ) -> Result<Message> {
         if let Self::Stamp(s) = self {
             return stamp::query(s, req).await;
         }
@@ -389,8 +403,7 @@ impl Upstream {
         bytes[..2].copy_from_slice(&txid.to_be_bytes());
         let (resp, expected_id) = match self {
             Self::Udp(a) => {
-                let raw_msg = udp_exchange(a.addr, &bytes).await?;
-                let msg = check_with_id(req, txid, raw_msg)?;
+                let msg = udp_exchange(a.addr, req, txid, &bytes, timeout).await?;
                 if msg.metadata.truncation {
                     let tcp_txid = random_txid()?;
                     bytes[..2].copy_from_slice(&tcp_txid.to_be_bytes());
@@ -572,15 +585,50 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
 
 const BIND_V4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 const BIND_V6: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+const DEFAULT_UDP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn udp_exchange(addr: SocketAddr, bytes: &[u8]) -> Result<Message> {
+async fn udp_exchange(
+    addr: SocketAddr,
+    req: &Message,
+    expected_id: u16,
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<Message> {
     let bind = if addr.is_ipv4() { BIND_V4 } else { BIND_V6 };
     let sock = UdpSocket::bind(bind).await?;
     sock.connect(addr).await?;
     sock.send(bytes).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 4096];
-    let n = sock.recv(&mut buf).await?;
-    Ok(Message::from_vec(&buf[..n])?)
+    loop {
+        let n = match tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await {
+            Ok(res) => res?,
+            Err(elapsed) => {
+                return Err(anyhow::Error::new(elapsed).context(format!(
+                    "UDP upstream {addr} timed out waiting for matching response"
+                )));
+            }
+        };
+        let raw_msg = match Message::from_vec(&buf[..n]) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(upstream = %addr, error = %e, "ignoring malformed UDP datagram");
+                continue;
+            }
+        };
+        match check_with_id(req, expected_id, raw_msg) {
+            Ok(msg) => return Ok(msg),
+            Err(e) => {
+                tracing::debug!(
+                    upstream = %addr,
+                    expected_id,
+                    error = %e,
+                    "ignoring mismatched UDP datagram"
+                );
+                continue;
+            }
+        }
+    }
 }
 
 async fn write_framed<S: AsyncWrite + Unpin + ?Sized>(
@@ -691,7 +739,7 @@ async fn query_one(
     probe_guard: &mut Option<score::ProbeGuard>,
 ) -> RacerOutcome {
     let t0 = Instant::now();
-    let r = tokio::time::timeout(timeout, u.query(req)).await;
+    let r = tokio::time::timeout(timeout, u.query_with_timeout(req, timeout)).await;
     let elapsed = t0.elapsed();
     let m = warren_observability::metrics::global();
     match r {
@@ -732,7 +780,7 @@ async fn query_one(
                 }
             }
         }
-        Ok(Err(e)) => {
+        Ok(Err(e)) if !e.is::<tokio::time::error::Elapsed>() => {
             failures::log().record(
                 label,
                 req,
@@ -753,7 +801,7 @@ async fn query_one(
             );
             RacerOutcome::Err(anyhow!("{label}: {e}"))
         }
-        Err(_) => {
+        Err(_) | Ok(Err(_)) => {
             failures::log().record(
                 label,
                 req,
@@ -1293,8 +1341,98 @@ mod tests {
         );
 
         corrupt.store(true, Ordering::Relaxed);
-        let err = up.query(&q).await.unwrap_err();
-        assert!(err.to_string().contains("id mismatch"), "{err:#}");
+        let err = up
+            .query_with_timeout(&q, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(
+            err.is::<tokio::time::error::Elapsed>(),
+            "mismatched-ID datagram should be discarded until timeout: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_exchange_discards_spoofed_datagrams_and_returns_valid_answer() {
+        use hickory_proto::op::{Query, ResponseCode};
+        use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
+
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        let sock_srv = sock.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let Ok((n, peer)) = sock_srv.recv_from(&mut buf).await else {
+                return;
+            };
+            let req = Message::from_vec(&buf[..n]).unwrap();
+
+            // 1. Malformed datagram (fails to parse).
+            let _ = sock_srv.send_to(b"\x00\x01bad", peer).await;
+
+            // 2. Spoofed datagram with wrong TXID.
+            let mut wrong_id = Message::response(req.metadata.id ^ 0x1234, req.metadata.op_code);
+            wrong_id.queries = req.queries.clone();
+            wrong_id.answers.push(Record::from_rdata(
+                Name::from_ascii("x.test.").unwrap(),
+                60,
+                RData::A(A([198, 51, 100, 1].into())),
+            ));
+            let _ = sock_srv.send_to(&wrong_id.to_vec().unwrap(), peer).await;
+
+            // 3. Spoofed datagram with matching TXID but wrong question.
+            let mut wrong_q = Message::response(req.metadata.id, req.metadata.op_code);
+            wrong_q.add_query(Query::query(
+                Name::from_ascii("spoofed.test.").unwrap(),
+                RecordType::A,
+            ));
+            wrong_q.answers.push(Record::from_rdata(
+                Name::from_ascii("spoofed.test.").unwrap(),
+                60,
+                RData::A(A([198, 51, 100, 2].into())),
+            ));
+            let _ = sock_srv.send_to(&wrong_q.to_vec().unwrap(), peer).await;
+
+            // 4. Genuine matching response immediately after.
+            let mut good = Message::response(req.metadata.id, req.metadata.op_code);
+            good.queries = req.queries;
+            good.answers.push(Record::from_rdata(
+                Name::from_ascii("x.test.").unwrap(),
+                60,
+                RData::A(A([1, 2, 3, 4].into())),
+            ));
+            let _ = sock_srv.send_to(&good.to_vec().unwrap(), peer).await;
+        });
+
+        let up = Upstream::udp(addr);
+        let resp = up
+            .query_with_timeout(&qreq(42), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(resp.metadata.id, 42);
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(resp.answers[0].data, RData::A(A([1, 2, 3, 4].into())));
+
+        // Verify a valid questionless FORMERR reply with matching ID is NOT discarded.
+        let formerr_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let formerr_addr = formerr_sock.local_addr().unwrap();
+        let formerr_srv = formerr_sock.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let Ok((n, peer)) = formerr_srv.recv_from(&mut buf).await else {
+                return;
+            };
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+            resp.metadata.response_code = ResponseCode::FormErr;
+            let _ = formerr_srv.send_to(&resp.to_vec().unwrap(), peer).await;
+        });
+
+        let formerr_resp = Upstream::udp(formerr_addr)
+            .query_with_timeout(&qreq(99), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(formerr_resp.metadata.id, 99);
+        assert_eq!(formerr_resp.metadata.response_code, ResponseCode::FormErr);
     }
 
     fn req(id: u16) -> Message {
