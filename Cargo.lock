@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "warren"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "warren-api"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4157,7 +4157,7 @@ dependencies = [
 
 [[package]]
 name = "warren-auth"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4178,7 +4178,7 @@ dependencies = [
 
 [[package]]
 name = "warren-blocking"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4205,7 +4205,7 @@ dependencies = [
 
 [[package]]
 name = "warren-config"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "warren-dns-data"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4252,7 +4252,7 @@ dependencies = [
 
 [[package]]
 name = "warren-import"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -4265,7 +4265,7 @@ dependencies = [
 
 [[package]]
 name = "warren-observability"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "futures",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "warren-pipeline"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "warren-plugins"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4341,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "warren-server"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4374,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "warren-tls"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4407,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "warren-ui"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "warren-upstream"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "warren-zones"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "arc-swap",
