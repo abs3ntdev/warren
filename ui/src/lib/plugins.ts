@@ -229,10 +229,10 @@ export function broadNet(a: string): boolean {
 }
 
 export const stateTone: Record<PluginState, string> = {
-	ok: 'bg-accent/15 text-accent',
-	degraded: 'bg-warn/15 text-warn',
-	error: 'bg-block/15 text-block',
-	breaker_open: 'bg-block/15 text-block',
+	ok: 'bg-ok/12 text-ok',
+	degraded: 'bg-warn/12 text-warn',
+	error: 'bg-block/12 text-block',
+	breaker_open: 'bg-block/12 text-block',
 	disabled: 'bg-panel2 text-muted'
 };
 export const stateLabel: Record<PluginState, string> = { ok: 'ok', degraded: 'stale', error: 'error', breaker_open: 'breaker open', disabled: 'disabled' };

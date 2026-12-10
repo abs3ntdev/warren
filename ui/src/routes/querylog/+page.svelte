@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Funnel, RefreshCw, Search, User, Wrench, X } from '@lucide/svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { api, mockEnabled } from '#lib/api.ts';
@@ -35,6 +36,16 @@
 	let polling = false;
 
 	const windows: Record<string, number | null> = { '15m': 900_000, '1h': 3600_000, '24h': 86400_000, '7d': 7 * 86400_000, all: null };
+	const hasFilters = $derived(Boolean(domain || client || result || qtype || group || window_ !== '24h'));
+	function clearFilters() {
+		domain = '';
+		client = '';
+		result = '';
+		qtype = '';
+		group = '';
+		window_ = '24h';
+	}
+
 	// Content key for dedup in live tail; not unique (identical queries in the same ms
 	// happen), so each-block keys get a per-row sequence via `tag`.
 	const key = (r: QueryRow) => `${r.ts}|${r.client}|${r.name}|${r.qtype}|${r.action}|${r.stage}`;
@@ -208,70 +219,103 @@
 		}
 	}
 
-	const stageTone: Record<string, string> = { pass: 'text-muted', miss: 'text-muted', allow: 'text-accent', nxdomain: 'text-block', drop: 'text-block', refused: 'text-block', hit: 'text-cache', answer: 'text-purple-400', servfail: 'text-warn' };
+	const stageTone: Record<string, string> = {
+		pass: 'text-muted',
+		miss: 'text-muted',
+		allow: 'text-ok',
+		nxdomain: 'text-block',
+		drop: 'text-block',
+		refused: 'text-block',
+		hit: 'text-cache',
+		answer: 'text-violet',
+		servfail: 'text-warn'
+	};
 	let groups = $state<string[]>([]);
 	api.groups().then((g) => (groups = g.map((x) => x.name)), () => {});
 </script>
 
 <PageHeader title="Query log" sub="Newest first. Click a row for the resolution chain.">
 	{#snippet actions()}
-		<label class="flex items-center gap-2 text-sm text-muted" title="Health checks and the server's own lookups (stats.system)"><input type="checkbox" data-testid="include-system" checked={app.includeSystem} onchange={(e) => app.setIncludeSystem(e.currentTarget.checked)} class="accent-[var(--color-accent)]" /> system</label>
-		<label class="flex items-center gap-2 text-sm text-muted"><input type="checkbox" bind:checked={live} class="accent-[var(--color-accent)]" /> live{#if live && sseConnected}<span class="text-xs text-accent">· SSE</span>{/if}</label>
+		<label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted transition-colors hover:text-fg" title="Health checks and the server's own lookups (stats.system)">
+			<input type="checkbox" data-testid="include-system" checked={app.includeSystem} onchange={(e) => app.setIncludeSystem(e.currentTarget.checked)} />
+			system
+		</label>
+		<label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted transition-colors hover:text-fg">
+			<input type="checkbox" bind:checked={live} />
+			<span class="inline-flex items-center gap-1.5">
+				<span class="led {live ? (sseConnected ? 'bg-ok' : 'bg-ok/70') : 'bg-muted'}" aria-hidden="true"></span>
+				live{#if live && sseConnected}<span class="font-mono text-[11px] text-ok">· SSE</span>{/if}
+			</span>
+		</label>
+		<button type="button" class="btn h-8 px-2.5 text-xs" title="Refresh query log" aria-label="Refresh query log" disabled={loading} onclick={reset}>
+			<RefreshCw size={13} strokeWidth={1.75} class={loading ? 'animate-spin' : ''} aria-hidden="true" />
+		</button>
 	{/snippet}
 </PageHeader>
 
-<div class="card mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-[minmax(14rem,2fr)_minmax(9rem,1fr)_repeat(3,minmax(8.5rem,auto))_minmax(7.5rem,auto)]">
-	<input class="input col-span-2 min-w-0 sm:col-span-4 xl:col-span-1" placeholder="domain (substring, or *.example.com)" bind:value={domain} aria-label="domain filter" />
-	<input class="input min-w-0" placeholder="client IP" bind:value={client} aria-label="client filter" list="clients" />
-	<datalist id="clients">{#each app.devices as d (d.ip)}<option value={d.ip}>{d.name ?? ''}</option>{/each}</datalist>
-	<select class="input min-w-0" bind:value={result} aria-label="result filter">
-		<option value="">all results</option>
-		{#each ['allowed', 'blocked', 'cached', 'rewrite', 'error'] as r (r)}<option value={r}>{r}</option>{/each}
-	</select>
-	<select class="input min-w-0" bind:value={qtype} aria-label="type filter">
-		<option value="">all types</option>
-		{#each QTYPE_OPTIONS as q (q)}<option value={String(q)}>{qtypeName(q)}</option>{/each}
-	</select>
-	<select class="input min-w-0" bind:value={group} aria-label="group filter">
-		<option value="">all groups</option>
-		{#each groups as g (g)}<option value={g}>{g}</option>{/each}
-	</select>
-	<select class="input col-span-2 min-w-0 sm:col-span-1" bind:value={window_} aria-label="time window">
-		{#each Object.keys(windows) as w (w)}<option value={w}>{w === 'all' ? 'all time' : `last ${w}`}</option>{/each}
-	</select>
+<div class="card mb-4 p-3">
+	<div class="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-[minmax(14rem,2fr)_minmax(9rem,1fr)_repeat(3,minmax(8.5rem,auto))_minmax(7.5rem,auto)_auto]">
+		<div class="relative col-span-2 min-w-0 sm:col-span-4 xl:col-span-1">
+			<Search size={14} strokeWidth={1.75} class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted/75" aria-hidden="true" />
+			<input class="input w-full min-w-0 pl-8 font-mono text-[12.5px]" placeholder="domain (substring, or *.example.com)" bind:value={domain} aria-label="domain filter" />
+		</div>
+		<input class="input min-w-0 font-mono text-[12.5px]" placeholder="client IP" bind:value={client} aria-label="client filter" list="clients" />
+		<datalist id="clients">{#each app.devices as d (d.ip)}<option value={d.ip}>{d.name ?? ''}</option>{/each}</datalist>
+		<select class="input min-w-0" bind:value={result} aria-label="result filter">
+			<option value="">all results</option>
+			{#each ['allowed', 'blocked', 'cached', 'rewrite', 'error'] as r (r)}<option value={r}>{r}</option>{/each}
+		</select>
+		<select class="input min-w-0" bind:value={qtype} aria-label="type filter">
+			<option value="">all types</option>
+			{#each QTYPE_OPTIONS as q (q)}<option value={String(q)}>{qtypeName(q)}</option>{/each}
+		</select>
+		<select class="input min-w-0" bind:value={group} aria-label="group filter">
+			<option value="">all groups</option>
+			{#each groups as g (g)}<option value={g}>{g}</option>{/each}
+		</select>
+		<select class="input col-span-2 min-w-0 sm:col-span-1" bind:value={window_} aria-label="time window">
+			{#each Object.keys(windows) as w (w)}<option value={w}>{w === 'all' ? 'all time' : `last ${w}`}</option>{/each}
+		</select>
+		{#if hasFilters}
+			<button type="button" class="btn col-span-2 h-[34px] px-2.5 text-xs sm:col-span-1" onclick={clearFilters}>
+				<X size={13} strokeWidth={1.75} aria-hidden="true" />
+				Reset
+			</button>
+		{/if}
+	</div>
 </div>
 
-{#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
+{#if error}<div class="card mb-4 border-block/40 border-l-2 border-l-block text-sm text-block">{error}</div>{/if}
 
 <div class="card overflow-hidden p-0">
-	<div class="hidden grid-cols-[6.5rem_minmax(0,1fr)_10rem_4rem_6rem_5.5rem] gap-3 border-b border-line px-4 py-2 text-xs font-medium text-muted uppercase md:grid">
+	<div class="hidden grid-cols-[6.5rem_minmax(0,1fr)_10rem_4rem_6rem_5.5rem] gap-3 border-b border-line px-4 py-2 text-[11px] font-medium tracking-wider text-muted/90 uppercase md:grid">
 		<span>Time</span><span>Domain</span><span>Client</span><span>Type</span><span>Result</span><span class="text-right">Took</span>
 	</div>
 	{#each rows as r (r._k)}
 		<div class="relative border-b border-line/60">
 			<QuickRule row={r} />
 			<button
-				class="grid w-full pr-20 md:pr-24 grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-4 py-2 text-left text-sm hover:bg-panel2 md:grid-cols-[6.5rem_minmax(0,1fr)_10rem_4rem_6rem_5.5rem] md:items-center {expanded === r._k ? 'bg-panel2' : ''}"
+				class="grid w-full cursor-pointer grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-4 py-2 pr-20 text-left text-sm transition-colors hover:bg-panel2/60 md:grid-cols-[6.5rem_minmax(0,1fr)_10rem_4rem_6rem_5.5rem] md:items-center md:pr-24 {expanded === r._k ? 'bg-panel2/70' : ''}"
 				onclick={() => toggle(r)}
 			>
-				<span class="order-3 text-xs text-muted tabular-nums md:order-none">{fmtTime(r.ts)}</span>
-				<span class="order-1 truncate font-mono text-[13px] md:order-none {r.result === 'blocked' ? 'text-block' : ''}">{r.name}{#if r.system}<span class="chip ml-1.5 bg-panel2 align-middle font-sans text-[10px] text-muted" data-testid="system-chip">system</span>{/if}</span>
-				<span class="order-4 truncate text-xs text-muted md:order-none md:text-sm md:text-fg" title={r.client}>{app.deviceName(r.client) ?? r.client}</span>
-				<span class="hidden text-xs text-muted md:inline">{qtypeName(r.qtype)}</span>
+				<span class="order-3 font-mono text-xs text-muted tabular-nums md:order-none">{fmtTime(r.ts)}</span>
+				<span class="order-1 truncate font-mono text-[12.5px] md:order-none {r.result === 'blocked' ? 'text-block' : 'text-fg'}">{r.name}{#if r.system}<span class="chip ml-1.5 bg-panel2 align-middle font-sans text-[10px] text-muted" data-testid="system-chip">system</span>{/if}</span>
+				<span class="order-4 truncate text-xs text-muted md:order-none md:text-[13px] md:text-fg" title={r.client}>{app.deviceName(r.client) ?? r.client}</span>
+				<span class="hidden font-mono text-xs text-muted md:inline">{qtypeName(r.qtype)}</span>
 				<span class="order-2 md:order-none"><ResultChip result={r.result} /></span>
-				<span class="hidden text-right text-xs text-muted tabular-nums md:inline">{fmtDuration(r.duration_us)}</span>
+				<span class="hidden text-right font-mono text-xs text-muted tabular-nums md:inline">{fmtDuration(r.duration_us)}</span>
 			</button>
 			{#if expanded === r._k}
-				<div class="grid gap-4 bg-panel2/50 px-4 py-4 text-sm md:grid-cols-[1fr_1.4fr]">
-					<dl class="grid grid-cols-[7rem_1fr] gap-y-1 text-xs">
-						<dt class="text-muted">Client</dt><dd class="font-mono">{r.client}{app.deviceName(r.client) ? ` (${app.deviceName(r.client)})` : ''}</dd>
-						<dt class="text-muted">Group</dt><dd>{r.group ?? '–'}</dd>
-						<dt class="text-muted">Type / rcode</dt><dd>{qtypeName(r.qtype)} · {rcodeName(r.rcode)}</dd>
-						<dt class="text-muted">Decided by</dt><dd class="font-mono">{r.stage}:{r.action}</dd>
-						<dt class="text-muted">Rule</dt><dd class="font-mono break-all">{r.rule ?? '–'}</dd>
-						<dt class="text-muted">{r.upstream === 'recursive' ? 'Resolver' : 'Upstream'}</dt><dd class="break-all {r.upstream === 'recursive' ? '' : 'font-mono'}">{#if r.upstream === 'recursive'}Built-in recursor <span class="chip ml-1 bg-accent/15 text-accent">recursor</span>{:else}{r.upstream ?? '–'}{/if}</dd>
-						<dt class="text-muted">Answer</dt><dd class="font-mono break-all">{r.answer.length ? r.answer.join(', ') : '–'}</dd>
-						<dt class="text-muted">Took</dt><dd>{fmtDuration(r.duration_us)}</dd>
+				<div class="grid gap-4 border-t border-line bg-panel2/35 px-4 py-4 text-sm md:grid-cols-[1fr_1.4fr]">
+					<dl class="grid grid-cols-[7rem_1fr] gap-y-1.5 text-xs">
+						<dt class="text-muted">Client</dt><dd class="font-mono text-fg">{r.client}{app.deviceName(r.client) ? ` (${app.deviceName(r.client)})` : ''}</dd>
+						<dt class="text-muted">Group</dt><dd class="text-fg">{r.group ?? '–'}</dd>
+						<dt class="text-muted">Type / rcode</dt><dd class="font-mono text-fg">{qtypeName(r.qtype)} · {rcodeName(r.rcode)}</dd>
+						<dt class="text-muted">Decided by</dt><dd class="font-mono text-fg">{r.stage}:{r.action}</dd>
+						<dt class="text-muted">Rule</dt><dd class="font-mono break-all text-fg">{r.rule ?? '–'}</dd>
+						<dt class="text-muted">{r.upstream === 'recursive' ? 'Resolver' : 'Upstream'}</dt><dd class="break-all {r.upstream === 'recursive' ? '' : 'font-mono'}">{#if r.upstream === 'recursive'}Built-in recursor <span class="chip ml-1 bg-ok/12 text-ok">recursor</span>{:else}{r.upstream ?? '–'}{/if}</dd>
+						<dt class="text-muted">Answer</dt><dd class="font-mono break-all text-fg">{r.answer.length ? r.answer.join(', ') : '–'}</dd>
+						<dt class="text-muted">Took</dt><dd class="font-mono text-fg tabular-nums">{fmtDuration(r.duration_us)}</dd>
 					</dl>
 					<div>
 						<div class="label mb-2">Resolution chain (now)</div>
@@ -281,31 +325,41 @@
 							<p class="text-xs text-block">{explain[r._k]}</p>
 						{:else if explain[r._k]}
 							{@const ex = explain[r._k] as Explain}
-							<ol class="space-y-1">
+							<ol class="space-y-1.5">
 								{#each ex.steps as s, i (i)}
+									{@const decided = ex.decided_by === s.stage && i === ex.steps.findLastIndex((x) => x.stage === s.stage)}
 									<li class="flex items-start gap-2 text-xs">
-										<span class="mt-1 h-2 w-2 shrink-0 rounded-full {ex.decided_by === s.stage && i === ex.steps.findLastIndex((x) => x.stage === s.stage) ? 'bg-accent ring-2 ring-accent/30' : 'bg-line'}"></span>
+										<span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full {decided ? 'bg-accent ring-2 ring-accent/30' : 'bg-line-strong'}"></span>
 										<span class="w-20 shrink-0 font-mono text-muted">{s.stage}</span>
-										<span class="font-medium {stageTone[s.decision] ?? ''}">{s.decision}</span>
+										<span class="font-mono font-medium {stageTone[s.decision] ?? 'text-fg'}">{s.decision}</span>
 										{#if s.rule}<span class="truncate font-mono text-muted">{s.rule}</span>{/if}
 										{#if s.detail}<span class="truncate text-muted">· {s.detail}</span>{/if}
 									</li>
 								{/each}
 							</ol>
-							<p class="mt-2 text-xs text-muted">→ {ex.rcode}{ex.answers.length ? ` · ${ex.answers.join(', ')}` : ''}</p>
+							<p class="mt-2 font-mono text-xs text-muted">→ {ex.rcode}{ex.answers.length ? ` · ${ex.answers.join(', ')}` : ''}</p>
 						{/if}
 						<div class="mt-3 flex flex-wrap gap-2">
 							<RuleActions domain={r.name} client={r.client} group={r.group} />
-							<a class="btn" href={`/clients/${encodeURIComponent(r.client)}`}>Client</a>
-							<a class="btn" href={`/broken?client=${encodeURIComponent(r.client)}`}>Triage client</a>
-							<button class="btn" onclick={() => (domain = r.name)}>Only this domain</button>
+							<a class="btn py-1 text-xs" href={`/clients/${encodeURIComponent(r.client)}`}>
+								<User size={12} strokeWidth={1.75} aria-hidden="true" />
+								Client
+							</a>
+							<a class="btn py-1 text-xs" href={`/broken?client=${encodeURIComponent(r.client)}`}>
+								<Wrench size={12} strokeWidth={1.75} aria-hidden="true" />
+								Triage client
+							</a>
+							<button type="button" class="btn py-1 text-xs" onclick={() => (domain = r.name)}>
+								<Funnel size={12} strokeWidth={1.75} aria-hidden="true" />
+								Only this domain
+							</button>
 						</div>
 					</div>
 				</div>
 			{/if}
 		</div>
 	{/each}
-	<div bind:this={sentinel} class="px-4 py-4 text-center text-xs text-muted">
-		{#if loading}loading…{:else if cursor}<button class="hover:text-fg" onclick={more}>load more</button>{:else if rows.length}end of history{:else}no queries match{/if}
+	<div bind:this={sentinel} class="px-4 py-4 text-center font-mono text-xs text-muted">
+		{#if loading}loading…{:else if cursor}<button type="button" class="cursor-pointer hover:text-fg" onclick={more}>load more</button>{:else if rows.length}end of history{:else}no queries match{/if}
 	</div>
 </div>

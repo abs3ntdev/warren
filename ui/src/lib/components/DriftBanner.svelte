@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Version / drift banner: peers on a different binary, commit or plugin module, a UI bundle
 	// built from another commit than the server, or the mock API in front of a real server.
+	import { TriangleExclamationPoint, X } from '@lucide/svelte';
 	import { api, BASE, getToken, mockEnabled } from '#lib/api.ts';
 	import type { Status } from '#lib/types.ts';
 
@@ -71,15 +72,25 @@
 </script>
 
 {#if items.length && !dismissed}
-	<div class="mb-4 rounded-lg border border-warn/40 bg-warn/10 px-4 py-2 text-sm" role="alert" data-testid="drift-banner">
+	<div class="mb-5 rounded-lg border border-warn/35 bg-warn/10 px-4 py-2.5 text-[13px]" role="alert" data-testid="drift-banner">
 		<div class="flex items-start justify-between gap-3">
-			<div>
-				<div class="font-medium text-warn">Version drift</div>
-				<ul class="mt-1 space-y-0.5">
-					{#each items as i (i.key)}<li data-testid="drift-item">{i.text}</li>{/each}
-				</ul>
+			<div class="flex min-w-0 items-start gap-2.5">
+				<TriangleExclamationPoint size={15} strokeWidth={1.75} class="mt-0.5 shrink-0 text-warn" aria-hidden="true" />
+				<div class="min-w-0">
+					<div class="font-medium text-warn">Version drift</div>
+					<ul class="mt-1 space-y-0.5 text-xs text-fg/90">
+						{#each items as i (i.key)}<li data-testid="drift-item">{i.text}</li>{/each}
+					</ul>
+				</div>
 			</div>
-			<button class="shrink-0 text-xs text-muted hover:text-fg" onclick={dismiss} aria-label="dismiss drift banner">dismiss</button>
+			<button
+				class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted transition-colors hover:bg-warn/15 hover:text-fg"
+				onclick={dismiss}
+				aria-label="dismiss drift banner"
+				title="Dismiss"
+			>
+				<X size={14} strokeWidth={1.75} aria-hidden="true" />
+			</button>
 		</div>
 	</div>
 {/if}

@@ -237,7 +237,7 @@
 				<div class="mt-2 flex flex-wrap gap-2 text-xs" data-testid="peers-{r.name}">
 					{#each r.peers as p (p.peer)}
 						<span class="text-muted">{p.peer.replace(/^https?:\/\//, '')}:</span>
-						<span class={p.reachable === null ? 'text-muted' : !p.running ? (r.enabled ? 'text-warn' : 'text-muted') : p.same_module ? 'text-accent' : 'text-warn'}>
+						<span class={p.reachable === null ? 'text-muted' : !p.running ? (r.enabled ? 'text-warn' : 'text-muted') : p.same_module ? 'text-ok' : 'text-warn'}>
 							{p.reachable === null ? 'unknown' : !p.running ? 'not running' : p.same_module ? 'same module' : `different module ${short(p.sha256)}`}
 						</span>
 					{/each}
@@ -390,7 +390,7 @@
 			{/if}
 			<div>
 				<h3 class="mb-1 font-medium">New permissions</h3>
-				<ul data-testid="diff-added">{#each diff.added as p (p.text)}<li class={p.level === 'warn' ? 'text-warn' : 'text-accent'}>+ {p.text}</li>{:else}<li class="text-muted">none</li>{/each}</ul>
+				<ul data-testid="diff-added">{#each diff.added as p (p.text)}<li class={p.level === 'warn' ? 'text-warn' : 'text-ok'}>+ {p.text}</li>{:else}<li class="text-muted">none</li>{/each}</ul>
 			</div>
 			<div>
 				<h3 class="mb-1 font-medium">Removed permissions</h3>

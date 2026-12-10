@@ -223,7 +223,7 @@
 	<div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm">
 		<span class="text-muted">
 			Watching <a class="font-medium text-fg hover:underline" href={`/clients/${encodeURIComponent(picked)}`}>{app.deviceName(picked) ?? picked}</a>
-			{#if live}<span class="ml-2 inline-block h-2 w-2 animate-pulse rounded-full bg-accent"></span>{#if sseConnected}<span class="ml-1.5 text-xs text-accent">SSE</span>{/if}{/if}
+			{#if live}<span class="led ml-2 animate-pulse bg-ok"></span>{#if sseConnected}<span class="ml-1.5 text-xs text-ok">SSE</span>{/if}{/if}
 		</span>
 		{#if !app.readOnly}
 			<label class="flex items-center gap-2 text-muted">
@@ -269,7 +269,7 @@
 							{#if app.readOnly || !app.isAdmin}
 								<span class="text-xs text-muted">read-only</span>
 							{:else if isAllowed}
-								<span class="chip bg-accent/15 text-xs text-accent">allowed</span>
+								<span class="chip bg-ok/12 text-xs text-ok">allowed</span>
 							{:else}
 								<button class="btn-primary py-1 text-xs" onclick={() => allow(c.domain)}>Allow</button>
 							{/if}
@@ -329,7 +329,7 @@
 					{#if app.readOnly}
 						<span class="text-xs text-muted">read-only</span>
 					{:else if allowed[g.domain]}
-						<span class="chip bg-accent/15 text-accent">allowed</span>
+						<span class="chip bg-ok/12 text-ok">allowed</span>
 					{:else if g.blocked}
 						<button class="btn-primary py-1 text-xs" onclick={() => allow(g.domain)}>Allow</button>
 					{/if}

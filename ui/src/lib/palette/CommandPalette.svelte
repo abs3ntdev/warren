@@ -8,6 +8,7 @@
 </script>
 
 <script lang="ts">
+	import { Search } from '@lucide/svelte';
 	import fuzzysort from 'fuzzysort';
 	import { tick } from 'svelte';
 	import { goto } from '$app/navigation';
@@ -211,25 +212,30 @@
 		}
 	}
 
-	const tone = { ok: 'text-accent', block: 'text-block', warn: 'text-warn', muted: 'text-muted' };
+	const tone = { ok: 'text-ok', block: 'text-block', warn: 'text-warn', muted: 'text-muted' };
 </script>
 
 <svelte:window onkeydown={onGlobalKey} />
 
 {#if palette.open}
 	<div
-		class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 sm:p-4 sm:pt-[12vh]"
+		class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-[2px] sm:p-4 sm:pt-[12vh]"
 		role="presentation"
 		onclick={(e) => e.target === e.currentTarget && close()}
 	>
-		<div class="flex h-full w-full flex-col overflow-hidden border-line bg-panel shadow-2xl sm:h-auto sm:max-h-[70vh] sm:max-w-xl sm:rounded-2xl sm:border" role="dialog" aria-modal="true" aria-label="Command palette">
-			<div class="flex items-center gap-2 border-b border-line px-4">
-				<svg viewBox="0 0 24 24" class="h-4 w-4 shrink-0 text-muted" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+		<div
+			class="flex h-full w-full flex-col overflow-hidden border-line-strong bg-panel shadow-2xl sm:h-auto sm:max-h-[70vh] sm:max-w-xl sm:rounded-xl sm:border"
+			role="dialog"
+			aria-modal="true"
+			aria-label="Command palette"
+		>
+			<div class="flex items-center gap-2.5 border-b border-line px-4">
+				<Search size={15} strokeWidth={1.75} class="shrink-0 text-muted" aria-hidden="true" />
 				<input
 					bind:this={input}
 					bind:value={palette.query}
 					onkeydown={onInputKey}
-					class="min-w-0 flex-1 bg-transparent py-3.5 text-base outline-none sm:text-sm"
+					class="min-w-0 flex-1 bg-transparent py-3.5 text-base text-fg placeholder:text-muted/70 focus:outline-none sm:text-[13px]"
 					placeholder="Search devices, domains, lists, pages, actions…"
 					role="combobox"
 					aria-label="Search"
@@ -242,47 +248,59 @@
 					spellcheck="false"
 					enterkeyhint="go"
 				/>
-				{#if busy}<span class="text-xs text-muted" aria-live="polite">working…</span>{/if}
-				<button class="rounded px-1.5 py-0.5 text-xs text-muted hover:text-fg sm:border sm:border-line" aria-label="Close" onclick={close}><span class="sm:hidden">Cancel</span><span class="hidden sm:inline">esc</span></button>
+				{#if busy}<span class="font-mono text-[11px] text-muted" aria-live="polite">working…</span>{/if}
+				<button
+					class="cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:text-fg sm:border sm:border-line sm:bg-panel2"
+					aria-label="Close"
+					onclick={close}
+				>
+					<span class="font-sans sm:hidden">Cancel</span>
+					<span class="hidden sm:inline">esc</span>
+				</button>
 			</div>
 
 			{#if detail}
-				<div class="flex-1 overflow-y-auto p-4 text-sm" role="region" aria-label={detail.title} aria-live="polite">
+				<div class="flex-1 overflow-y-auto p-4 text-[13px]" role="region" aria-label={detail.title} aria-live="polite">
 					<div class="mb-3 flex items-center justify-between gap-2">
-						<h2 class="font-semibold">{detail.title}</h2>
-						<button class="text-xs text-muted hover:text-fg" onclick={() => (detail = null)}>← back</button>
+						<h2 class="font-semibold text-fg">{detail.title}</h2>
+						<button class="cursor-pointer text-xs text-muted transition-colors hover:text-fg" onclick={() => (detail = null)}>← back</button>
 					</div>
-					<dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
+					<dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5">
 						{#each detail.lines as l, i (i)}
-							<dt class="text-muted">{l.label}</dt>
-							<dd class="font-mono text-xs break-all {l.tone ? tone[l.tone] : ''}">{l.value}</dd>
+							<dt class="text-xs text-muted">{l.label}</dt>
+							<dd class="font-mono text-xs break-all {l.tone ? tone[l.tone] : 'text-fg'}">{l.value}</dd>
 						{/each}
 					</dl>
 					{#if detail.link}<button class="btn mt-4" onclick={() => ctx.goto(detail!.link!.href)}>{detail.link.label} →</button>{/if}
 				</div>
 			{:else}
-				<ul bind:this={listEl} id="pal-list" role="listbox" aria-label="Results" class="flex-1 overflow-y-auto py-1">
+				<ul bind:this={listEl} id="pal-list" role="listbox" aria-label="Results" class="flex-1 overflow-y-auto py-1.5">
 					{#each grouped as g (g.group)}
-						<li role="presentation" class="px-4 pt-2 pb-1 label">{g.group}</li>
+						<li role="presentation" class="px-4 pt-2.5 pb-1 text-[11px] font-medium text-muted/80 first:pt-1">{g.group}</li>
 						{#each g.items as { it, i } (it.id + i)}
 							<li
 								id="pal-opt-{i}"
 								role="option"
 								aria-selected={i === active}
-								class="mx-2 flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm {i === active ? 'bg-accent/15 text-fg' : 'text-fg'}"
+								class="mx-2 flex cursor-pointer items-center justify-between gap-3 rounded-md px-3 py-1.5 text-[13px] transition-colors {i === active ? 'bg-accent/14 text-fg' : 'text-fg/90 hover:bg-panel2/60'}"
 								onmousemove={() => (active = i)}
 								onclick={() => choose(it)}
 								onkeydown={() => {}}
 							>
-								<span class="min-w-0 truncate">{it.title}</span>
-								{#if it.subtitle}<span class="shrink-0 truncate text-xs text-muted">{it.subtitle}</span>{/if}
+								<span class="min-w-0 truncate {i === active ? 'font-medium' : ''}">{it.title}</span>
+								{#if it.subtitle}<span class="shrink-0 truncate font-mono text-[11px] text-muted">{it.subtitle}</span>{/if}
 							</li>
 						{/each}
 					{:else}
-						<li role="presentation" class="px-4 py-6 text-center text-sm text-muted">No results</li>
+						<li role="presentation" class="px-4 py-8 text-center text-[13px] text-muted">No results</li>
 					{/each}
 				</ul>
-				<div class="hidden border-t border-line px-4 py-2 text-xs text-muted sm:block">↑↓ to move · enter to open · esc to close · type a domain for actions</div>
+				<div class="hidden items-center gap-3 border-t border-line px-4 py-2 text-[11px] text-muted sm:flex">
+					<span><kbd class="rounded border border-line bg-panel2 px-1 py-0.5 font-mono text-[10px]">↑↓</kbd> move</span>
+					<span><kbd class="rounded border border-line bg-panel2 px-1 py-0.5 font-mono text-[10px]">↵</kbd> open</span>
+					<span><kbd class="rounded border border-line bg-panel2 px-1 py-0.5 font-mono text-[10px]">esc</kbd> close</span>
+					<span class="ml-auto text-muted/80">type a domain for actions</span>
+				</div>
 			{/if}
 		</div>
 	</div>

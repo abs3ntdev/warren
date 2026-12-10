@@ -43,13 +43,13 @@
 {#if !app.readOnly}
 	<div class="absolute top-1.5 right-2 z-10 flex items-center">
 		<button
-			class="rounded-l-md border px-2 py-0.5 text-xs {action === 'allow' ? 'border-accent/50 text-accent hover:bg-accent/10' : 'border-block/40 text-block hover:bg-block/10'}"
+			class="rounded-l-md border px-2 py-0.5 text-xs {action === 'allow' ? 'border-ok/45 text-ok hover:bg-ok/10' : 'border-block/40 text-block hover:bg-block/10'}"
 			disabled={busy}
 			title={`${action === 'allow' ? 'Allow' : 'Block'} ${row.name} for this client for 1 hour`}
 			onclick={() => go('client', 3600)}>{action === 'allow' ? 'Allow' : 'Block'}</button
 		>
 		<button
-			class="rounded-r-md border border-l-0 px-1.5 py-0.5 text-xs text-muted hover:text-fg {action === 'allow' ? 'border-accent/50' : 'border-block/40'}"
+			class="rounded-r-md border border-l-0 px-1.5 py-0.5 text-xs text-muted hover:text-fg {action === 'allow' ? 'border-ok/45' : 'border-block/40'}"
 			aria-label={`${action} options`}
 			aria-haspopup="menu"
 			aria-expanded={open}

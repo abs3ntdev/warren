@@ -44,7 +44,7 @@
 			() => api.setSyncMode(s!.mode, checked),
 			checked ? 'DNSSEC signing key sync enabled' : 'DNSSEC signing key sync disabled'
 		);
-	const dot: Record<string, string> = { in_sync: 'bg-accent', conflict: 'bg-block', error: 'bg-warn', unknown: 'bg-muted' };
+	const dot: Record<string, string> = { in_sync: 'bg-ok', conflict: 'bg-block', error: 'bg-warn', unknown: 'bg-muted' };
 </script>
 
 {#if s && !missing}
@@ -91,7 +91,7 @@
 		{#if !s.token_configured}<p class="text-xs text-warn">cluster.peer_token_file is not set: sync is inactive.</p>{/if}
 		{#each s.peers as p (p.url)}
 			<div class="flex items-center justify-between gap-2 text-xs">
-				<span class="flex min-w-0 items-center gap-2" title={p.error ?? ''}><span class="h-2 w-2 shrink-0 rounded-full {dot[p.status]}"></span><span class="truncate">{p.node ?? p.url}</span><span class="text-muted">{p.status.replace('_', ' ')}</span></span>
+				<span class="flex min-w-0 items-center gap-2" title={p.error ?? ''}><span class="led {dot[p.status]}"></span><span class="truncate">{p.node ?? p.url}</span><span class="text-muted">{p.status.replace('_', ' ')}</span></span>
 				<button class="btn py-0.5 text-xs" disabled={busy || app.readOnly || s.mode === 'off'} onclick={() => pull(p.url)}>Pull</button>
 			</div>
 		{:else}

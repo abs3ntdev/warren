@@ -141,7 +141,7 @@
 						<ul class="space-y-1">
 							{#each info.temp_rules.filter((t) => t.domain !== '*') as t (t.id)}
 								<li class="flex items-center gap-2 text-xs">
-									<span class="chip {t.action === 'allow' ? 'bg-accent/15 text-accent' : 'bg-block/15 text-block'}">{t.action}</span>
+									<span class="chip {t.action === 'allow' ? 'bg-ok/12 text-ok' : 'bg-block/12 text-block'}">{t.action}</span>
 									<span class="font-mono">{t.domain}</span>
 									<span class="text-muted">{fmtAgo(t.expires_at)}</span>
 								</li>
@@ -158,9 +158,9 @@
 
 <div class="mt-6 mb-2 flex items-center justify-between">
 	<h2 class="text-lg font-semibold">Activity</h2>
-	<div class="flex gap-1" role="group" aria-label="range">
+	<div class="seg" role="group" aria-label="range">
 		{#each Object.keys(ranges) as r (r)}
-			<button class="btn py-0.5 text-xs {range === r ? 'border-accent text-accent' : ''}" onclick={() => (range = r as typeof range)}>{r}</button>
+			<button class="seg-btn {range === r ? 'seg-btn-active' : ''}" onclick={() => (range = r as typeof range)}>{r}</button>
 		{/each}
 	</div>
 </div>

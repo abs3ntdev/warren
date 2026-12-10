@@ -49,9 +49,9 @@
 
 	function rtypeBadgeClass(rtype: string): string {
 		const up = rtype.toUpperCase();
-		if (up === 'ANAME') return 'bg-purple-500/15 text-purple-400';
+		if (up === 'ANAME') return 'bg-violet/12 text-violet';
 		if (AUTO_TYPES.has(up)) return 'bg-panel2 text-muted';
-		return 'bg-accent/10 text-accent';
+		return 'bg-accent/12 text-accent';
 	}
 
 	function canDelete(r: ZoneRecordView): boolean {

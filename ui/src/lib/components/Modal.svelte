@@ -3,7 +3,9 @@
 </script>
 
 <script lang="ts">
+	import { X } from '@lucide/svelte';
 	import type { Snippet } from 'svelte';
+
 	let { open = $bindable(false), title, children, wide = false }: { open: boolean; title: string; children: Snippet; wide?: boolean } = $props();
 
 	let dialog = $state<HTMLDivElement | null>(null);
@@ -67,13 +69,33 @@
 </script>
 
 {#if open}
-	<div class="fixed inset-0 z-40 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" role="presentation" onclick={(e) => e.target === e.currentTarget && (open = false)}>
-		<div bind:this={dialog} tabindex="-1" class="max-h-[92vh] w-full min-w-0 overflow-y-auto rounded-t-2xl border border-line bg-panel p-5 outline-none sm:rounded-2xl {wide ? 'sm:max-w-3xl' : 'sm:max-w-lg'}" role="dialog" aria-modal="true" aria-label={title}>
-			<div class="mb-4 flex items-center justify-between">
-				<h2 class="text-lg font-semibold">{title}</h2>
-				<button type="button" class="text-muted hover:text-fg" aria-label="Close" onclick={() => (open = false)}>✕</button>
+	<div
+		class="fixed inset-0 z-40 flex items-end justify-center bg-black/65 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+		role="presentation"
+		onclick={(e) => e.target === e.currentTarget && (open = false)}
+	>
+		<div
+			bind:this={dialog}
+			tabindex="-1"
+			class="max-h-[92vh] w-full min-w-0 overflow-y-auto rounded-t-xl border border-line-strong bg-panel shadow-2xl outline-none sm:rounded-lg {wide ? 'sm:max-w-3xl' : 'sm:max-w-lg'}"
+			role="dialog"
+			aria-modal="true"
+			aria-label={title}
+		>
+			<div class="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+				<h2 class="text-[15px] font-semibold tracking-tight text-fg">{title}</h2>
+				<button
+					type="button"
+					class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-panel2 hover:text-fg"
+					aria-label="Close"
+					onclick={() => (open = false)}
+				>
+					<X size={16} strokeWidth={1.75} aria-hidden="true" />
+				</button>
 			</div>
-			{@render children()}
+			<div class="p-5">
+				{@render children()}
+			</div>
 		</div>
 	</div>
 {/if}

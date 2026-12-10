@@ -158,9 +158,9 @@
 	}
 
 	function keyStateClass(state: string): string {
-		if (state === 'active') return 'bg-accent/15 text-accent';
-		if (state === 'published') return 'bg-cache/15 text-cache';
-		return 'bg-warn/15 text-warn';
+		if (state === 'active') return 'bg-ok/12 text-ok';
+		if (state === 'published') return 'bg-cache/12 text-cache';
+		return 'bg-warn/12 text-warn';
 	}
 </script>
 
@@ -184,7 +184,7 @@
 				<span>Enable DNSSEC online signing</span>
 			</label>
 			{#if status?.enabled}
-				<span class="chip {status.needs_resign ? 'bg-warn/15 text-warn' : 'bg-accent/15 text-accent'}">
+				<span class="chip {status.needs_resign ? 'bg-warn/12 text-warn' : 'bg-ok/12 text-ok'}">
 					{status.needs_resign ? 'Re-sign needed' : status.sig_expiration ? 'Signed' : 'Enabled (unsigned)'}
 				</span>
 			{:else}
@@ -356,7 +356,7 @@
 								<tr>
 									<td class="font-mono text-xs font-medium">{k.key_tag}</td>
 									<td>
-										<span class="chip uppercase {k.role === 'ksk' ? 'bg-purple-500/15 text-purple-400' : 'bg-panel2 text-fg'}">
+										<span class="chip uppercase {k.role === 'ksk' ? 'bg-violet/12 text-violet' : 'bg-panel2 text-fg'}">
 											{k.role}
 										</span>
 									</td>

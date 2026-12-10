@@ -119,7 +119,7 @@
 							</form>
 						{:else}
 							<div class="flex items-center gap-2">
-								<span class="h-2 w-2 rounded-full {online(d.last_seen) ? 'bg-accent' : 'bg-line'}" title={online(d.last_seen) ? 'active' : 'idle'}></span>
+								<span class="led {online(d.last_seen) ? 'bg-ok' : 'bg-line-strong'}" title={online(d.last_seen) ? 'active' : 'idle'}></span>
 								<a class="font-medium hover:underline" href={`/clients/${encodeURIComponent(d.ip)}`}>{d.name ?? 'unnamed'}</a>
 							</div>
 						{/if}

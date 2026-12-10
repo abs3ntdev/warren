@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { ArrowRight, ShieldCheck, TriangleExclamationPoint } from '@lucide/svelte';
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo, fmtCompact, fmtInt, fmtPct, fmtUptime } from '#lib/format.ts';
@@ -107,50 +108,56 @@
 
 <PageHeader title="Dashboard" sub={overview ? `${overview.node} · ${clusterLabel(overview)} · up ${fmtUptime(overview.uptime_secs)} · v${overview.version}` : ''}>
 	{#snippet actions()}
-		<label class="flex items-center gap-1.5 text-sm text-muted" title="Health checks and the server's own lookups (stats.system)">
+		<label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted transition-colors hover:text-fg" title="Health checks and the server's own lookups (stats.system)">
 			<input type="checkbox" data-testid="include-system" checked={app.includeSystem} onchange={(e) => app.setIncludeSystem(e.currentTarget.checked)} />
-			System traffic{#if !app.includeSystem && t?.system_hidden}<span class="tabular-nums" data-testid="system-hidden"> ({fmtCompact(t.system_hidden)} hidden)</span>{/if}
+			System traffic{#if !app.includeSystem && t?.system_hidden}<span class="font-mono tabular-nums" data-testid="system-hidden"> ({fmtCompact(t.system_hidden)} hidden)</span>{/if}
 		</label>
-		<div class="flex rounded-lg border border-line bg-panel2 p-0.5">
+		<div class="seg" role="group" aria-label="time range">
 			{#each ranges as r (r.key)}
-				<button class="rounded-md px-3 py-1 text-sm {range.key === r.key ? 'bg-panel font-medium text-fg shadow' : 'text-muted'}" onclick={() => (range = r)}>{r.label}</button>
+				<button type="button" class="seg-btn {range.key === r.key ? 'seg-btn-active' : ''}" aria-pressed={range.key === r.key} onclick={() => (range = r)}>{r.label}</button>
 			{/each}
 		</div>
 	{/snippet}
 </PageHeader>
 
-{#if error}<div class="card mb-4 border-block/40 text-sm text-block">{error}</div>{/if}
+{#if error}<div class="card mb-4 border-block/40 border-l-2 border-l-block text-sm text-block">{error}</div>{/if}
 {#each Object.entries(overview?.log_spool ?? {}).filter(([, s]) => s.events > 0) as [plugin, s] (plugin)}
-	<div class="card mb-4 border-warn/40 text-sm" data-testid="log-spool">
-		Query log <span class="font-mono">{plugin}</span> is buffering on disk: {fmtInt(s.events)} events ({fmtCompact(s.bytes)}B of {fmtCompact(s.max_bytes)}B){#if s.oldest_ms}, oldest {fmtAgo(Math.floor(s.oldest_ms / 1000))}{/if}. They are replayed when it recovers.{#if s.dropped}<span class="text-block"> {fmtInt(s.dropped)} oldest events dropped (spool full).</span>{/if}
-		{#if s.last_error}<div class="mt-1 truncate text-xs text-muted" title={s.last_error}>{s.last_error}</div>{/if}
+	<div class="card mb-4 flex items-start gap-2.5 border-warn/40 border-l-2 border-l-warn text-sm" data-testid="log-spool">
+		<TriangleExclamationPoint size={15} strokeWidth={1.75} class="mt-0.5 shrink-0 text-warn" aria-hidden="true" />
+		<div class="min-w-0">
+			Query log <span class="font-mono text-xs">{plugin}</span> is buffering on disk: <span class="font-mono tabular-nums">{fmtInt(s.events)}</span> events (<span class="font-mono tabular-nums">{fmtCompact(s.bytes)}B</span> of <span class="font-mono tabular-nums">{fmtCompact(s.max_bytes)}B</span>){#if s.oldest_ms}, oldest {fmtAgo(Math.floor(s.oldest_ms / 1000))}{/if}. They are replayed when it recovers.{#if s.dropped}<span class="text-block"> {fmtInt(s.dropped)} oldest events dropped (spool full).</span>{/if}
+			{#if s.last_error}<div class="mt-1 truncate font-mono text-xs text-muted" title={s.last_error}>{s.last_error}</div>{/if}
+		</div>
 	</div>
 {/each}
 
-<div class="grid grid-cols-2 gap-3 lg:grid-cols-5">
+<div class="kpi-strip grid-cols-2 lg:grid-cols-5">
 	{#if t}
-		<Stat label="Queries" value={fmtCompact(t.total)} sub={`${qps.toFixed(2)} qps now`} />
-		<Stat label="Blocked" value={fmtPct(t.blocked, t.total)} sub={`${fmtInt(t.blocked)} queries`} tone="text-block" />
+		<Stat label="Queries" value={fmtCompact(t.total)} sub={`${qps.toFixed(2)} qps now`} tone="fg" />
+		<Stat label="Blocked" value={fmtPct(t.blocked, t.total)} sub={`${fmtInt(t.blocked)} queries`} tone="block" />
 	{:else}
-		<Stat label="Queries" value={lookups == null ? '–' : fmtCompact(lookups)} sub={overview ? `cache lookups · up ${fmtUptime(overview.uptime_secs)}` : ''} />
-		<Stat label="Blocked" value={blockedDomains == null ? '–' : fmtCompact(blockedDomains)} sub="domains on blocklists" tone="text-block" />
+		<Stat label="Queries" value={lookups == null ? '–' : fmtCompact(lookups)} sub={overview ? `cache lookups · up ${fmtUptime(overview.uptime_secs)}` : ''} tone="fg" />
+		<Stat label="Blocked" value={blockedDomains == null ? '–' : fmtCompact(blockedDomains)} sub="domains on blocklists" tone="block" />
 	{/if}
-	<Stat label="Cache hit" value={cacheHit} sub={c ? `${fmtCompact(c.entries)} entries` : ''} tone="text-cache" />
+	<Stat label="Cache hit" value={cacheHit} sub={c ? `${fmtCompact(c.entries)} entries` : ''} tone="cache" />
 	{#if isRecursive}
-		<Stat label="Recursive latency" value={recLatency == null ? '–' : `${recLatency.toFixed(1)} ms`} sub="p50 uncached" />
+		<Stat label="Recursive latency" value={recLatency == null ? '–' : `${recLatency.toFixed(1)} ms`} sub="p50 uncached" tone={recLatency != null && recLatency < 50 ? 'ok' : 'fg'} />
 	{:else}
-		<Stat label="Upstream latency" value={avgLatency == null ? '–' : `${avgLatency.toFixed(1)} ms`} sub="query-weighted avg" />
+		<Stat label="Upstream latency" value={avgLatency == null ? '–' : `${avgLatency.toFixed(1)} ms`} sub="query-weighted avg" tone={avgLatency != null && avgLatency < 50 ? 'ok' : 'fg'} />
 	{/if}
 	{#if t}
-		<Stat label="Errors" value={fmtInt(t.error)} sub={`${fmtPct(t.error, t.total, 2)} SERVFAIL/dropped`} tone={t.error ? 'text-warn' : 'text-fg'} />
+		<Stat label="Errors" value={fmtInt(t.error)} sub={`${fmtPct(t.error, t.total, 2)} SERVFAIL/dropped`} tone={t.error ? 'warn' : 'fg'} />
 	{:else}
-		<Stat label="Errors" value={upFailures == null ? '–' : fmtInt(upFailures)} sub={upFailures != null ? `${fmtPct(upFailures, upQueries, 2)} ${isRecursive ? 'resolver failures' : 'upstream failures'}` : ''} tone={upFailures ? 'text-warn' : 'text-fg'} />
+		<Stat label="Errors" value={upFailures == null ? '–' : fmtInt(upFailures)} sub={upFailures != null ? `${fmtPct(upFailures, upQueries, 2)} ${isRecursive ? 'resolver failures' : 'upstream failures'}` : ''} tone={upFailures ? 'warn' : 'fg'} />
 	{/if}
 </div>
 
 <div class="card mt-4">
-	<div class="mb-2 flex items-center justify-between">
+	<div class="mb-2 flex items-center justify-between gap-2">
 		<h3 class="label">Queries per {stats?.bucket ?? range.bucket}</h3>
+		{#if stats}
+			<span class="font-mono text-xs text-muted tabular-nums">{qps.toFixed(2)} qps</span>
+		{/if}
 	</div>
 	{#if noLog}
 		<p data-testid="querylog-hint" class="flex h-[120px] items-center justify-center text-sm text-muted">
@@ -161,11 +168,11 @@
 			x={stats.series.map((p) => p.t)}
 			ys={[allowed, stats.series.map((p) => p.cached), stats.series.map((p) => p.blocked), stats.series.map((p) => p.rewrite), stats.series.map((p) => p.error)]}
 			series={[
-				{ label: 'allowed', color: '#34d399', fill: true },
-				{ label: 'cached', color: '#60a5fa', fill: true },
-				{ label: 'blocked', color: '#f87171', fill: true },
-				{ label: 'rewrite', color: '#c084fc' },
-				{ label: 'error', color: '#fbbf24' }
+				{ label: 'allowed', color: 'var(--color-ok)', fill: true },
+				{ label: 'cached', color: 'var(--color-cache)', fill: true },
+				{ label: 'blocked', color: 'var(--color-block)', fill: true },
+				{ label: 'rewrite', color: 'var(--color-violet)' },
+				{ label: 'error', color: 'var(--color-warn)' }
 			]}
 		/>
 	{:else}
@@ -201,7 +208,9 @@
 	<div class="card mt-4 overflow-x-auto p-0" data-testid="upstreams-card">
 		<div class="flex items-center justify-between px-4 pt-4 pb-2">
 			<h3 class="label">{isRecursive ? 'Fallback upstreams' : 'Upstreams'} · {ups.strategy}</h3>
-			<a href="/upstreams" class="text-xs text-accent hover:underline">details →</a>
+			<a href="/upstreams" class="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+				details<ArrowRight size={12} strokeWidth={1.75} aria-hidden="true" />
+			</a>
 		</div>
 		<table class="tbl">
 			<thead><tr><th>Upstream</th><th>State</th><th class="text-right">Latency</th><th class="text-right">Errors</th><th class="text-right">Queries</th></tr></thead>
@@ -209,12 +218,29 @@
 				{#each ups.upstreams as u (u.upstream)}
 					<tr class={u.role === 'inactive' ? 'opacity-65' : ''}>
 						<td class="font-mono text-xs" title={u.upstream}>
-							{u.display_name ?? u.upstream}{#if u.dnscrypt?.anonymized}<span class="chip ml-1.5 font-sans bg-accent/15 text-accent">anon</span>{/if}{#if u.role === 'inactive'}<span class="chip ml-1.5 font-sans bg-panel2 text-muted">inactive</span>{:else if u.role === 'fallback' && !isRecursive}<span class="chip ml-1.5 font-sans bg-warn/15 text-warn">fallback</span>{/if}
+							<span class="inline-flex flex-wrap items-center gap-1.5">
+								<span>{u.display_name ?? u.upstream}</span>
+								{#if u.dnscrypt?.anonymized}
+									<span class="inline-flex items-center gap-0.5 font-sans text-[11px] font-medium text-ok" title="Anonymized DNSCrypt">
+										<ShieldCheck size={11} strokeWidth={1.75} aria-hidden="true" />anon
+									</span>
+								{/if}
+								{#if u.role === 'inactive'}
+									<span class="chip bg-panel2 font-sans text-muted">inactive</span>
+								{:else if u.role === 'fallback' && !isRecursive}
+									<span class="chip bg-warn/12 font-sans text-warn">fallback</span>
+								{/if}
+							</span>
 						</td>
-						<td><span class="chip {u.state === 'closed' ? 'bg-accent/15 text-accent' : u.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected' : 'probing'}</span></td>
-						<td class="text-right tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms.toFixed(1)} ms`}</td>
-						<td class="text-right tabular-nums">{fmtInt(u.failures)} <span class="text-muted">({(u.error_rate * 100).toFixed(1)}%)</span></td>
-						<td class="text-right tabular-nums">{fmtInt(u.queries)}</td>
+						<td>
+							<span class="inline-flex items-center gap-1.5 text-xs font-medium {u.state === 'closed' ? 'text-ok' : u.state === 'open' ? 'text-block' : 'text-warn'}">
+								<span class="led {u.state === 'closed' ? 'bg-ok' : u.state === 'open' ? 'bg-block' : 'bg-warn'}" aria-hidden="true"></span>
+								{u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected' : 'probing'}
+							</span>
+						</td>
+						<td class="text-right font-mono text-xs tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms.toFixed(1)} ms`}</td>
+						<td class="text-right font-mono text-xs tabular-nums">{fmtInt(u.failures)} <span class="text-muted">({(u.error_rate * 100).toFixed(1)}%)</span></td>
+						<td class="text-right font-mono text-xs tabular-nums">{fmtInt(u.queries)}</td>
 					</tr>
 				{/each}
 			</tbody>
@@ -230,9 +256,14 @@
 			<tbody>
 				{#each rl.clients.slice(0, 10) as c (c.client)}
 					<tr>
-						<td><a class="hover:underline" href={`/devices/${encodeURIComponent(c.client)}`}>{clientLabel(c.client)}</a></td>
-						<td><span class="chip {c.limiting ? 'bg-block/15 text-block' : 'bg-panel2 text-muted'}">{c.limiting ? 'limiting' : 'recovered'}</span></td>
-						<td class="text-right tabular-nums">{fmtInt(c.limited)}</td>
+						<td><a class="font-mono text-xs hover:underline" href={`/devices/${encodeURIComponent(c.client)}`}>{clientLabel(c.client)}</a></td>
+						<td>
+							<span class="inline-flex items-center gap-1.5 text-xs font-medium {c.limiting ? 'text-block' : 'text-muted'}">
+								<span class="led {c.limiting ? 'bg-block' : 'bg-muted'}" aria-hidden="true"></span>
+								{c.limiting ? 'limiting' : 'recovered'}
+							</span>
+						</td>
+						<td class="text-right font-mono text-xs tabular-nums">{fmtInt(c.limited)}</td>
 					</tr>
 				{/each}
 			</tbody>
@@ -241,7 +272,7 @@
 {/if}
 
 {#if overview}
-	<p class="mt-4 text-xs text-muted">
+	<p class="mt-4 font-mono text-xs text-muted tabular-nums">
 		{overview.lists.length} lists · {fmtCompact(overview.lists.reduce((a, l) => a + l.entries, 0))} rules · {overview.rewrites} rewrites · {overview.temp_rules} temporary rules
 	</p>
 {/if}

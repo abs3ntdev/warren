@@ -138,13 +138,13 @@
 		<div class="card mb-4 text-sm" data-testid="test-result">
 			<div class="mb-2 flex flex-wrap items-center gap-2">
 				<span class="font-mono">{test.name}</span>
-				<span class="chip {test.explain.decided_by === 'blocking' ? 'bg-block/15 text-block' : 'bg-accent/15 text-accent'}">{test.explain.decided_by === 'blocking' ? 'blocked' : 'not blocked'}</span>
+				<span class="chip {test.explain.decided_by === 'blocking' ? 'bg-block/12 text-block' : 'bg-ok/12 text-ok'}">{test.explain.decided_by === 'blocking' ? 'blocked' : 'not blocked'}</span>
 				<span class="text-xs text-muted">for {test.explain.client}{test.explain.group ? ` (group ${test.explain.group})` : ''} · decided by {test.explain.decided_by ?? '–'}</span>
 				<button class="ml-auto text-xs text-muted hover:text-fg" onclick={() => (test = null)}>close</button>
 			</div>
 			{#each test.matches as m, i (i)}
 				<div class="flex flex-wrap gap-2 border-t border-line/60 py-1">
-					<span class="chip {m.action === 'allow' ? 'bg-accent/15 text-accent' : 'bg-block/15 text-block'}">{m.action}</span>
+					<span class="chip {m.action === 'allow' ? 'bg-ok/12 text-ok' : 'bg-block/12 text-block'}">{m.action}</span>
 					<span class="font-medium">{m.kind === 'list' ? (m.catalog_id ? (byId.get(m.catalog_id)?.name ?? m.source) : m.source) : `group ${m.source}`}</span>
 					<span class="font-mono text-xs text-muted">{m.rule} ({m.matching})</span>
 				</div>
@@ -184,8 +184,8 @@
 							<div class="min-w-0 flex-1">
 								<div class="flex flex-wrap items-center gap-1.5">
 									<span class="font-medium">{l.name}</span>
-									{#if l.recommended}<span class="chip bg-accent/15 text-accent">recommended</span>{/if}
-									{#if l.enabled}<span class="chip bg-cache/15 text-cache">enabled</span>{/if}
+									{#if l.recommended}<span class="chip bg-accent/12 text-accent">recommended</span>{/if}
+									{#if l.enabled}<span class="chip bg-cache/12 text-cache">enabled</span>{/if}
 									{#if l.format === 'ips'}<span class="chip bg-panel2">IPs</span>{/if}
 								</div>
 								<p class="mt-1 text-xs text-muted">{l.description}</p>

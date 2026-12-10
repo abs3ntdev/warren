@@ -14,8 +14,18 @@
 	let plot: uPlot | null = null;
 	const seriesKey = $derived(JSON.stringify(series));
 
-	function css(v: string) {
-		return getComputedStyle(document.documentElement).getPropertyValue(v).trim() || '#888';
+	function css(v: string, fallback = '#888') {
+		return getComputedStyle(document.documentElement).getPropertyValue(v).trim() || fallback;
+	}
+
+	function resolveColor(color: string) {
+		const m = /^var\((--[^)]+)\)$/.exec(color.trim());
+		return m ? css(m[1], color) : color;
+	}
+
+	function fillColor(color: string) {
+		if (color.startsWith('#') && color.length === 7) return `${color}24`;
+		return `color-mix(in srgb, ${color} 14%, transparent)`;
 	}
 
 	function data(): uPlot.AlignedData {
@@ -31,9 +41,16 @@
 		if (!el) return;
 		plot?.destroy();
 		plot = null;
-		const muted = css('--color-muted');
-		const grid = css('--color-line');
-		const axis = { stroke: muted, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 }, font: '11px ui-sans-serif, system-ui' };
+		const muted = css('--color-muted', '#8c8c86');
+		const grid = css('--color-line', 'rgba(255, 255, 255, 0.085)');
+		const mono = css('--font-mono', "'IBM Plex Mono', ui-monospace, monospace");
+		const axis = {
+			stroke: muted,
+			grid: { stroke: grid, width: 1 },
+			ticks: { stroke: grid, width: 1, size: 4 },
+			font: `11px ${mono}`,
+			labelFont: `11px ${mono}`
+		};
 		plot = new uPlot(
 			{
 				width: el.clientWidth || 600,
@@ -50,13 +67,16 @@
 				axes: [axis, { ...axis, size: 48 }],
 				series: [
 					{},
-					...series.map((s) => ({
-						label: s.label,
-						stroke: s.color,
-						width: 1.6,
-						fill: s.fill ? s.color + '26' : undefined,
-						points: { show: false }
-					}))
+					...series.map((s) => {
+						const stroke = resolveColor(s.color);
+						return {
+							label: s.label,
+							stroke,
+							width: 1.6,
+							fill: s.fill ? fillColor(stroke) : undefined,
+							points: { show: false }
+						};
+					})
 				]
 			},
 			untrack(() => data()),

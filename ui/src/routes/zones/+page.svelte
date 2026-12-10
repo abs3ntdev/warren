@@ -325,13 +325,13 @@
 											<span class="chip bg-panel2 text-muted">Disabled</span>
 										{/if}
 										{#if z.kind === 'primary'}
-											<span class="chip {z.dnssec_signed ? 'bg-accent/15 text-accent' : z.dnssec_enabled ? 'bg-warn/15 text-warn' : 'bg-panel2 text-muted'}">
+											<span class="chip {z.dnssec_signed ? 'bg-ok/12 text-ok' : z.dnssec_enabled ? 'bg-warn/12 text-warn' : 'bg-panel2 text-muted'}">
 												{z.dnssec_signed ? 'DNSSEC Signed' : z.dnssec_enabled ? 'DNSSEC Pending' : 'DNSSEC Off'}
 											</span>
 										{/if}
 										{#if scopeBadge(z)}
 											{@const scope = scopeBadge(z)!}
-											<span class="chip bg-purple-500/15 text-purple-400 font-mono" title={scope.title} data-testid="zone-scope-chip">
+											<span class="chip bg-violet/12 text-violet font-mono" title={scope.title} data-testid="zone-scope-chip">
 												{scope.label}
 											</span>
 										{/if}
@@ -421,13 +421,13 @@
 									<span class="chip bg-panel2 text-muted">Disabled</span>
 								{/if}
 								{#if detail.config.kind === 'primary' && detail.dnssec?.enabled}
-									<span class="chip {detail.dnssec.needs_resign ? 'bg-warn/15 text-warn' : 'bg-accent/15 text-accent'}">
+									<span class="chip {detail.dnssec.needs_resign ? 'bg-warn/12 text-warn' : 'bg-ok/12 text-ok'}">
 										{detail.dnssec.needs_resign ? 'DNSSEC · Re-sign needed' : 'DNSSEC Signed'}
 									</span>
 								{/if}
 								{#if scopeBadge(detail.config)}
 									{@const scope = scopeBadge(detail.config)!}
-									<span class="chip bg-purple-500/15 text-purple-400 font-mono" title={scope.title}>
+									<span class="chip bg-violet/12 text-violet font-mono" title={scope.title}>
 										{scope.label}
 									</span>
 								{/if}

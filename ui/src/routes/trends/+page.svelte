@@ -42,14 +42,14 @@
 
 <PageHeader title="Trends" sub={t ? `${fmtInt(t.totals.total)} queries over ${t.range}, by ${t.bucket}` : 'Long-term query history from pg-querylog rollups'}>
 	{#snippet actions()}
-		<div class="flex overflow-hidden rounded-lg border border-line" role="group" aria-label="range">
+		<div class="seg" role="group" aria-label="range">
 			{#each RANGES as r (r)}
-				<button class="px-3 py-1.5 text-sm {range === r ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-panel2'}" aria-pressed={range === r} onclick={() => (range = r)}>{r}</button>
+				<button class="seg-btn {range === r ? 'seg-btn-active' : ''}" aria-pressed={range === r} onclick={() => (range = r)}>{r}</button>
 			{/each}
 		</div>
-		<div class="flex overflow-hidden rounded-lg border border-line" role="group" aria-label="bucket">
+		<div class="seg" role="group" aria-label="bucket">
 			{#each ['day', 'week'] as b (b)}
-				<button class="px-3 py-1.5 text-sm {bucket === b ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-panel2'}" aria-pressed={bucket === b} onclick={() => (bucket = b as 'day' | 'week')}>{b === 'day' ? 'daily' : 'weekly'}</button>
+				<button class="seg-btn {bucket === b ? 'seg-btn-active' : ''}" aria-pressed={bucket === b} onclick={() => (bucket = b as 'day' | 'week')}>{b === 'day' ? 'daily' : 'weekly'}</button>
 			{/each}
 		</div>
 	{/snippet}
@@ -90,7 +90,7 @@
 	</div>
 
 	<div class="mt-4 grid gap-4 md:grid-cols-3">
-		{#each [{ title: 'Rising vs previous ' + t.range, rows: t.rising, tone: 'text-accent' }, { title: 'Falling vs previous ' + t.range, rows: t.falling, tone: 'text-block' }] as g (g.title)}
+		{#each [{ title: 'Rising vs previous ' + t.range, rows: t.rising, tone: 'text-ok' }, { title: 'Falling vs previous ' + t.range, rows: t.falling, tone: 'text-block' }] as g (g.title)}
 			<div class="card overflow-x-auto">
 				<div class="label mb-2">{g.title}</div>
 				<table class="tbl w-full text-sm">

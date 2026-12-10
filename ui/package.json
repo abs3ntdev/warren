@@ -26,6 +26,9 @@
     "vite": "^8.4.1"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "@lucide/svelte": "^1.89.0",
     "@xyflow/svelte": "^2.0.3",
     "elkjs": "^0.12.2",
     "fuzzysort": "^4.0.2",

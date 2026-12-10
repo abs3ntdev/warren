@@ -56,17 +56,17 @@ export function protocolBadgeLabel(protocol?: string | null, asStamp = false): s
 export function protocolBadgeClass(protocol?: string | null): string {
 	switch (normalizeProtocol(protocol)) {
 		case 'dnscrypt':
-			return 'bg-cache/15 text-cache';
+			return 'bg-accent/12 text-accent';
 		case 'dnscrypt-relay':
 		case 'dnscrypt_relay':
 		case 'relay':
-			return 'bg-accent/15 text-accent';
+			return 'bg-ok/12 text-ok';
 		case 'doh':
-			return 'bg-purple-500/15 text-purple-400';
+			return 'bg-cache/12 text-cache';
 		case 'dot':
-			return 'bg-cache/15 text-cache';
+			return 'bg-violet/12 text-violet';
 		case 'doq':
-			return 'bg-accent/15 text-accent';
+			return 'bg-violet/12 text-violet';
 		default:
 			return 'bg-panel2 text-muted';
 	}

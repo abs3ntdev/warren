@@ -107,11 +107,11 @@ export function defaultZoneConfig(name = '', kind: ZoneKind = 'primary'): ZoneCo
 export function kindBadgeClass(kind: ZoneKind): string {
 	switch (kind) {
 		case 'primary':
-			return 'bg-accent/15 text-accent';
+			return 'bg-accent/12 text-accent';
 		case 'secondary':
-			return 'bg-cache/15 text-cache';
+			return 'bg-cache/12 text-cache';
 		case 'stub':
-			return 'bg-purple-500/15 text-purple-400';
+			return 'bg-violet/12 text-violet';
 	}
 }
 

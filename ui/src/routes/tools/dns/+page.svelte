@@ -87,8 +87,8 @@
 		{#if !result}
 			<div class="card py-12 text-center"><h2 class="font-semibold">No query sent</h2><p class="mt-2 text-sm text-muted">Choose a hostname, record type and resolver, then run one query.</p></div>
 		{:else}
-			<div class="card min-w-0 border-l-4 {result.ok ? 'border-l-accent' : 'border-l-block'}">
-				<div class="flex flex-wrap items-start justify-between gap-3"><div><p class="text-xs uppercase tracking-wider text-muted">Response · {finished}</p><h2 class="mt-1 break-all font-mono text-lg">{result.name} <span class="text-muted">{result.record_type}</span></h2></div><span class="font-mono text-xl {result.ok ? 'text-accent' : 'text-block'}">{result.rcode ?? 'No reply'}</span></div>
+			<div class="card min-w-0 border-l-4 {result.ok ? 'border-l-ok' : 'border-l-block'}">
+				<div class="flex flex-wrap items-start justify-between gap-3"><div><p class="text-xs uppercase tracking-wider text-muted">Response · {finished}</p><h2 class="mt-1 break-all font-mono text-lg">{result.name} <span class="text-muted">{result.record_type}</span></h2></div><span class="font-mono text-xl {result.ok ? 'text-ok' : 'text-block'}">{result.rcode ?? 'No reply'}</span></div>
 				<p class="mt-2 break-all font-mono text-xs text-muted">{result.target}</p>
 				<div class="mt-4 flex flex-wrap gap-x-5 gap-y-2 border-t border-line pt-3 text-sm"><span><strong class="font-mono tabular-nums">{result.elapsed_ms.toFixed(1)}ms</strong> elapsed</span><span class="font-mono" title="DNS response flags">{result.flags ? Object.entries(result.flags).filter(([, on]) => on).map(([flag]) => flag.toUpperCase()).join(' · ') || 'No flags set' : 'No response flags'}</span></div>
 				<p class="mt-2 text-xs text-muted">{result.transport_note}. A DNS error rcode is still a received reply, not a transport failure. AD reports the resolver’s claim, not independent validation.</p>

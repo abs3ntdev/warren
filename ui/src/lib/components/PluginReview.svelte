@@ -2,6 +2,7 @@
 	// Permission review: the user grants hooks and capabilities explicitly. Nothing is ticked
 	// unless the user ticks it (edits start from the current entry). Secrets are file paths
 	// (or env names) only: secret values are never typed into the browser.
+	import { X } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { HOT_HOOKS, broadNet, permissionsFor, type Inspected, type PluginEntry, type PluginView } from '#lib/plugins.ts';
 
@@ -113,7 +114,7 @@
 			<div class="min-w-0"><span class="text-muted">source</span> <span class="font-mono break-all">{module.source ?? `upload (${module.path})`}</span></div>
 			<div class="min-w-0"><span class="text-muted">sha256</span> <span class="font-mono break-all" data-testid="review-sha">{module.sha256}</span></div>
 			<div><span class="text-muted">size</span> {(module.size / 1024).toFixed(0)} KiB · API {module.api}</div>
-			<div><span class="text-muted">digest</span> <span class="text-accent">verified, pinned on install</span></div>
+			<div><span class="text-muted">digest</span> <span class="text-ok">verified, pinned on install</span></div>
 		</div>
 		{#if module.used_by.length}<p class="mt-1 text-muted">already used by {module.used_by.join(', ')}</p>{/if}
 	</section>
@@ -175,7 +176,7 @@
 				<input class="input w-32 font-mono text-xs" placeholder="name" bind:value={s.key} data-testid="secret-key-{i}" />
 				<select class="input text-xs" bind:value={s.kind}><option value="file">file</option><option value="env">env</option></select>
 				<input class="input min-w-0 flex-1 font-mono text-xs" placeholder={s.kind === 'file' ? 'secrets/name.key' : 'ENV_VAR'} bind:value={s.value} data-testid="secret-val-{i}" autocomplete="off" />
-				<button type="button" class="btn" aria-label="Remove secret" onclick={() => (secrets = secrets.filter((_, j) => j !== i))}>✕</button>
+				<button type="button" class="btn px-2" aria-label="Remove secret" onclick={() => (secrets = secrets.filter((_, j) => j !== i))}><X size={13} strokeWidth={1.75} aria-hidden="true" /></button>
 			</div>
 		{/each}
 		<button type="button" class="btn text-xs" onclick={() => (secrets = [...secrets, { key: '', kind: 'file', value: '' }])} data-testid="add-secret">+ secret reference</button>

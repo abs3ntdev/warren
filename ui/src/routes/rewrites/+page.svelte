@@ -424,7 +424,7 @@
 		<tbody>
 			{#each shown as { rule: r, index }}
 				<tr class={editIndex === index && index >= 0 ? 'bg-panel2/70' : ''}>
-					<td class="font-mono text-xs">{r.name}{#if r.covered_by}<span class="ml-2 text-muted" title="Redundant: suppressed, answered identically by {r.covered_by}">covered by {r.covered_by.replace(/^[^:]*:/, '')}</span>{/if}{#if r.shadowed_by}<span class="ml-2 text-amber-500" title="Conflict: {r.shadowed_by} answers this name">conflict · {r.shadowed_by.split(':')[0]} wins</span>{/if}</td>
+					<td class="font-mono text-xs">{r.name}{#if r.covered_by}<span class="ml-2 text-muted" title="Redundant: suppressed, answered identically by {r.covered_by}">covered by {r.covered_by.replace(/^[^:]*:/, '')}</span>{/if}{#if r.shadowed_by}<span class="ml-2 text-warn" title="Conflict: {r.shadowed_by} answers this name">conflict · {r.shadowed_by.split(':')[0]} wins</span>{/if}</td>
 					<td class="font-mono text-xs">
 						{#if r.action === 'upstream'}
 							<span class="chip bg-panel2 text-muted">upstream</span> <span class="text-muted">→ upstream (exception)</span>
@@ -443,7 +443,7 @@
 						{#if r.views?.length}<div class="text-muted">Only views: {r.views.join(', ')}</div>{/if}
 					</td>
 					<td class="text-right text-xs tabular-nums">{r.ttl ?? 'default'}</td>
-					<td><span class="chip {r.source === 'config' ? 'bg-panel2' : 'bg-purple-500/15 text-purple-400'}">{r.source}</span></td>
+					<td><span class="chip {r.source === 'config' ? 'bg-panel2' : 'bg-violet/12 text-violet'}">{r.source}</span></td>
 					<td class="text-right whitespace-nowrap">
 						{#if r.source === 'config' && app.isAdmin}
 							<button class="mr-3 text-xs text-muted hover:text-accent" onclick={() => startEdit(index)} disabled={saving || loading}>edit</button>

@@ -172,7 +172,7 @@
 	{#each temp as t (t.id)}
 		<div class="flex items-center justify-between gap-3 border-b border-line/60 px-4 py-2 text-sm last:border-0">
 			<div class="min-w-0">
-				<span class="chip mr-2 {t.action === 'allow' ? 'bg-accent/15 text-accent' : 'bg-block/15 text-block'}">{t.action}</span>
+				<span class="chip mr-2 {t.action === 'allow' ? 'bg-ok/12 text-ok' : 'bg-block/12 text-block'}">{t.action}</span>
 				<span class="font-mono">{t.domain}</span>
 				<span class="ml-2 text-xs text-muted">{t.group ?? 'all groups'} · expires {fmtAgo(t.expires_at)}{t.reason ? ` · ${t.reason}` : ''}</span>
 			</div>

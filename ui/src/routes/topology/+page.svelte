@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { X } from '@lucide/svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import TopoMap from '#lib/topology/TopoMap.svelte';
 	import { buildGraph, fmtRate, groupFor, tracePath, type Sample, type TracePath } from '#lib/topology/graph.ts';
@@ -122,7 +123,7 @@
 	});
 
 	const peerName = (u: string) => u.replace(/^https?:\/\//, '').replace(/:\d+\/?$/, '');
-	const HC: Record<string, string> = { ok: 'bg-accent', warn: 'bg-warn', error: 'bg-block', idle: 'bg-muted', off: 'bg-line' };
+	const HC: Record<string, string> = { ok: 'bg-ok', warn: 'bg-warn', error: 'bg-block', idle: 'bg-muted', off: 'bg-line' };
 	const snippet = (v: unknown) => JSON.stringify(v, null, 2);
 </script>
 
@@ -139,11 +140,11 @@
 {#if t}
 	<div class="mb-3 flex flex-wrap items-stretch gap-2 text-xs" data-testid="cluster">
 		<div class="card flex items-center gap-2 !px-3 !py-2">
-			<span class="h-2 w-2 rounded-full bg-accent"></span>
+			<span class="led bg-ok"></span>
 			<b class="font-mono">{t.node}</b>
 			<span class="text-muted">v{t.version}</span>
 			{#if t.vrrp_state}
-				<span class="chip {t.vrrp_state === 'MASTER' ? 'bg-accent/15 text-accent' : t.vrrp_state === 'BACKUP' ? 'bg-cache/15 text-cache' : 'bg-block/15 text-block'}" title="keepalived VRRP state">VIP {t.vrrp_state}</span>
+				<span class="chip {t.vrrp_state === 'MASTER' ? 'bg-ok/12 text-ok' : t.vrrp_state === 'BACKUP' ? 'bg-cache/12 text-cache' : 'bg-block/12 text-block'}" title="keepalived VRRP state">VIP {t.vrrp_state}</span>
 			{:else if t.cluster.peers.length}
 				<span class="chip bg-panel2 text-muted" title="no notify-state received since the last restart">VIP role unknown</span>
 			{/if}
@@ -230,7 +231,7 @@
 					<h2 class="truncate text-base font-semibold" title={node.title}>{node.title}</h2>
 					<p class="text-xs break-words text-muted">{node.sub}</p>
 				</div>
-				<button class="text-muted hover:text-fg" onclick={() => (selected = null)} aria-label="Close panel">✕</button>
+				<button class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-muted transition-colors hover:bg-panel2 hover:text-fg" onclick={() => (selected = null)} aria-label="Close panel"><X size={14} strokeWidth={1.75} aria-hidden="true" /></button>
 			</div>
 			<div class="mt-2 flex items-center gap-2 text-xs">
 				<span class="h-2 w-2 rounded-full {HC[node.health]}"></span>

@@ -49,9 +49,9 @@ export function fmtDateTime(t: string | number): string {
 }
 
 export const RESULT_STYLE: Record<QueryResult, { label: string; cls: string }> = {
-	allowed: { label: 'allowed', cls: 'bg-accent/15 text-accent' },
-	blocked: { label: 'blocked', cls: 'bg-block/15 text-block' },
-	cached: { label: 'cached', cls: 'bg-cache/15 text-cache' },
-	rewrite: { label: 'rewrite', cls: 'bg-purple-500/15 text-purple-400' },
-	error: { label: 'error', cls: 'bg-warn/15 text-warn' }
+	allowed: { label: 'allowed', cls: 'bg-ok/12 text-ok' },
+	blocked: { label: 'blocked', cls: 'bg-block/12 text-block' },
+	cached: { label: 'cached', cls: 'bg-cache/12 text-cache' },
+	rewrite: { label: 'rewrite', cls: 'bg-violet/12 text-violet' },
+	error: { label: 'error', cls: 'bg-warn/12 text-warn' }
 };

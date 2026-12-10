@@ -116,7 +116,7 @@
 
 <div class="space-y-4">
 	{#if generatedBanner}
-		<div class="rounded-xl border border-accent/50 bg-accent/10 p-4 space-y-2.5" role="status" data-testid="tsig-generated-banner">
+		<div class="rounded-lg border border-ok/35 bg-ok/8 p-4 space-y-2.5" role="status" data-testid="tsig-generated-banner">
 			<div class="flex flex-wrap items-start justify-between gap-2">
 				<div>
 					<h3 class="text-sm font-semibold text-fg">One-time generated TSIG secret — <span class="font-mono">{generatedBanner.name}</span></h3>

@@ -50,9 +50,9 @@
 <div class="space-y-3" data-testid="new-domains">
 	{#if filters}
 		<div class="flex flex-wrap items-center gap-2">
-			<div class="flex overflow-hidden rounded-lg border border-line" role="group" aria-label="window">
+			<div class="seg" role="group" aria-label="window">
 				{#each Object.keys(WINDOWS) as w (w)}
-					<button class="px-3 py-1.5 text-sm {win === w ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-panel2'}" aria-pressed={win === w} onclick={() => (win = w as keyof typeof WINDOWS)}>{w}</button>
+					<button class="seg-btn {win === w ? 'seg-btn-active' : ''}" aria-pressed={win === w} onclick={() => (win = w as keyof typeof WINDOWS)}>{w}</button>
 				{/each}
 			</div>
 			<select class="input w-auto" bind:value={result} aria-label="result">

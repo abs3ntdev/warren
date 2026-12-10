@@ -71,7 +71,7 @@
 	}
 
 	const statusText = (r: StaleRule) => (r.status === 'never_matched_within_retention' ? 'never matched within retention' : r.status === 'stale' ? `no hits in ${data?.days}d` : 'active');
-	const statusTone = (r: StaleRule) => (r.status === 'active' ? 'bg-accent/15 text-accent' : r.status === 'stale' ? 'bg-warn/15 text-warn' : 'bg-block/15 text-block');
+	const statusTone = (r: StaleRule) => (r.status === 'active' ? 'bg-ok/12 text-ok' : r.status === 'stale' ? 'bg-warn/12 text-warn' : 'bg-block/12 text-block');
 	const target = (r: StaleRule) => (r.schedule ? `${r.group} / ${r.schedule}` : (r.group ?? ''));
 </script>
 

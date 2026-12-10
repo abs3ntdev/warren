@@ -21,7 +21,7 @@
 			error = errText(e);
 		}
 	}
-	const fmtScore = (s: BypassSuspect) => (s.score >= 70 ? 'text-block' : s.score >= 40 ? 'text-amber-600 dark:text-amber-400' : 'text-muted');
+	const fmtScore = (s: BypassSuspect) => (s.score >= 70 ? 'text-block' : s.score >= 40 ? 'text-warn' : 'text-muted');
 	$effect(() => {
 		void windowHours;
 		load();
@@ -40,9 +40,9 @@
 		dot: 'border-block/40 text-block',
 		plain_dns: 'border-block/40 text-block',
 		doh_ip: 'border-block/40 text-block',
-		unresolved: 'border-amber-500/40 text-amber-600 dark:text-amber-400',
+		unresolved: 'border-warn/40 text-warn',
 		no_queries: 'border-line text-muted',
-		encrypted_dns: 'border-amber-500/40 text-amber-600 dark:text-amber-400',
+		encrypted_dns: 'border-warn/40 text-warn',
 		firefox_canary: 'border-line text-muted'
 	};
 	const shown = $derived((data?.suspects ?? []).filter((s) => kind === 'all' || s.reasons.some((r) => r.kind === kind)));

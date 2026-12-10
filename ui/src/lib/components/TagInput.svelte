@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { X } from '@lucide/svelte';
 	let { values = $bindable([]), placeholder = 'add…', suggestions = [] }: { values: string[]; placeholder?: string; suggestions?: string[] } = $props();
 	let draft = $state('');
 	const id = `dl-${Math.random().toString(36).slice(2)}`;
@@ -9,11 +10,11 @@
 	}
 </script>
 
-<div class="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-panel2 p-1.5">
+<div class="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-bg p-1.5">
 	{#each values as v (v)}
-		<span class="chip gap-1 bg-panel font-mono">
+		<span class="chip gap-1 border border-line bg-panel font-mono">
 			{v}
-			<button class="text-muted hover:text-block" aria-label="remove {v}" onclick={() => (values = values.filter((x) => x !== v))}>×</button>
+			<button class="inline-flex cursor-pointer items-center text-muted transition-colors hover:text-block" aria-label="remove {v}" onclick={() => (values = values.filter((x) => x !== v))}><X size={11} strokeWidth={2} aria-hidden="true" /></button>
 		</span>
 	{/each}
 	<input

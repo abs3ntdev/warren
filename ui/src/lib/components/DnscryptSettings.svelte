@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Check, Copy, Play, Plus, RefreshCw, Search, ShieldCheck, X } from '@lucide/svelte';
 	import { api } from '#lib/api.ts';
 	import {
 		DEFAULT_DNSCRYPT_CONFIG,
@@ -25,6 +26,9 @@
 	type TabId = 'directory' | 'relays' | 'inspector';
 	type ProtocolFilter = 'all' | 'dnscrypt' | 'doh' | 'dot' | 'doq';
 	type RouteMode = 'global' | 'direct' | 'custom';
+
+	const SWITCH_CLS =
+		"relative h-4.5 w-8 shrink-0 cursor-pointer appearance-none rounded-full border border-line-strong bg-panel2 transition-colors checked:border-accent checked:bg-accent before:absolute before:top-0.5 before:left-0.5 before:h-3 before:w-3 before:rounded-full before:bg-fg/65 before:transition-transform before:content-[''] checked:before:translate-x-3.5 checked:before:bg-accent-fg disabled:cursor-not-allowed disabled:opacity-50";
 
 	let {
 		servers,
@@ -87,6 +91,7 @@
 	let probeBusy = $state(false);
 	let probeResult = $state<DnscryptProbeResp | null>(null);
 	let probeError = $state('');
+	let copiedStamp = $state(false);
 
 	// Load catalog once on mount
 	$effect(() => {
@@ -203,6 +208,18 @@
 		filterDnssec = false;
 		filterIpv4 = false;
 		filterIpv6 = false;
+	}
+
+	function resolverMeta(r: CatalogResolver): string {
+		const parts: string[] = [];
+		if (r.addr) parts.push(r.addr);
+		if (r.no_log) parts.push('No-Log');
+		if (r.no_filter) parts.push('No-Filter');
+		if (r.dnssec) parts.push('DNSSEC');
+		if (r.has_pins) parts.push('Pinned');
+		if (r.ipv6) parts.push('IPv6');
+		if (r.provider_name && r.provider_name !== r.name) parts.push(r.provider_name);
+		return parts.join(' · ');
 	}
 
 	// Filtered relay catalog
@@ -544,24 +561,40 @@
 			inspectDecoding = false;
 		}
 	}
+
+	async function copyInspectStamp() {
+		const raw = inspectInput.trim();
+		if (!raw) return;
+		try {
+			await navigator.clipboard.writeText(raw);
+			copiedStamp = true;
+			setTimeout(() => (copiedStamp = false), 1500);
+		} catch {
+			app.notify('Clipboard unavailable', 'err');
+		}
+	}
 </script>
 
-<div class="rounded-lg border border-line p-3 space-y-3" data-testid="dnscrypt-settings">
-	<div class="flex flex-wrap items-start justify-between gap-2">
-		<div>
-			<h3 class="label">DNSCrypt &amp; Anonymized Relays · reload</h3>
+<div class="space-y-4" data-testid="dnscrypt-settings">
+	<div class="flex flex-wrap items-start justify-between gap-3">
+		<div class="space-y-1">
+			<div class="flex flex-wrap items-center gap-2">
+				<h3 class="text-[13px] font-semibold text-fg">DNSCrypt &amp; Anonymized Relays</h3>
+				<span class="chip bg-panel2 font-mono text-[10px] text-muted">reload</span>
+			</div>
 			<p class="text-xs text-muted">
-				Browse verified DNS stamps, configure anonymized DNSCrypt relays and per-resolver routes, or inspect and test any <code class="font-mono">sdns://</code> stamp.
+				Browse verified DNS stamps, configure anonymized DNSCrypt relays and per-resolver routes, or inspect and test any <code class="font-mono text-fg/80">sdns://</code> stamp.
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-1.5">
 			{#if configuredStampCount > 0}
-				<span class="chip bg-cache/15 text-cache">
+				<span class="chip bg-cache/12 font-mono text-cache">
 					{configuredStampCount} {configuredStampCount === 1 ? 'stamp' : 'stamps'}
 				</span>
 			{/if}
 			{#if dnscrypt.relays.length > 0}
-				<span class="chip bg-accent/15 text-accent">
+				<span class="chip bg-ok/12 text-ok">
+					<span class="led bg-ok" aria-hidden="true"></span>
 					{dnscrypt.relays.length} {dnscrypt.relays.length === 1 ? 'relay' : 'relays'}{dnscrypt.require_anonymized ? ' · fail-closed' : ''}
 				</span>
 			{:else}
@@ -570,62 +603,70 @@
 		</div>
 	</div>
 
-	<div class="flex flex-wrap gap-1 border-b border-line pb-2" role="tablist" aria-label="DNSCrypt configuration">
+	<div class="flex flex-wrap gap-5 border-b border-line" role="tablist" aria-label="DNSCrypt configuration">
 		<button
 			type="button"
 			role="tab"
 			aria-selected={activeTab === 'directory'}
-			class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors {activeTab === 'directory' ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-panel2 hover:text-fg'}"
+			class="-mb-px inline-flex cursor-pointer items-center gap-1.5 border-b-2 pb-2 text-xs transition-colors {activeTab === 'directory' ? 'border-accent font-medium text-fg' : 'border-transparent text-muted hover:text-fg'}"
 			onclick={() => (activeTab = 'directory')}
 		>
-			Resolver Directory
+			<span>Resolver Directory</span>
 			{#if catalog}
-				<span class="ml-1 rounded bg-panel2 px-1.5 py-0.25 text-[10px] tabular-nums text-muted">{catalog.resolvers.length}</span>
+				<span class="font-mono text-[10px] text-muted tabular-nums">{catalog.resolvers.length}</span>
 			{/if}
 		</button>
 		<button
 			type="button"
 			role="tab"
 			aria-selected={activeTab === 'relays'}
-			class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors {activeTab === 'relays' ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-panel2 hover:text-fg'}"
+			class="-mb-px inline-flex cursor-pointer items-center gap-1.5 border-b-2 pb-2 text-xs transition-colors {activeTab === 'relays' ? 'border-accent font-medium text-fg' : 'border-transparent text-muted hover:text-fg'}"
 			onclick={() => (activeTab = 'relays')}
 		>
-			Anonymized Relays &amp; Routing
+			<span>Anonymized Relays &amp; Routing</span>
 			{#if dnscrypt.relays.length > 0}
-				<span class="ml-1 rounded bg-accent/20 px-1.5 py-0.25 text-[10px] tabular-nums text-accent">{dnscrypt.relays.length}</span>
+				<span class="rounded bg-ok/12 px-1.5 py-0.25 font-mono text-[10px] text-ok tabular-nums">{dnscrypt.relays.length}</span>
 			{/if}
 		</button>
 		<button
 			type="button"
 			role="tab"
 			aria-selected={activeTab === 'inspector'}
-			class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors {activeTab === 'inspector' ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-panel2 hover:text-fg'}"
+			class="-mb-px inline-flex cursor-pointer items-center gap-1.5 border-b-2 pb-2 text-xs transition-colors {activeTab === 'inspector' ? 'border-accent font-medium text-fg' : 'border-transparent text-muted hover:text-fg'}"
 			onclick={() => (activeTab = 'inspector')}
 		>
-			Stamp Inspector &amp; Live Tester
+			<span>Stamp Inspector &amp; Live Tester</span>
 		</button>
 	</div>
 
 	{#if syncNotice}
 		<div
-			class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs {syncNotice.kind === 'ok' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-warn/40 bg-warn/10 text-warn'}"
+			class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs {syncNotice.kind === 'ok' ? 'border-ok/35 bg-ok/10 text-ok' : 'border-warn/40 bg-warn/10 text-warn'}"
 			role="status"
 		>
 			<span>{syncNotice.text}</span>
-			<button type="button" class="text-muted hover:text-fg" onclick={() => (syncNotice = null)} aria-label="Dismiss notice">✕</button>
+			<button
+				type="button"
+				class="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-muted transition-colors hover:text-fg"
+				onclick={() => (syncNotice = null)}
+				aria-label="Dismiss notice"
+			>
+				<X size={13} strokeWidth={1.75} aria-hidden="true" />
+			</button>
 		</div>
 	{/if}
 
 	<!-- TAB 1: RESOLVER DIRECTORY -->
 	{#if activeTab === 'directory'}
 		<div class="space-y-3">
-			<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-panel2/30 px-3 py-2 text-xs">
+			<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 				<div class="flex flex-wrap items-center gap-2">
 					{#if catalogLoading && !catalog}
 						<span class="text-muted">Loading resolver directory…</span>
 					{:else if catalog}
 						{#if catalog.source === 'synced'}
-							<span class="chip bg-accent/15 text-accent">
+							<span class="chip bg-ok/12 text-ok">
+								<span class="led bg-ok" aria-hidden="true"></span>
 								{catalog.verified ? 'Official synced · Minisign verified' : 'Official synced'}
 							</span>
 							{#if catalog.synced_at_unix}
@@ -636,7 +677,7 @@
 						{:else}
 							<span class="chip bg-panel2 text-muted">Built-in starter</span>
 						{/if}
-						<span class="text-muted tabular-nums">
+						<span class="font-mono text-[11px] text-muted tabular-nums">
 							{catalog.resolvers.length} resolvers · {catalog.relays.length} relays
 						</span>
 					{:else if catalogError}
@@ -650,29 +691,28 @@
 					title={!app.isAdmin ? 'Admin role required to sync the official DNSCrypt directory' : 'Fetch & verify official resolvers and relays list'}
 					onclick={syncCatalog}
 				>
-					{#if syncing}
-						<span class="inline-block h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true"></span>
-						Syncing…
-					{:else}
-						Sync Official Directory
-					{/if}
+					<RefreshCw size={12} strokeWidth={1.75} class={syncing ? 'animate-spin' : ''} aria-hidden="true" />
+					<span>{syncing ? 'Syncing…' : 'Sync Official Directory'}</span>
 				</button>
 			</div>
 
-			<div class="space-y-2">
+			<div class="space-y-2.5">
 				<div class="flex flex-wrap items-center gap-2">
-					<input
-						type="search"
-						class="input min-w-52 flex-1 text-xs"
-						aria-label="Search DNSCrypt resolver directory"
-						placeholder="Search by name, description, IP, or provider…"
-						bind:value={resolverQuery}
-					/>
-					<div class="flex overflow-hidden rounded-lg border border-line" role="group" aria-label="Filter by protocol">
+					<div class="relative min-w-52 flex-1">
+						<Search size={13} strokeWidth={1.75} class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" aria-hidden="true" />
+						<input
+							type="search"
+							class="input w-full pl-8 text-xs"
+							aria-label="Search DNSCrypt resolver directory"
+							placeholder="Search by name, description, IP, or provider…"
+							bind:value={resolverQuery}
+						/>
+					</div>
+					<div class="seg" role="group" aria-label="Filter by protocol">
 						{#each [['all', 'All'], ['dnscrypt', 'DNSCrypt'], ['doh', 'DoH'], ['dot', 'DoT'], ['doq', 'DoQ']] as [id, label] (id)}
 							<button
 								type="button"
-								class="px-2.5 py-1 text-xs {protocolFilter === id ? 'bg-accent/15 text-accent font-medium' : 'text-muted hover:bg-panel2'}"
+								class="seg-btn {protocolFilter === id ? 'seg-btn-active' : ''}"
 								aria-pressed={protocolFilter === id}
 								onclick={() => (protocolFilter = id as ProtocolFilter)}
 							>
@@ -686,7 +726,7 @@
 					<div class="flex flex-wrap items-center gap-1.5">
 						<button
 							type="button"
-							class="chip border transition-colors {filterNoLog ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2/50 text-muted hover:text-fg'}"
+							class="chip cursor-pointer border transition-colors {filterNoLog ? 'border-accent/45 bg-accent/12 text-accent' : 'border-line bg-bg text-muted hover:text-fg'}"
 							aria-pressed={filterNoLog}
 							onclick={() => (filterNoLog = !filterNoLog)}
 						>
@@ -694,7 +734,7 @@
 						</button>
 						<button
 							type="button"
-							class="chip border transition-colors {filterNoFilter ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2/50 text-muted hover:text-fg'}"
+							class="chip cursor-pointer border transition-colors {filterNoFilter ? 'border-accent/45 bg-accent/12 text-accent' : 'border-line bg-bg text-muted hover:text-fg'}"
 							aria-pressed={filterNoFilter}
 							onclick={() => (filterNoFilter = !filterNoFilter)}
 						>
@@ -702,7 +742,7 @@
 						</button>
 						<button
 							type="button"
-							class="chip border transition-colors {filterDnssec ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2/50 text-muted hover:text-fg'}"
+							class="chip cursor-pointer border transition-colors {filterDnssec ? 'border-accent/45 bg-accent/12 text-accent' : 'border-line bg-bg text-muted hover:text-fg'}"
 							aria-pressed={filterDnssec}
 							onclick={() => (filterDnssec = !filterDnssec)}
 						>
@@ -710,7 +750,7 @@
 						</button>
 						<button
 							type="button"
-							class="chip border transition-colors {filterIpv4 ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2/50 text-muted hover:text-fg'}"
+							class="chip cursor-pointer border transition-colors {filterIpv4 ? 'border-accent/45 bg-accent/12 text-accent' : 'border-line bg-bg text-muted hover:text-fg'}"
 							aria-pressed={filterIpv4}
 							onclick={() => (filterIpv4 = !filterIpv4)}
 						>
@@ -718,17 +758,17 @@
 						</button>
 						<button
 							type="button"
-							class="chip border transition-colors {filterIpv6 ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2/50 text-muted hover:text-fg'}"
+							class="chip cursor-pointer border transition-colors {filterIpv6 ? 'border-accent/45 bg-accent/12 text-accent' : 'border-line bg-bg text-muted hover:text-fg'}"
 							aria-pressed={filterIpv6}
 							onclick={() => (filterIpv6 = !filterIpv6)}
 						>
 							IPv6
 						</button>
 					</div>
-					<div class="flex items-center gap-2 text-muted tabular-nums">
+					<div class="flex items-center gap-2 font-mono text-[11px] text-muted tabular-nums">
 						<span>{filteredResolvers.length} of {catalog?.resolvers.length ?? 0}</span>
 						{#if hasActiveFilters}
-							<button type="button" class="text-accent hover:underline" onclick={clearResolverFilters}>Clear</button>
+							<button type="button" class="cursor-pointer font-sans text-xs text-accent hover:underline" onclick={clearResolverFilters}>Clear</button>
 						{/if}
 					</div>
 				</div>
@@ -737,63 +777,67 @@
 			{#if catalogLoading && !catalog}
 				<div class="h-32 animate-pulse rounded-lg bg-panel2"></div>
 			{:else if filteredResolvers.length === 0}
-				<div class="rounded-lg border border-line p-4 text-center text-xs text-muted">
+				<div class="rounded-lg border border-line bg-bg/40 p-5 text-center text-xs text-muted">
 					No resolvers match the current filters.
 					{#if hasActiveFilters}
-						<button type="button" class="ml-1 text-accent hover:underline" onclick={clearResolverFilters}>Reset filters</button>
+						<button type="button" class="ml-1 cursor-pointer text-accent hover:underline" onclick={clearResolverFilters}>Reset filters</button>
 					{/if}
 				</div>
 			{:else}
-				<div class="max-h-96 divide-y divide-line overflow-y-auto rounded-lg border border-line">
+				<div class="max-h-96 divide-y divide-line overflow-y-auto rounded-lg border border-line bg-bg/40">
 					{#each filteredResolvers as r (r.stamp + r.name)}
 						{@const inPrimary = servers.includes(r.stamp)}
 						{@const inFallback = fallbackServers.includes(r.stamp)}
-						<div class="flex flex-col gap-2 p-2.5 sm:flex-row sm:items-center sm:justify-between">
-							<div class="min-w-0 space-y-1">
-								<div class="flex flex-wrap items-center gap-1.5">
+						{@const meta = resolverMeta(r)}
+						<div class="flex flex-col gap-2 px-3 py-2.5 transition-colors hover:bg-panel2/40 sm:flex-row sm:items-center sm:justify-between">
+							<div class="min-w-0 space-y-0.5">
+								<div class="flex flex-wrap items-center gap-2">
 									<span class="font-mono text-xs font-semibold text-fg">{r.name}</span>
 									<span class="chip {protocolBadgeClass(r.protocol)}">{protocolBadgeLabel(r.protocol)}</span>
-									{#if r.no_log}<span class="chip bg-panel2 text-muted">No-Log</span>{/if}
-									{#if r.no_filter}<span class="chip bg-panel2 text-muted">No-Filter</span>{/if}
-									{#if r.dnssec}<span class="chip bg-panel2 text-muted">DNSSEC</span>{/if}
-									{#if r.has_pins}<span class="chip bg-panel2 text-muted">Pinned</span>{/if}
-									{#if r.ipv6}<span class="chip bg-panel2 text-muted">IPv6</span>{/if}
 								</div>
 								{#if r.description}
-									<p class="text-xs text-muted">{r.description}</p>
+									<p class="truncate text-xs text-muted" title={r.description}>{r.description}</p>
 								{/if}
-								<div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-muted">
-									{#if r.addr}<span>{r.addr}</span>{/if}
-									{#if r.provider_name && r.provider_name !== r.name}
-										<span class="truncate">{r.provider_name}</span>
-									{/if}
-								</div>
+								{#if meta}
+									<div class="truncate font-mono text-[11px] text-muted/90">{meta}</div>
+								{/if}
 							</div>
 							<div class="flex shrink-0 flex-wrap items-center gap-1.5">
 								<button
 									type="button"
-									class="rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50 {inPrimary ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2 text-fg hover:border-accent'}"
+									class="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 {inPrimary ? 'border-ok/40 bg-ok/12 text-ok' : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-panel2'}"
 									disabled={disabled}
 									onclick={() => togglePrimary(r.stamp)}
 								>
-									{inPrimary ? '✓ Primary' : '+ Primary'}
+									{#if inPrimary}
+										<Check size={12} strokeWidth={2} aria-hidden="true" />
+									{:else}
+										<Plus size={12} strokeWidth={2} aria-hidden="true" />
+									{/if}
+									<span>Primary</span>
 								</button>
 								<button
 									type="button"
-									class="rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50 {inFallback ? 'border-warn/50 bg-warn/15 text-warn' : 'border-line bg-panel2 text-fg hover:border-accent'}"
+									class="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 {inFallback ? 'border-warn/40 bg-warn/12 text-warn' : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-panel2'}"
 									disabled={disabled}
 									onclick={() => toggleFallback(r.stamp)}
 								>
-									{inFallback ? '✓ Fallback' : '+ Fallback'}
+									{#if inFallback}
+										<Check size={12} strokeWidth={2} aria-hidden="true" />
+									{:else}
+										<Plus size={12} strokeWidth={2} aria-hidden="true" />
+									{/if}
+									<span>Fallback</span>
 								</button>
 								{#if isDnscryptProtocol(r.protocol)}
 									<button
 										type="button"
-										class="rounded-md border border-line bg-panel2 px-2 py-1 text-xs text-muted hover:border-accent hover:text-fg"
+										class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 text-xs text-muted transition-colors hover:border-line-strong hover:text-fg"
 										title="Inspect stamp and test live DNSCrypt handshake"
 										onclick={() => openAndTestStamp(r.stamp)}
 									>
-										Test
+										<Play size={11} strokeWidth={2} aria-hidden="true" />
+										<span>Test</span>
 									</button>
 								{/if}
 							</div>
@@ -806,34 +850,35 @@
 
 	<!-- TAB 2: ANONYMIZED RELAYS & ROUTING -->
 	{#if activeTab === 'relays'}
-		<div class="space-y-4">
-			<div class="flex items-start gap-2.5 rounded-lg border border-accent/30 bg-accent/5 p-3 text-xs">
-				<svg class="mt-0.5 h-4 w-4 shrink-0 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
-				<p class="text-muted">
-					<strong class="font-medium text-fg">Anonymized DNSCrypt</strong> encrypts to the resolver and forwards through a third-party relay — your ISP sees encrypted noise, the relay sees only your IP, and the resolver sees only your query.
+		<div class="divide-y divide-line">
+			<div class="flex items-start gap-2.5 pb-4 text-xs text-muted">
+				<ShieldCheck size={15} strokeWidth={1.75} class="mt-0.5 shrink-0 text-ok" aria-hidden="true" />
+				<p class="leading-relaxed">
+					<strong class="font-medium text-fg">Anonymized DNSCrypt</strong> encrypts to the resolver and forwards through a third-party relay: your ISP sees encrypted traffic, the relay sees only your IP, and the resolver sees only your query.
 				</p>
 			</div>
 
-			<div class="grid gap-3 sm:grid-cols-2">
-				<div class="rounded-lg border border-line p-2.5 space-y-1">
-					<label class="flex items-center gap-2 text-sm">
+			<div class="grid gap-4 py-4 sm:grid-cols-2">
+				<div class="space-y-1">
+					<label class="flex items-center gap-2.5 text-[13px] text-fg">
 						<input
 							type="checkbox"
+							class={SWITCH_CLS}
 							checked={Boolean(dnscrypt.require_anonymized)}
 							disabled={disabled}
 							onchange={(e) => patchDnscrypt({ require_anonymized: e.currentTarget.checked })}
 						/>
-						Require anonymized routing (fail closed)
+						<span>Require anonymized routing (fail closed)</span>
 					</label>
-					<p class="text-xs text-muted">
+					<p class="pl-10.5 text-xs text-muted">
 						Never fall back to direct resolver connections if no valid relay is reachable or distinct from the resolver IP.
 					</p>
 				</div>
-				<div class="rounded-lg border border-line p-2.5 space-y-1">
-					<label class="block text-sm">
+				<div class="space-y-1">
+					<label class="block text-xs font-medium text-fg">
 						Certificate refresh interval (seconds)
 						<input
-							class="input mt-1 w-full"
+							class="input mt-1 w-full font-mono"
 							type="number"
 							min="60"
 							disabled={disabled}
@@ -849,28 +894,29 @@
 			</div>
 
 			<!-- Active Global Relays -->
-			<div class="space-y-2">
+			<div class="space-y-2.5 py-4">
 				<div class="flex items-center justify-between gap-2">
-					<h4 class="label">Active Global Relays</h4>
-					<span class="text-xs text-muted tabular-nums">{dnscrypt.relays.length} configured</span>
+					<h4 class="text-xs font-semibold text-fg">Active global relays</h4>
+					<span class="font-mono text-[11px] text-muted tabular-nums">{dnscrypt.relays.length} configured</span>
 				</div>
 				{#if dnscrypt.relays.length === 0}
-					<p class="rounded-lg border border-dashed border-line p-3 text-xs text-muted">
+					<p class="rounded-lg border border-dashed border-line bg-bg/30 px-3 py-3 text-xs text-muted">
 						No global relays configured. DNSCrypt resolvers connect directly unless overridden per resolver below.
 					</p>
 				{:else}
-					<ul class="divide-y divide-line rounded-lg border border-line">
+					<ul class="divide-y divide-line overflow-hidden rounded-lg border border-line bg-bg/40">
 						{#each dnscrypt.relays as relay (relay)}
 							{@const info = describeRelay(relay)}
 							<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
 								<div class="min-w-0">
 									<div class="flex flex-wrap items-center gap-2">
+										<span class="led bg-ok" aria-hidden="true"></span>
 										<span class="font-mono font-medium text-fg">{info.title}</span>
 										{#if info.addr && info.addr !== info.title}
 											<span class="font-mono text-muted">{info.addr}</span>
 										{/if}
 									</div>
-									<div class="font-mono text-[11px] text-muted" title={relay}>{shortStamp(relay, 20, 8)}</div>
+									<div class="pl-3.5 font-mono text-[11px] text-muted" title={relay}>{shortStamp(relay, 20, 8)}</div>
 								</div>
 								<button
 									type="button"
@@ -902,7 +948,8 @@
 							disabled={disabled || !customRelayInfo || !isRelayProtocol(customRelayInfo.protocol)}
 							onclick={addCustomRelay}
 						>
-							Add relay
+							<Plus size={13} strokeWidth={1.75} aria-hidden="true" />
+							<span>Add relay</span>
 						</button>
 					</div>
 					{#if customRelayChecking}
@@ -910,7 +957,7 @@
 					{:else if customRelayError}
 						<p class="text-xs text-warn">{customRelayError}</p>
 					{:else if customRelayInfo}
-						<p class="text-xs text-accent">
+						<p class="text-xs text-ok">
 							Valid DNSCrypt relay: <span class="font-mono">{customRelayInfo.addr ?? customRelayInfo.display_name}</span>
 						</p>
 					{/if}
@@ -918,15 +965,15 @@
 			</div>
 
 			<!-- Relay Directory Picker -->
-			<div class="space-y-2 border-t border-line pt-3">
+			<div class="space-y-2.5 py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h4 class="label">Relay Directory Picker</h4>
+					<h4 class="text-xs font-semibold text-fg">Relay directory picker</h4>
 					{#if catalog && catalog.relays.length > 0}
-						<span class="text-xs text-muted tabular-nums">{filteredRelays.length} of {catalog.relays.length} relays</span>
+						<span class="font-mono text-[11px] text-muted tabular-nums">{filteredRelays.length} of {catalog.relays.length} relays</span>
 					{/if}
 				</div>
 				{#if !catalog || catalog.relays.length === 0}
-					<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-panel2/30 p-3 text-xs">
+					<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg/40 p-3 text-xs">
 						<span class="text-muted">
 							Sync the official Minisign-verified DNSCrypt directory to browse public anonymized relays.
 						</span>
@@ -937,23 +984,27 @@
 							title={!app.isAdmin ? 'Admin role required to sync directory' : undefined}
 							onclick={syncCatalog}
 						>
-							{syncing ? 'Syncing…' : 'Sync relays list'}
+							<RefreshCw size={12} strokeWidth={1.75} class={syncing ? 'animate-spin' : ''} aria-hidden="true" />
+							<span>{syncing ? 'Syncing…' : 'Sync relays list'}</span>
 						</button>
 					</div>
 				{:else}
 					<div class="flex flex-wrap items-center gap-2">
-						<input
-							type="search"
-							class="input min-w-48 flex-1 text-xs"
-							aria-label="Search relay directory"
-							placeholder="Search relays by name, location, or IP…"
-							bind:value={relayQuery}
-						/>
-						<div class="flex overflow-hidden rounded-lg border border-line" role="group" aria-label="Filter relays by IP version">
+						<div class="relative min-w-48 flex-1">
+							<Search size={13} strokeWidth={1.75} class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" aria-hidden="true" />
+							<input
+								type="search"
+								class="input w-full pl-8 text-xs"
+								aria-label="Search relay directory"
+								placeholder="Search relays by name, location, or IP…"
+								bind:value={relayQuery}
+							/>
+						</div>
+						<div class="seg" role="group" aria-label="Filter relays by IP version">
 							{#each [['all', 'All'], ['ipv4', 'IPv4'], ['ipv6', 'IPv6']] as [id, label] (id)}
 								<button
 									type="button"
-									class="px-2.5 py-1 text-xs {relayIpFilter === id ? 'bg-accent/15 text-accent font-medium' : 'text-muted hover:bg-panel2'}"
+									class="seg-btn {relayIpFilter === id ? 'seg-btn-active' : ''}"
 									aria-pressed={relayIpFilter === id}
 									onclick={() => (relayIpFilter = id as typeof relayIpFilter)}
 								>
@@ -963,29 +1014,36 @@
 						</div>
 					</div>
 					{#if filteredRelays.length === 0}
-						<p class="rounded-lg border border-line p-3 text-center text-xs text-muted">No relays match your search.</p>
+						<p class="rounded-lg border border-line bg-bg/40 p-4 text-center text-xs text-muted">No relays match your search.</p>
 					{:else}
-						<div class="max-h-56 divide-y divide-line overflow-y-auto rounded-lg border border-line">
+						<div class="max-h-56 divide-y divide-line overflow-y-auto rounded-lg border border-line bg-bg/40">
 							{#each filteredRelays as relay (relay.stamp + relay.name)}
 								{@const active = dnscrypt.relays.includes(relay.stamp)}
-								<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+								<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs transition-colors hover:bg-panel2/40">
 									<div class="min-w-0">
-										<div class="flex flex-wrap items-center gap-1.5">
+										<div class="flex flex-wrap items-center gap-2">
 											<span class="font-mono font-medium text-fg">{relay.name}</span>
-											{#if relay.addr}<span class="font-mono text-muted">{relay.addr}</span>{/if}
-											{#if relay.ipv6}<span class="chip bg-panel2 text-muted">IPv6</span>{/if}
+											{#if relay.addr || relay.ipv6}
+												<span class="font-mono text-[11px] text-muted">{[relay.addr, relay.ipv6 ? 'IPv6' : null].filter(Boolean).join(' · ')}</span>
+											{/if}
 										</div>
 										{#if relay.description}
-											<p class="text-muted">{relay.description}</p>
+											<p class="truncate text-muted" title={relay.description}>{relay.description}</p>
 										{/if}
 									</div>
 									<button
 										type="button"
-										class="rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50 {active ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2 text-fg hover:border-accent'}"
+										class="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 {active ? 'border-ok/40 bg-ok/12 text-ok' : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-panel2'}"
 										disabled={disabled}
 										onclick={() => toggleGlobalRelay(relay.stamp)}
 									>
-										{active ? '✓ Active' : '+ Add relay'}
+										{#if active}
+											<Check size={12} strokeWidth={2} aria-hidden="true" />
+											<span>Active</span>
+										{:else}
+											<Plus size={12} strokeWidth={2} aria-hidden="true" />
+											<span>Add relay</span>
+										{/if}
 									</button>
 								</div>
 							{/each}
@@ -995,29 +1053,29 @@
 			</div>
 
 			<!-- Per-Resolver Route Overrides -->
-			<div class="space-y-2 border-t border-line pt-3">
+			<div class="space-y-2.5 pt-4">
 				<div>
-					<h4 class="label">Per-Resolver Route Overrides</h4>
-					<p class="text-xs text-muted">
+					<h4 class="text-xs font-semibold text-fg">Per-resolver route overrides</h4>
+					<p class="mt-0.5 text-xs text-muted">
 						Override how individual DNSCrypt resolvers route through relays (global relays by default, direct bypass, or custom relays).
 					</p>
 				</div>
 				{#if routeTargets.length === 0}
-					<p class="rounded-lg border border-dashed border-line p-3 text-xs text-muted">
+					<p class="rounded-lg border border-dashed border-line bg-bg/30 p-3 text-xs text-muted">
 						Add a DNSCrypt stamp to Primary or Fallback servers (from the Resolver Directory or Upstream servers box) to configure per-resolver relay routes.
 					</p>
 				{:else}
-					<div class="space-y-2">
+					<div class="divide-y divide-line overflow-hidden rounded-lg border border-line bg-bg/40">
 						{#each routeTargets as target (target.stamp)}
 							{@const mode = routeModeFor(target.stamp)}
 							{@const customList = dnscrypt.routes?.[target.stamp] ?? []}
-							<div class="rounded-lg border border-line p-2.5 space-y-2">
+							<div class="space-y-2.5 px-3 py-2.5">
 								<div class="flex flex-wrap items-center justify-between gap-2">
 									<div class="min-w-0">
 										<div class="flex flex-wrap items-center gap-1.5 text-xs">
 											<span class="font-mono font-medium text-fg">{target.name}</span>
 											{#each target.roles as role (role)}
-												<span class="chip {role === 'primary' ? 'bg-accent/15 text-accent' : 'bg-warn/15 text-warn'}">{role}</span>
+												<span class="chip {role === 'primary' ? 'bg-ok/12 text-ok' : 'bg-warn/12 text-warn'}">{role}</span>
 											{/each}
 											{#if target.orphaned}
 												<span class="chip bg-panel2 text-muted">not in server list</span>
@@ -1041,21 +1099,21 @@
 								</div>
 
 								{#if mode === 'custom'}
-									<div class="space-y-2 border-t border-line/60 pt-2">
+									<div class="space-y-2 border-t border-line/70 pt-2">
 										{#if customList.length > 0}
 											<div class="flex flex-wrap gap-1.5">
 												{#each customList as r (r)}
 													{@const rd = describeRelay(r)}
-													<span class="chip gap-1 border border-line bg-panel2 text-fg" title={r}>
+													<span class="chip gap-1 border border-line bg-panel text-fg" title={r}>
 														<span class="font-mono">{rd.title}</span>
 														<button
 															type="button"
-															class="ml-0.5 text-muted hover:text-block disabled:opacity-50"
+															class="ml-0.5 inline-flex cursor-pointer items-center text-muted transition-colors hover:text-block disabled:opacity-50"
 															aria-label={`Remove ${rd.title}`}
 															disabled={disabled}
 															onclick={() => removeRouteRelay(target.stamp, r)}
 														>
-															✕
+															<X size={11} strokeWidth={2} aria-hidden="true" />
 														</button>
 													</span>
 												{/each}
@@ -1116,26 +1174,41 @@
 
 	<!-- TAB 3: STAMP INSPECTOR & LIVE TESTER -->
 	{#if activeTab === 'inspector'}
-		<div class="space-y-3">
+		<div class="space-y-4">
 			<div class="space-y-1.5">
 				<div class="flex flex-wrap items-center justify-between gap-2">
 					<label class="text-xs font-medium text-muted" for="dnscrypt-stamp-inspector">
-						Paste any <code class="font-mono">sdns://</code> DNS stamp to decode and verify
+						Paste any <code class="font-mono text-fg/80">sdns://</code> DNS stamp to decode and verify
 					</label>
 					{#if inspectInput}
-						<button
-							type="button"
-							class="text-xs text-muted hover:text-fg"
-							onclick={() => {
-								inspectInput = '';
-								inspectInfo = null;
-								inspectError = '';
-								probeResult = null;
-								probeError = '';
-							}}
-						>
-							Clear
-						</button>
+						<div class="flex items-center gap-3">
+							<button
+								type="button"
+								class="inline-flex cursor-pointer items-center gap-1 text-xs text-muted transition-colors hover:text-fg"
+								onclick={copyInspectStamp}
+							>
+								{#if copiedStamp}
+									<Check size={12} strokeWidth={2} class="text-ok" aria-hidden="true" />
+									<span class="text-ok">Copied</span>
+								{:else}
+									<Copy size={12} strokeWidth={1.75} aria-hidden="true" />
+									<span>Copy</span>
+								{/if}
+							</button>
+							<button
+								type="button"
+								class="cursor-pointer text-xs text-muted transition-colors hover:text-fg"
+								onclick={() => {
+									inspectInput = '';
+									inspectInfo = null;
+									inspectError = '';
+									probeResult = null;
+									probeError = '';
+								}}
+							>
+								Clear
+							</button>
+						</div>
 					{/if}
 				</div>
 				<textarea
@@ -1151,7 +1224,7 @@
 						{#each catalog.resolvers.slice(0, 3) as sample (sample.name)}
 							<button
 								type="button"
-								class="rounded border border-line bg-panel2/60 px-2 py-0.5 font-mono text-[11px] text-fg/80 hover:border-accent hover:text-accent"
+								class="cursor-pointer rounded border border-line bg-bg px-2 py-0.5 font-mono text-[11px] text-fg/80 transition-colors hover:border-accent hover:text-accent"
 								onclick={() => (inspectInput = sample.stamp)}
 							>
 								{sample.name}
@@ -1164,7 +1237,7 @@
 			{#if inspectDecoding}
 				<p class="text-xs text-muted">Decoding DNS stamp…</p>
 			{:else if inspectError}
-				<div class="rounded-lg border border-warn/40 bg-warn/10 p-3 text-xs text-warn" role="alert">
+				<div class="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn" role="alert">
 					{inspectError}
 				</div>
 			{:else if inspectInfo}
@@ -1172,94 +1245,112 @@
 				{@const inPrimary = servers.includes(trimmedStamp)}
 				{@const inFallback = fallbackServers.includes(trimmedStamp)}
 				{@const inRelays = dnscrypt.relays.includes(trimmedStamp)}
-				<div class="rounded-lg border border-line bg-panel2/20 p-3 space-y-3">
-					<div class="flex flex-wrap items-start justify-between gap-2">
+				{@const inspectAttrs = [
+					inspectInfo.dnssec ? 'DNSSEC' : null,
+					inspectInfo.no_log ? 'No-Log' : null,
+					inspectInfo.no_filter ? 'No-Filter' : null,
+					inspectInfo.has_pins ? `Pinned (${inspectInfo.pin_count} ${inspectInfo.pin_count === 1 ? 'hash' : 'hashes'})` : null
+				].filter(Boolean).join(' · ')}
+				<div class="space-y-4 border-t border-line pt-4">
+					<div class="flex flex-wrap items-start justify-between gap-3">
 						<div class="min-w-0 space-y-1">
-							<div class="flex flex-wrap items-center gap-1.5">
+							<div class="flex flex-wrap items-center gap-2">
 								<span class="chip {protocolBadgeClass(inspectInfo.protocol)}">
 									{protocolBadgeLabel(inspectInfo.protocol)}
 								</span>
-								<span class="font-mono text-sm font-semibold text-fg break-all">
+								<span class="font-mono text-sm font-semibold break-all text-fg">
 									{inspectInfo.display_name}
 								</span>
 							</div>
-							<div class="flex flex-wrap items-center gap-1.5">
-								{#if inspectInfo.dnssec}<span class="chip bg-accent/15 text-accent">DNSSEC</span>{/if}
-								{#if inspectInfo.no_log}<span class="chip bg-accent/15 text-accent">No-Log</span>{/if}
-								{#if inspectInfo.no_filter}<span class="chip bg-accent/15 text-accent">No-Filter</span>{/if}
-								{#if inspectInfo.has_pins}
-									<span class="chip bg-cache/15 text-cache">
-										Pinned ({inspectInfo.pin_count} {inspectInfo.pin_count === 1 ? 'hash' : 'hashes'})
-									</span>
-								{/if}
-							</div>
+							{#if inspectAttrs}
+								<p class="font-mono text-[11px] text-muted">{inspectAttrs}</p>
+							{/if}
 						</div>
 
 						<div class="flex flex-wrap items-center gap-1.5">
 							{#if isRelayProtocol(inspectInfo.protocol)}
 								<button
 									type="button"
-									class="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50 {inRelays ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2 text-fg hover:border-accent'}"
+									class="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 {inRelays ? 'border-ok/40 bg-ok/12 text-ok' : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-panel2'}"
 									disabled={disabled}
 									onclick={() => toggleGlobalRelay(trimmedStamp)}
 								>
-									{inRelays ? '✓ Active Relay' : '+ Add as Relay'}
+									{#if inRelays}
+										<Check size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Active Relay</span>
+									{:else}
+										<Plus size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Add as Relay</span>
+									{/if}
 								</button>
 							{:else}
 								<button
 									type="button"
-									class="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50 {inPrimary ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line bg-panel2 text-fg hover:border-accent'}"
+									class="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 {inPrimary ? 'border-ok/40 bg-ok/12 text-ok' : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-panel2'}"
 									disabled={disabled}
 									onclick={() => togglePrimary(trimmedStamp)}
 								>
-									{inPrimary ? '✓ Primary' : '+ Add to Primary'}
+									{#if inPrimary}
+										<Check size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Primary</span>
+									{:else}
+										<Plus size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Add to Primary</span>
+									{/if}
 								</button>
 								<button
 									type="button"
-									class="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50 {inFallback ? 'border-warn/50 bg-warn/15 text-warn' : 'border-line bg-panel2 text-fg hover:border-accent'}"
+									class="inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 {inFallback ? 'border-warn/40 bg-warn/12 text-warn' : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-panel2'}"
 									disabled={disabled}
 									onclick={() => toggleFallback(trimmedStamp)}
 								>
-									{inFallback ? '✓ Fallback' : '+ Add to Fallback'}
+									{#if inFallback}
+										<Check size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Fallback</span>
+									{:else}
+										<Plus size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Add to Fallback</span>
+									{/if}
 								</button>
 							{/if}
 						</div>
 					</div>
 
-					<dl class="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
-						<div class="rounded bg-panel2/50 px-2.5 py-1.5">
-							<dt class="text-muted">Protocol</dt>
+					<dl class="grid divide-y divide-line overflow-hidden rounded-lg border border-line bg-bg/40 text-xs sm:grid-cols-2 sm:divide-x sm:divide-y-0 lg:grid-cols-4">
+						<div class="px-3 py-2">
+							<dt class="text-[11px] text-muted">Protocol</dt>
 							<dd class="mt-0.5 font-mono text-fg">{inspectInfo.protocol}</dd>
 						</div>
-						<div class="rounded bg-panel2/50 px-2.5 py-1.5">
-							<dt class="text-muted">Provider / Host</dt>
-							<dd class="mt-0.5 font-mono text-fg break-all">{inspectInfo.provider_name ?? '–'}</dd>
+						<div class="px-3 py-2">
+							<dt class="text-[11px] text-muted">Provider / Host</dt>
+							<dd class="mt-0.5 font-mono break-all text-fg">{inspectInfo.provider_name ?? '–'}</dd>
 						</div>
-						<div class="rounded bg-panel2/50 px-2.5 py-1.5">
-							<dt class="text-muted">Address (IP:port)</dt>
-							<dd class="mt-0.5 font-mono text-fg break-all">{inspectInfo.addr ?? '–'}</dd>
+						<div class="px-3 py-2">
+							<dt class="text-[11px] text-muted">Address (IP:port)</dt>
+							<dd class="mt-0.5 font-mono break-all text-fg">{inspectInfo.addr ?? '–'}</dd>
 						</div>
-						<div class="rounded bg-panel2/50 px-2.5 py-1.5">
-							<dt class="text-muted">{inspectInfo.path ? 'HTTP Path' : 'TLS Pins'}</dt>
-							<dd class="mt-0.5 font-mono text-fg break-all">
+						<div class="px-3 py-2">
+							<dt class="text-[11px] text-muted">{inspectInfo.path ? 'HTTP Path' : 'TLS Pins'}</dt>
+							<dd class="mt-0.5 font-mono break-all text-fg">
 								{inspectInfo.path ?? (inspectInfo.has_pins ? `${inspectInfo.pin_count} pin(s)` : 'none')}
 							</dd>
 						</div>
 					</dl>
 
 					{#if isDnscryptProtocol(inspectInfo.protocol)}
-						<div class="border-t border-line pt-3 space-y-2.5">
+						<div class="space-y-3 border-t border-line pt-3">
 							<div class="flex flex-wrap items-center justify-between gap-2">
-								<label class="flex items-center gap-2 text-xs text-muted">
+								<label class="flex items-center gap-2.5 text-xs text-muted">
 									<input
 										type="checkbox"
+										class={SWITCH_CLS}
 										bind:checked={probeUseGlobalRelays}
 										disabled={dnscrypt.relays.length === 0}
 									/>
 									<span>
 										Route test through configured global relays
 										{#if dnscrypt.relays.length > 0}
-											<span class="text-fg">({dnscrypt.relays.length} configured)</span>
+											<span class="font-mono text-fg">({dnscrypt.relays.length} configured)</span>
 										{:else}
 											<span>(none configured)</span>
 										{/if}
@@ -1272,59 +1363,61 @@
 									onclick={() => runHandshakeProbe()}
 								>
 									{#if probeBusy}
-										<span class="inline-block h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true"></span>
-										Testing handshake…
+										<RefreshCw size={12} strokeWidth={2} class="animate-spin" aria-hidden="true" />
+										<span>Testing handshake…</span>
 									{:else}
-										Test Handshake
+										<Play size={12} strokeWidth={2} aria-hidden="true" />
+										<span>Test Handshake</span>
 									{/if}
 								</button>
 							</div>
 
 							{#if probeError}
-								<div class="rounded-lg border border-block/40 bg-block/10 p-2.5 text-xs text-block" role="alert">
+								<div class="rounded-md border border-block/35 bg-block/10 px-3 py-2 text-xs text-block" role="alert">
 									{probeError}
 								</div>
 							{:else if probeResult}
 								{@const st = probeResult.status}
 								{@const expiry = fmtCertExpiry(st.cert_ts_end)}
 								{#if st.last_error}
-									<div class="rounded-lg border border-warn/40 bg-warn/10 p-2.5 text-xs text-warn" role="alert">
+									<div class="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn" role="alert">
 										<span class="font-medium">Handshake failed:</span> {st.last_error}
 									</div>
 								{:else}
-									<div class="rounded-lg border border-accent/40 bg-accent/5 p-3 space-y-2">
-										<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-											<span class="font-medium text-accent">
-												✓ DNSCrypt certificate verified
+									<div class="overflow-hidden rounded-lg border border-ok/35 bg-bg/40">
+										<div class="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-ok/8 px-3 py-2 text-xs">
+											<span class="inline-flex items-center gap-2 font-medium text-ok">
+												<span class="led bg-ok" aria-hidden="true"></span>
+												<span>DNSCrypt certificate verified</span>
 											</span>
-											<span class="font-mono font-semibold tabular-nums text-fg">
+											<span class="font-mono font-semibold text-fg tabular-nums">
 												{probeResult.latency_ms.toFixed(1)} ms
 											</span>
 										</div>
-										<dl class="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
-											<div>
-												<dt class="text-muted">Route</dt>
+										<dl class="grid divide-y divide-line text-xs sm:grid-cols-2 sm:divide-x sm:divide-y-0 lg:grid-cols-4">
+											<div class="px-3 py-2">
+												<dt class="text-[11px] text-muted">Route</dt>
 												<dd class="mt-0.5 font-mono text-fg">
 													{#if st.anonymized && st.active_relay}
-														<span class="text-accent">via {st.active_relay}</span>
+														<span class="text-ok">via {st.active_relay}</span>
 													{:else}
 														Direct ({st.resolver_addr})
 													{/if}
 												</dd>
 											</div>
-											<div>
-												<dt class="text-muted">Cipher suite</dt>
+											<div class="px-3 py-2">
+												<dt class="text-[11px] text-muted">Cipher suite</dt>
 												<dd class="mt-0.5 font-mono text-fg">{st.cipher_suite ?? '–'}</dd>
 											</div>
-											<div>
-												<dt class="text-muted">Cert serial</dt>
-												<dd class="mt-0.5 font-mono tabular-nums text-fg">
+											<div class="px-3 py-2">
+												<dt class="text-[11px] text-muted">Cert serial</dt>
+												<dd class="mt-0.5 font-mono text-fg tabular-nums">
 													{st.cert_serial != null ? `#${st.cert_serial}` : '–'}
 												</dd>
 											</div>
-											<div>
-												<dt class="text-muted">Certificate expiry</dt>
-												<dd class="mt-0.5 tabular-nums {expiry?.expired ? 'text-block' : expiry?.soon ? 'text-warn' : 'text-fg'}">
+											<div class="px-3 py-2">
+												<dt class="text-[11px] text-muted">Certificate expiry</dt>
+												<dd class="mt-0.5 font-mono tabular-nums {expiry?.expired ? 'text-block' : expiry?.soon ? 'text-warn' : 'text-fg'}">
 													{#if st.cert_ts_end}
 														{fmtDateTime(st.cert_ts_end)}{expiry ? ` (${expiry.text})` : ''}
 													{:else}

@@ -334,7 +334,7 @@
 		{#if parsedViews.length || parsedClients.length}
 			<div class="flex flex-wrap items-center gap-1.5">
 				{#each parsedViews as v (v)}
-					<span class="chip bg-purple-500/15 text-purple-400">view:{v}</span>
+					<span class="chip bg-violet/12 text-violet">view:{v}</span>
 				{/each}
 				{#each parsedClients as cidr (cidr)}
 					<span class="chip font-mono bg-cache/15 text-cache">{cidr}</span>
@@ -686,7 +686,7 @@
 					{#each notifyResults as nr (nr.addr)}
 						<div class="flex items-center justify-between gap-2 font-mono">
 							<span>{nr.addr}</span>
-							<span class="chip {nr.ok ? 'bg-accent/15 text-accent' : 'bg-block/15 text-block'}">
+							<span class="chip {nr.ok ? 'bg-ok/12 text-ok' : 'bg-block/12 text-block'}">
 								{nr.ok ? 'ACK' : (nr.error ?? 'failed')}
 							</span>
 						</div>
@@ -750,14 +750,14 @@
 		{/if}
 
 		{#if replicateResult}
-			<div class="rounded-lg border border-accent/40 bg-accent/5 p-3 text-xs space-y-1.5" data-testid="replicate-peer-result">
+			<div class="rounded-lg border border-ok/35 bg-ok/8 p-3 text-xs space-y-1.5" data-testid="replicate-peer-result">
 				<div class="flex flex-wrap items-center gap-2">
 					<span class="font-medium text-fg">Replicated to <span class="font-mono">{replicateResult.peer}</span></span>
-					<span class="chip bg-accent/15 text-accent">TSIG: {replicateResult.tsig_key}</span>
-					<span class="chip {replicateResult.secondary_created ? 'bg-cache/15 text-cache' : 'bg-panel2 text-muted'}">
+					<span class="chip bg-ok/12 text-ok">TSIG: {replicateResult.tsig_key}</span>
+					<span class="chip {replicateResult.secondary_created ? 'bg-cache/12 text-cache' : 'bg-panel2 text-muted'}">
 						{replicateResult.secondary_created ? 'Secondary created' : 'Secondary updated'}
 					</span>
-					<span class="chip {replicateResult.notified ? 'bg-accent/15 text-accent' : 'bg-warn/15 text-warn'}">
+					<span class="chip {replicateResult.notified ? 'bg-ok/12 text-ok' : 'bg-warn/12 text-warn'}">
 						{replicateResult.notified ? 'Notified' : 'Notify pending'}
 					</span>
 				</div>

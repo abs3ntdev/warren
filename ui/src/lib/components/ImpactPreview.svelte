@@ -2,6 +2,7 @@
 	// "What would this break?": runs an impact job for `req`, shows progress (cancel), then the
 	// result with per-domain and per-device tables. "Allow" on a newly blocked domain adds it as an
 	// exception and re-runs the preview; `onapply` hands the final exceptions to the caller.
+	import { X } from '@lucide/svelte';
 	import { app, errText } from '../stores.svelte';
 	import { fmtInt } from '../format';
 	import { describe, finished, impactApi, type ImpactJob, type ImpactReq } from '../impact';
@@ -146,7 +147,7 @@
 				</div>
 				<div class="card p-3">
 					<div class="text-xs text-muted uppercase">Newly unblocked</div>
-					<div class="text-xl font-semibold text-accent tabular-nums" data-testid="impact-unblocked">{fmtInt(r.newly_unblocked.queries)}</div>
+					<div class="text-xl font-semibold text-ok tabular-nums" data-testid="impact-unblocked">{fmtInt(r.newly_unblocked.queries)}</div>
 					<div class="text-xs text-muted">queries · {fmtInt(r.newly_unblocked.domains)} domains · {fmtInt(r.newly_unblocked.clients)} devices</div>
 				</div>
 				<div class="card p-3">
@@ -167,7 +168,7 @@
 			{#if exceptions.length}
 				<div class="flex flex-wrap items-center gap-1.5 text-xs" data-testid="impact-exceptions">
 					<span class="text-muted">Exceptions (allowed when enabling):</span>
-					{#each exceptions as d (d)}<span class="chip bg-accent/15 text-accent">{d}<button class="ml-1" aria-label={`remove exception ${d}`} onclick={() => unallow(d)}>✕</button></span>{/each}
+					{#each exceptions as d (d)}<span class="chip bg-ok/12 text-ok">{d}<button class="ml-1 inline-flex cursor-pointer items-center" aria-label={`remove exception ${d}`} onclick={() => unallow(d)}><X size={11} strokeWidth={2} aria-hidden="true" /></button></span>{/each}
 				</div>
 			{/if}
 
@@ -185,7 +186,7 @@
 							{#each r.by_domain as d (d.domain + d.effect)}
 								<tr>
 									<td class="font-mono text-xs"><div>{d.domain}</div>{#if d.names.length > 1 || d.names[0] !== d.domain}<div class="max-w-xs truncate text-muted" title={d.names.join(', ')}>{d.names.join(', ')}</div>{/if}</td>
-									<td><span class="chip {d.effect === 'block' ? 'bg-block/15 text-block' : 'bg-accent/15 text-accent'}">{d.effect === 'block' ? 'blocked' : 'unblocked'}</span></td>
+									<td><span class="chip {d.effect === 'block' ? 'bg-block/12 text-block' : 'bg-ok/12 text-ok'}">{d.effect === 'block' ? 'blocked' : 'unblocked'}</span></td>
 									<td class="text-right tabular-nums">{fmtInt(d.queries)}</td>
 									<td class="text-right tabular-nums">{fmtInt(d.clients)}</td>
 									<td class="hidden max-w-56 truncate font-mono text-xs text-muted md:table-cell" title={`${d.rule ?? ''} (${d.source ?? ''})`}>{d.rule ?? ''}<div class="truncate">{d.source ?? ''}</div></td>
@@ -207,8 +208,8 @@
 									<td><div class="font-medium">{who(c.client, c.name)}</div>{#if who(c.client, c.name) !== c.client}<div class="font-mono text-xs text-muted">{c.client}</div>{/if}</td>
 									<td class="text-xs">{c.group ?? '–'}</td>
 									<td class="text-right text-block tabular-nums">{fmtInt(c.blocked_queries)}</td>
-									<td class="text-right text-accent tabular-nums">{fmtInt(c.unblocked_queries)}</td>
-									<td class="text-xs">{#each c.domains.slice(0, 4) as d (d.domain + d.effect)}<span class="mr-2 font-mono {d.effect === 'block' ? 'text-block' : 'text-accent'}">{d.domain} <span class="text-muted">{fmtInt(d.queries)}</span></span>{/each}</td>
+									<td class="text-right text-ok tabular-nums">{fmtInt(c.unblocked_queries)}</td>
+									<td class="text-xs">{#each c.domains.slice(0, 4) as d (d.domain + d.effect)}<span class="mr-2 font-mono {d.effect === 'block' ? 'text-block' : 'text-ok'}">{d.domain} <span class="text-muted">{fmtInt(d.queries)}</span></span>{/each}</td>
 								</tr>
 							{:else}
 								<tr><td colspan="5" class="text-sm text-muted">No device affected.</td></tr>

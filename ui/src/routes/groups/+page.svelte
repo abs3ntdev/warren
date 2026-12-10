@@ -282,7 +282,7 @@
 					{#if g.dynamic_clients?.length}
 						<p class="mt-1 flex flex-wrap items-center gap-1 text-xs" data-testid="dynamic-members">
 							<span class="text-muted">+ {g.dynamic_clients.length} by network:</span>
-							{#each g.dynamic_clients.slice(0, 8) as d (d.ip)}<a class="chip bg-purple-500/15 font-mono text-purple-400" href="/clients/{encodeURIComponent(d.ip)}" title="membership source {d.source}">{d.ip} · {d.source}</a>{/each}
+							{#each g.dynamic_clients.slice(0, 8) as d (d.ip)}<a class="chip bg-violet/12 font-mono text-violet" href="/clients/{encodeURIComponent(d.ip)}" title="membership source {d.source}">{d.ip} · {d.source}</a>{/each}
 							{#if g.dynamic_clients.length > 8}<span class="text-muted">+{g.dynamic_clients.length - 8} more</span>{/if}
 						</p>
 					{/if}
@@ -301,13 +301,13 @@
 				{#each g.lists as l (l)}<span class="chip bg-panel2">{l}</span>{/each}
 				{#each g.services as s (s)}<span class="chip bg-block/10 text-block">⛔ {s}</span>{/each}
 				{#if g.default_action === 'block'}<span class="chip bg-warn/15 text-warn">allowlist mode</span>{/if}
-				{#if g.safesearch?.enabled}<span class="chip bg-accent/15 text-accent" title={safeSearchSummary(g.safesearch)}>SafeSearch</span>{/if}
+				{#if g.safesearch?.enabled}<span class="chip bg-ok/12 text-ok" title={safeSearchSummary(g.safesearch)}>SafeSearch</span>{/if}
 				{#if g.upstream}<span class="chip bg-panel2 text-muted">pool: {g.upstream}</span>{/if}
 				{#if g.response_mode}<span class="chip bg-panel2 text-muted">response: {g.response_mode}</span>{/if}
 				{#if g.audit_lists?.length}<span class="chip bg-panel2 text-muted">{g.audit_lists.length} audit {g.audit_lists.length === 1 ? 'list' : 'lists'}</span>{/if}
 				{#if g.client_ids?.length}<span class="chip bg-panel2 text-muted">{g.client_ids.length} client {g.client_ids.length === 1 ? 'ID' : 'IDs'}</span>{/if}
 				{#if g.block_qtypes?.length}<span class="chip bg-panel2 text-muted">block qtypes: {g.block_qtypes.join(', ')}</span>{/if}
-				{#if g.allow.length}<span class="chip bg-accent/10 text-accent">{g.allow.length} allowed</span>{/if}
+				{#if g.allow.length}<span class="chip bg-ok/12 text-ok">{g.allow.length} allowed</span>{/if}
 				{#if g.block.length}<span class="chip bg-block/10 text-block">{g.block.length} blocked</span>{/if}
 				{#if g.cname_inspection}<span class="chip bg-panel2 text-muted">CNAME inspection</span>{/if}
 				{#if g.blocked_ttl != null}<span class="chip bg-panel2 text-muted" data-testid="blocked-ttl-chip">blocked TTL {g.blocked_ttl}s</span>{/if}

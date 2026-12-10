@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Check } from '@lucide/svelte';
 	import { renderSVG } from 'uqr';
 	import { api, downloadFile } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
@@ -199,7 +200,7 @@
 
 	<div class="mb-3 flex gap-1 overflow-x-auto border-b border-line" role="tablist">
 		{#each tabs as [id, label] (id)}
-			<button role="tab" aria-selected={tab === id} class="-mb-px shrink-0 border-b-2 px-3 py-2 text-sm {tab === id ? 'border-accent font-medium text-accent' : 'border-transparent text-muted hover:text-fg'}" onclick={() => (tab = id)}>{label}</button>
+			<button role="tab" aria-selected={tab === id} class="-mb-px shrink-0 border-b-2 px-3 py-2 text-sm {tab === id ? 'border-accent font-medium text-fg' : 'border-transparent text-muted hover:text-fg'}" onclick={() => (tab = id)}>{label}</button>
 		{/each}
 	</div>
 
@@ -340,9 +341,9 @@
 			</div>
 		{/if}
 		{#if check}
-			<div class="mt-4 rounded-lg border p-3 text-sm {check.latest && check.latest !== 'plain' ? 'border-accent/50 bg-accent/10' : check.latest === 'plain' ? 'border-warn/50 bg-warn/10' : 'border-line'}" data-testid="check-result" role="status">
+			<div class="mt-4 rounded-lg border p-3 text-sm {check.latest && check.latest !== 'plain' ? 'border-ok/40 bg-ok/10' : check.latest === 'plain' ? 'border-warn/50 bg-warn/10' : 'border-line'}" data-testid="check-result" role="status">
 				{#if check.latest && check.latest !== 'plain'}
-					<p class="font-medium">✓ {check.client} is using {protoName[check.latest]}.</p>
+					<p class="flex items-center gap-1.5 font-medium"><Check size={15} strokeWidth={2} class="shrink-0 text-ok" aria-hidden="true" /><span>{check.client} is using {protoName[check.latest]}.</span></p>
 				{:else if check.latest === 'plain'}
 					<p class="font-medium">Queries from {check.client} arrive, but over plain DNS. Encrypted DNS isn't active on it yet.</p>
 				{:else}
