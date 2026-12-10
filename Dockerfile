@@ -3,7 +3,7 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -t warren .
 # Web UI (SvelteKit static SPA) first: build.rs embeds ui/build into the binary. Arch independent,
 # so it runs once on the build platform.
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS ui
+FROM --platform=$BUILDPLATFORM node:25-bookworm-slim AS ui
 ARG WARREN_GIT_SHA=unknown
 ENV WARREN_GIT_SHA=$WARREN_GIT_SHA
 RUN corepack enable && corepack prepare pnpm@10 --activate
