@@ -24,6 +24,8 @@ struct Tls {
 }
 
 async fn start(tls_acl: &str) -> Tls {
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let up = common::fake_upstream().await;
     let dir = common::tmpdir("tls");
@@ -54,13 +56,14 @@ async fn start(tls_acl: &str) -> Tls {
 }
 
 fn client_cfg(roots: &rustls::RootCertStore, alpn: &[&[u8]]) -> rustls::ClientConfig {
-    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots.clone())
-    .with_no_client_auth();
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut c = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
     c.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     c
 }

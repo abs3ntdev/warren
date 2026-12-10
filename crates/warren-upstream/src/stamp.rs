@@ -8,7 +8,7 @@ use quick_cache::sync::Cache;
 use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature},
+    crypto::{verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime},
 };
 use sha2::{Digest, Sha256};
@@ -253,8 +253,14 @@ struct Pins {
     roots: Vec<TrustAnchor<'static>>,
 }
 
+// ring is kept for static musl cross-compilation
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn connector(hashes: Vec<[u8; 32]>, roots: Vec<TrustAnchor<'static>>) -> Result<TlsConnector> {
-    let cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let cfg = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Pins { hashes, roots }))
@@ -289,7 +295,7 @@ impl ServerCertVerifier for Pins {
         cert.verify_is_valid_for_subject_name(name).map_err(map)?;
         let leaf_matches = self.matches(leaf);
         cert.verify_for_usage(
-            default_provider().signature_verification_algorithms.all,
+            ring_provider().signature_verification_algorithms.all,
             &self.roots,
             intermediates,
             now,
@@ -316,12 +322,7 @@ impl ServerCertVerifier for Pins {
         c: &CertificateDer<'_>,
         d: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            m,
-            c,
-            d,
-            &default_provider().signature_verification_algorithms,
-        )
+        verify_tls12_signature(m, c, d, &ring_provider().signature_verification_algorithms)
     }
     fn verify_tls13_signature(
         &self,
@@ -329,15 +330,10 @@ impl ServerCertVerifier for Pins {
         c: &CertificateDer<'_>,
         d: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            m,
-            c,
-            d,
-            &default_provider().signature_verification_algorithms,
-        )
+        verify_tls13_signature(m, c, d, &ring_provider().signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

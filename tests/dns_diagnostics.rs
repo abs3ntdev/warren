@@ -91,17 +91,18 @@ async fn diagnostic_api_security_transports_failures_and_admission() {
     let doh_addr = doh.local_addr().unwrap();
     let doh_target = format!("https://{doh_addr}/dns-query#dns.test");
     let cert = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
-    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
     let tls_task = tokio::spawn(async move {
         let (stream, _) = tls.accept().await.unwrap();

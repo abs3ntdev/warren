@@ -77,6 +77,8 @@ fn user(now: u64) -> Value {
 
 /// HTTPS mock UniFi gateway with a fresh self-signed cert. Returns (addr, sha256 of cert DER).
 async fn mock_unifi(reqs: Arc<Mutex<Vec<String>>>) -> (SocketAddr, String) {
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ck = rcgen::generate_simple_self_signed(vec!["unifi.test".into()]).unwrap();
     let der = ck.cert.der().clone();

@@ -317,6 +317,8 @@ async fn reuses_verified_h2_connection() -> Result<()> {
     let cert = ck.cert.der().clone();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone())?;
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
@@ -380,6 +382,8 @@ async fn multiplexes_concurrent_h2_requests_over_single_connection() -> Result<(
     let cert = ck.cert.der().clone();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone())?;
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?

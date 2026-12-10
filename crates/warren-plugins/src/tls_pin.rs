@@ -97,6 +97,8 @@ pub(crate) enum TransportTls {
 }
 
 pub(crate) fn client_config(mode: TlsMode) -> rustls::ClientConfig {
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -109,6 +111,8 @@ pub(crate) fn client_config(mode: TlsMode) -> rustls::ClientConfig {
 fn default_client_config() -> Arc<rustls::ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -311,6 +315,8 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let pin = hex::encode(Sha256::digest(der.as_ref()));
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
         let p = Arc::new(rustls::crypto::ring::default_provider());
         let name = ServerName::try_from("localhost").unwrap();
         let ok = Verifier {

@@ -97,6 +97,8 @@ fn credentials() -> (rustls::ServerConfig, tokio_rustls::TlsConnector) {
     let ck = rcgen::generate_simple_self_signed(vec!["resolver.test".into(), "127.0.0.1".into()])
         .unwrap();
     let cert = ck.cert.der().clone();
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

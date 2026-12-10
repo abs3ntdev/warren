@@ -1158,6 +1158,8 @@ async fn stub_zone_forwards_to_authoritative_primary_skipping_blocking() {
 
 #[tokio::test]
 async fn xot_transfer_over_loopback_dot_axfr_and_ixfr() {
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let primary_dir = temp_dir("xot-primary");
     let secondary_dir = temp_dir("xot-secondary");
@@ -1170,13 +1172,14 @@ async fn xot_transfer_over_loopback_dot_axfr_and_ixfr() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ck.cert.der().clone()).unwrap();
-    let mut tls_client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     tls_client_cfg.alpn_protocols = vec![b"dot".to_vec()];
     let tls_client_cfg = Arc::new(tls_client_cfg);
 
@@ -1773,13 +1776,14 @@ async fn pull_zone_xot_over_tls_axfr_and_ixfr_with_tsig() {
     // Build client TLS config trusting the self-signed test cert with ALPN "dot".
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ck.cert.der().clone()).unwrap();
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"dot".to_vec()];
     let client_tls = Arc::new(client_tls);
 

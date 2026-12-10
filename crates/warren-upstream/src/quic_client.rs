@@ -524,6 +524,8 @@ mod tests {
 
     fn fixture(alpn: &[u8]) -> (Endpoint, rustls::ClientConfig) {
         let cert = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();

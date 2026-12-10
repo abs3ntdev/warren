@@ -99,6 +99,8 @@ async fn read_http<S: AsyncReadExt + Unpin>(s: &mut S) -> (String, String) {
 }
 
 async fn mock_controller(ctl: Arc<Mutex<Ctl>>) -> (SocketAddr, String) {
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ck = rcgen::generate_simple_self_signed(vec!["unifi.test".into()]).unwrap();
     let der = ck.cert.der().clone();

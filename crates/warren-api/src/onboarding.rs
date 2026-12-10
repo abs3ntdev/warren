@@ -1193,7 +1193,17 @@ mod tests {
             .subject_public_key
             .raw_bytes()
             .to_vec();
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, spk)
+        let verify_alg: &'static dyn ring::signature::VerificationAlgorithm =
+            match si.signature_algorithm.oid {
+                cms::cert::x509::der::oid::db::rfc5912::ECDSA_WITH_SHA_256 => {
+                    &ring::signature::ECDSA_P256_SHA256_ASN1
+                }
+                cms::cert::x509::der::oid::db::rfc5912::ECDSA_WITH_SHA_384 => {
+                    &ring::signature::ECDSA_P384_SHA384_ASN1
+                }
+                oid => panic!("unexpected CMS signature algorithm OID: {oid}"),
+            };
+        ring::signature::UnparsedPublicKey::new(verify_alg, spk)
             .verify(&signed, si.signature.as_bytes())
             .expect("signature verifies");
         // openssl, when present, agrees (content + digest + signature; self-signed so -noverify).

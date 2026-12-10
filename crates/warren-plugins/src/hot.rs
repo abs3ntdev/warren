@@ -492,6 +492,8 @@ fn build_tls_client_config(
         None => match verify {
             "none" => super::tls_pin::client_config(TlsMode::Insecure),
             "ca" => {
+                // ring is kept for static musl cross-compilation
+                #[allow(deprecated)]
                 let provider = Arc::new(rustls::crypto::ring::default_provider());
                 rustls::ClientConfig::builder_with_provider(provider.clone())
                     .with_safe_default_protocol_versions()
@@ -501,6 +503,8 @@ fn build_tls_client_config(
                     .with_no_client_auth()
             }
             _ => {
+                // ring is kept for static musl cross-compilation
+                #[allow(deprecated)]
                 let provider = Arc::new(rustls::crypto::ring::default_provider());
                 let roots = rustls::RootCertStore {
                     roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -2050,6 +2054,8 @@ mod tls_tests {
         let pin = hex::encode(Sha256::digest(der.as_ref()));
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

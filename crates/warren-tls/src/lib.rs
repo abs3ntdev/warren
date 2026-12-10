@@ -204,8 +204,10 @@ impl CertStore {
             bail!("no certificate in PEM");
         }
         let key = PrivateKeyDer::from_pem_slice(key_pem).context("parsing private key PEM")?;
-        let ck = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
-            .context("loading key pair")?;
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let ck = CertifiedKey::from_der(chain, key, &provider).context("loading key pair")?;
         self.0.store(Some(Arc::new(ck)));
         Ok(())
     }
@@ -259,6 +261,8 @@ fn server_config(
     alpn: &[&[u8]],
     tls13_only: bool,
 ) -> Result<rustls::ServerConfig> {
+    // ring is kept for static musl cross-compilation
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let b = rustls::ServerConfig::builder_with_provider(provider);
     let b = if tls13_only {
@@ -2116,6 +2120,8 @@ mod tests {
         use hickory_proto::op::{Edns, Message, Query};
         use hickory_proto::rr::{Name, RecordType};
 
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!(
             "warren-doh3-{}-{}",
@@ -2169,13 +2175,14 @@ mod tests {
         // Build QUIC + HTTP/3 client trusting our self-signed cert.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
-        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        // ring is kept for static musl cross-compilation
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         client_tls.alpn_protocols = vec![b"h3".to_vec()];
         let qc = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
