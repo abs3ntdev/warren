@@ -648,7 +648,23 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
             "max_recursion_depth": 24,
             "ipv4_only": false,
             "prime": true,
-            "root_hints_file": null
+            "root_hints_file": null,
+            "qname_minimization": "relaxed",
+            "case_randomization": false,
+            "opportunistic_encryption": true,
+            "reprime_interval_secs": 21600,
+            "max_outbound_qps": 0
+        })
+    );
+    assert_eq!(
+        vals["upstream.dnscrypt"],
+        json!({
+            "relays": [],
+            "routes": {},
+            "require_anonymized": false,
+            "cert_refresh_secs": 14400,
+            "resolvers_url": null,
+            "relays_url": null
         })
     );
     assert_eq!(vals["server.dns_cookies"], true);
@@ -664,10 +680,13 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
     assert!(!restart_fields.contains(&"server.dns_cookies"));
     assert!(!restart_fields.contains(&"upstream.mode"));
     assert!(!restart_fields.contains(&"upstream.recursor"));
+    assert!(!restart_fields.contains(&"upstream.dnscrypt"));
     assert!(restart_fields.contains(&"server.tls.doh3_listen"));
     assert!(restart_fields.contains(&"server.tls.pad_responses"));
 
     let hash = body["hash"].as_str().unwrap().to_string();
+    let relay_stamp =
+        warren_upstream::stamp::encode_dnscrypt_relay_stamp("1.2.3.4:443".parse().unwrap());
     let changes = json!({
         "upstream.mode": "recursive",
         "upstream.recursor": {
@@ -678,7 +697,20 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
             "max_recursion_depth": 16,
             "ipv4_only": true,
             "prime": false,
-            "root_hints_file": null
+            "root_hints_file": null,
+            "qname_minimization": "strict",
+            "case_randomization": true,
+            "opportunistic_encryption": false,
+            "reprime_interval_secs": 3600,
+            "max_outbound_qps": 500
+        },
+        "upstream.dnscrypt": {
+            "relays": [relay_stamp],
+            "routes": {},
+            "require_anonymized": true,
+            "cert_refresh_secs": 7200,
+            "resolvers_url": null,
+            "relays_url": null
         },
         "server.dns_cookies": false
     });
@@ -693,7 +725,7 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
     assert_eq!(prev.status, 200, "{:?}", prev.body);
     let prev_body = prev.body.unwrap();
     let diff = prev_body["changes"].as_array().unwrap();
-    assert_eq!(diff.len(), 3, "{diff:?}");
+    assert_eq!(diff.len(), 4, "{diff:?}");
     for entry in diff {
         assert_eq!(
             entry["restart_required"], false,
@@ -728,6 +760,19 @@ async fn wave7_settings_normalize_defaults_preview_and_live_reload() {
     assert!(live.upstream.recursor.ipv4_only);
     assert!(!live.upstream.recursor.prime);
     assert!(live.upstream.recursor.root_hints_file.is_none());
+    assert_eq!(
+        live.upstream.recursor.qname_minimization,
+        warren_config::QNameMinimizationMode::Strict
+    );
+    assert!(live.upstream.recursor.case_randomization);
+    assert!(!live.upstream.recursor.opportunistic_encryption);
+    assert_eq!(live.upstream.recursor.reprime_interval_secs, 3600);
+    assert_eq!(live.upstream.recursor.max_outbound_qps, 500);
+    assert_eq!(live.upstream.dnscrypt.relays, vec![relay_stamp]);
+    assert!(live.upstream.dnscrypt.require_anonymized);
+    assert_eq!(live.upstream.dnscrypt.cert_refresh_secs, 7200);
+    assert!(live.upstream.dnscrypt.resolvers_url.is_none());
+    assert!(live.upstream.dnscrypt.relays_url.is_none());
     assert!(!live.server.dns_cookies);
     assert!(
         std::fs::read_to_string(&path)

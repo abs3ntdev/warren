@@ -1,6 +1,7 @@
 //! Upstream DNS transports (UDP, TCP, DoT, DoH) and parallel racing.
 
 pub(crate) mod bootstrap;
+pub mod dnscrypt_catalog;
 pub mod dnssec;
 mod doh;
 #[cfg(test)]
@@ -9,7 +10,9 @@ pub mod failures;
 mod quic_client;
 pub mod recursor;
 pub mod score;
-mod stamp;
+pub mod stamp;
+
+pub use stamp::{DnscryptProbeResult, DnscryptUpstreamStatus, StampInfo};
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -19,8 +22,138 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hickory_proto::op::Message;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+
+/// Human-friendly metadata and live protocol status for a configured upstream spec.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamDescriptor {
+    pub display_name: String,
+    pub protocol: String,
+    pub stamp_info: Option<StampInfo>,
+    pub dnscrypt: Option<DnscryptUpstreamStatus>,
+}
+
+/// Describe any configured upstream spec (`udp`, `tcp`, `tls`, `https`, `h3`, `quic`, or
+/// `sdns://...`), including decoded stamp metadata and live DNSCrypt status when applicable.
+pub fn describe_upstream(
+    spec: &str,
+    bootstrap: &[String],
+    dnscrypt_cfg: &warren_config::DnscryptConfig,
+    timeout_ms: u64,
+) -> UpstreamDescriptor {
+    if spec.starts_with("sdns://") {
+        if let Ok(info) = stamp::decode_stamp(spec) {
+            let dnscrypt = if info.protocol == "dnscrypt" {
+                stamp::dnscrypt_status_for(spec, bootstrap, dnscrypt_cfg, timeout_ms)
+            } else {
+                None
+            };
+            return UpstreamDescriptor {
+                display_name: info.display_name.clone(),
+                protocol: info.protocol.clone(),
+                stamp_info: Some(info),
+                dnscrypt,
+            };
+        }
+        return UpstreamDescriptor {
+            display_name: spec.to_owned(),
+            protocol: "stamp".to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        };
+    }
+
+    match Upstream::parse(spec) {
+        Ok(Upstream::Udp(a)) => UpstreamDescriptor {
+            display_name: a.addr.to_string(),
+            protocol: "udp".to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        },
+        Ok(Upstream::Tcp(a)) => UpstreamDescriptor {
+            display_name: a.addr.to_string(),
+            protocol: "tcp".to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        },
+        Ok(Upstream::Tls { addr, sni, .. }) => UpstreamDescriptor {
+            display_name: if sni == addr.ip().to_string() {
+                addr.to_string()
+            } else {
+                sni
+            },
+            protocol: "dot".to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        },
+        Ok(Upstream::Https { addr, sni, .. }) => UpstreamDescriptor {
+            display_name: if sni == addr.ip().to_string() {
+                addr.to_string()
+            } else {
+                sni
+            },
+            protocol: "doh".to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        },
+        Ok(Upstream::Quic {
+            addr, sni, path, ..
+        }) => UpstreamDescriptor {
+            display_name: if sni == addr.ip().to_string() {
+                addr.to_string()
+            } else {
+                sni
+            },
+            protocol: if path.is_some() { "doh3" } else { "doq" }.to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        },
+        Ok(Upstream::Named {
+            host, transport, ..
+        }) => {
+            let protocol = match transport {
+                Transport::Udp => "udp",
+                Transport::Tcp => "tcp",
+                Transport::Tls => "dot",
+                Transport::Https(_) => "doh",
+                Transport::Quic => "doq",
+                Transport::H3(_) => "doh3",
+                Transport::Stamp(_) => "stamp",
+            };
+            UpstreamDescriptor {
+                display_name: host,
+                protocol: protocol.to_owned(),
+                stamp_info: None,
+                dnscrypt: None,
+            }
+        }
+        Ok(Upstream::Stamp { stamp, .. }) => UpstreamDescriptor {
+            display_name: stamp.to_string(),
+            protocol: "stamp".to_owned(),
+            stamp_info: None,
+            dnscrypt: None,
+        },
+        Err(_) => {
+            let protocol = match spec.split_once("://").map(|(s, _)| s) {
+                Some("udp") => "udp",
+                Some("tcp") => "tcp",
+                Some("tls") => "dot",
+                Some("https") => "doh",
+                Some("h3") => "doh3",
+                Some("quic") => "doq",
+                _ => "udp",
+            };
+            UpstreamDescriptor {
+                display_name: spec.to_owned(),
+                protocol: protocol.to_owned(),
+                stamp_info: None,
+                dnscrypt: None,
+            }
+        }
+    }
+}
 
 /// Literal socket address paired with its precomputed upstream label (`udp://...` or `tcp://...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +194,12 @@ pub enum Upstream {
         path: Option<String>,
         label: Arc<str>,
     },
-    Stamp(Arc<str>),
+    Stamp {
+        stamp: Arc<str>,
+        bootstrap: Arc<[String]>,
+        dnscrypt: Arc<warren_config::DnscryptConfig>,
+        timeout_ms: u64,
+    },
     Udp(LabeledAddr),
     Tcp(LabeledAddr),
     Tls {
@@ -190,7 +328,12 @@ impl Upstream {
                     bootstrap,
                 ));
             }
-            return Ok(Self::Stamp(Arc::from(s)));
+            return Ok(Self::Stamp {
+                stamp: Arc::from(s),
+                bootstrap: Arc::from([]),
+                dnscrypt: Arc::new(warren_config::DnscryptConfig::default()),
+                timeout_ms: stamp::DEFAULT_STAMP_TIMEOUT_MS,
+            });
         }
         let (scheme, rest) = s.split_once("://").unwrap_or(("udp", s));
         let (base, fragment) = rest
@@ -278,12 +421,48 @@ impl Upstream {
 
     pub fn parse_with_bootstrap(s: &str, servers: &[String]) -> Result<Self> {
         let mut u = Self::parse(s)?;
-        if let Self::Named { bootstrap, .. } = &mut u
-            && (!servers.is_empty() || bootstrap.is_empty())
-        {
-            *bootstrap = bootstrap::Bootstrap::new(servers)?;
+        match &mut u {
+            Self::Named { bootstrap, .. } if !servers.is_empty() || bootstrap.is_empty() => {
+                *bootstrap = bootstrap::Bootstrap::new(servers)?;
+            }
+            Self::Stamp { bootstrap, .. } => {
+                *bootstrap = Arc::from(servers.to_vec());
+            }
+            _ => {}
         }
         Ok(u)
+    }
+
+    /// Parse an upstream endpoint with explicit bootstrap servers, DNSCrypt relay/timeout
+    /// settings, and upstream query timeout.
+    pub fn parse_with_dnscrypt(
+        s: &str,
+        bootstrap: &[String],
+        dnscrypt_cfg: &warren_config::DnscryptConfig,
+        timeout_ms: u64,
+    ) -> Result<Self> {
+        if s.starts_with("sdns://") {
+            if let Some((host, port, mut stamp_bootstrap)) =
+                stamp::bootstrap_host_with_config(s, bootstrap, dnscrypt_cfg, timeout_ms)?
+            {
+                if !bootstrap.is_empty() || stamp_bootstrap.is_empty() {
+                    stamp_bootstrap = bootstrap::Bootstrap::new(bootstrap)?;
+                }
+                return Ok(Self::named(
+                    host,
+                    port,
+                    Transport::Stamp(s.into()),
+                    stamp_bootstrap,
+                ));
+            }
+            return Ok(Self::Stamp {
+                stamp: Arc::from(s),
+                bootstrap: Arc::from(bootstrap.to_vec()),
+                dnscrypt: Arc::new(dnscrypt_cfg.clone()),
+                timeout_ms,
+            });
+        }
+        Self::parse_with_bootstrap(s, bootstrap)
     }
 
     pub fn literal_addr(&self) -> Option<SocketAddr> {
@@ -300,7 +479,7 @@ impl Upstream {
     #[inline]
     pub fn label_str(&self) -> &str {
         match self {
-            Self::Stamp(s) => s,
+            Self::Stamp { stamp, .. } => stamp,
             Self::Udp(a) | Self::Tcp(a) => &a.label,
             Self::Named { label, .. }
             | Self::Quic { label, .. }
@@ -313,7 +492,7 @@ impl Upstream {
     #[inline]
     pub fn label_arc(&self) -> Arc<str> {
         match self {
-            Self::Stamp(s) => Arc::clone(s),
+            Self::Stamp { stamp, .. } => Arc::clone(stamp),
             Self::Udp(a) | Self::Tcp(a) => Arc::clone(&a.label),
             Self::Named { label, .. }
             | Self::Quic { label, .. }
@@ -380,8 +559,14 @@ impl Upstream {
         req: &Message,
         timeout: Duration,
     ) -> Result<Message> {
-        if let Self::Stamp(s) = self {
-            return stamp::query(s, req).await;
+        if let Self::Stamp {
+            stamp,
+            bootstrap,
+            dnscrypt,
+            timeout_ms,
+        } = self
+        {
+            return stamp::exchange(stamp, bootstrap, dnscrypt, *timeout_ms, req).await;
         }
         if let Self::Quic {
             addr, sni, path, ..
@@ -413,7 +598,7 @@ impl Upstream {
                     return Ok(msg);
                 }
             }
-            Self::Https { .. } | Self::Named { .. } | Self::Stamp(_) | Self::Quic { .. } => {
+            Self::Https { .. } | Self::Named { .. } | Self::Stamp { .. } | Self::Quic { .. } => {
                 unreachable!("non-stream transports handled above")
             }
             Self::Tcp(_) | Self::Tls { .. } => (self.pooled_exchange(&bytes).await?, txid),
@@ -425,7 +610,7 @@ impl Upstream {
 impl Upstream {
     async fn connect(&self) -> Result<Box<dyn Conn>> {
         let conn: Box<dyn Conn> = match self {
-            Self::Https { .. } | Self::Named { .. } | Self::Stamp(_) | Self::Quic { .. } => {
+            Self::Https { .. } | Self::Named { .. } | Self::Stamp { .. } | Self::Quic { .. } => {
                 bail!("endpoint does not use the DNS stream pool")
             }
             Self::Udp(a) | Self::Tcp(a) => Box::new(TcpStream::connect(a.addr).await?),
@@ -1547,5 +1732,65 @@ mod tests {
         .unwrap();
         assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(winner, servfail2.label());
+    }
+
+    #[test]
+    fn describe_upstream_covers_all_schemes_and_stamps() {
+        let cfg = warren_config::DnscryptConfig::default();
+
+        let d = describe_upstream("1.1.1.1", &[], &cfg, 2_000);
+        assert_eq!(d.protocol, "udp");
+        assert_eq!(d.display_name, "1.1.1.1:53");
+        assert!(d.stamp_info.is_none());
+
+        let d = describe_upstream("tcp://9.9.9.9:53", &[], &cfg, 2_000);
+        assert_eq!(d.protocol, "tcp");
+        assert_eq!(d.display_name, "9.9.9.9:53");
+
+        let d = describe_upstream("tls://1.1.1.1#one.one.one.one", &[], &cfg, 2_000);
+        assert_eq!(d.protocol, "dot");
+        assert_eq!(d.display_name, "one.one.one.one");
+
+        let d = describe_upstream(
+            "https://1.1.1.1/dns-query#cloudflare-dns.com",
+            &[],
+            &cfg,
+            2_000,
+        );
+        assert_eq!(d.protocol, "doh");
+        assert_eq!(d.display_name, "cloudflare-dns.com");
+
+        let d = describe_upstream("quic://dns.adguard-dns.com", &[], &cfg, 2_000);
+        assert_eq!(d.protocol, "doq");
+        assert_eq!(d.display_name, "dns.adguard-dns.com");
+
+        let d = describe_upstream("h3://dns.google/dns-query", &[], &cfg, 2_000);
+        assert_eq!(d.protocol, "doh3");
+        assert_eq!(d.display_name, "dns.google");
+
+        let dc_stamp = stamp::encode_dnscrypt_stamp(
+            "9.9.9.9:8443".parse().unwrap(),
+            "2.dnscrypt-cert.quad9.net",
+            [0x33; 32],
+            true,
+            true,
+            false,
+        );
+        let d = describe_upstream(&dc_stamp, &[], &cfg, 2_000);
+        assert_eq!(d.protocol, "dnscrypt");
+        assert_eq!(d.display_name, "2.dnscrypt-cert.quad9.net");
+        assert!(d.stamp_info.is_some());
+        assert!(d.dnscrypt.is_some());
+
+        let relay_stamp = stamp::encode_dnscrypt_relay_stamp("137.74.223.234:443".parse().unwrap());
+        let mut cfg_with_relay = cfg;
+        cfg_with_relay.relays.push(relay_stamp);
+        cfg_with_relay.require_anonymized = true;
+        let up = Upstream::parse_with_dnscrypt(&dc_stamp, &[], &cfg_with_relay, 3_000).unwrap();
+        assert_eq!(up.label_str(), dc_stamp);
+        assert!(matches!(
+            up,
+            Upstream::Stamp { timeout_ms: 3_000, ref dnscrypt, .. } if dnscrypt.require_anonymized
+        ));
     }
 }

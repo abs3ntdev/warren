@@ -177,8 +177,13 @@ fn validate(
             "target must be an exact configured endpoint or a literal UDP/TCP/DoT address",
         ));
     }
-    let up = Upstream::parse_with_bootstrap(&req.target, &cfg.upstream.bootstrap_servers)
-        .map_err(|_| ApiError::bad_request("invalid DNS endpoint"))?;
+    let up = Upstream::parse_with_dnscrypt(
+        &req.target,
+        &cfg.upstream.bootstrap_servers,
+        &cfg.upstream.dnscrypt,
+        cfg.upstream.timeout_ms,
+    )
+    .map_err(|_| ApiError::bad_request("invalid DNS endpoint"))?;
     if up.literal_addr().is_some_and(|addr| !safe_addr(addr)) {
         return Err(ApiError::bad_request(
             "unspecified, multicast, broadcast and zero-port targets are not allowed",

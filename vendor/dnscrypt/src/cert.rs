@@ -33,6 +33,8 @@ pub(crate) struct Cert {
     /// Prefix the client must prepend to every encrypted query.
     pub(crate) client_magic: [u8; 8],
     pub(crate) serial: u32,
+    /// Not-before timestamp (Unix seconds).
+    pub(crate) ts_start: u32,
     /// Not-after timestamp (Unix seconds).
     pub(crate) ts_end: u32,
     pub(crate) cipher_suite: CipherSuite,
@@ -78,6 +80,7 @@ fn verify_cert_at(cert: &[u8], provider_pk: &[u8; 32], now: u64) -> Option<Cert>
         resolver_pk: cert.get(72..104)?.try_into().ok()?,
         client_magic: cert.get(104..112)?.try_into().ok()?,
         serial: be_u32(112)?,
+        ts_start,
         ts_end,
         cipher_suite,
     })
@@ -112,6 +115,7 @@ mod tests {
             assert_eq!(cert.resolver_pk, resolver_pk);
             assert_eq!(cert.client_magic, magic);
             assert_eq!(cert.serial, serial);
+            assert_eq!(cert.ts_start, now - 1);
             assert_eq!(cert.ts_end, now + 1);
         }
     }

@@ -208,8 +208,8 @@
 			<tbody>
 				{#each ups.upstreams as u (u.upstream)}
 					<tr class={u.role === 'inactive' ? 'opacity-65' : ''}>
-						<td class="font-mono text-xs">
-							{u.upstream}{#if u.role === 'inactive'}<span class="chip ml-1.5 font-sans bg-panel2 text-muted">inactive</span>{:else if u.role === 'fallback' && !isRecursive}<span class="chip ml-1.5 font-sans bg-warn/15 text-warn">fallback</span>{/if}
+						<td class="font-mono text-xs" title={u.upstream}>
+							{u.display_name ?? u.upstream}{#if u.dnscrypt?.anonymized}<span class="chip ml-1.5 font-sans bg-accent/15 text-accent">anon</span>{/if}{#if u.role === 'inactive'}<span class="chip ml-1.5 font-sans bg-panel2 text-muted">inactive</span>{:else if u.role === 'fallback' && !isRecursive}<span class="chip ml-1.5 font-sans bg-warn/15 text-warn">fallback</span>{/if}
 						</td>
 						<td><span class="chip {u.state === 'closed' ? 'bg-accent/15 text-accent' : u.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{u.state === 'closed' ? 'healthy' : u.state === 'open' ? 'ejected' : 'probing'}</span></td>
 						<td class="text-right tabular-nums">{u.latency_ms == null ? '–' : `${u.latency_ms.toFixed(1)} ms`}</td>

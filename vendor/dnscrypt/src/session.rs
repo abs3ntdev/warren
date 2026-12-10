@@ -31,22 +31,30 @@ const MAX_SESSIONS: usize = 3;
 
 /// An established session with one resolver.
 pub(crate) struct Session {
+    provider_name: String,
     addr: SocketAddr,
     relay: Option<SocketAddr>,
     client_pk: [u8; 32],
     client_magic: [u8; 8],
     shared_key: Zeroizing<[u8; 32]>,
+    serial: u32,
+    ts_start: u32,
     ts_end: u32,
+    fetched_at_unix: u64,
     suite: CipherSuite,
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
+            .field("provider_name", &self.provider_name)
             .field("addr", &self.addr)
             .field("relay", &self.relay)
             .field("suite", &self.suite)
+            .field("serial", &self.serial)
+            .field("ts_start", &self.ts_start)
             .field("ts_end", &self.ts_end)
+            .field("fetched_at_unix", &self.fetched_at_unix)
             .finish_non_exhaustive()
     }
 }
@@ -57,16 +65,26 @@ impl fmt::Debug for Session {
 /// slower endpoints.
 ///
 /// With `relays`, every resolver is reached through a random relay on a
-/// different IP, and never directly.
+/// different IP, and never directly. When `require_relay` is `true`, an empty
+/// relay list or a relay list with no relay on a different IP fails closed
+/// instead of contacting the resolver directly.
 ///
 /// # Errors
 ///
-/// [`Error::AllResolversFailed`] if no session could be established.
+/// [`Error::Protocol`] if `require_relay` is `true` and no relays are
+/// configured, or [`Error::AllResolversFailed`] if no session could be
+/// established.
 pub(crate) async fn establish(
     resolvers: &[Resolver],
     relays: &[Relay],
+    require_relay: bool,
     timeouts: Timeouts,
 ) -> Result<Vec<Session>, Error> {
+    if require_relay && relays.is_empty() {
+        return Err(Error::Protocol(
+            "anonymized relay required but none configured",
+        ));
+    }
     let wanted = resolvers
         .iter()
         .map(|r| r.provider_pk)
@@ -75,12 +93,14 @@ pub(crate) async fn establish(
         .min(MAX_SESSIONS);
     let mut fetches = JoinSet::new();
     for resolver in resolvers.iter().cloned() {
-        let relay = pick_relay(&resolver, relays);
+        let relay = pick_relay(&resolver, relays, require_relay);
         fetches.spawn(async move {
             let session = match relay {
                 Ok(relay) => fetch_cert(&resolver, relay, timeouts)
                     .await
-                    .and_then(|cert| Session::new(resolver.addr, relay, &cert)),
+                    .and_then(|cert| {
+                        Session::new(&resolver.provider_name, resolver.addr, relay, &cert)
+                    }),
                 Err(e) => Err(e),
             };
             (resolver.addr, resolver.provider_pk, session)
@@ -111,10 +131,20 @@ pub(crate) async fn establish(
 }
 
 /// A random relay not sharing the resolver's IP, or `None` to go direct when
-/// no relays are configured.
-fn pick_relay(resolver: &Resolver, relays: &[Relay]) -> Result<Option<SocketAddr>, Error> {
+/// no relays are configured and `require_relay` is `false`.
+fn pick_relay(
+    resolver: &Resolver,
+    relays: &[Relay],
+    require_relay: bool,
+) -> Result<Option<SocketAddr>, Error> {
     if relays.is_empty() {
-        return Ok(None);
+        return if require_relay {
+            Err(Error::Protocol(
+                "anonymized relay required but none configured",
+            ))
+        } else {
+            Ok(None)
+        };
     }
     let usable: Vec<_> = relays
         .iter()
@@ -169,7 +199,12 @@ async fn fetch_cert(
 }
 
 impl Session {
-    fn new(addr: SocketAddr, relay: Option<SocketAddr>, cert: &Cert) -> Result<Self, Error> {
+    fn new(
+        provider_name: &str,
+        addr: SocketAddr,
+        relay: Option<SocketAddr>,
+        cert: &Cert,
+    ) -> Result<Self, Error> {
         let secret = EphemeralSecret::random();
         let client_pk = PublicKey::from(&secret).to_bytes();
         let shared = secret.diffie_hellman(&PublicKey::from(cert.resolver_pk));
@@ -180,18 +215,58 @@ impl Session {
         let shared_key = cert.cipher_suite.derive_key(shared.as_bytes());
 
         Ok(Self {
+            provider_name: provider_name.to_owned(),
             addr,
             relay,
             client_pk,
             client_magic: cert.client_magic,
             shared_key,
+            serial: cert.serial,
+            ts_start: cert.ts_start,
             ts_end: cert.ts_end,
+            fetched_at_unix: crate::unix_now(),
             suite: cert.cipher_suite,
         })
     }
 
+    pub(crate) fn provider_name(&self) -> &str {
+        &self.provider_name
+    }
+
+    pub(crate) const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) const fn relay(&self) -> Option<SocketAddr> {
+        self.relay
+    }
+
+    pub(crate) const fn serial(&self) -> u32 {
+        self.serial
+    }
+
+    pub(crate) const fn ts_start(&self) -> u32 {
+        self.ts_start
+    }
+
+    pub(crate) const fn ts_end(&self) -> u32 {
+        self.ts_end
+    }
+
+    pub(crate) const fn fetched_at_unix(&self) -> u64 {
+        self.fetched_at_unix
+    }
+
+    pub(crate) const fn cipher_suite(&self) -> CipherSuite {
+        self.suite
+    }
+
     pub(crate) fn is_valid_at(&self, unix_now: u64) -> bool {
         unix_now < u64::from(self.ts_end)
+    }
+
+    pub(crate) fn remaining_secs_at(&self, unix_now: u64) -> u64 {
+        u64::from(self.ts_end).saturating_sub(unix_now)
     }
 
     /// Query `name` for `rtype` records.
@@ -308,6 +383,7 @@ mod tests {
         establish(
             std::slice::from_ref(&mock.resolver),
             &[],
+            false,
             Timeouts::default(),
         )
         .await
@@ -324,12 +400,13 @@ mod tests {
                 resolver_pk,
                 client_magic: rand::random(),
                 serial: rand::random(),
+                ts_start: 0,
                 ts_end: u32::MAX,
                 cipher_suite: CipherSuite::XChaCha20Poly1305,
             };
             let addr = SocketAddr::from((rand::random::<[u8; 4]>(), rand::random::<u16>()));
             assert!(matches!(
-                Session::new(addr, None, &cert),
+                Session::new("2.dnscrypt-cert.test", addr, None, &cert),
                 Err(Error::InvalidCertificate)
             ));
         }
@@ -339,7 +416,9 @@ mod tests {
     async fn test_establish_keeps_one_session_per_provider_and_hides_key() {
         let mock = MockServer::spawn(Behavior::default()).await;
         let twice = [mock.resolver.clone(), mock.resolver.clone()];
-        let sessions = establish(&twice, &[], Timeouts::default()).await.unwrap();
+        let sessions = establish(&twice, &[], false, Timeouts::default())
+            .await
+            .unwrap();
         assert_eq!(sessions.len(), 1);
 
         let debug = format!("{sessions:?}");
@@ -355,13 +434,19 @@ mod tests {
             ..mock.resolver.clone()
         };
         assert!(matches!(
-            establish(&[wrong_key], &[], Timeouts::default()).await,
+            establish(&[wrong_key], &[], false, Timeouts::default()).await,
             Err(Error::AllResolversFailed(f)) if matches!(f.as_slice(), [(_, Error::InvalidCertificate)])
         ));
 
         mock.refuse_certs();
         assert!(matches!(
-            establish(std::slice::from_ref(&mock.resolver), &[], Timeouts::default()).await,
+            establish(
+                std::slice::from_ref(&mock.resolver),
+                &[],
+                false,
+                Timeouts::default()
+            )
+            .await,
             Err(Error::AllResolversFailed(f)) if matches!(f.as_slice(), [(_, Error::Protocol(m))] if m.contains("no certificate"))
         ));
     }
@@ -379,7 +464,7 @@ mod tests {
         ];
         let sessions = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            establish(&resolvers, &[], Timeouts::default()),
+            establish(&resolvers, &[], false, Timeouts::default()),
         )
         .await;
         assert_eq!(sessions.unwrap().unwrap().len(), 1);

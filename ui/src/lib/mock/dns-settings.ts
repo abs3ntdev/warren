@@ -4,11 +4,13 @@
 import type {
 	BlockResponseMode,
 	DdrConfig,
+	DnscryptConfig,
 	DnsSettingsChange,
 	DnsSettingsDoc,
 	DnsSettingsPreview,
 	DnsValue,
 	EcsConfig,
+	QnameMinimization,
 	RecursorConfig,
 	UpstreamMode,
 	UpstreamPoolConfig,
@@ -28,6 +30,7 @@ type Context = {
 
 const STRATEGIES: readonly UpstreamStrategy[] = ['race_all', 'fastest_n', 'strict_order'];
 const UPSTREAM_MODES: readonly UpstreamMode[] = ['forward', 'recursive'];
+const QNAME_MINIMIZATION_MODES: readonly QnameMinimization[] = ['relaxed', 'strict'];
 const RESPONSE_MODES: readonly BlockResponseMode[] = ['nxdomain', 'zero_ip', 'nodata', 'refused', 'custom_ip'];
 const WEBHOOK_FORMATS: readonly WebhookFormat[] = ['generic', 'discord', 'slack', 'gotify', 'apprise'];
 
@@ -41,7 +44,20 @@ const fields: Record<string, DnsValue> = {
 		max_recursion_depth: 24,
 		ipv4_only: false,
 		prime: true,
-		root_hints_file: null
+		root_hints_file: null,
+		qname_minimization: 'relaxed',
+		case_randomization: false,
+		opportunistic_encryption: false,
+		reprime_interval_secs: 43200,
+		max_outbound_qps: 0
+	},
+	'upstream.dnscrypt': {
+		relays: [],
+		routes: {},
+		require_anonymized: false,
+		cert_refresh_secs: 14400,
+		resolvers_url: null,
+		relays_url: null
 	},
 	'upstream.servers': ['udp://1.1.1.1:53'],
 	'upstream.timeout_ms': 2000,
@@ -235,6 +251,65 @@ function validate(config: Record<string, unknown>, selected: string[]) {
 		}
 		if (recursor.prime !== undefined && typeof recursor.prime !== 'boolean') {
 			throw new Error('upstream.recursor.prime must be a boolean');
+		}
+		if (
+			recursor.qname_minimization !== undefined &&
+			!QNAME_MINIMIZATION_MODES.includes(recursor.qname_minimization)
+		) {
+			throw new Error(`upstream.recursor.qname_minimization must be one of: ${QNAME_MINIMIZATION_MODES.join(', ')}`);
+		}
+		if (recursor.case_randomization !== undefined && typeof recursor.case_randomization !== 'boolean') {
+			throw new Error('upstream.recursor.case_randomization must be a boolean');
+		}
+		if (
+			recursor.opportunistic_encryption !== undefined &&
+			typeof recursor.opportunistic_encryption !== 'boolean'
+		) {
+			throw new Error('upstream.recursor.opportunistic_encryption must be a boolean');
+		}
+		if (
+			recursor.reprime_interval_secs !== undefined &&
+			(!Number.isInteger(recursor.reprime_interval_secs) || recursor.reprime_interval_secs < 0)
+		) {
+			throw new Error('upstream.recursor.reprime_interval_secs must be a non-negative integer');
+		}
+		if (
+			recursor.max_outbound_qps !== undefined &&
+			(!Number.isInteger(recursor.max_outbound_qps) || recursor.max_outbound_qps < 0)
+		) {
+			throw new Error('upstream.recursor.max_outbound_qps must be a non-negative integer');
+		}
+	}
+	const dnscrypt = at(config, 'upstream.dnscrypt') as DnscryptConfig | null | undefined;
+	if (dnscrypt !== undefined && dnscrypt !== null) {
+		if (typeof dnscrypt !== 'object' || Array.isArray(dnscrypt)) {
+			throw new Error('upstream.dnscrypt must be an object');
+		}
+		if (
+			dnscrypt.relays !== undefined &&
+			(!Array.isArray(dnscrypt.relays) ||
+				dnscrypt.relays.some((r) => typeof r !== 'string' || !/^sdns:\/\/[A-Za-z0-9_-]+$/.test(r)))
+		) {
+			throw new Error('upstream.dnscrypt.relays must contain valid sdns:// relay stamps');
+		}
+		if (dnscrypt.require_anonymized !== undefined && typeof dnscrypt.require_anonymized !== 'boolean') {
+			throw new Error('upstream.dnscrypt.require_anonymized must be a boolean');
+		}
+		if (
+			dnscrypt.cert_refresh_secs !== undefined &&
+			(!Number.isInteger(dnscrypt.cert_refresh_secs) || dnscrypt.cert_refresh_secs < 60)
+		) {
+			throw new Error('upstream.dnscrypt.cert_refresh_secs must be an integer >= 60');
+		}
+		if (dnscrypt.routes !== undefined) {
+			if (!dnscrypt.routes || typeof dnscrypt.routes !== 'object' || Array.isArray(dnscrypt.routes)) {
+				throw new Error('upstream.dnscrypt.routes must be an object mapping resolver stamps to relay arrays');
+			}
+			for (const [k, v] of Object.entries(dnscrypt.routes)) {
+				if (!Array.isArray(v) || v.some((r) => typeof r !== 'string' || !/^sdns:\/\/[A-Za-z0-9_-]+$/.test(r))) {
+					throw new Error(`upstream.dnscrypt.routes[${k}] must be an array of sdns:// relay stamps`);
+				}
+			}
 		}
 	}
 	for (const field of ['upstream.servers', 'upstream.fallback_servers']) {

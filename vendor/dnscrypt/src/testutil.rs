@@ -78,6 +78,8 @@ pub(crate) struct Behavior {
     pub(crate) rcode: u8,
     /// The name that has records; random if `None`.
     pub(crate) domain: Option<String>,
+    /// Override certificate lifetime (`ts_end = now + cert_ttl_secs`), defaulting to 3600s.
+    pub(crate) cert_ttl_secs: Option<u32>,
 }
 
 impl Default for Behavior {
@@ -89,6 +91,7 @@ impl Default for Behavior {
             wrong_txid: false,
             rcode: 0,
             domain: None,
+            cert_ttl_secs: None,
         }
     }
 }
@@ -156,6 +159,7 @@ impl MockServer {
             CipherSuite::XChaCha20Poly1305 => 2,
         };
         let now = u32::try_from(crate::unix_now()).unwrap();
+        let ttl_secs = behavior.cert_ttl_secs.unwrap_or(3600);
         let cert = signed_cert(
             &signing,
             es_version,
@@ -163,7 +167,7 @@ impl MockServer {
             client_magic,
             rand::random(),
             now - 60,
-            now + 3600,
+            now + ttl_secs,
         );
 
         let domain = behavior

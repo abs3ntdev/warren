@@ -34,6 +34,7 @@ const DEFAULT_CERT_REFRESH: Duration = Duration::from_secs(4 * 60 * 60);
 pub struct ClientBuilder {
     pub(crate) resolvers: Arc<[Resolver]>,
     pub(crate) relays: Arc<[Relay]>,
+    pub(crate) require_relay: bool,
     pub(crate) timeouts: Timeouts,
     pub(crate) cert_refresh: Duration,
     pub(crate) hosts: HashMap<DomainName, Vec<IpAddr>>,
@@ -44,6 +45,7 @@ impl Default for ClientBuilder {
         Self {
             resolvers: DEFAULT_RESOLVERS.into(),
             relays: Arc::new([]),
+            require_relay: false,
             timeouts: Timeouts::default(),
             cert_refresh: DEFAULT_CERT_REFRESH,
             hosts: HashMap::new(),
@@ -68,6 +70,17 @@ impl ClientBuilder {
     /// resolver with no usable relay fails instead.
     pub fn relays(mut self, relays: impl Into<Arc<[Relay]>>) -> Self {
         self.relays = relays.into();
+        self
+    }
+
+    /// Require every resolver connection to go through an Anonymized `DNSCrypt`
+    /// relay. Default: `false`.
+    ///
+    /// When `true`, establishing a session fails instead of falling back to a
+    /// direct connection if no relays are configured or if no relay has an IP
+    /// different from the resolver's IP.
+    pub const fn require_relay(mut self, require: bool) -> Self {
+        self.require_relay = require;
         self
     }
 

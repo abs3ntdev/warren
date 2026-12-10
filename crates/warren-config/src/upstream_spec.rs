@@ -124,6 +124,26 @@ fn validate_dnscrypt_stamp(raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Validate an Anonymized DNSCrypt relay stamp (`sdns://...`, protocol `0x81`).
+pub fn validate_dnscrypt_relay_stamp(spec: &str) -> Result<()> {
+    ensure!(spec.len() <= 8192, "oversized DNS stamp");
+    ensure!(
+        spec.starts_with("sdns://"),
+        "DNSCrypt relay stamp must start with sdns://"
+    );
+    match DnsStamp::decode(spec).context("invalid DNSCrypt relay stamp")? {
+        DnsStamp::AnonymizedDnsCryptRelay(relay) => {
+            ensure!(
+                safe_socket_addr(relay.addr),
+                "invalid DNSCrypt relay destination {}",
+                relay.addr
+            );
+            Ok(())
+        }
+        _ => bail!("expected an Anonymized DNSCrypt relay stamp (protocol 0x81)"),
+    }
+}
+
 /// Validate a `sdns://` stamp and return whether it needs external `bootstrap_servers`.
 fn validate_stamp_spec(stamp: &str, bootstrap_servers: &[String]) -> Result<()> {
     ensure!(stamp.len() <= 8192, "oversized DNS stamp");

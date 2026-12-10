@@ -1,15 +1,19 @@
 <script lang="ts">
 	import { ApiError } from '#lib/api.ts';
+	import { DEFAULT_DNSCRYPT_CONFIG } from '#lib/dnscrypt.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
+	import DnscryptSettings from './DnscryptSettings.svelte';
 	import {
 		dnsSettings,
 		type BlockResponseMode,
 		type DdrConfig,
+		type DnscryptConfig,
 		type DnsSettingsDoc,
 		type DnsSettingsPreview,
 		type DnsValue,
 		type EcsConfig,
 		type Forwarder,
+		type QnameMinimization,
 		type RecursorConfig,
 		type UpstreamMode,
 		type UpstreamPoolConfig,
@@ -66,11 +70,25 @@
 		max_recursion_depth: 24,
 		ipv4_only: false,
 		prime: true,
-		root_hints_file: null
+		root_hints_file: null,
+		qname_minimization: 'relaxed',
+		case_randomization: false,
+		opportunistic_encryption: false,
+		reprime_interval_secs: 43200,
+		max_outbound_qps: 0
 	};
 	const forwarders = $derived((values.forwarders ?? []) as Forwarder[]);
 	const upstreamMode = $derived(((values['upstream.mode'] as UpstreamMode | null | undefined) ?? 'forward'));
-	const recursor = $derived(((values['upstream.recursor'] as RecursorConfig | null | undefined) ?? DEFAULT_RECURSOR));
+	const recursor = $derived<RecursorConfig>({
+		...DEFAULT_RECURSOR,
+		...((values['upstream.recursor'] as Partial<RecursorConfig> | null | undefined) ?? {})
+	});
+	const dnscrypt = $derived<DnscryptConfig>({
+		...DEFAULT_DNSCRYPT_CONFIG,
+		...((values['upstream.dnscrypt'] as Partial<DnscryptConfig> | null | undefined) ?? {})
+	});
+	const primaryServers = $derived((Array.isArray(values['upstream.servers']) ? values['upstream.servers'] : []) as string[]);
+	const fallbackServers = $derived((Array.isArray(values['upstream.fallback_servers']) ? values['upstream.fallback_servers'] : []) as string[]);
 	const ecs = $derived((values['upstream.ecs'] as EcsConfig | null | undefined) ?? null);
 	const ecsEnabled = $derived(Boolean(ecs?.enabled));
 	const responseMode = $derived(((values['blocking.response_mode'] as BlockResponseMode | null | undefined) ?? 'nxdomain'));
@@ -363,11 +381,33 @@
 					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={recursor.dnssec !== false} onchange={(e) => updateRecursor({ dnssec: e.currentTarget.checked })} />Validate DNSSEC signatures</label>
 					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(recursor.ipv4_only)} onchange={(e) => updateRecursor({ ipv4_only: e.currentTarget.checked })} />Force IPv4-only queries (auto-detects IPv6 when off)</label>
 					<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={recursor.prime !== false} onchange={(e) => updateRecursor({ prime: e.currentTarget.checked })} />Prime root &amp; common TLD caches on startup</label>
+					<div class="space-y-0.5">
+						<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(recursor.opportunistic_encryption)} onchange={(e) => updateRecursor({ opportunistic_encryption: e.currentTarget.checked })} />Opportunistic encryption (ADoT / ADoQ)</label>
+						<p class="pl-5 text-xs text-muted">Probes authoritative servers for DoT/DoQ in the background per RFC 9539; zero cold-query penalty.</p>
+					</div>
+					<div class="space-y-0.5">
+						<label class="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(recursor.case_randomization)} onchange={(e) => updateRecursor({ case_randomization: e.currentTarget.checked })} />0x20 bit case randomization</label>
+						<p class="pl-5 text-xs text-muted">Randomizes query letter case on UDP to harden unsigned domains; a few legacy nameservers may reject it.</p>
+					</div>
+					<label class="block text-sm">
+						QNAME minimization
+						<select
+							class="input mt-1 w-full"
+							aria-label="QNAME minimization"
+							value={recursor.qname_minimization ?? 'relaxed'}
+							onchange={(e) => updateRecursor({ qname_minimization: e.currentTarget.value as QnameMinimization })}
+						>
+							<option value="relaxed">Relaxed (Recommended)</option>
+							<option value="strict">Strict (RFC 8020)</option>
+						</select>
+					</label>
 					<div class="grid gap-3 sm:grid-cols-2">
-						<label class="block text-sm">NS cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.ns_cache_size} oninput={(e) => updateRecursor({ ns_cache_size: e.currentTarget.valueAsNumber })} /></label>
-						<label class="block text-sm">Record cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.record_cache_size} oninput={(e) => updateRecursor({ record_cache_size: e.currentTarget.valueAsNumber })} /></label>
-						<label class="block text-sm">Validation cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.validation_cache_size ?? DEFAULT_RECURSOR.validation_cache_size} oninput={(e) => updateRecursor({ validation_cache_size: e.currentTarget.valueAsNumber })} /></label>
-						<label class="block text-sm">Max recursion depth<input class="input mt-1 w-full" type="number" min="1" max="64" value={recursor.max_recursion_depth} oninput={(e) => updateRecursor({ max_recursion_depth: e.currentTarget.valueAsNumber })} /></label>
+						<label class="block text-sm">NS cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.ns_cache_size} oninput={(e) => { if (!Number.isNaN(e.currentTarget.valueAsNumber)) updateRecursor({ ns_cache_size: e.currentTarget.valueAsNumber }); }} /></label>
+						<label class="block text-sm">Record cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.record_cache_size} oninput={(e) => { if (!Number.isNaN(e.currentTarget.valueAsNumber)) updateRecursor({ record_cache_size: e.currentTarget.valueAsNumber }); }} /></label>
+						<label class="block text-sm">Validation cache size<input class="input mt-1 w-full" type="number" min="1" value={recursor.validation_cache_size ?? DEFAULT_RECURSOR.validation_cache_size} oninput={(e) => { if (!Number.isNaN(e.currentTarget.valueAsNumber)) updateRecursor({ validation_cache_size: e.currentTarget.valueAsNumber }); }} /></label>
+						<label class="block text-sm">Max recursion depth<input class="input mt-1 w-full" type="number" min="1" max="64" value={recursor.max_recursion_depth} oninput={(e) => { if (!Number.isNaN(e.currentTarget.valueAsNumber)) updateRecursor({ max_recursion_depth: e.currentTarget.valueAsNumber }); }} /></label>
+						<label class="block text-sm">Re-prime interval (s)<input class="input mt-1 w-full" type="number" min="0" value={recursor.reprime_interval_secs ?? DEFAULT_RECURSOR.reprime_interval_secs} oninput={(e) => { if (!Number.isNaN(e.currentTarget.valueAsNumber)) updateRecursor({ reprime_interval_secs: e.currentTarget.valueAsNumber }); }} /><span class="mt-0.5 block text-xs text-muted">0 = off</span></label>
+						<label class="block text-sm">Max outbound QPS<input class="input mt-1 w-full" type="number" min="0" value={recursor.max_outbound_qps ?? DEFAULT_RECURSOR.max_outbound_qps} oninput={(e) => { if (!Number.isNaN(e.currentTarget.valueAsNumber)) updateRecursor({ max_outbound_qps: e.currentTarget.valueAsNumber }); }} /><span class="mt-0.5 block text-xs text-muted">0 = unlimited</span></label>
 					</div>
 					<label class="block text-sm">Root hints file (optional)<input class="input mt-1 w-full font-mono text-xs" placeholder="Blank uses built-in IANA root hints" value={recursor.root_hints_file ?? ''} oninput={(e) => updateRecursor({ root_hints_file: e.currentTarget.value.trim() || null })} /></label>
 				</div>
@@ -403,6 +443,20 @@
 				<button class="btn" onclick={() => set('forwarders', [...forwarders, { zone: '', servers: [] }])}>Add conditional forwarder</button>
 			</div>
 		</div>
+	</fieldset>
+
+	<DnscryptSettings
+		servers={primaryServers}
+		fallbackServers={fallbackServers}
+		{dnscrypt}
+		{disabled}
+		onUpdateServers={(next) => set('upstream.servers', next)}
+		onUpdateFallbackServers={(next) => set('upstream.fallback_servers', next)}
+		onUpdateDnscrypt={(next) => set('upstream.dnscrypt', next)}
+	/>
+
+	<fieldset disabled={disabled} class="min-w-0 space-y-5">
+		<legend class="sr-only">Pools, policy, logging, and listener settings</legend>
 
 		<div class="rounded-lg border border-line p-3 space-y-3">
 			<div class="flex flex-wrap items-center justify-between gap-2">

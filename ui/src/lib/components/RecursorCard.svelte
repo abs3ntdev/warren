@@ -18,6 +18,11 @@
 	const ipv4OnlyActive = $derived(
 		snap != null && Boolean(snap.ipv4_only_mode) && snap.ipv4_only_mode !== 'off'
 	);
+	const lastPrimed = $derived(snap ? (snap.last_primed_unix ?? snap.primed_at_unix) : null);
+	const showOutboundLimit = $derived(
+		snap != null && ((snap.max_outbound_qps ?? 0) > 0 || (snap.outbound_rate_limited ?? 0) > 0)
+	);
+	const showReprimes = $derived(snap != null && (snap.reprime_count ?? 0) > 0);
 </script>
 
 {#if recursor?.enabled && snap}
@@ -29,6 +34,24 @@
 				<span class="chip {snap.dnssec ? 'bg-accent/15 text-accent' : 'bg-panel2 text-muted'}">
 					{snap.dnssec ? 'DNSSEC on' : 'DNSSEC off'}
 				</span>
+				{#if snap.opportunistic_encryption}
+					<span
+						class="chip bg-accent/15 text-accent tabular-nums"
+						title="Opportunistic encryption (ADoT/ADoQ, RFC 9539) enabled for authoritative nameservers"
+					>
+						ADoT/ADoQ{(snap.encrypted_nameservers ?? 0) > 0 ? ` · ${fmtInt(snap.encrypted_nameservers)} NS` : ''}
+					</span>
+				{/if}
+				{#if snap.case_randomization}
+					<span class="chip bg-cache/15 text-cache" title="0x20 bit case randomization active on UDP queries">
+						0x20
+					</span>
+				{/if}
+				{#if snap.qname_minimization}
+					<span class="chip bg-panel2 text-muted" title="QNAME minimization mode">
+						QNAME: {snap.qname_minimization}
+					</span>
+				{/if}
 				{#if ipv4OnlyActive}
 					<span class="chip bg-warn/15 text-warn" title="Recursor IPv4-only transport mode">
 						IPv4-only ({snap.ipv4_only_mode})
@@ -37,7 +60,7 @@
 				{#if snap.primed}
 					<span
 						class="chip bg-cache/15 text-cache tabular-nums"
-						title={snap.primed_at_unix ? `Primed ${fmtAgo(snap.primed_at_unix)} (${fmtDateTime(snap.primed_at_unix)})` : 'Root servers primed'}
+						title={lastPrimed ? `Primed ${fmtAgo(lastPrimed)} (${fmtDateTime(lastPrimed)})` : 'Root servers primed'}
 					>
 						Primed ({snap.prime_ok}/{primeTotal} in {snap.prime_elapsed_ms}ms)
 					</span>
@@ -132,6 +155,26 @@
 						{fmtInt(snap.errors)}
 					</span>
 				</div>
+				{#if showOutboundLimit}
+					<div
+						class="flex items-center justify-between rounded-lg bg-panel2/30 px-2.5 py-1.5"
+						title={snap.max_outbound_qps > 0 ? `Outbound query cap: ${fmtInt(snap.max_outbound_qps)} qps` : 'Outbound recursive queries rate-limited'}
+					>
+						<span class="text-muted">Outbound limited</span>
+						<span class="font-mono font-medium tabular-nums {snap.outbound_rate_limited > 0 ? 'text-warn' : 'text-muted'}">
+							{fmtInt(snap.outbound_rate_limited)}
+						</span>
+					</div>
+				{/if}
+				{#if showReprimes}
+					<div
+						class="flex items-center justify-between rounded-lg bg-panel2/30 px-2.5 py-1.5"
+						title={snap.reprime_interval_secs > 0 ? `Periodic root re-priming every ${fmtInt(snap.reprime_interval_secs)}s` : 'Root re-prime count'}
+					>
+						<span class="text-muted">Re-primes</span>
+						<span class="font-mono font-medium tabular-nums">{fmtInt(snap.reprime_count)}</span>
+					</div>
+				{/if}
 			</div>
 
 			<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
@@ -142,8 +185,8 @@
 					<span>Validation <span class="font-mono text-fg">{fmtInt(snap.validation_cache_size)}</span></span>
 					<span>Roots <span class="font-mono text-fg">{fmtInt(snap.roots)}</span></span>
 				</div>
-				{#if snap.primed_at_unix}
-					<span>Primed {fmtAgo(snap.primed_at_unix)}</span>
+				{#if lastPrimed}
+					<span title={fmtDateTime(lastPrimed)}>Primed {fmtAgo(lastPrimed)}</span>
 				{/if}
 			</div>
 		{/if}

@@ -787,7 +787,12 @@ export async function handle(req: Request): Promise<Response> {
 		const sess = session[0] === 'mock' && session.length >= 4;
 		return json({ user: session[2] ? atob(session[2]) : 'admin', role, expires_at: sess ? nowS() + 43200 : null, method: sess ? 'password' : 'token' });
 	}
-	if (role === 'read' && m !== 'GET' && path !== '/config/diff' && path !== '/settings/dns/preview') return err(403, 'forbidden', 'admin role required');
+	if (role === 'read' && m !== 'GET' && path !== '/config/diff' && path !== '/settings/dns/preview' && path !== '/dnscrypt/decode') return err(403, 'forbidden', 'admin role required');
+
+	if (path.startsWith('/dnscrypt/')) {
+		const { dnscryptMock } = await import('./dnscrypt');
+		return dnscryptMock(m, path, req, { json, err, role });
+	}
 
 	if (path === '/diagnostics/dns') {
 		const { diagnosticsMock } = await import('./diagnostics');
@@ -942,14 +947,77 @@ export async function handle(req: Request): Promise<Response> {
 				const { anomalies } = await import('./analytics');
 				return json(anomalies(p));
 			}
-			case path === '/upstreams':
+			case path === '/upstreams': {
+				const dnscryptDemo = typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.dnscrypt') === '1';
+				const baseRows = upstreamRows();
+				if (dnscryptDemo) {
+					const { DEMO_DNSCRYPT_STAMP, DEMO_RELAY_STAMP, decodeMockStamp } = await import('./dnscrypt');
+					const info = decodeMockStamp(DEMO_DNSCRYPT_STAMP);
+					const nowSec = nowS();
+					baseRows.unshift({
+						upstream: DEMO_DNSCRYPT_STAMP,
+						display_name: info.display_name,
+						protocol: info.protocol,
+						stamp_info: info,
+						dnscrypt: {
+							provider_name: info.provider_name ?? info.display_name,
+							resolver_addr: info.addr ?? '9.9.9.9:8443',
+							anonymized: true,
+							require_anonymized: true,
+							configured_relays: [DEMO_RELAY_STAMP],
+							active_relay: '51.158.108.203:443',
+							cert_serial: 1712048912,
+							cipher_suite: 'XChaCha20-Poly1305',
+							cert_ts_start: nowSec - 6 * 3600,
+							cert_ts_end: nowSec + 18 * 3600,
+							last_refreshed_unix: nowSec - 300,
+							last_error: null
+						},
+						role: recursorOn() ? 'inactive' : 'primary',
+						state: 'closed',
+						score: 21.4,
+						latency_ms: 21.4,
+						error_rate: 0.001,
+						timeout_rate: 0,
+						divergence_rate: 0,
+						queries: 4120,
+						failures: 4,
+						consecutive_failures: 0,
+						ejections: 0,
+						divergences: 0,
+						dnssec: {
+							validates: true,
+							checked_at: nowSec - 120,
+							detail: 'AD on 2 signed name(s), SERVFAIL on 1 bogus name(s)',
+							regressed: false
+						}
+					});
+					return json({
+						mode: recursorOn() ? 'recursive' : 'forward',
+						strategy: 'fastest_n',
+						divergence_total: 10,
+						pools: ['family', 'work'],
+						upstreams: baseRows,
+						dnscrypt: {
+							relays: [DEMO_RELAY_STAMP],
+							require_anonymized: true,
+							cert_refresh_secs: 14400
+						}
+					});
+				}
 				return json({
 					mode: recursorOn() ? 'recursive' : 'forward',
 					strategy: 'fastest_n',
 					divergence_total: 10,
 					pools: ['family', 'work'],
-					upstreams: upstreamRows()
+					upstreams: baseRows,
+					dnscrypt: {
+						relays: [],
+						require_anonymized: false,
+						cert_refresh_secs: 14400
+					}
 				});
+			}
 			case path === '/recursor' && m === 'GET': {
 				if (!recursorOn()) {
 					return json({ enabled: false, mode: 'forward', snapshot: null, cache_hit_ratio: null });
@@ -977,7 +1045,16 @@ export async function handle(req: Request): Promise<Response> {
 						primed_at_unix: nowS() - 1840,
 						prime_ok: 13,
 						prime_failed: 0,
-						prime_elapsed_ms: 42
+						prime_elapsed_ms: 42,
+						qname_minimization: 'relaxed',
+						case_randomization: true,
+						opportunistic_encryption: true,
+						encrypted_nameservers: 24,
+						reprime_count: 3,
+						last_primed_unix: nowS() - 1840,
+						reprime_interval_secs: 43200,
+						max_outbound_qps: 500,
+						outbound_rate_limited: 4
 					}
 				});
 			}

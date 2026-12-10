@@ -807,6 +807,21 @@ fn default_recursion_limit() -> u8 {
     24
 }
 
+fn default_recursor_reprime_interval() -> u64 {
+    21_600
+}
+
+/// RFC 7816 / 9156 QNAME minimization mode for the native recursive resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QNameMinimizationMode {
+    /// Relaxed minimization (default): balances privacy and compatibility with broken zones.
+    #[default]
+    Relaxed,
+    /// Strict minimization: minimizes every label strictly per RFC 9156.
+    Strict,
+}
+
 /// Settings for native iterative recursive resolution (`upstream.mode: "recursive"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -837,6 +852,21 @@ pub struct RecursorConfig {
     /// Optional path to a BIND-format root hints file (defaults to built-in IANA root hints).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_hints_file: Option<PathBuf>,
+    /// RFC 9156 QNAME minimization mode (`relaxed` default, or `strict`).
+    #[serde(default)]
+    pub qname_minimization: QNameMinimizationMode,
+    /// Randomize query name letter casing (0x20 bit encoding) for outbound recursive queries (default false).
+    #[serde(default)]
+    pub case_randomization: bool,
+    /// Attempt opportunistic DoT/DoQ encryption to authoritative nameservers when supported (default true).
+    #[serde(default = "default_true")]
+    pub opportunistic_encryption: bool,
+    /// Periodic root/TLD re-priming interval in seconds (default 21600 = 6 hours; 0 disables periodic re-priming).
+    #[serde(default = "default_recursor_reprime_interval")]
+    pub reprime_interval_secs: u64,
+    /// Maximum outbound recursive queries per second (default 0 = unlimited).
+    #[serde(default)]
+    pub max_outbound_qps: u32,
 }
 
 impl Default for RecursorConfig {
@@ -850,11 +880,60 @@ impl Default for RecursorConfig {
             ipv4_only: false,
             prime: true,
             root_hints_file: None,
+            qname_minimization: QNameMinimizationMode::default(),
+            case_randomization: false,
+            opportunistic_encryption: true,
+            reprime_interval_secs: default_recursor_reprime_interval(),
+            max_outbound_qps: 0,
         }
     }
 }
 
 impl RecursorConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// DNSCrypt & Anonymized DNSCrypt relay settings (`upstream.dnscrypt`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnscryptConfig {
+    /// Global Anonymized DNSCrypt relay stamps (`sdns://...` protocol 0x81) applied to
+    /// DNSCrypt upstreams unless overridden in `routes`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
+    /// Per-resolver relay overrides: key = exact DNSCrypt `sdns://` stamp or provider name;
+    /// value = relay `sdns://` stamps, or `["direct"]` / empty list to bypass global relays.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, Vec<String>>,
+    /// Fail closed if a DNSCrypt upstream has no valid anonymized relay (never fall back to direct).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub require_anonymized: bool,
+    /// Certificate refresh interval in seconds (default 14400 = 4 hours, minimum 300).
+    pub cert_refresh_secs: u64,
+    /// Optional override URL for minisign-verified public-resolvers.md.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolvers_url: Option<String>,
+    /// Optional override URL for minisign-verified relays.md.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relays_url: Option<String>,
+}
+
+impl Default for DnscryptConfig {
+    fn default() -> Self {
+        Self {
+            relays: Vec::new(),
+            routes: BTreeMap::new(),
+            require_anonymized: false,
+            cert_refresh_secs: 14_400,
+            resolvers_url: None,
+            relays_url: None,
+        }
+    }
+}
+
+impl DnscryptConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -902,6 +981,9 @@ pub struct UpstreamConfig {
     /// RFC 7871 EDNS Client Subnet forwarding for upstream queries. Off unless enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecs: Option<EcsConfig>,
+    /// DNSCrypt & Anonymized DNSCrypt relay settings.
+    #[serde(default, skip_serializing_if = "DnscryptConfig::is_default")]
+    pub dnscrypt: DnscryptConfig,
 }
 
 /// Named upstream routing pool (`upstream.pools.<name>`).
@@ -994,6 +1076,7 @@ impl Default for UpstreamConfig {
             dnssec_check: Default::default(),
             pools: BTreeMap::new(),
             ecs: None,
+            dnscrypt: DnscryptConfig::default(),
         }
     }
 }
@@ -2207,6 +2290,38 @@ impl Config {
                 "upstream.recursor: `ns_cache_size`, `record_cache_size`, `validation_cache_size` and `max_recursion_depth` must be > 0"
             );
         }
+        if u.recursor.reprime_interval_secs != 0 && u.recursor.reprime_interval_secs < 60 {
+            bail!(
+                "upstream.recursor: `reprime_interval_secs` must be 0 (disabled) or >= 60 (got {})",
+                u.recursor.reprime_interval_secs
+            );
+        }
+        if u.dnscrypt.cert_refresh_secs < 300 {
+            bail!(
+                "upstream.dnscrypt: `cert_refresh_secs` must be >= 300 seconds (got {})",
+                u.dnscrypt.cert_refresh_secs
+            );
+        }
+        for relay in &u.dnscrypt.relays {
+            upstream_spec::validate_dnscrypt_relay_stamp(relay)
+                .with_context(|| format!("upstream.dnscrypt.relays entry {relay:?}"))?;
+        }
+        for (target, relays) in &u.dnscrypt.routes {
+            for entry in relays {
+                if entry.eq_ignore_ascii_case("direct") {
+                    continue;
+                }
+                upstream_spec::validate_dnscrypt_relay_stamp(entry).with_context(|| {
+                    format!("upstream.dnscrypt.routes[{target:?}] entry {entry:?}")
+                })?;
+            }
+        }
+        if let Some(url) = &u.dnscrypt.resolvers_url {
+            validate_http_url("upstream.dnscrypt.resolvers_url", url)?;
+        }
+        if let Some(url) = &u.dnscrypt.relays_url {
+            validate_http_url("upstream.dnscrypt.relays_url", url)?;
+        }
         for s in &u.bootstrap_servers {
             let a = upstream_spec::parse_bootstrap_server(s)?;
             let local = self.server.listen.iter().any(|l| {
@@ -3184,6 +3299,195 @@ mod zone_config_tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod dnscrypt_and_recursor_config_tests {
+    use super::*;
+
+    /// Valid Anonymized DNSCrypt relay stamp (protocol 0x81, 137.74.223.234:443).
+    const VALID_RELAY_STAMP: &str = "sdns://gQ4xMzcuNzQuMjIzLjIzNA";
+    /// Valid DNSCrypt resolver stamp (protocol 0x01, Quad9) — NOT a relay stamp.
+    const RESOLVER_STAMP: &str = "sdns://AQMAAAAAAAAADDkuOS45Ljk6ODQ0MyBnyEe4yHWM0SAkVUO-dWdG3zTfHYTAC4xHA2jfgh2GPhkyLmRuc2NyeXB0LWNlcnQucXVhZDkubmV0";
+
+    #[test]
+    fn defaults_and_backward_compatible_deserialization() {
+        let cfg = Config::from_jsonc("{}", "empty.jsonc").unwrap();
+        assert_eq!(
+            cfg.upstream.recursor.qname_minimization,
+            QNameMinimizationMode::Relaxed
+        );
+        assert!(!cfg.upstream.recursor.case_randomization);
+        assert!(cfg.upstream.recursor.opportunistic_encryption);
+        assert_eq!(cfg.upstream.recursor.reprime_interval_secs, 21_600);
+        assert_eq!(cfg.upstream.recursor.max_outbound_qps, 0);
+        assert!(cfg.upstream.recursor.is_default());
+
+        assert!(cfg.upstream.dnscrypt.relays.is_empty());
+        assert!(cfg.upstream.dnscrypt.routes.is_empty());
+        assert!(!cfg.upstream.dnscrypt.require_anonymized);
+        assert_eq!(cfg.upstream.dnscrypt.cert_refresh_secs, 14_400);
+        assert!(cfg.upstream.dnscrypt.resolvers_url.is_none());
+        assert!(cfg.upstream.dnscrypt.relays_url.is_none());
+        assert!(cfg.upstream.dnscrypt.is_default());
+    }
+
+    #[test]
+    fn recursor_new_fields_parse_and_validate() {
+        let cfg = Config::from_jsonc(
+            r#"{
+              "upstream": {
+                "mode": "recursive",
+                "recursor": {
+                  "qname_minimization": "strict",
+                  "case_randomization": true,
+                  "opportunistic_encryption": false,
+                  "reprime_interval_secs": 3600,
+                  "max_outbound_qps": 250
+                }
+              }
+            }"#,
+            "recursor.jsonc",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.upstream.recursor.qname_minimization,
+            QNameMinimizationMode::Strict
+        );
+        assert!(cfg.upstream.recursor.case_randomization);
+        assert!(!cfg.upstream.recursor.opportunistic_encryption);
+        assert_eq!(cfg.upstream.recursor.reprime_interval_secs, 3600);
+        assert_eq!(cfg.upstream.recursor.max_outbound_qps, 250);
+
+        // 0 disables periodic re-priming and is valid.
+        let disabled = Config::from_jsonc(
+            r#"{"upstream":{"recursor":{"reprime_interval_secs":0}}}"#,
+            "recursor-zero.jsonc",
+        )
+        .unwrap();
+        assert_eq!(disabled.upstream.recursor.reprime_interval_secs, 0);
+
+        // 1..=59 must be rejected.
+        for bad in [1, 30, 59] {
+            let err = Config::from_jsonc(
+                &format!(r#"{{"upstream":{{"recursor":{{"reprime_interval_secs":{bad}}}}}}}"#),
+                "bad-reprime.jsonc",
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("reprime_interval_secs"),
+                "unexpected error for {bad}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn dnscrypt_config_validation() {
+        // Valid relay stamps, routes (stamp, "direct", "DIRECT", empty list), cert_refresh_secs, URLs.
+        let ok = Config::from_jsonc(
+            &format!(
+                r#"{{
+                  "upstream": {{
+                    "dnscrypt": {{
+                      "relays": ["{VALID_RELAY_STAMP}"],
+                      "routes": {{
+                        "{RESOLVER_STAMP}": ["{VALID_RELAY_STAMP}"],
+                        "2.dnscrypt-cert.quad9.net": ["DIRECT"],
+                        "2.dnscrypt.default.ns1.adguard.com": ["direct"],
+                        "bypass.example": []
+                      }},
+                      "require_anonymized": true,
+                      "cert_refresh_secs": 300,
+                      "resolvers_url": "https://download.dnscrypt.info/resolvers-list/v3/public-resolvers.md",
+                      "relays_url": "http://127.0.0.1:8080/relays.md"
+                    }}
+                  }}
+                }}"#
+            ),
+            "dnscrypt-ok.jsonc",
+        )
+        .unwrap();
+        assert_eq!(ok.upstream.dnscrypt.relays, vec![VALID_RELAY_STAMP]);
+        assert!(ok.upstream.dnscrypt.require_anonymized);
+        assert_eq!(ok.upstream.dnscrypt.cert_refresh_secs, 300);
+
+        // Reject non-relay (0x01 resolver) stamp in relays.
+        let err = Config::from_jsonc(
+            &format!(r#"{{"upstream":{{"dnscrypt":{{"relays":["{RESOLVER_STAMP}"]}}}}}}"#),
+            "bad-relay.jsonc",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("0x81"), "{err:#}");
+
+        // Reject non-relay stamp in routes.
+        assert!(
+            Config::from_jsonc(
+                &format!(
+                    r#"{{"upstream":{{"dnscrypt":{{"routes":{{"quad9":["{RESOLVER_STAMP}"]}}}}}}}}"#
+                ),
+                "bad-route.jsonc",
+            )
+            .is_err()
+        );
+
+        // Reject cert_refresh_secs < 300 (including 0).
+        for bad in [0, 1, 299] {
+            let err = Config::from_jsonc(
+                &format!(r#"{{"upstream":{{"dnscrypt":{{"cert_refresh_secs":{bad}}}}}}}"#),
+                "bad-refresh.jsonc",
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cert_refresh_secs"),
+                "unexpected error for {bad}: {err:#}"
+            );
+        }
+
+        // Reject bad resolvers_url / relays_url.
+        for bad_url in [
+            "ftp://example.com/resolvers.md",
+            "https://",
+            "https:///no-host.md",
+            "not-a-url",
+        ] {
+            assert!(
+                Config::from_jsonc(
+                    &format!(r#"{{"upstream":{{"dnscrypt":{{"resolvers_url":{bad_url:?}}}}}}}"#),
+                    "bad-url.jsonc",
+                )
+                .is_err(),
+                "expected resolvers_url {bad_url:?} to fail"
+            );
+            assert!(
+                Config::from_jsonc(
+                    &format!(r#"{{"upstream":{{"dnscrypt":{{"relays_url":{bad_url:?}}}}}}}"#),
+                    "bad-url.jsonc",
+                )
+                .is_err(),
+                "expected relays_url {bad_url:?} to fail"
+            );
+        }
+
+        // Direct validate_dnscrypt_relay_stamp checks.
+        assert!(upstream_spec::validate_dnscrypt_relay_stamp(VALID_RELAY_STAMP).is_ok());
+        assert!(upstream_spec::validate_dnscrypt_relay_stamp(RESOLVER_STAMP).is_err());
+        assert!(upstream_spec::validate_dnscrypt_relay_stamp("not-a-stamp").is_err());
+        assert!(upstream_spec::validate_dnscrypt_relay_stamp("sdns://!!!").is_err());
+    }
+}
+
+fn validate_http_url(field: &str, raw: &str) -> Result<()> {
+    let uri: http::Uri = raw
+        .parse()
+        .with_context(|| format!("{field}: invalid URL {raw:?}"))?;
+    let scheme = uri.scheme_str().unwrap_or_default();
+    if scheme != "http" && scheme != "https" {
+        bail!("{field}: URL {raw:?} must use http:// or https://");
+    }
+    if uri.host().unwrap_or_default().is_empty() {
+        bail!("{field}: URL {raw:?} must include a host");
+    }
+    Ok(())
 }
 
 fn validate_cors_origin(origin: &str) -> Result<()> {

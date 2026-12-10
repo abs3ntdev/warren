@@ -2,6 +2,7 @@ import { api } from './api';
 
 export type UpstreamStrategy = 'race_all' | 'fastest_n' | 'strict_order';
 export type UpstreamMode = 'forward' | 'recursive';
+export type QnameMinimization = 'relaxed' | 'strict';
 
 export interface RecursorConfig {
 	dnssec: boolean;
@@ -12,6 +13,20 @@ export interface RecursorConfig {
 	ipv4_only: boolean;
 	prime: boolean;
 	root_hints_file?: string | null;
+	qname_minimization: QnameMinimization;
+	case_randomization: boolean;
+	opportunistic_encryption: boolean;
+	reprime_interval_secs: number;
+	max_outbound_qps: number;
+}
+
+export interface DnscryptConfig {
+	relays: string[];
+	routes: Record<string, string[]>;
+	require_anonymized: boolean;
+	cert_refresh_secs: number;
+	resolvers_url: string | null;
+	relays_url: string | null;
 }
 
 export interface UpstreamPoolConfig {
@@ -67,6 +82,7 @@ export type DnsValue =
 	| Record<string, unknown>
 	| Record<string, UpstreamPoolConfig>
 	| RecursorConfig
+	| DnscryptConfig
 	| EcsConfig
 	| DdrConfig
 	| WebhookConfig[]

@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
-	import { fmtInt } from '#lib/format.ts';
+	import { fmtDateTime, fmtInt } from '#lib/format.ts';
+	import { fmtCertExpiry, isStamp, protocolBadgeClass, protocolBadgeLabel, shortStamp } from '#lib/dnscrypt.ts';
 	import type { RecursorApiResp, UpstreamFailures, UpstreamRow, Upstreams } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import RecursorCard from '#lib/components/RecursorCard.svelte';
@@ -11,8 +12,25 @@
 	let drawer = $state(false);
 	let fails = $state<UpstreamFailures | null>(null);
 	let failsFor = $state('');
-	async function openFailures(label: string) {
-		[failsFor, fails, drawer] = [label, null, true];
+	let failsTitle = $state('');
+	let copiedKey = $state<string | null>(null);
+	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+	async function copyStamp(value: string) {
+		try {
+			await navigator.clipboard.writeText(value);
+			copiedKey = value;
+			clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => {
+				if (copiedKey === value) copiedKey = null;
+			}, 1600);
+		} catch {
+			app.notify('Could not copy to clipboard', 'err');
+		}
+	}
+
+	async function openFailures(label: string, displayName?: string) {
+		[failsFor, failsTitle, fails, drawer] = [label, displayName || label, null, true];
 		try {
 			const r = await api.upstreamFailures(label);
 			if (failsFor === label) fails = r;
@@ -90,11 +108,30 @@
 		}
 		return '';
 	});
+	const relayCount = $derived(u?.dnscrypt?.relays.length ?? 0);
 </script>
 
 <PageHeader title="Upstreams" sub={pageSub}>
 	{#snippet actions()}<a class="btn" href="/cache">Manage cache</a>{/snippet}
 </PageHeader>
+
+{#if relayCount > 0}
+	<div class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/5 px-3.5 py-2 text-xs">
+		<div class="flex flex-wrap items-center gap-2">
+			<span class="inline-flex items-center gap-1.5 font-medium text-accent">
+				<svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
+				Anonymized relays active ({relayCount})
+			</span>
+			{#if u?.dnscrypt?.require_anonymized}
+				<span class="chip bg-accent/15 text-accent" title="Fail-closed: DNSCrypt upstreams will not fall back to direct connections">fail-closed</span>
+			{/if}
+			{#if u?.dnscrypt?.cert_refresh_secs}
+				<span class="text-muted">cert refresh {Math.round(u.dnscrypt.cert_refresh_secs / 60)}m</span>
+			{/if}
+		</div>
+		<a href="/settings" class="text-accent hover:underline">Configure relays →</a>
+	</div>
+{/if}
 
 {#if recursor?.enabled && recursor.snapshot}
 	<div class="mb-4">
@@ -104,10 +141,34 @@
 
 {#snippet upstreamCard(r: UpstreamRow, i: number, opts: { best: number; showRank: boolean; roleChip?: { label: string; cls: string }; dimmed?: boolean; showDivergence: boolean })}
 	{@const queried = isQueried(r)}
+	{@const titleText = r.display_name || (isStamp(r.upstream) ? shortStamp(r.upstream) : r.upstream)}
+	{@const stampRow = isStamp(r.upstream) || Boolean(r.stamp_info) || Boolean(r.dnscrypt)}
+	{@const subtitleAddr = r.dnscrypt?.resolver_addr || r.stamp_info?.addr || null}
+	{@const certExpiry = r.dnscrypt ? fmtCertExpiry(r.dnscrypt.cert_ts_end) : null}
 	<div class="card {opts.dimmed ? 'opacity-75' : ''}">
 		<div class="flex items-start justify-between gap-2">
-			<div class="min-w-0 font-mono text-sm break-all">
-				{#if opts.showRank && queried}<span class="mr-1 text-muted">#{i + 1}</span>{/if}{r.upstream}
+			<div class="min-w-0">
+				<div class="min-w-0 font-mono text-sm break-all" title={r.upstream}>
+					{#if opts.showRank && queried}<span class="mr-1 text-muted">#{i + 1}</span>{/if}{titleText}
+				</div>
+				{#if stampRow}
+					<div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted">
+						{#if subtitleAddr && subtitleAddr !== titleText}
+							<span>{subtitleAddr}</span>
+						{/if}
+						{#if isStamp(r.upstream)}
+							<span class="truncate" title={r.upstream}>{shortStamp(r.upstream, 14, 6)}</span>
+							<button
+								type="button"
+								class="rounded border border-line bg-panel2 px-1.5 py-0.25 font-sans text-[10px] text-fg/80 hover:border-accent hover:text-accent"
+								title="Copy full DNS stamp"
+								onclick={() => copyStamp(r.upstream)}
+							>
+								{copiedKey === r.upstream ? 'Copied' : 'Copy stamp'}
+							</button>
+						{/if}
+					</div>
+				{/if}
 			</div>
 			<div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
 				{#if opts.roleChip}<span class="chip {opts.roleChip.cls}">{opts.roleChip.label}</span>{/if}
@@ -115,6 +176,72 @@
 				<span class="chip {r.state === 'closed' ? 'bg-accent/15 text-accent' : r.state === 'open' ? 'bg-block/15 text-block' : 'bg-warn/15 text-warn'}">{r.state === 'closed' ? 'healthy' : r.state === 'open' ? 'circuit open' : 'half-open probe'}</span>
 			</div>
 		</div>
+
+		{#if r.dnscrypt || r.stamp_info}
+			<div class="mt-2 flex flex-wrap items-center gap-1.5">
+				{#if r.dnscrypt}
+					{#if r.dnscrypt.anonymized}
+						<span
+							class="chip gap-1 bg-accent/15 text-accent"
+							title={r.dnscrypt.configured_relays.length ? `Configured relays: ${r.dnscrypt.configured_relays.length}` : 'Anonymized DNSCrypt routing active'}
+						>
+							<svg class="h-3 w-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
+							Anonymized DNSCrypt{r.dnscrypt.active_relay ? ` · via ${r.dnscrypt.active_relay}` : r.dnscrypt.configured_relays.length ? ` (${r.dnscrypt.configured_relays.length} ${r.dnscrypt.configured_relays.length === 1 ? 'relay' : 'relays'})` : ''}
+						</span>
+					{:else}
+						<span class="chip bg-cache/15 text-cache">DNSCrypt</span>
+					{/if}
+				{:else if r.stamp_info}
+					<span class="chip {protocolBadgeClass(r.stamp_info.protocol)}">
+						{protocolBadgeLabel(r.stamp_info.protocol, true)}
+					</span>
+				{/if}
+
+				{#if r.stamp_info?.no_log}
+					<span class="chip bg-panel2 text-muted" title="Resolver advertises no query logging">No-Log</span>
+				{/if}
+				{#if r.stamp_info?.no_filter}
+					<span class="chip bg-panel2 text-muted" title="Resolver advertises unfiltered answers">No-Filter</span>
+				{/if}
+				{#if r.stamp_info?.dnssec}
+					<span class="chip bg-panel2 text-muted" title="Stamp advertises DNSSEC validation">DNSSEC</span>
+				{/if}
+				{#if r.stamp_info?.has_pins}
+					<span class="chip bg-panel2 text-muted" title="{r.stamp_info.pin_count} TLS certificate pin(s) embedded in stamp">
+						Pinned{r.stamp_info.pin_count > 1 ? ` (${r.stamp_info.pin_count})` : ''}
+					</span>
+				{/if}
+			</div>
+		{/if}
+
+		{#if r.dnscrypt}
+			{#if r.dnscrypt.last_error}
+				<div class="mt-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn">
+					<span class="font-medium">Handshake error:</span> {r.dnscrypt.last_error}
+				</div>
+			{:else if r.dnscrypt.cipher_suite || r.dnscrypt.cert_serial != null || certExpiry}
+				<div class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-line/70 bg-panel2/40 px-2.5 py-1.5 text-xs text-muted">
+					{#if r.dnscrypt.cipher_suite}
+						<span class="font-mono text-fg">{r.dnscrypt.cipher_suite}</span>
+					{/if}
+					{#if r.dnscrypt.cert_serial != null}
+						<span class="font-mono tabular-nums" title="Active DNSCrypt resolver certificate serial">cert #{r.dnscrypt.cert_serial}</span>
+					{/if}
+					{#if certExpiry}
+						<span
+							class="tabular-nums {certExpiry.expired ? 'font-medium text-block' : certExpiry.soon ? 'text-warn' : ''}"
+							title={r.dnscrypt.cert_ts_end ? `Expires ${fmtDateTime(r.dnscrypt.cert_ts_end)}` : undefined}
+						>
+							{certExpiry.text}
+						</span>
+					{/if}
+					{#if r.dnscrypt.require_anonymized}
+						<span class="ml-auto text-[11px] text-accent">fail-closed</span>
+					{/if}
+				</div>
+			{/if}
+		{/if}
+
 		<div class="mt-3">
 			<div class="flex justify-between text-xs text-muted">
 				<span title="EWMA latency inflated by error, timeout and divergence rates. Lower is better; fastest_n prefers the lowest.">effective latency ⓘ</span>
@@ -124,10 +251,10 @@
 		</div>
 		<dl class="mt-3 grid grid-cols-3 gap-2 text-xs">
 			<div><dt class="text-muted">latency</dt><dd class="text-base font-semibold tabular-nums">{r.latency_ms == null ? '–' : `${ms(r.latency_ms)}ms`}</dd></div>
-			<div><dt class="text-muted">errors</dt><dd><button class="text-base font-semibold tabular-nums underline decoration-dotted underline-offset-4 hover:text-fg {r.error_rate > 0.05 ? 'text-block' : ''}" title="Show recent failures" onclick={() => openFailures(r.upstream)}>{pct(r.error_rate)}</button></dd></div>
-			<div><dt class="text-muted">timeouts</dt><dd><button class="text-base font-semibold tabular-nums underline decoration-dotted underline-offset-4 hover:text-fg" title="Show recent failures" onclick={() => openFailures(r.upstream)}>{pct(r.timeout_rate)}</button></dd></div>
+			<div><dt class="text-muted">errors</dt><dd><button class="text-base font-semibold tabular-nums underline decoration-dotted underline-offset-4 hover:text-fg {r.error_rate > 0.05 ? 'text-block' : ''}" title="Show recent failures" onclick={() => openFailures(r.upstream, r.display_name)}>{pct(r.error_rate)}</button></dd></div>
+			<div><dt class="text-muted">timeouts</dt><dd><button class="text-base font-semibold tabular-nums underline decoration-dotted underline-offset-4 hover:text-fg" title="Show recent failures" onclick={() => openFailures(r.upstream, r.display_name)}>{pct(r.timeout_rate)}</button></dd></div>
 			<div><dt class="text-muted">queries</dt><dd class="tabular-nums">{fmtInt(r.queries)}</dd></div>
-			<div><dt class="text-muted">failures</dt><dd><button class="tabular-nums underline decoration-dotted underline-offset-4 hover:text-fg" data-testid="failures-btn" title="Show recent failures" onclick={() => openFailures(r.upstream)}>{fmtInt(r.failures)}{r.consecutive_failures ? ` (${r.consecutive_failures} in a row)` : ''}</button></dd></div>
+			<div><dt class="text-muted">failures</dt><dd><button class="tabular-nums underline decoration-dotted underline-offset-4 hover:text-fg" data-testid="failures-btn" title="Show recent failures" onclick={() => openFailures(r.upstream, r.display_name)}>{fmtInt(r.failures)}{r.consecutive_failures ? ` (${r.consecutive_failures} in a row)` : ''}</button></dd></div>
 			<div><dt class="text-muted">ejections</dt><dd class="tabular-nums">{fmtInt(r.ejections)}</dd></div>
 			{#if opts.showDivergence}
 				<div class="col-span-3"><dt class="text-muted">divergence</dt><dd class="tabular-nums">{pct(r.divergence_rate)} · {fmtInt(r.divergences)} answers differed from peers</dd></div>
@@ -193,7 +320,7 @@
 
 <UpstreamHistory live={u} {recursor} />
 
-<Modal bind:open={drawer} title={`Recent failures · ${failsFor}`} wide>
+<Modal bind:open={drawer} title={`Recent failures · ${failsTitle}`} wide>
 	{#if !fails}
 		<div class="h-24 animate-pulse rounded-lg bg-panel2"></div>
 	{:else if fails.failures.length === 0}

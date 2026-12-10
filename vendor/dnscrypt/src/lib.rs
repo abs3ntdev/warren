@@ -108,7 +108,7 @@ pub async fn loopback_resolver() -> (Resolver, String, Vec<std::net::IpAddr>) {
 }
 
 pub use builder::ClientBuilder;
-pub use client::{Client, Timeouts};
+pub use client::{Client, ClientStatus, Timeouts};
 pub use error::Error;
 pub use resolver::{DEFAULT_RESOLVERS, Relay, Resolver};
 pub use response::{Record, RecordType, Response};

@@ -15,6 +15,7 @@ const FIELDS: &[&str] = &[
     "blocking.icloud_private_relay",
     "upstream.mode",
     "upstream.recursor",
+    "upstream.dnscrypt",
     "upstream.servers",
     "upstream.bootstrap_servers",
     "upstream.fallback_servers",
@@ -89,6 +90,18 @@ fn field_value(cfg: &Config, root: &Value, field: &str) -> ApiResult<Value> {
             let mut v = ser(serde_json::to_value(&cfg.upstream.recursor))?;
             if let Some(o) = v.as_object_mut() {
                 o.entry("root_hints_file").or_insert(Value::Null);
+            }
+            Ok(v)
+        }
+        "upstream.dnscrypt" => {
+            let mut v = ser(serde_json::to_value(&cfg.upstream.dnscrypt))?;
+            if let Some(o) = v.as_object_mut() {
+                o.entry("relays").or_insert_with(|| json!([]));
+                o.entry("routes").or_insert_with(|| json!({}));
+                o.entry("require_anonymized")
+                    .or_insert(Value::Bool(cfg.upstream.dnscrypt.require_anonymized));
+                o.entry("resolvers_url").or_insert(Value::Null);
+                o.entry("relays_url").or_insert(Value::Null);
             }
             Ok(v)
         }

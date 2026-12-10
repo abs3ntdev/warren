@@ -1478,6 +1478,7 @@ checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "bitflags",
+ "bytes",
  "cfg-if",
  "data-encoding",
  "futures-channel",
@@ -1489,13 +1490,17 @@ dependencies = [
  "jni",
  "lru-cache",
  "parking_lot",
+ "pin-project-lite",
+ "quinn",
  "rand",
  "ring",
+ "rustls",
  "rustls-pki-types",
  "thiserror 2.0.21",
  "time",
  "tinyvec",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "url",
 ]
@@ -1538,10 +1543,13 @@ dependencies = [
  "moka",
  "once_cell",
  "parking_lot",
+ "quinn",
  "rand",
+ "rustls",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -3838,6 +3846,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -4419,6 +4428,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "base64 0.23.1",
+ "blake2",
  "bytes",
  "dns-stamp-parser",
  "dnscrypt",
@@ -4436,6 +4446,7 @@ dependencies = [
  "quick_cache",
  "quinn",
  "rcgen",
+ "reqwest",
  "ring",
  "rustls",
  "rustls-webpki",

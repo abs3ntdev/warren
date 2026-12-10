@@ -425,6 +425,26 @@ pub struct RecursorApiResp {
     pub cache_hit_ratio: Option<f64>,
 }
 
+/// `POST /dnscrypt/decode`: decode a `sdns://` DNS stamp.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DnscryptDecodeReq {
+    pub stamp: String,
+}
+
+/// `POST /dnscrypt/probe`: run an on-demand DNSCrypt certificate handshake probe.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DnscryptProbeReq {
+    pub stamp: String,
+    #[serde(default)]
+    pub relays: Option<Vec<String>>,
+    #[serde(default)]
+    pub require_anonymized: Option<bool>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExplainQuery {
     pub name: String,
@@ -670,7 +690,7 @@ fn route_access(method: &str, p: &[&str]) -> Access {
         | ("GET", ["history", _])
         | ("GET", ["cluster", "sync", "export"])
         | ("POST", ["config", "diff"]) => Access::Admin,
-        ("POST", ["settings", "dns", "preview"]) => Access::Read,
+        ("POST", ["settings", "dns", "preview"]) | ("POST", ["dnscrypt", "decode"]) => Access::Read,
         ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
         ("GET", _) | ("POST", ["auth", "logout"]) => Access::Read,
         _ => Access::Admin,
@@ -786,6 +806,10 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["explain"]) => explain(state, from_query(q)?).await,
         ("GET", ["triage"]) => triage(state, q).await,
         ("GET", ["upstreams"]) => ok(upstreams(state)),
+        ("GET", ["dnscrypt", "catalog"]) => dnscrypt_catalog(state),
+        ("POST", ["dnscrypt", "catalog", "sync"]) => dnscrypt_catalog_sync(state).await,
+        ("POST", ["dnscrypt", "decode"]) => dnscrypt_decode(from_body(b)?),
+        ("POST", ["dnscrypt", "probe"]) => dnscrypt_probe(state, from_body(b)?).await,
         ("GET", ["recursor"]) => ok(recursor_status(state)),
         ("GET", ["topology"]) => ok(topology::topology(state).await),
         ("GET", ["upstreams", label, "failures"]) => upstream_failures(state, label),
@@ -1023,6 +1047,7 @@ fn known_path(p: &[&str]) -> bool {
                 | "explain"
                 | "triage"
                 | "upstreams"
+                | "dnscrypt"
                 | "recursor"
                 | "cache"
                 | "groups"
@@ -1458,7 +1483,12 @@ pub fn upstreams(state: &AppState) -> Value {
     let mut seen = HashSet::new();
     let mut push = |servers: &[String], role: &'static str| {
         for s in servers {
-            if let Ok(u) = warren_upstream::Upstream::parse(s) {
+            if let Ok(u) = warren_upstream::Upstream::parse_with_dnscrypt(
+                s,
+                &cfg.upstream.bootstrap_servers,
+                &cfg.upstream.dnscrypt,
+                cfg.upstream.timeout_ms,
+            ) {
                 let label = u.label();
                 if seen.insert(label.clone()) {
                     entries.push((label, role));
@@ -1479,22 +1509,38 @@ pub fn upstreams(state: &AppState) -> Value {
     let labels: Vec<String> = entries.iter().map(|(l, _)| l.clone()).collect();
     let b = warren_upstream::score::board();
     let mut rows = serde_json::to_value(b.rows(&labels)).unwrap_or_default();
-    for (r, (_, role)) in rows
+    for (r, (label, role)) in rows
         .as_array_mut()
         .into_iter()
         .flatten()
         .zip(entries.iter())
     {
-        let dnssec = warren_upstream::dnssec::status(r["upstream"].as_str().unwrap_or_default());
+        let upstream_label = r["upstream"].as_str().unwrap_or(label.as_str());
+        let dnssec = warren_upstream::dnssec::status(upstream_label);
+        let desc = warren_upstream::describe_upstream(
+            upstream_label,
+            &cfg.upstream.bootstrap_servers,
+            &cfg.upstream.dnscrypt,
+            cfg.upstream.timeout_ms,
+        );
         r["dnssec"] = serde_json::to_value(dnssec).unwrap_or_default();
         r["role"] = json!(role);
+        r["display_name"] = json!(desc.display_name);
+        r["protocol"] = json!(desc.protocol);
+        r["stamp_info"] = serde_json::to_value(desc.stamp_info).unwrap_or(Value::Null);
+        r["dnscrypt"] = serde_json::to_value(desc.dnscrypt).unwrap_or(Value::Null);
     }
     let pools: Vec<String> = cfg.upstream.pools.keys().cloned().collect();
     let mut forwarder_seen = HashSet::new();
     let mut forwarder_servers = Vec::new();
     for f in &cfg.forwarders {
         for s in &f.servers {
-            if let Ok(u) = warren_upstream::Upstream::parse(s) {
+            if let Ok(u) = warren_upstream::Upstream::parse_with_dnscrypt(
+                s,
+                &cfg.upstream.bootstrap_servers,
+                &cfg.upstream.dnscrypt,
+                cfg.upstream.timeout_ms,
+            ) {
                 let label = u.label();
                 if forwarder_seen.insert(label.clone()) {
                     forwarder_servers.push(label);
@@ -1506,7 +1552,12 @@ pub fn upstreams(state: &AppState) -> Value {
     let mut pool_servers = Vec::new();
     for pool in cfg.upstream.pools.values() {
         for s in pool.servers.iter().chain(&pool.fallback_servers) {
-            if let Ok(u) = warren_upstream::Upstream::parse(s) {
+            if let Ok(u) = warren_upstream::Upstream::parse_with_dnscrypt(
+                s,
+                &cfg.upstream.bootstrap_servers,
+                &cfg.upstream.dnscrypt,
+                cfg.upstream.timeout_ms,
+            ) {
                 let label = u.label();
                 if pool_seen.insert(label.clone()) {
                     pool_servers.push(label);
@@ -1523,7 +1574,86 @@ pub fn upstreams(state: &AppState) -> Value {
         "pools": pools,
         "forwarder_servers": forwarder_servers,
         "pool_servers": pool_servers,
+        "dnscrypt": {
+            "relays": cfg.upstream.dnscrypt.relays,
+            "require_anonymized": cfg.upstream.dnscrypt.require_anonymized,
+            "cert_refresh_secs": cfg.upstream.dnscrypt.cert_refresh_secs,
+        },
     })
+}
+
+fn dnscrypt_catalog(state: &AppState) -> ApiResult<ApiResponse> {
+    let state_dir = state.cfg().server.state_dir;
+    ok(warren_upstream::dnscrypt_catalog::load_catalog(&state_dir))
+}
+
+async fn dnscrypt_catalog_sync(state: &AppState) -> ApiResult<ApiResponse> {
+    let cfg = state.cfg();
+    let catalog = warren_upstream::dnscrypt_catalog::sync_catalog(
+        &cfg.server.state_dir,
+        cfg.upstream.dnscrypt.resolvers_url.as_deref(),
+        cfg.upstream.dnscrypt.relays_url.as_deref(),
+    )
+    .await
+    .map_err(|e| ApiError::new(502, "dnscrypt_sync_failed", format!("{e:#}")))?;
+    ok(catalog)
+}
+
+fn dnscrypt_decode(req: DnscryptDecodeReq) -> ApiResult<ApiResponse> {
+    let info = warren_upstream::stamp::decode_stamp(req.stamp.trim())
+        .map_err(|e| ApiError::bad_request(format!("invalid DNS stamp: {e:#}")))?;
+    ok(info)
+}
+
+async fn dnscrypt_probe(state: &AppState, req: DnscryptProbeReq) -> ApiResult<ApiResponse> {
+    let stamp = req.stamp.trim();
+    let info = warren_upstream::stamp::decode_stamp(stamp)
+        .map_err(|e| ApiError::bad_request(format!("invalid DNS stamp: {e:#}")))?;
+    if info.protocol != "dnscrypt" {
+        return Err(ApiError::bad_request(format!(
+            "expected a DNSCrypt (0x01) stamp, got {}",
+            info.protocol
+        )));
+    }
+    let cfg = state.cfg();
+    let relays = match req.relays {
+        Some(list) => {
+            for relay in &list {
+                warren_config::upstream_spec::validate_dnscrypt_relay_stamp(relay)
+                    .map_err(|e| ApiError::bad_request(format!("invalid relay stamp: {e:#}")))?;
+            }
+            list
+        }
+        None => {
+            let provider = info.provider_name.as_deref().unwrap_or("");
+            if let Some(route) = cfg
+                .upstream
+                .dnscrypt
+                .routes
+                .get(stamp)
+                .or_else(|| cfg.upstream.dnscrypt.routes.get(provider))
+            {
+                if route.is_empty() || route.iter().any(|s| s.eq_ignore_ascii_case("direct")) {
+                    Vec::new()
+                } else {
+                    route.clone()
+                }
+            } else {
+                cfg.upstream.dnscrypt.relays.clone()
+            }
+        }
+    };
+    let require_anonymized = req
+        .require_anonymized
+        .unwrap_or(cfg.upstream.dnscrypt.require_anonymized);
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or_else(|| cfg.upstream.timeout_ms.clamp(1_000, 10_000));
+    let res =
+        warren_upstream::stamp::probe_dnscrypt(stamp, &relays, require_anonymized, timeout_ms)
+            .await
+            .map_err(|e| ApiError::new(502, "dnscrypt_probe_failed", format!("{e:#}")))?;
+    ok(res)
 }
 
 pub fn recursor_status(state: &AppState) -> RecursorApiResp {
@@ -3036,6 +3166,8 @@ pub fn schema_json() -> String {
         Stats,
         UpstreamFailures,
         RecursorApiResp,
+        DnscryptDecodeReq,
+        DnscryptProbeReq,
         ExplainQuery,
         Group,
         AllowReq,
@@ -3459,5 +3591,270 @@ mod wave5_tests {
         assert_eq!(r3.status, 409);
         server2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+}
+
+#[cfg(test)]
+mod dnscrypt_api_tests {
+    use super::*;
+
+    async fn start_dnscrypt_server(
+        dir: &std::path::Path,
+        resolver_stamp: &str,
+        relay_stamp: &str,
+    ) -> (Arc<Server>, Arc<AppState>) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("admin.tok"), "dc-admin\n").unwrap();
+        std::fs::write(dir.join("read.tok"), "dc-read\n").unwrap();
+        let cfg_path = dir.join("warren.jsonc");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{
+  "server": {{
+    "listen": ["127.0.0.1:0"],
+    "control_socket": "{d}/c.sock",
+    "state_dir": "{d}"
+  }},
+  "upstream": {{
+    "servers": ["{resolver_stamp}", "udp://127.0.0.1:9"],
+    "timeout_ms": 500,
+    "dnssec_check": {{ "enabled": false }},
+    "dnscrypt": {{
+      "relays": ["{relay_stamp}"],
+      "require_anonymized": true,
+      "cert_refresh_secs": 7200
+    }}
+  }},
+  "cache": {{ "enabled": false }},
+  "api": {{
+    "tokens": [
+      {{ "name": "admin", "role": "admin", "secret": {{ "file": "admin.tok" }} }},
+      {{ "name": "reader", "role": "read", "secret": {{ "file": "read.tok" }} }}
+    ]
+  }}
+}}"#,
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let server = crate::start_server(cfg, Some(cfg_path), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+        (server, state)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dnscrypt_endpoints_rbac_decode_catalog_and_upstreams_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "warren-api-dnscrypt-{}-{}",
+            std::process::id(),
+            auth::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let resolver_stamp = warren_upstream::stamp::encode_dnscrypt_stamp(
+            "9.9.9.9:8443".parse().unwrap(),
+            "2.dnscrypt-cert.quad9.net",
+            [9u8; 32],
+            true,
+            true,
+            false,
+        );
+        let relay_stamp =
+            warren_upstream::stamp::encode_dnscrypt_relay_stamp("1.2.3.4:443".parse().unwrap());
+        let (server, state) = start_dnscrypt_server(&dir, &resolver_stamp, &relay_stamp).await;
+
+        // 1. GET /dnscrypt/catalog (Read role allowed) returns verified builtin catalog with Quad9 & AdGuard.
+        let cat_resp = handle(
+            &state,
+            ApiRequest::new("GET", "/api/v1/dnscrypt/catalog").bearer("dc-read"),
+        )
+        .await;
+        assert_eq!(cat_resp.status, 200, "{:?}", cat_resp.body);
+        let cat = cat_resp.body.unwrap();
+        assert_eq!(cat["source"], "builtin");
+        assert_eq!(cat["verified"], true);
+        let resolvers = cat["resolvers"].as_array().unwrap();
+        assert!(
+            resolvers
+                .iter()
+                .any(|r| r["name"].as_str().unwrap_or("").contains("quad9")
+                    && r["protocol"] == "dnscrypt"),
+            "expected quad9 dnscrypt resolver in builtin catalog: {resolvers:?}"
+        );
+        assert!(
+            resolvers
+                .iter()
+                .any(|r| r["name"].as_str().unwrap_or("").contains("adguard")
+                    && r["protocol"] == "dnscrypt"),
+            "expected adguard dnscrypt resolver in builtin catalog: {resolvers:?}"
+        );
+
+        // 2. POST /dnscrypt/decode (Read role allowed) decodes valid DNSCrypt & relay stamps, rejects bad stamp.
+        let dec_res = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/decode")
+                .bearer("dc-read")
+                .json(json!({ "stamp": resolver_stamp })),
+        )
+        .await;
+        assert_eq!(dec_res.status, 200, "{:?}", dec_res.body);
+        let dec_body = dec_res.body.unwrap();
+        assert_eq!(dec_body["protocol"], "dnscrypt");
+        assert_eq!(dec_body["display_name"], "2.dnscrypt-cert.quad9.net");
+        assert_eq!(dec_body["provider_name"], "2.dnscrypt-cert.quad9.net");
+        assert_eq!(dec_body["addr"], "9.9.9.9:8443");
+        assert_eq!(dec_body["dnssec"], true);
+        assert_eq!(dec_body["no_log"], true);
+        assert_eq!(dec_body["no_filter"], false);
+
+        let dec_relay = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/decode")
+                .bearer("dc-read")
+                .json(json!({ "stamp": relay_stamp })),
+        )
+        .await;
+        assert_eq!(dec_relay.status, 200, "{:?}", dec_relay.body);
+        let dec_relay_body = dec_relay.body.unwrap();
+        assert_eq!(dec_relay_body["protocol"], "dnscrypt-relay");
+        assert_eq!(dec_relay_body["addr"], "1.2.3.4:443");
+
+        let dec_bad = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/decode")
+                .bearer("dc-read")
+                .json(json!({ "stamp": "not-a-stamp" })),
+        )
+        .await;
+        assert_eq!(dec_bad.status, 400, "{:?}", dec_bad.body);
+
+        // 3. POST /dnscrypt/probe & POST /dnscrypt/catalog/sync enforce Admin RBAC (403 for Read role).
+        let sync_forbidden = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/catalog/sync").bearer("dc-read"),
+        )
+        .await;
+        assert_eq!(sync_forbidden.status, 403, "{:?}", sync_forbidden.body);
+
+        let probe_forbidden = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/probe")
+                .bearer("dc-read")
+                .json(json!({ "stamp": resolver_stamp })),
+        )
+        .await;
+        assert_eq!(probe_forbidden.status, 403, "{:?}", probe_forbidden.body);
+
+        // Also check pre_auth matches route_access for Read vs Admin.
+        assert!(
+            pre_auth(
+                &state,
+                "GET",
+                "/api/v1/dnscrypt/catalog",
+                Some("Bearer dc-read")
+            )
+            .is_none()
+        );
+        assert!(
+            pre_auth(
+                &state,
+                "POST",
+                "/api/v1/dnscrypt/decode",
+                Some("Bearer dc-read")
+            )
+            .is_none()
+        );
+        assert_eq!(
+            pre_auth(
+                &state,
+                "POST",
+                "/api/v1/dnscrypt/catalog/sync",
+                Some("Bearer dc-read")
+            )
+            .unwrap()
+            .status,
+            403
+        );
+        assert_eq!(
+            pre_auth(
+                &state,
+                "POST",
+                "/api/v1/dnscrypt/probe",
+                Some("Bearer dc-read")
+            )
+            .unwrap()
+            .status,
+            403
+        );
+
+        // 4. POST /dnscrypt/probe rejects non-DNSCrypt stamp and invalid relays with 400.
+        let probe_non_dc = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/probe")
+                .bearer("dc-admin")
+                .json(json!({ "stamp": relay_stamp })),
+        )
+        .await;
+        assert_eq!(probe_non_dc.status, 400, "{:?}", probe_non_dc.body);
+
+        let probe_bad_relay = handle(
+            &state,
+            ApiRequest::new("POST", "/api/v1/dnscrypt/probe")
+                .bearer("dc-admin")
+                .json(json!({
+                    "stamp": resolver_stamp,
+                    "relays": ["sdns://invalid"]
+                })),
+        )
+        .await;
+        assert_eq!(probe_bad_relay.status, 400, "{:?}", probe_bad_relay.body);
+
+        // 5. GET /upstreams returns display_name, protocol, stamp_info, dnscrypt metadata + top-level dnscrypt summary.
+        let ups_resp = handle(
+            &state,
+            ApiRequest::new("GET", "/api/v1/upstreams").bearer("dc-read"),
+        )
+        .await;
+        assert_eq!(ups_resp.status, 200, "{:?}", ups_resp.body);
+        let ups = ups_resp.body.unwrap();
+        assert_eq!(ups["dnscrypt"]["relays"], json!([relay_stamp]));
+        assert_eq!(ups["dnscrypt"]["require_anonymized"], true);
+        assert_eq!(ups["dnscrypt"]["cert_refresh_secs"], 7200);
+
+        let rows = ups["upstreams"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let dc_row = rows
+            .iter()
+            .find(|r| r["upstream"] == resolver_stamp)
+            .expect("dnscrypt upstream row");
+        assert_eq!(dc_row["display_name"], "2.dnscrypt-cert.quad9.net");
+        assert_eq!(dc_row["protocol"], "dnscrypt");
+        assert_eq!(dc_row["stamp_info"]["protocol"], "dnscrypt");
+        assert_eq!(dc_row["stamp_info"]["addr"], "9.9.9.9:8443");
+        assert_eq!(
+            dc_row["dnscrypt"]["provider_name"],
+            "2.dnscrypt-cert.quad9.net"
+        );
+        assert_eq!(dc_row["dnscrypt"]["resolver_addr"], "9.9.9.9:8443");
+        assert_eq!(dc_row["dnscrypt"]["require_anonymized"], true);
+        assert_eq!(
+            dc_row["dnscrypt"]["configured_relays"],
+            json!(["1.2.3.4:443"])
+        );
+
+        let udp_row = rows
+            .iter()
+            .find(|r| r["upstream"] == "udp://127.0.0.1:9")
+            .expect("udp upstream row");
+        assert_eq!(udp_row["display_name"], "127.0.0.1:9");
+        assert_eq!(udp_row["protocol"], "udp");
+        assert!(udp_row["stamp_info"].is_null());
+        assert!(udp_row["dnscrypt"].is_null());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

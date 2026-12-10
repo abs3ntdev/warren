@@ -593,7 +593,14 @@ impl Runtime {
         let parse = |v: &[String]| -> Result<Arc<[Upstream]>> {
             let parsed = v
                 .iter()
-                .map(|s| Upstream::parse_with_bootstrap(s, &cfg.upstream.bootstrap_servers))
+                .map(|s| {
+                    Upstream::parse_with_dnscrypt(
+                        s,
+                        &cfg.upstream.bootstrap_servers,
+                        &cfg.upstream.dnscrypt,
+                        cfg.upstream.timeout_ms,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::from(parsed))
         };
@@ -6347,6 +6354,119 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn reload_rebuilds_recursor_on_new_field_changes_and_wires_dnscrypt_config() {
+        let base_cfg = Config::from_jsonc(
+            r#"{
+                "upstream": {
+                    "mode": "recursive",
+                    "servers": [],
+                    "recursor": {
+                        "dnssec": true,
+                        "ipv4_only": true,
+                        "qname_minimization": "relaxed",
+                        "case_randomization": false,
+                        "opportunistic_encryption": true,
+                        "reprime_interval_secs": 3600,
+                        "max_outbound_qps": 0
+                    }
+                }
+            }"#,
+            "rec.jsonc",
+        )
+        .unwrap();
+        let resolver = Resolver::new(&base_cfg).unwrap();
+        let rec0 = resolver.recursor().expect("recursor active");
+
+        // Unchanged recursor config reuses the existing LocalRecursor instance.
+        resolver.reload(&base_cfg).unwrap();
+        let rec_same = resolver.recursor().unwrap();
+        assert!(Arc::ptr_eq(&rec0, &rec_same));
+
+        // Changing any new RecursorConfig field rebuilds LocalRecursor.
+        for mutate in [
+            |c: &mut Config| {
+                c.upstream.recursor.qname_minimization =
+                    warren_config::QNameMinimizationMode::Strict;
+            },
+            |c: &mut Config| {
+                c.upstream.recursor.case_randomization = true;
+            },
+            |c: &mut Config| {
+                c.upstream.recursor.opportunistic_encryption = false;
+            },
+            |c: &mut Config| {
+                c.upstream.recursor.reprime_interval_secs = 7200;
+            },
+            |c: &mut Config| {
+                c.upstream.recursor.max_outbound_qps = 250;
+            },
+        ] {
+            let mut next = base_cfg.clone();
+            mutate(&mut next);
+            let prev = resolver.recursor().unwrap();
+            resolver.reload(&next).unwrap();
+            let rebuilt = resolver.recursor().unwrap();
+            assert!(!Arc::ptr_eq(&prev, &rebuilt));
+            resolver.reload(&base_cfg).unwrap();
+        }
+
+        // DNSCrypt config & timeout_ms flow into servers, fallback_servers, pools, and forwarders.
+        let resolver_stamp = warren_upstream::stamp::encode_dnscrypt_stamp(
+            "9.9.9.9:8443".parse().unwrap(),
+            "2.dnscrypt-cert.quad9.net",
+            [7u8; 32],
+            true,
+            true,
+            false,
+        );
+        let relay_stamp =
+            warren_upstream::stamp::encode_dnscrypt_relay_stamp("1.2.3.4:443".parse().unwrap());
+        let mut dnscrypt_cfg = Config::default();
+        dnscrypt_cfg.upstream.timeout_ms = 2345;
+        dnscrypt_cfg.upstream.servers = vec![resolver_stamp.clone()];
+        dnscrypt_cfg.upstream.fallback_servers = vec![resolver_stamp.clone()];
+        dnscrypt_cfg.upstream.dnscrypt.relays = vec![relay_stamp.clone()];
+        dnscrypt_cfg.upstream.dnscrypt.require_anonymized = true;
+        dnscrypt_cfg.upstream.dnscrypt.cert_refresh_secs = 7200;
+        dnscrypt_cfg.upstream.pools.insert(
+            "anon".into(),
+            warren_config::UpstreamPoolConfig {
+                servers: vec![resolver_stamp.clone()],
+                fallback_servers: vec![resolver_stamp.clone()],
+                strategy: None,
+                timeout_ms: None,
+            },
+        );
+        dnscrypt_cfg
+            .forwarders
+            .push(warren_config::ForwarderConfig {
+                zone: "corp.example".into(),
+                adguard: None,
+                servers: vec![resolver_stamp],
+            });
+        let r = Resolver::new(&dnscrypt_cfg).unwrap();
+        let rt = r.rt();
+        let check = |up: &Upstream| match up {
+            Upstream::Stamp {
+                dnscrypt,
+                timeout_ms,
+                ..
+            } => {
+                assert_eq!(*timeout_ms, 2345);
+                assert!(dnscrypt.require_anonymized);
+                assert_eq!(dnscrypt.cert_refresh_secs, 7200);
+                assert_eq!(dnscrypt.relays, vec![relay_stamp.clone()]);
+            }
+            other => panic!("expected Upstream::Stamp, got {other:?}"),
+        };
+        check(&rt.upstreams[0]);
+        check(&rt.fallback_upstreams[0]);
+        check(&rt.pools["anon"].servers[0]);
+        check(&rt.pools["anon"].fallback_servers[0]);
+        check(&rt.forwarders[0].servers[0]);
     }
 
     #[tokio::test]

@@ -1474,6 +1474,107 @@
       ],
       "type": "object"
     },
+    "DnscryptConfig": {
+      "additionalProperties": false,
+      "description": "DNSCrypt & Anonymized DNSCrypt relay settings (`upstream.dnscrypt`).",
+      "properties": {
+        "cert_refresh_secs": {
+          "default": 14400,
+          "description": "Certificate refresh interval in seconds (default 14400 = 4 hours, minimum 300).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relays": {
+          "description": "Global Anonymized DNSCrypt relay stamps (`sdns://...` protocol 0x81) applied to\nDNSCrypt upstreams unless overridden in `routes`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "relays_url": {
+          "description": "Optional override URL for minisign-verified relays.md.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "require_anonymized": {
+          "description": "Fail closed if a DNSCrypt upstream has no valid anonymized relay (never fall back to direct).",
+          "type": "boolean"
+        },
+        "resolvers_url": {
+          "description": "Optional override URL for minisign-verified public-resolvers.md.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "routes": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Per-resolver relay overrides: key = exact DNSCrypt `sdns://` stamp or provider name;\nvalue = relay `sdns://` stamps, or `[\"direct\"]` / empty list to bypass global relays.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "DnscryptDecodeReq": {
+      "additionalProperties": false,
+      "description": "`POST /dnscrypt/decode`: decode a `sdns://` DNS stamp.",
+      "properties": {
+        "stamp": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stamp"
+      ],
+      "type": "object"
+    },
+    "DnscryptProbeReq": {
+      "additionalProperties": false,
+      "description": "`POST /dnscrypt/probe`: run an on-demand DNSCrypt certificate handshake probe.",
+      "properties": {
+        "relays": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "require_anonymized": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "stamp": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "stamp"
+      ],
+      "type": "object"
+    },
     "DnssecAlgorithm": {
       "description": "DNSSEC signing algorithm for authoritative zones (`zones[].dnssec.algorithm`).",
       "oneOf": [
@@ -4121,6 +4222,21 @@
       ],
       "type": "object"
     },
+    "QNameMinimizationMode": {
+      "description": "RFC 7816 / 9156 QNAME minimization mode for the native recursive resolver.",
+      "oneOf": [
+        {
+          "const": "relaxed",
+          "description": "Relaxed minimization (default): balances privacy and compatibility with broken zones.",
+          "type": "string"
+        },
+        {
+          "const": "strict",
+          "description": "Strict minimization: minimizes every label strictly per RFC 9156.",
+          "type": "string"
+        }
+      ]
+    },
     "QueryActivity": {
       "properties": {
         "last_seen": {
@@ -4349,6 +4465,11 @@
       "additionalProperties": false,
       "description": "Settings for native iterative recursive resolution (`upstream.mode: \"recursive\"`).",
       "properties": {
+        "case_randomization": {
+          "default": false,
+          "description": "Randomize query name letter casing (0x20 bit encoding) for outbound recursive queries (default false).",
+          "type": "boolean"
+        },
         "dnssec": {
           "default": true,
           "description": "Enable local cryptographic DNSSEC validation via ring and the IANA root trust anchor.",
@@ -4358,6 +4479,13 @@
           "default": false,
           "description": "Force IPv4-only outbound recursive queries (default false; when false, IPv6 availability\nis auto-detected from the host routing table and IPv6 nameservers are skipped if no IPv6\nroute exists).",
           "type": "boolean"
+        },
+        "max_outbound_qps": {
+          "default": 0,
+          "description": "Maximum outbound recursive queries per second (default 0 = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "max_recursion_depth": {
           "default": 24,
@@ -4374,15 +4502,32 @@
           "minimum": 0,
           "type": "integer"
         },
+        "opportunistic_encryption": {
+          "default": true,
+          "description": "Attempt opportunistic DoT/DoQ encryption to authoritative nameservers when supported (default true).",
+          "type": "boolean"
+        },
         "prime": {
           "default": true,
           "description": "Warm root and common TLD nameserver caches in the background on startup and reload (default true).",
           "type": "boolean"
         },
+        "qname_minimization": {
+          "$ref": "#/$defs/QNameMinimizationMode",
+          "default": "relaxed",
+          "description": "RFC 9156 QNAME minimization mode (`relaxed` default, or `strict`)."
+        },
         "record_cache_size": {
           "default": 65536,
           "description": "Maximum DNS response entries cached internally by the recursor (default 65536).",
           "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reprime_interval_secs": {
+          "default": 21600,
+          "description": "Periodic root/TLD re-priming interval in seconds (default 21600 = 6 hours; 0 disables periodic re-priming).",
+          "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
@@ -4406,6 +4551,9 @@
     "RecursorSnapshot": {
       "description": "Point-in-time snapshot of [`LocalRecursor`] configuration and runtime counters.",
       "properties": {
+        "case_randomization": {
+          "type": "boolean"
+        },
         "cname_revalidated": {
           "format": "uint64",
           "minimum": 0,
@@ -4434,6 +4582,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "encrypted_nameservers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "errors": {
           "format": "uint64",
           "minimum": 0,
@@ -4443,8 +4596,29 @@
           "description": "`\"configured\"`, `\"auto-detected\"`, or `\"off\"`.",
           "type": "string"
         },
+        "last_primed_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_outbound_qps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "ns_cache_size": {
           "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "opportunistic_encryption": {
+          "type": "boolean"
+        },
+        "outbound_rate_limited": {
+          "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
@@ -4474,6 +4648,10 @@
             "null"
           ]
         },
+        "qname_minimization": {
+          "description": "`\"relaxed\"` or `\"strict\"`.",
+          "type": "string"
+        },
         "queries_total": {
           "format": "uint64",
           "minimum": 0,
@@ -4481,6 +4659,16 @@
         },
         "record_cache_size": {
           "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reprime_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reprime_interval_secs": {
+          "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
@@ -4507,6 +4695,10 @@
         "ns_cache_size",
         "record_cache_size",
         "validation_cache_size",
+        "qname_minimization",
+        "case_randomization",
+        "opportunistic_encryption",
+        "encrypted_nameservers",
         "queries_total",
         "dnssec_secure",
         "dnssec_insecure",
@@ -4518,7 +4710,11 @@
         "primed",
         "prime_ok",
         "prime_failed",
-        "prime_elapsed_ms"
+        "prime_elapsed_ms",
+        "reprime_count",
+        "reprime_interval_secs",
+        "max_outbound_qps",
+        "outbound_rate_limited"
       ],
       "type": "object"
     },
@@ -6658,6 +6854,10 @@
           "format": "double",
           "type": "number"
         },
+        "dnscrypt": {
+          "$ref": "#/$defs/DnscryptConfig",
+          "description": "DNSCrypt & Anonymized DNSCrypt relay settings."
+        },
         "dnssec_check": {
           "$ref": "#/$defs/DnssecCheckConfig",
           "default": {
@@ -7770,6 +7970,12 @@
     },
     "DeviceCheck": {
       "$ref": "#/$defs/DeviceCheck"
+    },
+    "DnscryptDecodeReq": {
+      "$ref": "#/$defs/DnscryptDecodeReq"
+    },
+    "DnscryptProbeReq": {
+      "$ref": "#/$defs/DnscryptProbeReq"
     },
     "DnssecKeyInfo": {
       "$ref": "#/$defs/DnssecKeyInfo"

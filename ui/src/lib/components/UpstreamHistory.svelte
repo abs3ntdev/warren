@@ -5,6 +5,7 @@
 	import { analytics, type Range, type UpstreamHistory } from '#lib/analytics.ts';
 	import { errText } from '#lib/stores.svelte.ts';
 	import { fmtInt } from '#lib/format.ts';
+	import { isStamp, shortStamp } from '#lib/dnscrypt.ts';
 	import type { RecursorStatus, Upstreams } from '#lib/types.ts';
 
 	let { live = null, recursor = null }: { live?: Upstreams | null; recursor?: RecursorStatus | null } = $props();
@@ -30,8 +31,7 @@
 
 	const x = $derived([...new Set(h?.upstreams.flatMap((u) => u.series.map((p) => p.t)) ?? [])].sort((a, b) => a - b));
 	const at = (u: UpstreamHistory['upstreams'][number], t: number, k: 'p50_ms' | 'p95_ms' | 'p99_ms' | 'failures') => u.series.find((p) => p.t === t)?.[k] ?? null;
-	const short = (u: string) => u.replace(/^\w+:\/\//, '').replace(/:\d+#/, ' ');
-	const displayName = (u: string) => (u === 'recursive' ? 'Built-in recursor' : short(u));
+	const short = (u: string) => (isStamp(u) ? shortStamp(u) : u.replace(/^\w+:\/\//, '').replace(/:\d+#/, ' '));
 	const norm = (s: string) =>
 		s
 			.trim()
@@ -42,6 +42,12 @@
 			.replace(/:53(?=$|\s|\/)/, '');
 	const sameUpstream = (a: string, b: string) => a === b || norm(a) === norm(b);
 	const liveRow = (u: string) => live?.upstreams.find((r) => sameUpstream(r.upstream, u));
+	const displayName = (u: string) => {
+		if (u === 'recursive') return 'Built-in recursor';
+		const l = liveRow(u);
+		if (l?.display_name) return l.display_name;
+		return short(u);
+	};
 	function roleOf(u: string): HistoryRole | null {
 		if (u === 'recursive') return 'recursor';
 		const l = liveRow(u);
@@ -103,8 +109,8 @@
 						{@const l = liveRow(u.upstream)}
 						{@const role = roleOf(u.upstream)}
 						<tr>
-							<td class="break-all {role === 'recursor' ? 'font-medium' : 'font-mono'}">
-								<span class="mr-1.5 inline-block h-2 w-2 rounded-full" style="background: {COLORS[h.upstreams.indexOf(u) % COLORS.length]}"></span>{displayName(u.upstream)}{#if role && role !== 'primary'}<span class="chip ml-2 font-sans {roleBadge[role].cls}">{roleBadge[role].label}</span>{/if}{#if fastestUpstream === u.upstream}<span class="chip ml-2 font-sans bg-accent/15 text-accent">fastest</span>{/if}
+							<td class="break-all {role === 'recursor' ? 'font-medium' : 'font-mono'}" title={u.upstream}>
+								<span class="mr-1.5 inline-block h-2 w-2 rounded-full" style="background: {COLORS[h.upstreams.indexOf(u) % COLORS.length]}"></span>{displayName(u.upstream)}{#if l?.dnscrypt?.anonymized}<span class="chip ml-2 font-sans bg-accent/15 text-accent" title="Anonymized DNSCrypt">anon</span>{/if}{#if role && role !== 'primary'}<span class="chip ml-2 font-sans {roleBadge[role].cls}">{roleBadge[role].label}</span>{/if}{#if fastestUpstream === u.upstream}<span class="chip ml-2 font-sans bg-accent/15 text-accent">fastest</span>{/if}
 							</td>
 							<td class="tabular-nums">{fmtInt(u.wins)}</td>
 							<td><div class="flex items-center gap-2"><div class="h-1.5 flex-1 rounded bg-panel2"><div class="h-1.5 rounded bg-accent" style="width: {u.win_share * 100}%"></div></div><span class="w-12 text-right tabular-nums">{(u.win_share * 100).toFixed(1)}%</span></div></td>

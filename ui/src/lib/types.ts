@@ -193,8 +193,83 @@ export type BreakerState = 'closed' | 'open' | 'half_open';
 export type UpstreamMode = 'forward' | 'recursive';
 export type UpstreamRole = 'primary' | 'fallback' | 'inactive';
 
+export interface StampInfo {
+	protocol: string;
+	display_name: string;
+	provider_name: string | null;
+	addr: string | null;
+	path: string | null;
+	dnssec: boolean;
+	no_log: boolean;
+	no_filter: boolean;
+	has_pins: boolean;
+	pin_count: number;
+}
+
+export interface DnscryptUpstreamStatus {
+	provider_name: string;
+	resolver_addr: string;
+	anonymized: boolean;
+	require_anonymized: boolean;
+	configured_relays: string[];
+	active_relay: string | null;
+	cert_serial: number | null;
+	cipher_suite: string | null;
+	cert_ts_start: number | null;
+	cert_ts_end: number | null;
+	last_refreshed_unix: number | null;
+	last_error: string | null;
+}
+
+export interface CatalogResolver {
+	name: string;
+	description: string;
+	stamp: string;
+	protocol: string;
+	addr: string | null;
+	ipv6: boolean;
+	provider_name: string | null;
+	dnssec: boolean;
+	no_log: boolean;
+	no_filter: boolean;
+	has_pins: boolean;
+}
+
+export interface CatalogRelay {
+	name: string;
+	description: string;
+	stamp: string;
+	addr: string | null;
+	ipv6: boolean;
+}
+
+export interface DnscryptCatalog {
+	source: 'builtin' | 'synced';
+	synced_at_unix: number | null;
+	verified: boolean;
+	resolvers: CatalogResolver[];
+	relays: CatalogRelay[];
+}
+
+export interface DnscryptProbeReq {
+	stamp: string;
+	relays?: string[];
+	require_anonymized?: boolean;
+	timeout_ms?: number;
+}
+
+export interface DnscryptProbeResp {
+	info: StampInfo;
+	status: DnscryptUpstreamStatus;
+	latency_ms: number;
+}
+
 export interface UpstreamRow {
 	upstream: string;
+	display_name?: string;
+	protocol?: string;
+	stamp_info?: StampInfo | null;
+	dnscrypt?: DnscryptUpstreamStatus | null;
 	role?: UpstreamRole;
 	state: BreakerState;
 	score: number;
@@ -254,6 +329,15 @@ export interface RecursorSnapshot {
 	prime_ok: number;
 	prime_failed: number;
 	prime_elapsed_ms: number;
+	qname_minimization: 'relaxed' | 'strict';
+	case_randomization: boolean;
+	opportunistic_encryption: boolean;
+	encrypted_nameservers: number;
+	reprime_count: number;
+	last_primed_unix: number | null;
+	reprime_interval_secs: number;
+	max_outbound_qps: number;
+	outbound_rate_limited: number;
 }
 
 export interface RecursorApiResp {
@@ -272,6 +356,11 @@ export interface Upstreams {
 	pools?: string[];
 	forwarder_servers?: string[];
 	pool_servers?: string[];
+	dnscrypt?: {
+		relays: string[];
+		require_anonymized: boolean;
+		cert_refresh_secs: number;
+	};
 }
 
 export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';

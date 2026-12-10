@@ -1,8 +1,9 @@
 //! Native iterative recursive DNS resolver with optional local cryptographic DNSSEC validation.
 //!
-//! Backed by `hickory-resolver`'s `Recursor` (RFC 9156 strict QNAME minimization, RFC 8020
-//! NXDOMAIN short-circuiting, RFC 4035 cryptographic validation via `ring` and the IANA root
-//! trust anchor).
+//! Backed by `hickory-resolver`'s `Recursor` (configurable RFC 9156 relaxed or strict QNAME
+//! minimization, optional DNS 0x20 case randomization, RFC 9539 opportunistic encryption,
+//! RFC 8020 NXDOMAIN short-circuiting, and RFC 4035 cryptographic validation via `ring` and
+//! the IANA root trust anchor).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -10,11 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::dnssec::Nsec3HashAlgorithm;
 use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC3};
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::domain::Label;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::config::{OpportunisticEncryption, OpportunisticEncryptionConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::recursor::{
@@ -22,7 +25,7 @@ use hickory_resolver::recursor::{
 };
 use serde::{Deserialize, Serialize};
 
-use warren_config::RecursorConfig;
+use warren_config::{QNameMinimizationMode, RecursorConfig};
 
 /// Built-in IANA root server hints (`a..m.root-servers.net`, IPv4 + IPv6).
 pub const IANA_ROOT_HINTS: [IpAddr; 26] = [
@@ -133,14 +136,25 @@ fn build_recursor_options(
     } else {
         roots.to_vec()
     };
+    let qname_minimization = match cfg.qname_minimization {
+        QNameMinimizationMode::Relaxed => QNameMinimization::Relaxed,
+        QNameMinimizationMode::Strict => QNameMinimization::Strict,
+    };
+    let opportunistic_encryption = if cfg.opportunistic_encryption {
+        OpportunisticEncryption::Enabled {
+            config: OpportunisticEncryptionConfig::default(),
+        }
+    } else {
+        OpportunisticEncryption::Disabled
+    };
     let mut opts = RecursorOptions {
         ns_cache_size: cfg.ns_cache_size.max(1),
         response_cache_size: cfg.record_cache_size.max(1) as u64,
         recursion_limit: cfg.max_recursion_depth.max(1),
         ns_recursion_limit: cfg.max_recursion_depth.max(1),
-        // RFC 9156 relaxed QNAME minimization: continue past intermediate NXDOMAINs so
-        // non-RFC-8020 authoritative servers (e.g. twtrdns.net empty non-terminals) still resolve.
-        qname_minimization: QNameMinimization::Relaxed,
+        qname_minimization,
+        case_randomization: cfg.case_randomization,
+        opportunistic_encryption,
         ..RecursorOptions::default()
     };
     if ipv4_only {
@@ -151,6 +165,62 @@ fn build_recursor_options(
         opts.allow_server.push("::1/128".parse().unwrap());
     }
     (effective_roots, opts)
+}
+
+/// Lock-free 1-second fixed-window outbound QPS guard.
+///
+/// Packs `(window_sec: u32, count: u32)` into a single `AtomicU64` so rate limiting
+/// adds zero heap allocations and zero mutex contention on the recursive query path.
+struct OutboundQpsLimiter {
+    max_qps: u32,
+    epoch: Instant,
+    state: AtomicU64,
+}
+
+impl OutboundQpsLimiter {
+    fn new(max_qps: u32) -> Self {
+        debug_assert!(max_qps > 0);
+        Self {
+            max_qps,
+            epoch: Instant::now(),
+            state: AtomicU64::new(0),
+        }
+    }
+
+    fn max_qps(&self) -> u32 {
+        self.max_qps
+    }
+
+    fn try_acquire(&self) -> bool {
+        let sec = self.epoch.elapsed().as_secs() as u32;
+        self.try_acquire_at(sec)
+    }
+
+    fn try_acquire_at(&self, sec: u32) -> bool {
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            let cur_sec = (cur >> 32) as u32;
+            let cur_count = cur as u32;
+            let delta = sec.wrapping_sub(cur_sec);
+            let is_newer = delta > 0 && delta < 0x8000_0000;
+            let (next_sec, next_count) = if is_newer {
+                (sec, 1)
+            } else {
+                if cur_count >= self.max_qps {
+                    return false;
+                }
+                (cur_sec, cur_count + 1)
+            };
+            let next = (u64::from(next_sec) << 32) | u64::from(next_count);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 /// Lock-free telemetry counters for [`LocalRecursor`].
@@ -165,10 +235,12 @@ struct RecursorStats {
     timeouts: AtomicU64,
     errors: AtomicU64,
     primed: AtomicBool,
-    primed_at_unix: AtomicU64,
+    last_primed_unix: AtomicU64,
     prime_ok: AtomicU64,
     prime_failed: AtomicU64,
     prime_elapsed_ms: AtomicU64,
+    reprime_count: AtomicU64,
+    outbound_rate_limited: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`LocalRecursor`] configuration and runtime counters.
@@ -181,6 +253,11 @@ pub struct RecursorSnapshot {
     pub ns_cache_size: usize,
     pub record_cache_size: usize,
     pub validation_cache_size: usize,
+    /// `"relaxed"` or `"strict"`.
+    pub qname_minimization: String,
+    pub case_randomization: bool,
+    pub opportunistic_encryption: bool,
+    pub encrypted_nameservers: usize,
     pub queries_total: u64,
     pub dnssec_secure: u64,
     pub dnssec_insecure: u64,
@@ -191,9 +268,14 @@ pub struct RecursorSnapshot {
     pub errors: u64,
     pub primed: bool,
     pub primed_at_unix: Option<u64>,
+    pub last_primed_unix: Option<u64>,
     pub prime_ok: u64,
     pub prime_failed: u64,
     pub prime_elapsed_ms: u64,
+    pub reprime_count: u64,
+    pub reprime_interval_secs: u64,
+    pub max_outbound_qps: u32,
+    pub outbound_rate_limited: u64,
 }
 
 /// Native iterative recursive resolver with optional local DNSSEC validation.
@@ -208,6 +290,13 @@ pub struct LocalRecursor {
     ns_cache_size: usize,
     record_cache_size: usize,
     validation_cache_size: usize,
+    qname_minimization: &'static str,
+    case_randomization: bool,
+    opportunistic_encryption: bool,
+    prime_enabled: bool,
+    reprime_interval_secs: u64,
+    max_outbound_qps: u32,
+    outbound_limiter: Option<OutboundQpsLimiter>,
     stats: RecursorStats,
 }
 
@@ -254,9 +343,15 @@ impl LocalRecursor {
         let root_count = effective_roots.len();
         let ns_cache_size = opts.ns_cache_size;
         let record_cache_size = opts.response_cache_size as usize;
+        let qname_minimization = match cfg.qname_minimization {
+            QNameMinimizationMode::Relaxed => "relaxed",
+            QNameMinimizationMode::Strict => "strict",
+        };
+        let outbound_limiter =
+            (cfg.max_outbound_qps > 0).then(|| OutboundQpsLimiter::new(cfg.max_outbound_qps));
 
         let provider = TokioRuntimeProvider::default();
-        if cfg.dnssec {
+        let (primary, unchecked, validation_cache_size) = if cfg.dnssec {
             let validation_cache_size = cfg.validation_cache_size.max(1);
             let mut dnssec_cfg = DnssecConfig::default();
             dnssec_cfg.validation_cache_size = Some(validation_cache_size);
@@ -276,17 +371,7 @@ impl LocalRecursor {
                 provider,
             )
             .map_err(|e| anyhow!("initializing unchecked recursor: {e}"))?;
-            Ok(Self {
-                primary,
-                unchecked: Some(unchecked),
-                dnssec: true,
-                ipv4_only_mode,
-                root_count,
-                ns_cache_size,
-                record_cache_size,
-                validation_cache_size,
-                stats: RecursorStats::default(),
-            })
+            (primary, Some(unchecked), validation_cache_size)
         } else {
             let primary = Recursor::new(
                 &effective_roots,
@@ -296,18 +381,27 @@ impl LocalRecursor {
                 provider,
             )
             .map_err(|e| anyhow!("initializing recursor: {e}"))?;
-            Ok(Self {
-                primary,
-                unchecked: None,
-                dnssec: false,
-                ipv4_only_mode,
-                root_count,
-                ns_cache_size,
-                record_cache_size,
-                validation_cache_size: 0,
-                stats: RecursorStats::default(),
-            })
-        }
+            (primary, None, 0)
+        };
+
+        Ok(Self {
+            primary,
+            unchecked,
+            dnssec: cfg.dnssec,
+            ipv4_only_mode,
+            root_count,
+            ns_cache_size,
+            record_cache_size,
+            validation_cache_size,
+            qname_minimization,
+            case_randomization: cfg.case_randomization,
+            opportunistic_encryption: cfg.opportunistic_encryption,
+            prime_enabled: cfg.prime,
+            reprime_interval_secs: cfg.reprime_interval_secs,
+            max_outbound_qps: cfg.max_outbound_qps,
+            outbound_limiter,
+            stats: RecursorStats::default(),
+        })
     }
 
     /// Whether cryptographic DNSSEC validation is enabled.
@@ -315,15 +409,32 @@ impl LocalRecursor {
         self.dnssec
     }
 
+    /// Configured periodic root/TLD re-priming interval in seconds (`0` disables periodic re-priming).
+    pub fn reprime_interval_secs(&self) -> u64 {
+        self.reprime_interval_secs
+    }
+
+    /// Whether startup/reload priming is enabled for this recursor.
+    pub fn prime_enabled(&self) -> bool {
+        self.prime_enabled
+    }
+
     /// Point-in-time snapshot of recursor configuration and lock-free telemetry counters.
     pub fn snapshot(&self) -> RecursorSnapshot {
         let primed = self.stats.primed.load(Ordering::Acquire);
-        let primed_at_unix = if primed {
-            let ts = self.stats.primed_at_unix.load(Ordering::Relaxed);
+        let last_primed_unix = if primed {
+            let ts = self.stats.last_primed_unix.load(Ordering::Relaxed);
             (ts > 0).then_some(ts)
         } else {
             None
         };
+        let encrypted_nameservers = self
+            .primary
+            .pool_context()
+            .transport_state
+            .try_lock()
+            .map(|s| s.nameserver_count())
+            .unwrap_or(0);
         RecursorSnapshot {
             dnssec: self.dnssec,
             ipv4_only_mode: self.ipv4_only_mode.to_string(),
@@ -331,6 +442,10 @@ impl LocalRecursor {
             ns_cache_size: self.ns_cache_size,
             record_cache_size: self.record_cache_size,
             validation_cache_size: self.validation_cache_size,
+            qname_minimization: self.qname_minimization.to_string(),
+            case_randomization: self.case_randomization,
+            opportunistic_encryption: self.opportunistic_encryption,
+            encrypted_nameservers,
             queries_total: self.stats.queries_total.load(Ordering::Relaxed),
             dnssec_secure: self.stats.dnssec_secure.load(Ordering::Relaxed),
             dnssec_insecure: self.stats.dnssec_insecure.load(Ordering::Relaxed),
@@ -340,10 +455,15 @@ impl LocalRecursor {
             timeouts: self.stats.timeouts.load(Ordering::Relaxed),
             errors: self.stats.errors.load(Ordering::Relaxed),
             primed,
-            primed_at_unix,
+            primed_at_unix: last_primed_unix,
+            last_primed_unix,
             prime_ok: self.stats.prime_ok.load(Ordering::Relaxed),
             prime_failed: self.stats.prime_failed.load(Ordering::Relaxed),
             prime_elapsed_ms: self.stats.prime_elapsed_ms.load(Ordering::Relaxed),
+            reprime_count: self.stats.reprime_count.load(Ordering::Relaxed),
+            reprime_interval_secs: self.reprime_interval_secs,
+            max_outbound_qps: self.max_outbound_qps,
+            outbound_rate_limited: self.stats.outbound_rate_limited.load(Ordering::Relaxed),
         }
     }
 
@@ -366,15 +486,14 @@ impl LocalRecursor {
         });
     }
 
-    /// Warm the recursor's root and common TLD nameserver caches (best-effort, errors ignored).
-    pub async fn prime(self: &Arc<Self>) {
+    async fn run_prime_pass(&self, timeout: Duration) -> (usize, usize, u64) {
         let started = Instant::now();
         let mut ok = 0usize;
         let mut failed = 0usize;
 
         let root_ns = Query::query(Name::root(), RecordType::NS);
         match self
-            .query_inner(&root_ns, self.dnssec, false, PRIME_TIMEOUT, false)
+            .query_inner(&root_ns, self.dnssec, false, timeout, false)
             .await
         {
             Ok(_) => ok += 1,
@@ -383,7 +502,7 @@ impl LocalRecursor {
         if self.dnssec {
             let root_dnskey = Query::query(Name::root(), RecordType::DNSKEY);
             match self
-                .query_inner(&root_dnskey, true, false, PRIME_TIMEOUT, false)
+                .query_inner(&root_dnskey, true, false, timeout, false)
                 .await
             {
                 Ok(_) => ok += 1,
@@ -391,32 +510,33 @@ impl LocalRecursor {
             }
         }
 
-        let mut set = tokio::task::JoinSet::new();
+        let dnssec = self.dnssec;
+        let mut inflight = FuturesUnordered::new();
         for &tld in PRIME_TLDS {
-            while set.len() >= PRIME_CONCURRENCY {
-                if let Some(res) = set.join_next().await {
-                    match res {
-                        Ok(true) => ok += 1,
-                        _ => failed += 1,
+            while inflight.len() >= PRIME_CONCURRENCY {
+                if let Some(succeeded) = inflight.next().await {
+                    if succeeded {
+                        ok += 1;
+                    } else {
+                        failed += 1;
                     }
                 }
             }
-            let rec = Arc::clone(self);
-            let dnssec = self.dnssec;
-            set.spawn(async move {
+            inflight.push(async move {
                 let Ok(name) = Name::from_ascii(tld) else {
                     return false;
                 };
                 let q = Query::query(name, RecordType::NS);
-                rec.query_inner(&q, dnssec, false, PRIME_TIMEOUT, false)
+                self.query_inner(&q, dnssec, false, timeout, false)
                     .await
                     .is_ok()
             });
         }
-        while let Some(res) = set.join_next().await {
-            match res {
-                Ok(true) => ok += 1,
-                _ => failed += 1,
+        while let Some(succeeded) = inflight.next().await {
+            if succeeded {
+                ok += 1;
+            } else {
+                failed += 1;
             }
         }
 
@@ -432,15 +552,43 @@ impl LocalRecursor {
         self.stats
             .prime_elapsed_ms
             .store(elapsed_ms, Ordering::Relaxed);
-        self.stats.primed_at_unix.store(now_unix, Ordering::Relaxed);
+        self.stats
+            .last_primed_unix
+            .store(now_unix, Ordering::Relaxed);
         self.stats.primed.store(true, Ordering::Release);
 
+        (ok, ok + failed, elapsed_ms)
+    }
+
+    /// Warm the recursor's root and common TLD nameserver caches (best-effort, errors ignored).
+    pub async fn prime(&self) {
+        let (ok, total, elapsed_ms) = self.run_prime_pass(PRIME_TIMEOUT).await;
         tracing::debug!(
             ok,
-            failed,
+            failed = total.saturating_sub(ok),
             elapsed_ms,
             "recursive resolver priming finished"
         );
+    }
+
+    /// Re-warm the recursor's root and common TLD nameserver caches and increment `reprime_count`.
+    ///
+    /// Returns `(ok, total, elapsed_ms)`.
+    pub async fn reprime(&self) -> (usize, usize, u64) {
+        self.reprime_with_timeout(PRIME_TIMEOUT).await
+    }
+
+    async fn reprime_with_timeout(&self, timeout: Duration) -> (usize, usize, u64) {
+        let (ok, total, elapsed_ms) = self.run_prime_pass(timeout).await;
+        let count = self.stats.reprime_count.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!(
+            ok,
+            failed = total.saturating_sub(ok),
+            elapsed_ms,
+            reprime_count = count,
+            "recursive resolver re-priming finished"
+        );
+        (ok, total, elapsed_ms)
     }
 
     /// Execute an iterative recursive lookup bounded by `timeout`.
@@ -454,6 +602,17 @@ impl LocalRecursor {
         cd: bool,
         timeout: Duration,
     ) -> Result<Message> {
+        if let Some(limiter) = &self.outbound_limiter
+            && !limiter.try_acquire()
+        {
+            self.stats
+                .outbound_rate_limited
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(anyhow!(
+                "recursive outbound QPS limit ({}) exceeded",
+                limiter.max_qps()
+            ));
+        }
         self.query_inner(q, dnssec_ok, cd, timeout, true).await
     }
 
@@ -1437,6 +1596,38 @@ pub fn render(out: &mut String, snap: &RecursorSnapshot) {
         "warren_recursor_ipv4_only {}",
         u8::from(snap.ipv4_only_mode != "off")
     );
+
+    head(
+        out,
+        "warren_recursor_encrypted_nameservers",
+        "gauge",
+        "Authoritative nameservers tracked for opportunistic encrypted transport (DoT/DoQ).",
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_encrypted_nameservers {}",
+        snap.encrypted_nameservers
+    );
+
+    head(
+        out,
+        "warren_recursor_reprime_total",
+        "counter",
+        "Total periodic root and TLD re-priming passes completed by the local recursor.",
+    );
+    let _ = writeln!(out, "warren_recursor_reprime_total {}", snap.reprime_count);
+
+    head(
+        out,
+        "warren_recursor_outbound_rate_limited_total",
+        "counter",
+        "Iterative recursive queries rejected by the outbound QPS limiter.",
+    );
+    let _ = writeln!(
+        out,
+        "warren_recursor_outbound_rate_limited_total {}",
+        snap.outbound_rate_limited
+    );
 }
 
 #[cfg(test)]
@@ -2017,6 +2208,144 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
     }
 
     #[test]
+    fn build_recursor_options_wires_qname_case_and_opportunistic_encryption() {
+        // Defaults: relaxed QNAME minimization, case_randomization=false, opportunistic_encryption=Enabled.
+        let def = RecursorConfig::default();
+        let (_, opts_def) = build_recursor_options(&IANA_ROOT_HINTS, &def, false, false);
+        assert_eq!(opts_def.qname_minimization, QNameMinimization::Relaxed);
+        assert!(!opts_def.case_randomization);
+        assert_eq!(
+            opts_def.opportunistic_encryption,
+            OpportunisticEncryption::Enabled {
+                config: OpportunisticEncryptionConfig::default(),
+            }
+        );
+
+        // Strict QNAME minimization + case_randomization=true + opportunistic_encryption=Disabled.
+        let strict_cfg = RecursorConfig {
+            qname_minimization: QNameMinimizationMode::Strict,
+            case_randomization: true,
+            opportunistic_encryption: false,
+            ..RecursorConfig::default()
+        };
+        let (_, opts_strict) = build_recursor_options(&IANA_ROOT_HINTS, &strict_cfg, false, false);
+        assert_eq!(opts_strict.qname_minimization, QNameMinimization::Strict);
+        assert!(opts_strict.case_randomization);
+        assert_eq!(
+            opts_strict.opportunistic_encryption,
+            OpportunisticEncryption::Disabled
+        );
+
+        // Constructing LocalRecursor succeeds with both enabled and disabled opportunistic encryption.
+        assert!(LocalRecursor::with_roots(&IANA_ROOT_HINTS, &strict_cfg, true).is_ok());
+    }
+
+    #[test]
+    fn outbound_qps_limiter_enforces_window_and_resets_monotonically() {
+        let limiter = OutboundQpsLimiter::new(3);
+        assert!(limiter.try_acquire_at(10));
+        assert!(limiter.try_acquire_at(10));
+        assert!(limiter.try_acquire_at(10));
+        assert!(!limiter.try_acquire_at(10));
+        assert!(!limiter.try_acquire_at(10));
+
+        // Advancing to a newer second resets the window.
+        assert!(limiter.try_acquire_at(11));
+        assert!(limiter.try_acquire_at(11));
+        // A delayed caller with an older timestamp must not roll the window backwards.
+        assert!(limiter.try_acquire_at(10));
+        assert!(!limiter.try_acquire_at(11));
+        assert!(!limiter.try_acquire_at(10));
+    }
+
+    #[tokio::test]
+    async fn query_outbound_qps_guard_allows_budget_and_rejects_excess() {
+        let cfg = RecursorConfig {
+            dnssec: false,
+            ipv4_only: true,
+            max_outbound_qps: 2,
+            ..RecursorConfig::default()
+        };
+        let rec =
+            LocalRecursor::with_roots(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &cfg, true).unwrap();
+        let q = Query::query(Name::from_ascii("example.test.").unwrap(), RecordType::A);
+
+        // First 2 queries pass the QPS guard and time out at hickory (Duration::ZERO).
+        let e1 = rec
+            .query(&q, false, false, Duration::ZERO)
+            .await
+            .unwrap_err();
+        let e2 = rec
+            .query(&q, false, false, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            e1.to_string().contains("timed out"),
+            "expected timeout, got {e1}"
+        );
+        assert!(
+            e2.to_string().contains("timed out"),
+            "expected timeout, got {e2}"
+        );
+
+        // 3rd and 4th queries within the same second are rejected before hitting hickory.
+        let e3 = rec
+            .query(&q, false, false, Duration::ZERO)
+            .await
+            .unwrap_err();
+        let e4 = rec
+            .query(&q, false, false, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            e3.to_string().contains("outbound QPS limit"),
+            "expected QPS limit error, got {e3}"
+        );
+        assert!(
+            e4.to_string().contains("outbound QPS limit"),
+            "expected QPS limit error, got {e4}"
+        );
+
+        let snap = rec.snapshot();
+        assert_eq!(snap.max_outbound_qps, 2);
+        assert_eq!(snap.queries_total, 2);
+        assert_eq!(snap.timeouts, 2);
+        assert_eq!(snap.outbound_rate_limited, 2);
+    }
+
+    #[tokio::test]
+    async fn reprime_updates_counters_and_timestamps() {
+        let cfg = RecursorConfig {
+            dnssec: false,
+            ipv4_only: true,
+            prime: false,
+            reprime_interval_secs: 3600,
+            ..RecursorConfig::default()
+        };
+        let rec =
+            LocalRecursor::with_roots(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &cfg, true).unwrap();
+        assert!(!rec.prime_enabled());
+        assert_eq!(rec.reprime_interval_secs(), 3600);
+        assert_eq!(rec.snapshot().reprime_count, 0);
+        assert_eq!(rec.snapshot().last_primed_unix, None);
+
+        let (_ok, total, _ms) = rec.reprime_with_timeout(Duration::ZERO).await;
+        // Without DNSSEC, priming queries root NS + PRIME_TLDS.
+        assert_eq!(total, 1 + PRIME_TLDS.len());
+
+        let snap = rec.snapshot();
+        assert!(snap.primed);
+        assert!(snap.last_primed_unix.is_some());
+        assert_eq!(snap.primed_at_unix, snap.last_primed_unix);
+        assert_eq!(snap.reprime_count, 1);
+        assert_eq!(snap.prime_ok + snap.prime_failed, total as u64);
+        assert_eq!(snap.reprime_interval_secs, 3600);
+
+        rec.reprime_with_timeout(Duration::ZERO).await;
+        assert_eq!(rec.snapshot().reprime_count, 2);
+    }
+
+    #[test]
     fn snapshot_reflects_config_and_serde_round_trip() {
         let cfg_v4 = RecursorConfig {
             dnssec: true,
@@ -2024,9 +2353,16 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
             record_cache_size: 16384,
             validation_cache_size: 4096,
             ipv4_only: true,
+            qname_minimization: QNameMinimizationMode::Strict,
+            case_randomization: true,
+            opportunistic_encryption: true,
+            reprime_interval_secs: 7200,
+            max_outbound_qps: 250,
             ..RecursorConfig::default()
         };
         let rec_v4 = LocalRecursor::with_roots(&IANA_ROOT_HINTS, &cfg_v4, true).unwrap();
+        assert!(rec_v4.prime_enabled());
+        assert_eq!(rec_v4.reprime_interval_secs(), 7200);
         let snap_v4 = rec_v4.snapshot();
         assert!(snap_v4.dnssec);
         assert_eq!(snap_v4.ipv4_only_mode, "configured");
@@ -2034,6 +2370,10 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         assert_eq!(snap_v4.ns_cache_size, 2048);
         assert_eq!(snap_v4.record_cache_size, 16384);
         assert_eq!(snap_v4.validation_cache_size, 4096);
+        assert_eq!(snap_v4.qname_minimization, "strict");
+        assert!(snap_v4.case_randomization);
+        assert!(snap_v4.opportunistic_encryption);
+        assert_eq!(snap_v4.encrypted_nameservers, 0);
         assert_eq!(snap_v4.queries_total, 0);
         assert_eq!(snap_v4.dnssec_secure, 0);
         assert_eq!(snap_v4.dnssec_insecure, 0);
@@ -2044,9 +2384,14 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         assert_eq!(snap_v4.errors, 0);
         assert!(!snap_v4.primed);
         assert_eq!(snap_v4.primed_at_unix, None);
+        assert_eq!(snap_v4.last_primed_unix, None);
         assert_eq!(snap_v4.prime_ok, 0);
         assert_eq!(snap_v4.prime_failed, 0);
         assert_eq!(snap_v4.prime_elapsed_ms, 0);
+        assert_eq!(snap_v4.reprime_count, 0);
+        assert_eq!(snap_v4.reprime_interval_secs, 7200);
+        assert_eq!(snap_v4.max_outbound_qps, 250);
+        assert_eq!(snap_v4.outbound_rate_limited, 0);
 
         let json = serde_json::to_string(&snap_v4).unwrap();
         let round_trip: RecursorSnapshot = serde_json::from_str(&json).unwrap();
@@ -2055,6 +2400,7 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         let cfg_plain = RecursorConfig {
             dnssec: false,
             ipv4_only: false,
+            opportunistic_encryption: false,
             ..RecursorConfig::default()
         };
         let rec_plain = LocalRecursor::with_roots(&IANA_ROOT_HINTS, &cfg_plain, true).unwrap();
@@ -2063,6 +2409,11 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         assert_eq!(snap_plain.ipv4_only_mode, "off");
         assert_eq!(snap_plain.roots, 26);
         assert_eq!(snap_plain.validation_cache_size, 0);
+        assert_eq!(snap_plain.qname_minimization, "relaxed");
+        assert!(!snap_plain.case_randomization);
+        assert!(!snap_plain.opportunistic_encryption);
+        assert_eq!(snap_plain.max_outbound_qps, 0);
+        assert_eq!(snap_plain.reprime_interval_secs, 21_600);
     }
 
     #[tokio::test]
@@ -2111,6 +2462,10 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
             ns_cache_size: 4096,
             record_cache_size: 65536,
             validation_cache_size: 8192,
+            qname_minimization: "relaxed".into(),
+            case_randomization: true,
+            opportunistic_encryption: true,
+            encrypted_nameservers: 7,
             queries_total: 42,
             dnssec_secure: 30,
             dnssec_insecure: 8,
@@ -2121,9 +2476,14 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
             errors: 4,
             primed: true,
             primed_at_unix: Some(1_700_000_000),
+            last_primed_unix: Some(1_700_000_000),
             prime_ok: 12,
             prime_failed: 0,
             prime_elapsed_ms: 150,
+            reprime_count: 5,
+            reprime_interval_secs: 21_600,
+            max_outbound_qps: 500,
+            outbound_rate_limited: 9,
         };
         let mut out = String::new();
         render(&mut out, &snap);
@@ -2139,6 +2499,9 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
             "# TYPE warren_recursor_errors_total counter\nwarren_recursor_errors_total 4\n",
             "# TYPE warren_recursor_primed gauge\nwarren_recursor_primed 1\n",
             "# TYPE warren_recursor_ipv4_only gauge\nwarren_recursor_ipv4_only 1\n",
+            "# TYPE warren_recursor_encrypted_nameservers gauge\nwarren_recursor_encrypted_nameservers 7\n",
+            "# TYPE warren_recursor_reprime_total counter\nwarren_recursor_reprime_total 5\n",
+            "# TYPE warren_recursor_outbound_rate_limited_total counter\nwarren_recursor_outbound_rate_limited_total 9\n",
         ] {
             assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
         }
@@ -2147,11 +2510,18 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
             ipv4_only_mode: "off".into(),
             primed: false,
             primed_at_unix: None,
+            last_primed_unix: None,
+            encrypted_nameservers: 0,
+            reprime_count: 0,
+            outbound_rate_limited: 0,
             ..snap
         };
         let mut off_out = String::new();
         render(&mut off_out, &off_snap);
         assert!(off_out.contains("warren_recursor_primed 0\n"));
         assert!(off_out.contains("warren_recursor_ipv4_only 0\n"));
+        assert!(off_out.contains("warren_recursor_encrypted_nameservers 0\n"));
+        assert!(off_out.contains("warren_recursor_reprime_total 0\n"));
+        assert!(off_out.contains("warren_recursor_outbound_rate_limited_total 0\n"));
     }
 }

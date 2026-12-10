@@ -30,6 +30,7 @@ anyhow = "1"
 arc-swap = "1.9.5"
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.23"
+blake2 = "0.10"
 bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 cms = { version = "0.2", features = ["std"] }
@@ -46,7 +47,7 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 hex = "0.4.3"
 hickory-proto = { version = "0.26", features = ["std"] }
-hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "recursor", "dnssec-ring"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "recursor", "dnssec-ring", "tls-ring", "quic-ring"] }
 http = "1"
 http-body-util = "0.1"
 humantime = "2"

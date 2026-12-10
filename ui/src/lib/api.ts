@@ -41,6 +41,10 @@ import type {
 	UpstreamFailures,
 	RecursorApiResp,
 	RateLimitStatus,
+	DnscryptCatalog,
+	DnscryptProbeReq,
+	DnscryptProbeResp,
+	StampInfo,
 	View,
 	OnboardingEndpoints,
 	AppleProfileReq,
@@ -175,6 +179,12 @@ export const api = {
 	recursor: () => request<RecursorApiResp>('GET', '/recursor'),
 	coreStats: (top = 20, include_system = false) => request<CoreStats>('GET', '/stats', { query: { top, include_system } }),
 	ratelimit: () => request<RateLimitStatus>('GET', '/ratelimit'),
+
+	// DNSCrypt & DNS stamps
+	dnscryptCatalog: () => request<DnscryptCatalog>('GET', '/dnscrypt/catalog'),
+	dnscryptSyncCatalog: () => request<DnscryptCatalog>('POST', '/dnscrypt/catalog/sync'),
+	dnscryptDecode: (stamp: string) => request<StampInfo>('POST', '/dnscrypt/decode', { body: { stamp } }),
+	dnscryptProbe: (req: DnscryptProbeReq) => request<DnscryptProbeResp>('POST', '/dnscrypt/probe', { body: req }),
 
 	// onboarding ("Connect a device")
 	onboarding: () => request<OnboardingEndpoints>('GET', '/onboarding'),

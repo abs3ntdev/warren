@@ -33,6 +33,14 @@ pub(crate) enum CipherSuite {
 }
 
 impl CipherSuite {
+    /// Human-readable name of the AEAD cipher suite.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::XChaCha20Poly1305 => "XChaCha20-Poly1305",
+            Self::XSalsa20Poly1305 => "XSalsa20-Poly1305",
+        }
+    }
+
     /// Derive the session key from a raw X25519 shared secret, i.e.
     /// `HSalsa20`/`HChaCha20` with an all-zero input.
     pub(crate) fn derive_key(self, shared_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {

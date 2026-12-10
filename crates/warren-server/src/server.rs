@@ -135,6 +135,8 @@ pub struct Server {
     list_refresh_notify: Arc<tokio::sync::Notify>,
     /// Wake the authoritative zone daemon on config reload.
     zones_reconfigured: Arc<tokio::sync::Notify>,
+    /// Wake the periodic recursor re-primer on reload when mode or recursor settings change.
+    recursor_reconfigured: tokio::sync::Notify,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
 
@@ -291,6 +293,7 @@ impl Server {
             cache_reconfigured: tokio::sync::Notify::new(),
             list_refresh_notify: Arc::new(tokio::sync::Notify::new()),
             zones_reconfigured: Arc::new(tokio::sync::Notify::new()),
+            recursor_reconfigured: tokio::sync::Notify::new(),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         });
 
@@ -316,6 +319,8 @@ impl Server {
         ));
         // Always present: enabled/persist can be turned on by a later reload.
         tasks.spawn(cache_persister(server.clone(), rx.clone()));
+        tasks.spawn(recursor_reprimer(server.clone(), rx.clone()));
+        tasks.spawn(dnscrypt_cert_refresher(rx.clone()));
         // Providers register after `static` (done in Resolver::new), giving static > pangolin > docker.
         // They stop on shutdown; config reload does not restart them.
         for h in crate::providers::start(
@@ -393,10 +398,15 @@ impl Server {
         let lists_changed = cfg.blocking.lists != old.blocking.lists
             || cfg.blocking.refresh_secs != old.blocking.refresh_secs
             || (cfg.blocking.enabled && !old.blocking.enabled);
+        let recursor_changed = old.upstream.mode != cfg.upstream.mode
+            || old.upstream.recursor != cfg.upstream.recursor;
         self.resolver.reload(&cfg)?;
         self.zones_reconfigured.notify_one();
         if lists_changed {
             self.list_refresh_notify.notify_one();
+        }
+        if recursor_changed {
+            self.recursor_reconfigured.notify_one();
         }
         if cfg.upstream.mode == warren_config::UpstreamMode::Recursive
             && cfg.upstream.recursor.prime
@@ -1348,6 +1358,73 @@ async fn cache_persister(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
                     && let Err(e) = server.save_cache_async().await
                 {
                     tracing::warn!("periodic cache persist failed: {e:#}");
+                }
+            }
+        }
+    }
+}
+
+async fn recursor_reprimer(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    loop {
+        let interval = server
+            .resolver
+            .recursor()
+            .filter(|r| r.prime_enabled() && r.reprime_interval_secs() > 0)
+            .map(|r| Duration::from_secs(r.reprime_interval_secs().max(60)));
+        match interval {
+            Some(dur) => {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = server.recursor_reconfigured.notified() => continue,
+                    _ = tokio::time::sleep(dur) => {
+                        if let Some(rec) = server.resolver.recursor()
+                            && rec.prime_enabled()
+                            && rec.reprime_interval_secs() > 0
+                        {
+                            tokio::select! {
+                                _ = stop.changed() => return,
+                                (ok, total, elapsed_ms) = rec.reprime() => {
+                                    tracing::info!(
+                                        ok,
+                                        failed = total.saturating_sub(ok),
+                                        elapsed_ms,
+                                        "periodic recursor re-priming completed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = server.recursor_reconfigured.notified() => continue,
+                }
+            }
+        }
+    }
+}
+
+async fn dnscrypt_cert_refresher(mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(600));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tick.tick() => {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    (ok, errs) = warren_upstream::stamp::refresh_dnscrypt_certs(false) => {
+                        if ok > 0 || errs > 0 {
+                            tracing::debug!(
+                                ok,
+                                errors = errs,
+                                "proactive DNSCrypt certificate refresh finished"
+                            );
+                        }
+                    }
                 }
             }
         }
