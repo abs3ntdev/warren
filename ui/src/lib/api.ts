@@ -72,6 +72,7 @@ import type {
 	OkHashResp
 } from './types';
 import type { RewritesDocument } from './rewrites';
+import { normalizeZoneConfig, zoneKey, type ZoneRef } from './zones';
 
 export const BASE = '/api/v1';
 const TOKEN_KEY = 'warren.token';
@@ -161,6 +162,14 @@ export async function request<T>(method: string, path: string, opts: { query?: Q
 
 const enc = encodeURIComponent;
 
+function zoneRequest<T>(method: string, zone: ZoneRef, suffix = '', body?: unknown) {
+	return request<T>(method, `/zones/${enc(zone.name)}${suffix}`, { query: { key: zoneKey(zone) }, body });
+}
+
+function normalizeZoneDetail(detail: ZoneDetailResp): ZoneDetailResp {
+	return { ...detail, config: normalizeZoneConfig(detail.config), live_records: detail.live_records ?? [] };
+}
+
 export const api = {
 	/** Untyped escape hatch for feature modules (e.g. `catalog.ts`) that keep their own types. */
 	raw: <T>(method: string, path: string, opts: { query?: Query; body?: unknown } = {}) => request<T>(method, path, opts),
@@ -243,24 +252,25 @@ export const api = {
 	views: () => request<View[]>('GET', '/views'),
 
 	// authoritative zones & TSIG keys
-	zones: () => request<ZonesListResp>('GET', '/zones'),
-	zone: (name: string) => request<ZoneDetailResp>('GET', `/zones/${enc(name)}`),
-	createZone: (req: ZoneMutationReq) => request<ZoneDetailResp>('POST', '/zones', { body: req }),
-	updateZone: (name: string, req: ZoneMutationReq) => request<ZoneDetailResp>('PUT', `/zones/${enc(name)}`, { body: req }),
-	deleteZone: (name: string) => request<OkHashResp>('DELETE', `/zones/${enc(name)}`),
-	addZoneRecord: (name: string, record: ZoneRecordConfig) => request<ZoneDetailResp>('POST', `/zones/${enc(name)}/records`, { body: { record } }),
-	deleteZoneRecord: (name: string, req: ZoneDeleteRecordReq) => request<ZoneDetailResp>('DELETE', `/zones/${enc(name)}/records`, { body: req }),
-	exportZone: (name: string) => request<ZoneExportResp>('GET', `/zones/${enc(name)}/export`),
-	importZone: (name: string, bind: string, replace = false) =>
-		request<ZoneDetailResp>('POST', `/zones/${enc(name)}/import`, { body: { bind, replace } }),
-	transferZone: (name: string) => request<ZoneTransferResp>('POST', `/zones/${enc(name)}/transfer`),
-	notifyZone: (name: string) => request<ZoneNotifyResp>('POST', `/zones/${enc(name)}/notify`),
-	replicateZoneToPeer: (name: string, req: ReplicatePeerReq = {}) =>
-		request<ReplicatePeerResp>('POST', `/zones/${enc(name)}/replicate-peer`, { body: req }),
-	zoneDnssec: (name: string) => request<ZoneDnssecStatus>('GET', `/zones/${enc(name)}/dnssec`),
-	signZone: (name: string) => request<ZoneDnssecStatus>('POST', `/zones/${enc(name)}/dnssec/sign`),
-	rolloverZoneDnssec: (name: string, kind: DnssecKeyRole) =>
-		request<ZoneDnssecStatus>('POST', `/zones/${enc(name)}/dnssec/rollover`, { body: { kind } }),
+	zones: async () => {
+		const list = await request<ZonesListResp>('GET', '/zones');
+		return { ...list, zones: list.zones.map(z => ({ ...z, primaries: z.primaries ?? [], views: z.views ?? [], clients: z.clients ?? [] })) };
+	},
+	zone: (z: ZoneRef) => zoneRequest<ZoneDetailResp>('GET', z).then(normalizeZoneDetail),
+	createZone: (req: ZoneMutationReq) => request<ZoneDetailResp>('POST', '/zones', { body: req }).then(normalizeZoneDetail),
+	updateZone: (z: ZoneRef, req: ZoneMutationReq) => zoneRequest<ZoneDetailResp>('PUT', z, '', req).then(normalizeZoneDetail),
+	deleteZone: (z: ZoneRef) => zoneRequest<OkHashResp>('DELETE', z),
+	addZoneRecord: (z: ZoneRef, record: ZoneRecordConfig) => zoneRequest<ZoneDetailResp>('POST', z, '/records', { record }).then(normalizeZoneDetail),
+	deleteZoneRecord: (z: ZoneRef, req: ZoneDeleteRecordReq) => zoneRequest<ZoneDetailResp>('DELETE', z, '/records', req).then(normalizeZoneDetail),
+	exportZone: (z: ZoneRef) => zoneRequest<ZoneExportResp>('GET', z, '/export'),
+	importZone: (z: ZoneRef, bind: string, replace = false) =>
+		zoneRequest<ZoneDetailResp>('POST', z, '/import', { bind, replace }).then(normalizeZoneDetail),
+	transferZone: (z: ZoneRef) => zoneRequest<ZoneTransferResp>('POST', z, '/transfer'),
+	notifyZone: (z: ZoneRef) => zoneRequest<ZoneNotifyResp>('POST', z, '/notify'),
+	replicateZoneToPeer: (z: ZoneRef, req: ReplicatePeerReq = {}) => zoneRequest<ReplicatePeerResp>('POST', z, '/replicate-peer', req),
+	zoneDnssec: (z: ZoneRef) => zoneRequest<ZoneDnssecStatus>('GET', z, '/dnssec'),
+	signZone: (z: ZoneRef) => zoneRequest<ZoneDnssecStatus>('POST', z, '/dnssec/sign'),
+	rolloverZoneDnssec: (z: ZoneRef, kind: DnssecKeyRole) => zoneRequest<ZoneDnssecStatus>('POST', z, '/dnssec/rollover', { kind }),
 	tsigKeys: () => request<TsigKeysResp>('GET', '/tsig'),
 	createTsigKey: (req: CreateTsigKeyReq) => request<CreateTsigKeyResp>('POST', '/tsig', { body: req }),
 	deleteTsigKey: (name: string) => request<OkHashResp>('DELETE', `/tsig/${enc(name)}`),

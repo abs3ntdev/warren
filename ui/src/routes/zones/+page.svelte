@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api } from '#lib/api.ts';
 	import { fmtAgo } from '#lib/format.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type { TsigKeyMeta, ZoneDetailResp, ZoneSummary } from '#lib/types.ts';
-	import { kindBadgeClass, kindLabel, normalizeZoneName } from '#lib/zones.ts';
+	import { kindBadgeClass, kindLabel, normalizeZoneName, zoneKey, zoneLabel, zoneScope, type ZoneRef } from '#lib/zones.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import CreateZoneModal from '#lib/zones/CreateZoneModal.svelte';
 	import TsigKeysPanel from '#lib/zones/TsigKeysPanel.svelte';
@@ -16,7 +16,8 @@
 	type TopTab = 'zones' | 'tsig';
 	type DetailTab = 'records' | 'settings' | 'dnssec';
 
-	const topTab = $derived<TopTab>(page.url.searchParams.get('tab') === 'tsig' ? 'tsig' : 'zones');
+	const currentUrl = $derived(page.shallow?.url ?? page.url);
+	const topTab = $derived<TopTab>(currentUrl.searchParams.get('tab') === 'tsig' ? 'tsig' : 'zones');
 	const canWrite = $derived(app.isAdmin && !app.readOnly);
 
 	let zones = $state<ZoneSummary[]>([]);
@@ -28,7 +29,8 @@
 	let loadError = $state('');
 	let zoneFilter = $state('');
 
-	let selectedName = $state<string | null>(null);
+	let selectedKey = $state<string | null>(null);
+	let detailRequest = 0;
 	let detail = $state<ZoneDetailResp | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state('');
@@ -44,32 +46,43 @@
 			(z) =>
 				z.name.toLowerCase().includes(q) ||
 				z.kind.includes(q) ||
-				(z.views ?? []).some((v) => v.toLowerCase().includes(q)) ||
-				(z.clients ?? []).some((c) => c.toLowerCase().includes(q))
+				z.views.some((v) => v.toLowerCase().includes(q)) ||
+				z.clients.some((c) => c.toLowerCase().includes(q))
 		);
 	});
 
-	function scopeBadge(z: { views?: string[]; clients?: string[] }): { label: string; title: string } | null {
-		const views = z.views ?? [];
-		const clients = z.clients ?? [];
-		if (!views.length && !clients.length) return null;
-		const parts: string[] = [];
-		if (views.length === 1) parts.push(views[0]);
-		else if (views.length > 1) parts.push(`${views.length} views`);
-		if (clients.length === 1) parts.push(clients[0]);
-		else if (clients.length > 1) parts.push(`${clients.length} CIDRs`);
-		const titleParts: string[] = [];
-		if (views.length) titleParts.push(`Views: ${views.join(', ')}`);
-		if (clients.length) titleParts.push(`Clients: ${clients.join(', ')}`);
-		return { label: parts.join(' · '), title: titleParts.join(' | ') };
+	function setSelection(zone: ZoneRef | null) {
+		selectedKey = zone && zoneKey(zone);
+		const url = new URL(currentUrl.href);
+		if (zone && selectedKey) {
+			url.searchParams.set('zone', zone.name);
+			url.searchParams.set('key', selectedKey);
+		} else {
+			url.searchParams.delete('zone');
+			url.searchParams.delete('key');
+		}
+		if (url.href !== currentUrl.href) return goto(url, { shallow: true, replace: true, state: page.state });
 	}
 
 	function setTopTab(t: TopTab) {
-		const params = new URLSearchParams(page.url.search);
-		if (t === 'tsig') params.set('tab', 'tsig');
-		else params.delete('tab');
-		const q = params.toString();
-		goto(q ? `?${q}` : '?', { replaceState: true });
+		const url = new URL(currentUrl.href);
+		if (t === 'tsig') url.searchParams.set('tab', 'tsig');
+		else url.searchParams.delete('tab');
+		if (url.href !== currentUrl.href) return goto(url, { shallow: true, replace: true, state: page.state });
+	}
+
+	function selectFromUrl() {
+		const name = currentUrl.searchParams.get('zone');
+		const key = currentUrl.searchParams.get('key');
+		const matches = name ? zones.filter(z => normalizeZoneName(z.name) === normalizeZoneName(name)) : zones;
+		// Old name-only links prefer the unscoped zone. Never silently substitute a sibling for a stale key.
+		const match = key ? matches.find(z => zoneKey(z) === key)
+			: name ? matches.find(z => !z.views.length && !z.clients.length) ?? matches[0] : zones[0];
+		if (match) return selectZone(match);
+		selectedKey = null;
+		detail = null;
+		detailLoading = false;
+		detailError = key || name ? 'Zone not found. Select a zone from the list.' : '';
 	}
 
 	async function loadList() {
@@ -82,23 +95,7 @@
 			tsigKeys = tRes.keys;
 			tsigHash = tRes.hash;
 
-			const urlZone = page.url.searchParams.get('zone');
-			if (urlZone) {
-				const match = zones.find((z) => normalizeZoneName(z.name) === normalizeZoneName(urlZone));
-				if (match && selectedName !== match.name) {
-					await selectZone(match.name);
-					return;
-				}
-			}
-
-			if (selectedName && zones.some((z) => z.name === selectedName)) {
-				await loadDetail(selectedName);
-			} else if (zones.length) {
-				await selectZone(zones[0].name);
-			} else {
-				selectedName = null;
-				detail = null;
-			}
+			await selectFromUrl();
 		} catch (err) {
 			loadError = errText(err);
 			app.notify(loadError, 'err');
@@ -107,27 +104,30 @@
 		}
 	}
 
-	async function loadDetail(name: string) {
+	async function selectZone(zone: ZoneRef) {
+		const key = zoneKey(zone);
+		const request = ++detailRequest;
+		if (selectedKey !== key) detail = null;
 		detailLoading = true;
 		detailError = '';
 		try {
-			const res = await api.zone(name);
+			await setSelection(zone);
+			const res = await api.zone(zone);
+			if (request !== detailRequest || selectedKey !== key) return;
+			if (zoneKey(res.config) !== key) throw new Error('The returned zone scope does not match the selection.');
 			detail = res;
 			zonesHash = res.hash;
 			if (res.config.kind !== 'primary' && detailTab === 'dnssec') {
 				detailTab = 'records';
 			}
 		} catch (err) {
+			if (request !== detailRequest || selectedKey !== key) return;
+			detail = null;
 			detailError = errText(err);
 			app.notify(detailError, 'err');
 		} finally {
-			detailLoading = false;
+			if (request === detailRequest) detailLoading = false;
 		}
-	}
-
-	async function selectZone(name: string) {
-		selectedName = name;
-		await loadDetail(name);
 	}
 
 	async function refreshSummaryOnly() {
@@ -142,50 +142,54 @@
 		}
 	}
 
-	async function handleDetailUpdated(next: ZoneDetailResp) {
-		detail = next;
-		selectedName = next.config.name;
-		zonesHash = next.hash;
+	async function handleDetailUpdated(next: ZoneDetailResp, previousKey: string | null = zoneKey(next.config)) {
+		if (selectedKey === previousKey) {
+			detailRequest++;
+			detailLoading = false;
+			detailError = '';
+			detail = next;
+			zonesHash = next.hash;
+			await setSelection(next.config);
+		}
 		await refreshSummaryOnly();
 	}
 
 	async function handleZoneCreated(created: ZoneDetailResp) {
-		setTopTab('zones');
-		detail = created;
-		selectedName = created.config.name;
+		await setTopTab('zones');
 		detailTab = 'records';
-		zonesHash = created.hash;
-		await refreshSummaryOnly();
+		await handleDetailUpdated(created, selectedKey);
 	}
 
 	async function reloadCurrentZone() {
-		if (!selectedName) return;
-		await loadDetail(selectedName);
+		if (!detail) return;
+		await selectZone(detail.config);
 		await refreshSummaryOnly();
 	}
 
 	async function quickTransfer(z: ZoneSummary, e?: MouseEvent) {
 		e?.stopPropagation();
 		if (!canWrite) return;
-		quickBusy = { ...quickBusy, [z.name]: true };
+		const key = zoneKey(z);
+		quickBusy[key] = true;
 		try {
-			const res = await api.transferZone(z.name);
+			const res = await api.transferZone(z);
 			app.notify(`Transferred ${z.name} (serial ${res.serial})`);
 			await refreshSummaryOnly();
-			if (selectedName === z.name) await loadDetail(z.name);
+			if (selectedKey === key) await selectZone(z);
 		} catch (err) {
 			app.notify(errText(err), 'err');
 		} finally {
-			quickBusy = { ...quickBusy, [z.name]: false };
+			quickBusy[key] = false;
 		}
 	}
 
 	async function quickNotify(z: ZoneSummary, e?: MouseEvent) {
 		e?.stopPropagation();
 		if (!canWrite) return;
-		quickBusy = { ...quickBusy, [z.name]: true };
+		const key = zoneKey(z);
+		quickBusy[key] = true;
 		try {
-			const res = await api.notifyZone(z.name);
+			const res = await api.notifyZone(z);
 			const failed = res.sent.filter((s) => !s.ok).length;
 			app.notify(
 				res.sent.length === 0
@@ -195,41 +199,39 @@
 						: `NOTIFY sent for ${z.name} (${res.sent.length} target${res.sent.length === 1 ? '' : 's'})`,
 				failed ? 'err' : 'ok'
 			);
-			if (selectedName === z.name) await loadDetail(z.name);
+			if (selectedKey === key) await selectZone(z);
 		} catch (err) {
 			app.notify(errText(err), 'err');
 		} finally {
-			quickBusy = { ...quickBusy, [z.name]: false };
+			quickBusy[key] = false;
 		}
 	}
 
-	async function deleteZone(name: string, e?: MouseEvent) {
+	async function deleteZone(zone: ZoneRef, e?: MouseEvent) {
 		e?.stopPropagation();
 		if (!canWrite) return;
+		const key = zoneKey(zone);
+		const name = zoneLabel(zone);
 		if (!confirm(`Delete zone "${name}"? Warren will stop serving authoritative answers for this zone.`)) return;
-		quickBusy = { ...quickBusy, [name]: true };
+		quickBusy[key] = true;
 		try {
-			const res = await api.deleteZone(name);
+			const res = await api.deleteZone(zone);
 			zonesHash = res.hash;
 			app.notify(`Deleted zone ${name}`);
-			if (selectedName === name) {
-				selectedName = null;
+			if (selectedKey === key) {
 				detail = null;
+				await setSelection(null);
 			}
 			await loadList();
 		} catch (err) {
 			app.notify(errText(err), 'err');
 		} finally {
-			quickBusy = { ...quickBusy, [name]: false };
+			quickBusy[key] = false;
 		}
 	}
 
-	let initialLoaded = false;
-	$effect(() => {
-		if (!initialLoaded) {
-			initialLoaded = true;
-			void loadList();
-		}
+	afterNavigate(({ shallow }) => {
+		if (!shallow) void loadList();
 	});
 </script>
 
@@ -297,18 +299,19 @@
 				<div class="card text-sm text-muted">Loading zones…</div>
 			{:else if filteredZones.length}
 				<div class="space-y-2">
-					{#each filteredZones as z (z.name)}
-						{@const isSelected = selectedName === z.name}
-						{@const isBusy = !!quickBusy[z.name]}
+					{#each filteredZones as z (zoneKey(z))}
+						{@const key = zoneKey(z)}
+						{@const isSelected = selectedKey === key}
+						{@const isBusy = !!quickBusy[key]}
 						<div
 							role="button"
 							tabindex="0"
 							aria-pressed={isSelected}
-							onclick={() => selectZone(z.name)}
+							onclick={() => selectZone(z)}
 							onkeydown={(e) => {
-								if (e.key === 'Enter' || e.key === ' ') {
+								if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
 									e.preventDefault();
-									selectZone(z.name);
+									selectZone(z);
 								}
 							}}
 							class="w-full cursor-pointer rounded-xl border p-3.5 text-left transition {isSelected
@@ -329,12 +332,9 @@
 												{z.dnssec_signed ? 'DNSSEC Signed' : z.dnssec_enabled ? 'DNSSEC Pending' : 'DNSSEC Off'}
 											</span>
 										{/if}
-										{#if scopeBadge(z)}
-											{@const scope = scopeBadge(z)!}
-											<span class="chip bg-violet/12 text-violet font-mono" title={scope.title} data-testid="zone-scope-chip">
-												{scope.label}
-											</span>
-										{/if}
+										<span class="chip max-w-full whitespace-normal break-all bg-violet/12 text-violet font-mono" data-testid="zone-scope-chip">
+											{zoneScope(z)}
+										</span>
 									</div>
 								</div>
 								<span class="shrink-0 font-mono text-[11px] tabular-nums text-muted" title="SOA serial">
@@ -381,7 +381,7 @@
 										type="button"
 										class="ml-auto text-xs text-muted hover:text-block disabled:opacity-50"
 										disabled={isBusy}
-										onclick={(e) => deleteZone(z.name, e)}
+										onclick={(e) => deleteZone(z, e)}
 									>
 										Delete
 									</button>
@@ -409,7 +409,8 @@
 			{:else if detailError && !detail}
 				<div class="card border-block/50 text-sm text-block">{detailError}</div>
 			{:else if detail}
-				{@const summary = zones.find((z) => z.name === detail?.config.name)}
+				{@const key = zoneKey(detail.config)}
+				{@const summary = zones.find((z) => zoneKey(z) === key)}
 				<div class="card space-y-4">
 					<!-- Zone detail header -->
 					<div class="flex flex-wrap items-start justify-between gap-3">
@@ -425,12 +426,9 @@
 										{detail.dnssec.needs_resign ? 'DNSSEC · Re-sign needed' : 'DNSSEC Signed'}
 									</span>
 								{/if}
-								{#if scopeBadge(detail.config)}
-									{@const scope = scopeBadge(detail.config)!}
-									<span class="chip bg-violet/12 text-violet font-mono" title={scope.title}>
-										{scope.label}
-									</span>
-								{/if}
+								<span class="chip max-w-full whitespace-normal break-all bg-violet/12 text-violet font-mono">
+									{zoneScope(detail.config)}
+								</span>
 							</div>
 							<p class="text-xs text-muted">
 								Serial <span class="font-mono text-fg">{detail.serial}</span> ·
@@ -448,7 +446,7 @@
 									<button
 										type="button"
 										class="btn text-xs"
-										disabled={!!quickBusy[detail.config.name]}
+										disabled={!!quickBusy[key]}
 										onclick={() => quickTransfer(summary)}
 									>
 										↻ Pull now
@@ -458,7 +456,7 @@
 									<button
 										type="button"
 										class="btn text-xs"
-										disabled={!!quickBusy[detail.config.name]}
+										disabled={!!quickBusy[key]}
 										onclick={() => quickNotify(summary)}
 									>
 										Send NOTIFY
@@ -467,8 +465,8 @@
 								<button
 									type="button"
 									class="btn-danger text-xs"
-									disabled={!!quickBusy[detail.config.name]}
-									onclick={() => detail && deleteZone(detail.config.name)}
+									disabled={!!quickBusy[key]}
+									onclick={() => detail && deleteZone(detail.config)}
 								>
 									Delete
 								</button>
@@ -509,13 +507,15 @@
 						{/if}
 					</div>
 
-					{#if detailTab === 'records'}
-						<ZoneRecordsTab {detail} {canWrite} onupdate={handleDetailUpdated} />
-					{:else if detailTab === 'settings'}
-						<ZoneSettingsTab {detail} {tsigKeys} {canWrite} onupdate={handleDetailUpdated} onreload={reloadCurrentZone} />
-					{:else if detailTab === 'dnssec' && detail.config.kind === 'primary'}
-						<ZoneDnssecTab {detail} {canWrite} onupdate={handleDetailUpdated} onreload={reloadCurrentZone} />
-					{/if}
+					{#key key}
+						{#if detailTab === 'records'}
+							<ZoneRecordsTab {detail} {canWrite} onupdate={handleDetailUpdated} />
+						{:else if detailTab === 'settings'}
+							<ZoneSettingsTab {detail} {tsigKeys} {canWrite} onupdate={handleDetailUpdated} onreload={reloadCurrentZone} />
+						{:else if detailTab === 'dnssec' && detail.config.kind === 'primary'}
+							<ZoneDnssecTab {detail} {canWrite} onupdate={handleDetailUpdated} onreload={reloadCurrentZone} />
+						{/if}
+					{/key}
 				</div>
 			{:else}
 				<div class="card py-12 text-center text-sm text-muted">

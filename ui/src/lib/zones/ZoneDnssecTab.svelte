@@ -3,7 +3,7 @@
 	import { fmtAgo, fmtDateTime } from '#lib/format.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type { DnssecAlgorithm, DnssecKeyRole, ZoneConfig, ZoneDetailResp, ZoneDnssecStatus } from '#lib/types.ts';
-	import { copyText, digestTypeLabel, DNSSEC_ALGORITHMS, dnssecAlgorithmLabel } from '#lib/zones.ts';
+	import { copyText, digestTypeLabel, DNSSEC_ALGORITHMS, dnssecAlgorithmLabel, zoneKey, zoneLabel } from '#lib/zones.ts';
 	import Modal from '#lib/components/Modal.svelte';
 
 	let {
@@ -56,7 +56,7 @@
 
 	let syncedKey = $state('');
 	$effect(() => {
-		const key = `${detail.config.name}|${detail.hash}|${detail.config.dnssec.enabled}|${detail.config.dnssec.algorithm}`;
+		const key = `${zoneKey(detail.config)}|${detail.hash}|${detail.config.dnssec.enabled}|${detail.config.dnssec.algorithm}`;
 		if (key !== syncedKey) {
 			syncedKey = key;
 			hydrate(detail);
@@ -91,11 +91,11 @@
 		};
 		saving = true;
 		try {
-			const updated = await api.updateZone(detail.config.name, {
+			const updated = await api.updateZone(detail.config, {
 				hash: detail.hash,
 				zone: nextZone
 			});
-			syncedKey = `${updated.config.name}|${updated.hash}|${updated.config.dnssec.enabled}|${updated.config.dnssec.algorithm}`;
+			syncedKey = `${zoneKey(updated.config)}|${updated.hash}|${updated.config.dnssec.enabled}|${updated.config.dnssec.algorithm}`;
 			hydrate(updated);
 			onupdate(updated);
 			app.notify(
@@ -116,7 +116,7 @@
 		if (!canWrite) return;
 		actionBusy = true;
 		try {
-			const nextStatus = await api.signZone(detail.config.name);
+			const nextStatus = await api.signZone(detail.config);
 			onupdate({ ...detail, dnssec: nextStatus });
 			await onreload();
 			app.notify(`Re-signed ${detail.config.name}`);
@@ -136,7 +136,7 @@
 		if (!canWrite) return;
 		actionBusy = true;
 		try {
-			const nextStatus = await api.rolloverZoneDnssec(detail.config.name, rolloverKind);
+			const nextStatus = await api.rolloverZoneDnssec(detail.config, rolloverKind);
 			onupdate({ ...detail, dnssec: nextStatus });
 			rolloverModalOpen = false;
 			await onreload();
@@ -385,14 +385,14 @@
 		{#if rolloverKind === 'zsk'}
 			<p>
 				Rolling the <strong>ZSK (Zone Signing Key)</strong> generates a new ZSK for
-				<span class="font-mono">{detail.config.name}</span>, moves the previous active ZSK to <span class="font-mono">retiring</span>,
+				<span class="font-mono">{zoneLabel(detail.config)}</span>, moves the previous active ZSK to <span class="font-mono">retiring</span>,
 				and re-signs the zone.
 			</p>
 			<p class="text-xs text-muted">No registrar DS record update is required for a ZSK rollover.</p>
 		{:else}
 			<p>
 				Rolling the <strong>KSK (Key Signing Key)</strong> generates a new KSK for
-				<span class="font-mono">{detail.config.name}</span>, marks the previous KSK as <span class="font-mono">retiring</span>,
+				<span class="font-mono">{zoneLabel(detail.config)}</span>, marks the previous KSK as <span class="font-mono">retiring</span>,
 				and publishes new <span class="font-mono">DS</span> records.
 			</p>
 			<p class="rounded-lg border border-warn/50 bg-warn/10 p-2.5 text-xs text-warn">
