@@ -115,11 +115,11 @@ impl PluginLogSink for LogSink {
     }
 }
 
-pub(crate) fn start_log(
+pub(crate) fn prepare_log(
     p: Arc<super::runtime::Loaded>,
     hot: &HotPlugin,
     state_dir: &std::path::Path,
-) -> (Arc<dyn PluginLogSink>, tokio::task::JoinHandle<()>) {
+) -> (Arc<dyn PluginLogSink>, impl Future<Output = ()> + use<>) {
     let cfg = hot.cfg.hooks.log.clone();
     let (tx, mut rx) = mpsc::channel::<TaggedEvent>(cfg.queue);
     let pending = Arc::new(Pending {
@@ -132,18 +132,19 @@ pub(crate) fn start_log(
         dropped: Default::default(),
         pending: pending.clone(),
     });
-    let mut spool = (cfg.spool_max_mb > 0).then(|| {
-        super::spool::Spool::open(
-            &hot.cfg.name,
-            state_dir
-                .join("plugins")
-                .join(&hot.cfg.name)
-                .join("log-spool.jsonl"),
-            cfg.spool_max_mb << 20,
-        )
-    });
-    let task = bg_runtime().spawn(async move {
+    let state_dir = state_dir.to_owned();
+    let worker = async move {
         let Some(hot) = p.v2() else { return };
+        let mut spool = (cfg.spool_max_mb > 0).then(|| {
+            super::spool::Spool::open(
+                &hot.cfg.name,
+                state_dir
+                    .join("plugins")
+                    .join(&hot.cfg.name)
+                    .join("log-spool.jsonl"),
+                cfg.spool_max_mb << 20,
+            )
+        });
         let mut buf: Vec<TaggedEvent> = Vec::with_capacity(cfg.batch_size);
         let flush = Duration::from_millis(cfg.flush_ms);
         let retry = Duration::from_secs(cfg.spool_retry_secs.max(1));
@@ -233,14 +234,15 @@ pub(crate) fn start_log(
                             _ => e,
                         };
                         tracing::warn!(target: "warren::plugin", plugin = %hot.cfg.name, "log.batch of {n} events failed (dropped): {why}");
-                        warren_observability::metrics::global().plugin_log_failed(&hot.cfg.name, n as u64);
+                        warren_observability::metrics::global()
+                            .plugin_log_failed(&hot.cfg.name, n as u64);
                     }
                 }
             }
             pending.events.fetch_sub(n as u64, Ordering::Relaxed);
         }
-    });
-    (sink, task)
+    };
+    (sink, worker)
 }
 
 pub(crate) fn start_events(p: Arc<super::runtime::Loaded>) -> tokio::task::JoinHandle<()> {

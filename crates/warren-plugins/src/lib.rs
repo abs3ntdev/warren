@@ -209,15 +209,22 @@ impl PluginManager {
         )
     }
 
-    fn withdraw(&self, old: Publications, keep: &Publications) {
-        if old.rules != keep.rules
-            && let Some(provider) = old.rules
+    // Another plugin may already have claimed the name earlier in this apply.
+    fn withdraw(&self, old: Publications, state: &ManagerState) {
+        if let Some(provider) = old.rules
+            && !state
+                .published
+                .values()
+                .any(|p| p.rules.as_ref() == Some(&provider))
         {
             self.store.sink(&provider).publish(vec![]);
             self.statuses.remove(&provider);
         }
-        if old.list != keep.list
-            && let Some(list) = old.list
+        if let Some(list) = old.list
+            && !state
+                .published
+                .values()
+                .any(|p| p.list.as_ref() == Some(&list))
         {
             if let Some(sink) = self.list_sink.lock().unwrap().clone() {
                 sink.set_plugin_list(&list, &blocklist::ListData::default());
@@ -258,10 +265,7 @@ impl PluginManager {
             futures::future::join_all(stopping.into_iter().map(Running::stop)).await;
         }
         for n in gone {
-            self.withdraw(
-                state.published.remove(&n).unwrap(),
-                &Publications::default(),
-            );
+            self.withdraw(state.published.remove(&n).unwrap(), &state);
             state.load_errors.remove(&n);
             if let Some(b) = self.group_sink.lock().unwrap().as_ref() {
                 b.set_dynamic(&n, Default::default());
@@ -288,7 +292,6 @@ impl PluginManager {
             let sink = self.store.sink(&pname);
             let list_sink = self.list_sink.lock().unwrap().clone();
             if first {
-                let owned = state.published.entry(cfg.name.clone()).or_default();
                 let cached = Publications {
                     rules: cfg.hooks.rules.as_ref().map(|_| pname.clone()),
                     list: cfg
@@ -298,7 +301,9 @@ impl PluginManager {
                         .and(list_sink.as_ref())
                         .map(|_| cfg.blocklist_name()),
                 };
-                self.withdraw(std::mem::replace(owned, cached), owned);
+                if let Some(old) = state.published.insert(cfg.name.clone(), cached) {
+                    self.withdraw(old, &state);
+                }
             }
             if first
                 && cfg.hooks.blocklist.is_some()
@@ -339,34 +344,44 @@ impl PluginManager {
                     let inst = Arc::new(inst);
                     tracing::info!(plugin = %name, sha256 = %inst.sha256(), api = inst.api(), "plugin loaded");
                     state.load_errors.remove(name);
-                    // Only after load succeeds: stop & await the previous instance's tasks
-                    // before starting new ones (no races on spool, status, or disk caches)
-                    // and clean up any renamed/removed provider, blocklist, group, or spool state.
-                    if let Some(prev) = state.running.remove(name) {
+                    // Swap directly to the new bounded queue. Its worker must not open
+                    // the spool until the previous generation finishes draining.
+                    let (log, worker) = inst
+                        .v2()
+                        .filter(|h| h.exports.log || h.exports.log_ext)
+                        .map(|h| bg::prepare_log(inst.clone(), h, &self.state_dir))
+                        .unzip();
+                    let next = Running {
+                        instance: inst.clone(),
+                        task: None,
+                        log_task: None,
+                        bg: vec![],
+                        log,
+                    };
+                    if let Some(prev) = state.running.insert(name.to_string(), next) {
                         self.sync_logs(&state);
                         prev.stop().await;
-                        let new_has_spool = inst
-                            .v2()
-                            .is_some_and(|h| h.exports.log || h.exports.log_ext)
-                            && cfg.hooks.log.spool_max_mb > 0;
-                        if !new_has_spool {
+                        if worker.is_none() || cfg.hooks.log.spool_max_mb == 0 {
                             spool::remove(name);
                         }
                     }
-                    let owned = state.published.entry(cfg.name.clone()).or_default();
                     let live = Publications {
                         rules: inst.has_rules().then(|| pname.clone()),
                         list: (list_sink.is_some()
                             && inst.v2().is_some_and(|h| h.exports.blocklist))
                         .then(|| cfg.blocklist_name()),
                     };
-                    self.withdraw(std::mem::replace(owned, live), owned);
+                    if let Some(old) = state.published.insert(cfg.name.clone(), live) {
+                        self.withdraw(old, &state);
+                    }
                     if (!inst.has_rules() || !cfg.hooks.rules.as_ref().is_some_and(|r| r.groups))
                         && let Some(b) = self.group_sink.lock().unwrap().as_ref()
                     {
                         b.set_dynamic(name, Default::default());
                     }
-                    let task = if inst.has_rules() {
+                    let running = state.running.get_mut(name).unwrap();
+                    running.log_task = worker.map(|w| bg::bg_runtime().spawn(w));
+                    running.task = if inst.has_rules() {
                         if !first || cfg.hooks.rules.is_none() {
                             self.statuses.register(&pname);
                         }
@@ -387,17 +402,9 @@ impl PluginManager {
                     } else {
                         None
                     };
-                    let mut bgt = vec![];
-                    let mut log = None;
-                    let mut log_task = None;
                     if let Some(h) = inst.v2() {
-                        if h.exports.log || h.exports.log_ext {
-                            let (s, t) = bg::start_log(inst.clone(), h, &self.state_dir);
-                            log = Some(s);
-                            log_task = Some(t);
-                        }
                         if h.exports.events {
-                            bgt.push(bg::start_events(inst.clone()));
+                            running.bg.push(bg::start_events(inst.clone()));
                         }
                         if h.exports.blocklist {
                             match &list_sink {
@@ -407,7 +414,7 @@ impl PluginManager {
                                             &cfg.blocklist_name(),
                                         ));
                                     }
-                                    bgt.push(bg::bg_runtime().spawn(blocklist::run(
+                                    running.bg.push(bg::bg_runtime().spawn(blocklist::run(
                                         inst.clone(),
                                         ls.clone(),
                                         self.list_cache_for(cfg),
@@ -420,16 +427,6 @@ impl PluginManager {
                             }
                         }
                     }
-                    state.running.insert(
-                        name.to_string(),
-                        Running {
-                            instance: inst,
-                            task,
-                            log_task,
-                            bg: bgt,
-                            log,
-                        },
-                    );
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");

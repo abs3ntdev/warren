@@ -400,6 +400,18 @@ async fn cached_rules_follow_failed_first_load_rename_and_disable() {
     server.plugins.apply(&cfg.plugins).await;
     assert_eq!(lookup().as_deref(), Some("renamed"));
     assert!(server.providers.get("plugin:owner").is_none());
+    // Give the name to another plugin, then reclaim it from cache before that
+    // plugin is processed. Neither guest can refresh to hide a late withdrawal.
+    let mut previous = cfg.plugins[0].clone();
+    previous.name = "previous".into();
+    server.plugins.apply(std::slice::from_ref(&previous)).await;
+    previous.hooks.rules.as_mut().unwrap().provider = None;
+    server
+        .plugins
+        .apply(&[cfg.plugins[0].clone(), previous])
+        .await;
+    assert_eq!(lookup().as_deref(), Some("renamed"));
+    assert_eq!(server.providers.get("renamed").unwrap().state, "stale");
     cfg.plugins[0].enabled = false;
     server.plugins.apply(&cfg.plugins).await;
     assert!(lookup().is_none());

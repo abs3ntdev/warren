@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -142,6 +142,23 @@ pub(crate) struct State {
     plugin: Arc<PluginEnv>,
 }
 
+type KvCache = Mutex<Option<BTreeMap<String, String>>>;
+
+// Replacement init can read KV while the previous instance still has batches to
+// flush. Serialize both generations' reads and writes on the same live cache.
+fn shared_kv(path: &Path) -> Arc<KvCache> {
+    static LIVE: LazyLock<Mutex<BTreeMap<PathBuf, Weak<KvCache>>>> =
+        LazyLock::new(Default::default);
+    let mut live = LIVE.lock().unwrap();
+    if let Some(kv) = live.get(path).and_then(Weak::upgrade) {
+        return kv;
+    }
+    live.retain(|_, kv| kv.strong_count() != 0);
+    let kv = Arc::new(Mutex::new(None));
+    live.insert(path.to_owned(), Arc::downgrade(&kv));
+    kv
+}
+
 /// Per-plugin environment shared by all calls and instances.
 pub struct PluginEnv {
     pub name: String,
@@ -149,7 +166,7 @@ pub struct PluginEnv {
     pub base_dir: PathBuf,
     pub kv_file: Option<PathBuf>,
     /// In-memory kv (loaded once, written through to `kv_file`), shared by every instance.
-    kv: Mutex<Option<BTreeMap<String, String>>>,
+    kv: Arc<KvCache>,
 }
 
 impl WasiView for State {
@@ -503,15 +520,16 @@ impl host::Host for State {
 
 impl PluginEnv {
     pub(crate) fn new(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Self {
+        let kv_file = cfg
+            .capabilities
+            .kv
+            .then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json"));
         Self {
             name: cfg.name.clone(),
             secrets: cfg.secrets.clone(),
             base_dir: base_dir.to_path_buf(),
-            kv_file: cfg
-                .capabilities
-                .kv
-                .then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
-            kv: Mutex::new(None),
+            kv: kv_file.as_deref().map(shared_kv).unwrap_or_default(),
+            kv_file,
         }
     }
 
@@ -1497,6 +1515,7 @@ mod tests {
         std::fs::remove_dir(path).unwrap();
         std::fs::write(path, br#"{"old":"1"}"#).unwrap();
         put().unwrap();
+        drop(env);
         let fresh = PluginEnv::new(&cfg, &dir, &dir);
         assert_eq!(fresh.kv_keys(""), ["new", "old"]);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1516,7 +1535,7 @@ mod tests {
             secrets: Default::default(),
             base_dir: dir.clone(),
             kv_file: Some(blocker.join("kv.json")),
-            kv: Mutex::new(None),
+            kv: Default::default(),
         };
         // Finish the initial read first so this exercises a write failure, not a read failure.
         assert_eq!(env.kv_get("k"), None);
@@ -1717,7 +1736,7 @@ mod tests {
             secrets: Default::default(),
             base_dir: root.clone(),
             kv_file: Some(kv_file.clone()),
-            kv: Mutex::new(None),
+            kv: Default::default(),
         };
         env.kv_update(|m| {
             m.insert("token".into(), "secret".into());
