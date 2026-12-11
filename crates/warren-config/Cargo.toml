@@ -15,6 +15,7 @@ idna.workspace = true
 ipnet.workspace = true
 jiff.workspace = true
 jsonc-parser.workspace = true
+libc.workspace = true
 psl.workspace = true
 rustls-pki-types.workspace = true
 schemars.workspace = true

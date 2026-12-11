@@ -4218,6 +4218,7 @@ dependencies = [
  "ipnet",
  "jiff",
  "jsonc-parser",
+ "libc",
  "psl",
  "rustls-pki-types",
  "schemars",

@@ -259,9 +259,32 @@ impl Drop for Temp {
     }
 }
 
-/// Undo only successful operations, in reverse order. Same-directory links
-/// preserve original bytes, modes and ownership without allocating on rollback.
-/// Drop after a successful reload to discard the links.
+// Protected hard links can deny linking a readable file owned by another user.
+#[cfg(unix)]
+fn copy_backup(dest: &Path, prior: PathBuf) -> Result<Temp> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // The path could have changed since symlink_metadata. Don't follow a link
+    // or block on a FIFO, and check the opened file before copying any bytes.
+    let mut src = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dest)?;
+    anyhow::ensure!(src.metadata()?.is_file(), "not a regular config file");
+    let mut out = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&prior)?;
+    let backup = Temp(prior);
+    std::io::copy(&mut src, &mut out)?;
+    out.sync_all()?;
+    Ok(backup)
+}
+
+/// Undo only successful operations, in reverse order. Prefer same-directory
+/// links to preserve mode and ownership; copied backups stay private.
+/// Drop after a successful reload to discard the backups.
 pub struct DiskBackup {
     originals: Vec<(PathBuf, Option<Temp>)>,
     _lock: fs::File,
@@ -272,8 +295,14 @@ impl DiskBackup {
         let prior = dest.with_file_name(format!(".warren-old-{}", random_hex(12)));
         let old = match fs::hard_link(dest, &prior) {
             Ok(()) => Some(Temp(prior)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tmp.is_some() => None,
-            Err(e) => return Err(e.into()),
+            Err(e) => match fs::symlink_metadata(dest) {
+                #[cfg(unix)]
+                Ok(m) if m.is_file() => Some(copy_backup(dest, prior)?),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound && tmp.is_some() => {
+                    None
+                }
+                _ => return Err(e.into()),
+            },
         };
         match tmp {
             Some(t) => fs::rename(&t.0, dest)?,
@@ -728,6 +757,37 @@ mod tests {
                 && d.join("keep.txt").exists()
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_backup_is_private_and_never_follows_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("warren-backup-{}", random_hex(8)));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("warren.jsonc");
+        let prior = dir.join("backup");
+        fs::write(&file, "original").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let backup = copy_backup(&file, prior.clone()).unwrap();
+        fs::write(&file, "changed").unwrap();
+        assert_eq!(fs::read(&prior).unwrap(), b"original");
+        assert_eq!(
+            fs::metadata(&prior).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(backup);
+        assert!(!prior.exists());
+
+        let link = dir.join("link");
+        symlink(&file, &link).unwrap();
+        assert!(copy_backup(&link, prior.clone()).is_err());
+        assert!(!prior.exists());
+        assert!(copy_backup(&file, link.clone()).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&file).unwrap(), b"changed");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
