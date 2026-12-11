@@ -31,7 +31,8 @@
 	let enabled = $state(true);
 	let defaultTtl = $state(300);
 	let filePath = $state('');
-	let soa = $state<ZoneSoaConfig>(defaultSoa(''));
+	let baseSoa = defaultSoa('');
+	let soa = $state<ZoneSoaConfig>({ ...baseSoa });
 	let soaTtlStr = $state('');
 	let primaries = $state<string[]>([]);
 	let primaryTsig = $state('');
@@ -65,8 +66,8 @@
 		enabled = c.enabled;
 		defaultTtl = c.default_ttl;
 		filePath = c.file ?? '';
-		const baseSoa = c.soa ? { ...c.soa } : defaultSoa(c.name);
-		soa = baseSoa;
+		baseSoa = c.soa ?? defaultSoa(c.name);
+		soa = { ...baseSoa };
 		soaTtlStr = baseSoa.ttl != null ? String(baseSoa.ttl) : '';
 		primaries = c.primaries.length ? [...c.primaries] : [''];
 		primaryTsig = c.primary_tsig ?? '';
@@ -158,18 +159,6 @@
 			enabled,
 			default_ttl: Number(defaultTtl),
 			file: filePath.trim() || null,
-			soa: isPrimary
-				? {
-						mname: soa.mname.trim(),
-						rname: soa.rname.trim(),
-						serial: Number(soa.serial),
-						refresh: Number(soa.refresh),
-						retry: Number(soa.retry),
-						expire: Number(soa.expire),
-						minimum: Number(soa.minimum),
-						ttl: parsedSoaTtl
-					}
-				: null,
 			primaries: isPrimary ? [] : cleanPrimaries,
 			primary_tsig: isSecondary ? primaryTsig.trim() || null : null,
 			allow_transfer: isPrimary || isSecondary ? cleanAcl(allowTransfer) : [],
@@ -178,6 +167,13 @@
 			views: parsedViews,
 			clients: parsedClients
 		};
+
+		// Display defaults must not become inline seeds for a file-backed zone.
+		if (isPrimary) {
+			const edited = { ...soa, mname: soa.mname.trim(), rname: soa.rname.trim(), ttl: parsedSoaTtl };
+			const fields = Object.keys(edited) as (keyof ZoneSoaConfig)[];
+			if (fields.some((k) => edited[k] !== (baseSoa[k] ?? null))) nextZone.soa = edited;
+		}
 
 		const previousKey = zoneKey(detail.config);
 		saving = true;

@@ -1,3 +1,5 @@
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test, expect } from './fixtures';
 
 test('a minimal primary opens with server defaults and stays editable after saving', async ({ page, real }) => {
@@ -10,18 +12,25 @@ test('a minimal primary opens with server defaults and stays editable after savi
 	const ttl = details.getByLabel('Default TTL (seconds)');
 	await expect(ttl).toHaveValue('3600');
 	await ttl.fill('601');
-	await details.getByRole('button', { name: 'Save settings' }).click();
+	const save = details.getByRole('button', { name: 'Save settings' });
+	await save.click();
 	await expect(details).toContainText('Default TTL 601s');
+	expect((await real.api('/zones/minimal.test')).config.soa).toBeUndefined();
+	await details.getByLabel('SOA TTL (s)').fill('120');
+	await save.click();
+	await expect(save).toBeDisabled();
 	await details.getByRole('tab', { name: 'DNSSEC' }).click();
 	await expect(details.getByLabel('Signature validity (days)')).toHaveValue('14');
-	expect((await real.api('/zones/minimal.test')).config.default_ttl).toBe(601);
+	expect((await real.api('/zones/minimal.test')).config).toMatchObject({ default_ttl: 601, soa: { ttl: 120 } });
 });
 
 test('same-apex selection survives reload and edits and deletes only the chosen scope', async ({ page, real }) => {
 	const name = 'split.test';
 	const clients = ['198.51.100.0/24'];
 	const original = await real.api('/zones', 'POST', { zone: { name, default_ttl: 600 } });
-	await real.api('/zones', 'POST', { zone: { name, views: ['office'], clients, default_ttl: 900 } });
+	const file = join(real.dir, 'office.zone');
+	await writeFile(file, '@ 900 IN SOA ns.split.test. admin.split.test. 41 3600 600 604800 300\n');
+	await real.api('/zones', 'POST', { zone: { name, file, views: ['office'], clients, default_ttl: 900 } });
 	await page.goto(real.base + '/zones?zone=split.test');
 	const cards = page.getByTestId('zone-card').filter({ hasText: name });
 	await expect(cards).toHaveCount(2);
@@ -45,6 +54,8 @@ test('same-apex selection survives reload and edits and deletes only the chosen 
 	await expect(details).toContainText('Default TTL 901s');
 	const scoped = await real.api('/zones/split.test?key=' + encodeURIComponent('split.test|office|198.51.100.0/24'));
 	expect(scoped.config).toMatchObject({ views: ['office'], clients, default_ttl: 901 });
+	expect(scoped.config.soa).toBeUndefined();
+	expect(scoped.serial).toBe(42);
 	expect(scoped.live_records).toContainEqual(expect.objectContaining({ value: '192.0.2.23' }));
 
 	let confirmation = '';
