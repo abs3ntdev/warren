@@ -13,6 +13,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::edit::{self, Sel};
 use super::{ApiError, ApiResponse, ApiResult, AppState, files_hash, modify, ok};
@@ -27,7 +28,7 @@ use warren_zones::bind::{
 };
 use warren_zones::dnssec::{self, ZoneDnssecStatus};
 use warren_zones::tsig::TsigKeyMeta;
-use warren_zones::update::write_zone_file_with_anames_atomic;
+use warren_zones::update::{persist_primary, write_zone_file_content_atomic};
 use warren_zones::{
     AnameTarget, CanonicalName, ZoneData, ZoneEvent, ZoneStore, ZoneSyncStatus, canonical_name,
     next_serial, parse_fqdn, zone_key,
@@ -817,6 +818,200 @@ pub async fn delete(
     })
 }
 
+// set_section edits exactly one fragment. Replace just that file, so a failure
+// cannot leave a partially rewritten directory or disturb unrelated sources.
+struct ZoneConfigEdit {
+    path: PathBuf,
+    old: BTreeMap<String, String>,
+    new: BTreeMap<String, String>,
+}
+
+fn prepare_zone_edit(
+    server: &Server,
+    old: &ZoneData,
+    next: &mut ZoneData,
+) -> ApiResult<Option<ZoneConfigEdit>> {
+    let Some(path) = &server.config_path else {
+        // Without an editable config, keep the original inline seed metadata so
+        // persistence still marks a snapshot after deleting the last inline RR.
+        next.config.clone_from(&old.config);
+        return Ok(None);
+    };
+    if old.config.soa.is_some()
+        && let Some(rr) = next.soa_record()
+        && let RData::SOA(soa) = &rr.data
+    {
+        next.config.soa = Some(soa_to_config(soa, Some(rr.ttl), next.config.default_ttl));
+    }
+    // Check the effective source even for mutations that only write the BIND file.
+    let (effective, mut files) = warren_config::Config::load_for_edit(path)
+        .map_err(|e| ApiError::conflict(format!("invalid config: {e:#}")))?;
+    let key = old.zone_key();
+    let pos = effective
+        .zones
+        .iter()
+        .position(|z| zone_key(z) == key)
+        .ok_or_else(|| ApiError::conflict("zone removed from config"))?;
+    if effective.zones[pos] != old.config {
+        return Err(ApiError::conflict(
+            "zone config changed; reload before editing",
+        ));
+    }
+    if next.config == old.config {
+        return Ok(None);
+    }
+
+    // A node-local file or seed can be a partial override. Don't materialize it
+    // in shared JSONC: like a server without a config path, persist the complete
+    // snapshot against the original seeds instead.
+    let local = files.remove(warren_config::LOCAL_FILE);
+    if let Some(text) = &local {
+        let overlay: serde_json::Value =
+            warren_config::parse_jsonc(text, warren_config::LOCAL_FILE)?;
+        if overlay["zones"].as_array().is_some_and(|zones| {
+            zones.iter().any(|z| {
+                z["name"] == old.config.name
+                    && ["file", "soa", "records"]
+                        .iter()
+                        .any(|k| z.get(k).is_some())
+            })
+        }) {
+            next.config.clone_from(&old.config);
+            return Ok(None);
+        }
+    }
+
+    // Named overlays preserve the shared array's order and only append new
+    // names. Edit the raw array, not the path-resolved or merged zone list.
+    let source = edit::locate(&files, &[Sel::Key("zones")])
+        .ok_or_else(|| ApiError::conflict("missing shared zones"))?;
+    let mut raw: serde_json::Value = warren_config::parse_jsonc(&files[&source], &source)?;
+    let zone = raw["zones"]
+        .get_mut(pos)
+        .filter(|z| z["name"] == old.config.name)
+        .ok_or_else(|| ApiError::bad_request("zones split across files; edit them by hand"))?;
+    if next.config.soa != old.config.soa {
+        zone["soa"] = serde_json::to_value(&next.config.soa).context("serializing SOA")?;
+    }
+    if next.config.records != old.config.records {
+        zone["records"] =
+            serde_json::to_value(&next.config.records).context("serializing records")?;
+    }
+    let mut new = edit::set_section(&files, &[], "zones", &raw["zones"])
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    if let Some(text) = local {
+        new.insert(warren_config::LOCAL_FILE.into(), text);
+    }
+    let validated = edit::validate(&new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let base = warren_plugins::base_dir(Some(path));
+    super::Auth::with_state_dir(&validated.api, &base, Some(&validated.server.state_dir))
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Some(ZoneConfigEdit {
+        path: if path.is_dir() {
+            path.join(&source)
+        } else {
+            path.clone()
+        },
+        old: BTreeMap::from([files
+            .remove_entry(&source)
+            .context("missing original zone config")?]),
+        new: BTreeMap::from([new
+            .remove_entry(&source)
+            .context("missing edited zone config")?]),
+    }))
+}
+
+async fn commit_file_zone(
+    state: &AppState,
+    old: &ZoneData,
+    mut next: ZoneData,
+) -> ApiResult<ApiResponse> {
+    let server = &state.server;
+    let _guard = server.sync.write_lock.lock().await;
+    let store = server.resolver.zones();
+    let key = old.zone_key();
+    let path = old.config.file.as_deref().context("missing primary file")?;
+    let config = prepare_zone_edit(server, old, &mut next)?;
+    if next.config.dnssec.enabled {
+        let keys = dnssec::load_or_generate_keys(
+            &next.apex,
+            &next.config.dnssec,
+            &server.resolver.config().server.state_dir,
+        )
+        .map_err(ApiError::internal)?;
+        next.dnssec_records = dnssec::sign_zone(&next, &keys, now_unix())
+            .map_err(ApiError::internal)?
+            .dnssec_records;
+    }
+    // UPDATE uses the same store lock. Don't overwrite a newer snapshot if a
+    // concurrent writer won while we parsed, validated or signed this one.
+    let (published, backup) = store.mutate_zone_by_key_with_persist(
+        &key,
+        |current| {
+            if !current.is_some_and(|z| std::ptr::eq(z, old)) {
+                return Err(ApiError::conflict("zone changed; retry the edit"));
+            }
+            let original =
+                std::fs::read_to_string(path).map_err(|e| ApiError::internal(e.into()))?;
+            if old.source_file_hash != Some(Sha256::digest(original.as_bytes()).into()) {
+                return Err(ApiError::conflict(
+                    "zone file changed; reload before editing",
+                ));
+            }
+            let backup = if let Some(edit) = &config {
+                edit::write_sources(&edit.path, false, &edit.new)
+                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+                Some(original)
+            } else {
+                None
+            };
+            if let Err(e) = persist_primary(&mut next) {
+                if let Some(edit) = &config {
+                    edit::write_sources(&edit.path, false, &edit.old).with_context(|| {
+                        format!("zone write failed ({e:#}); config rollback failed")
+                    })?;
+                }
+                return Err(ApiError::internal(e));
+            }
+            Ok((Some(next), backup))
+        },
+        |_| Ok(()),
+    )?;
+    if let (Some(edit), Some(original)) = (config, backup)
+        && let Err(e) = server
+            .reload_with_reason(&format!("api: zone {key} edited"))
+            .await
+    {
+        let cfg_result = edit::write_sources(&edit.path, false, &edit.old);
+        let zone_result = store.mutate_zone_by_key_with_persist(
+            &key,
+            |current| -> Result<_> {
+                anyhow::ensure!(
+                    current.and_then(|z| z.source_file_hash)
+                        == published.as_ref().and_then(|z| z.source_file_hash),
+                    "zone changed during reload"
+                );
+                Ok((Some(old.clone()), ()))
+            },
+            |_| write_zone_file_content_atomic(path, &original),
+        );
+        if cfg_result.is_err() || zone_result.is_err() {
+            return Err(ApiError::internal(anyhow::anyhow!(
+                "reload failed ({e:#}); rollback errors: config {:?}, zone {:?}",
+                cfg_result.err(),
+                zone_result.err()
+            )));
+        }
+        return Err(ApiError::bad_request(format!(
+            "reload failed, change reverted: {e:#}"
+        )));
+    }
+    server
+        .resolver
+        .emit_zone_event(ZoneEvent::NotifySecondaries(key.clone()));
+    ok(zone_detail_for_server(server, &key)?)
+}
+
 pub async fn add_record(
     state: &AppState,
     name: &str,
@@ -847,70 +1042,19 @@ pub async fn add_record(
             )));
         }
 
-        if let Some(file_path) = zone.config.file.clone() {
-            let new_serial = {
-                let _guard = state.server.sync.write_lock.lock().await;
-                let (maybe_updated, ()) = resolver.zones().mutate_zone_with_persist(
-                    &zkey,
-                    |maybe_old| {
-                        let old = maybe_old
-                            .ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
-                        let mut updated = old.clone();
-                        updated
-                            .bump_serial_in_place()
-                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-                        let entry = AnameTarget {
-                            target: target_name,
-                            ttl,
-                        };
-                        let list = updated.anames.entry(owner).or_default();
-                        if !list.contains(&entry) {
-                            list.push(entry);
-                        }
-                        Ok((Some(updated), ()))
-                    },
-                    |candidate| {
-                        write_zone_file_with_anames_atomic(
-                            &file_path,
-                            &candidate.apex,
-                            &candidate.all_records(),
-                            &candidate.anames,
-                        )
-                        .map_err(ApiError::internal)
-                    },
-                )?;
-                let updated =
-                    maybe_updated.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
-                if updated.config.dnssec.enabled {
-                    let state_dir = resolver.config().server.state_dir;
-                    dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
-                        .map_err(ApiError::internal)?;
-                }
-                updated.serial
+        if zone.config.file.is_some() {
+            let mut next = (*zone).clone();
+            next.bump_serial_in_place()
+                .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            let entry = AnameTarget {
+                target: target_name,
+                ttl,
             };
-            if zone.config.soa.is_some() && state.server.config_path.is_some() {
-                let zkey_for_edit = zkey.clone();
-                modify(
-                    state,
-                    None,
-                    &format!("api: zone {zkey} serial bumped to {new_serial}"),
-                    |cur, files, _| {
-                        let mut zones = cur.zones.clone();
-                        if let Some(pos) = find_zone_index(&zones, &zkey_for_edit)
-                            && let Some(soa) = zones[pos].soa.as_mut()
-                        {
-                            soa.serial = new_serial;
-                        }
-                        let val = serde_json::to_value(&zones)
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        edit::set_section(files, &[], "zones", &val)
-                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))
-                    },
-                )
-                .await?;
+            let list = next.anames.entry(owner).or_default();
+            if !list.contains(&entry) {
+                list.push(entry);
             }
-            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
-            return ok(zone_detail_for_server(&state.server, &zkey)?);
+            return commit_file_zone(state, &zone, next).await;
         }
 
         let new_serial = next_serial(zone.serial);
@@ -947,59 +1091,15 @@ pub async fn add_record(
         )));
     }
 
-    if let Some(file_path) = zone.config.file.clone() {
-        let updated = {
-            let _guard = state.server.sync.write_lock.lock().await;
-            let mut persist_err: Option<anyhow::Error> = None;
-            let updated = resolver
-                .zones()
-                .apply_delta_with_persist(&zkey, Vec::new(), vec![parsed], |candidate| {
-                    if let Err(e) = write_zone_file_with_anames_atomic(
-                        &file_path,
-                        &candidate.apex,
-                        &candidate.all_records(),
-                        &candidate.anames,
-                    ) {
-                        persist_err = Some(e);
-                        anyhow::bail!("zone file persistence failed");
-                    }
-                    Ok(())
-                })
-                .map_err(|e| match persist_err {
-                    Some(pe) => ApiError::internal(pe),
-                    None => ApiError::bad_request(format!("{e:#}")),
-                })?;
-            if updated.config.dnssec.enabled {
-                let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
-                    .map_err(ApiError::internal)?;
-            }
-            updated
-        };
-        if zone.config.soa.is_some() && state.server.config_path.is_some() {
-            let new_serial = updated.serial;
-            let zkey_for_edit = zkey.clone();
-            modify(
-                state,
-                None,
-                &format!("api: zone {zkey} serial bumped to {new_serial}"),
-                |cur, files, _| {
-                    let mut zones = cur.zones.clone();
-                    if let Some(pos) = find_zone_index(&zones, &zkey_for_edit)
-                        && let Some(soa) = zones[pos].soa.as_mut()
-                    {
-                        soa.serial = new_serial;
-                    }
-                    let val =
-                        serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
-                    edit::set_section(files, &[], "zones", &val)
-                        .map_err(|e| ApiError::bad_request(format!("{e:#}")))
-                },
-            )
-            .await?;
+    if zone.config.file.is_some() {
+        let mut next = (*zone).clone();
+        if !next
+            .apply_delta_in_place(Vec::new(), vec![parsed])
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?
+        {
+            return ok(zone_detail_for_server(&state.server, &zkey)?);
         }
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
-        return ok(zone_detail_for_server(&state.server, &zkey)?);
+        return commit_file_zone(state, &zone, next).await;
     }
 
     let new_serial = next_serial(zone.serial);
@@ -1068,86 +1168,29 @@ pub async fn delete_record(
             }
         };
 
-        if let Some(file_path) = zone.config.file.clone() {
-            let new_serial = {
-                let _guard = state.server.sync.write_lock.lock().await;
-                let (maybe_updated, ()) = resolver.zones().mutate_zone_with_persist(
-                    &zkey,
-                    |maybe_old| {
-                        let old = maybe_old
-                            .ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
-                        let has_match = old.anames.get(&target_owner).is_some_and(|list| {
-                            list.iter().any(|t| matches_aname(&target_owner, &t.target))
-                        });
-                        if !has_match {
-                            return Err(ApiError::not_found("no matching record found"));
-                        }
-                        let mut updated = old.clone();
-                        updated
-                            .bump_serial_in_place()
-                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-                        if let Some(list) = updated.anames.get_mut(&target_owner) {
-                            list.retain(|t| !matches_aname(&target_owner, &t.target));
-                            if list.is_empty() {
-                                updated.anames.remove(&target_owner);
-                            }
-                        }
-                        Ok((Some(updated), ()))
-                    },
-                    |candidate| {
-                        write_zone_file_with_anames_atomic(
-                            &file_path,
-                            &candidate.apex,
-                            &candidate.all_records(),
-                            &candidate.anames,
-                        )
-                        .map_err(ApiError::internal)
-                    },
-                )?;
-                let updated =
-                    maybe_updated.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
-                if updated.config.dnssec.enabled {
-                    let state_dir = resolver.config().server.state_dir;
-                    dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
-                        .map_err(ApiError::internal)?;
-                }
-                updated.serial
-            };
-            if state.server.config_path.is_some()
-                && (zone.config.soa.is_some() || !zone.config.records.is_empty())
-            {
-                let apex = zone.apex.clone();
-                let default_ttl = zone.config.default_ttl;
-                let zkey_for_edit = zkey.clone();
-                modify(
-                    state,
-                    None,
-                    &format!("api: zone {zkey} ANAME record deleted"),
-                    |cur, files, _| {
-                        let mut zones = cur.zones.clone();
-                        if let Some(pos) = find_zone_index(&zones, &zkey_for_edit) {
-                            let z = &mut zones[pos];
-                            z.records.retain(|rc| {
-                                parse_aname_config(&apex, default_ttl, rc)
-                                    .ok()
-                                    .flatten()
-                                    .map(|(o, t, _)| !matches_aname(&canonical_name(&o), &t))
-                                    .unwrap_or(true)
-                            });
-                            if let Some(soa) = z.soa.as_mut() {
-                                soa.serial = new_serial;
-                            }
-                        }
-                        let val = serde_json::to_value(&zones)
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        edit::set_section(files, &[], "zones", &val)
-                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))
-                    },
-                )
-                .await?;
+        if zone.config.file.is_some() {
+            let mut next = (*zone).clone();
+            let list = next
+                .anames
+                .get_mut(&target_owner)
+                .ok_or_else(|| ApiError::not_found("no matching record found"))?;
+            let before = list.len();
+            list.retain(|t| !matches_aname(&target_owner, &t.target));
+            if before == list.len() {
+                return Err(ApiError::not_found("no matching record found"));
             }
-            resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
-            return ok(zone_detail_for_server(&state.server, &zkey)?);
+            if list.is_empty() {
+                next.anames.remove(&target_owner);
+            }
+            next.bump_serial_in_place()
+                .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+            next.config.records.retain(|rc| {
+                !parse_aname_config(&zone.apex, zone.config.default_ttl, rc)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(o, t, _)| matches_aname(&canonical_name(&o), &t))
+            });
+            return commit_file_zone(state, &zone, next).await;
         }
 
         let new_serial = next_serial(zone.serial);
@@ -1226,80 +1269,25 @@ pub async fn delete_record(
         }
     };
 
-    if let Some(file_path) = zone.config.file.clone() {
-        let updated = {
-            let _guard = state.server.sync.write_lock.lock().await;
-            let (maybe_updated, ()) = resolver.zones().mutate_zone_with_persist(
-                &zkey,
-                |maybe_old| {
-                    let old =
-                        maybe_old.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
-                    let to_delete: Vec<Record> = old
-                        .get_rrset(&target_owner, target_rtype)
-                        .map(|rrs| rrs.iter().filter(|r| matches_rec(r)).cloned().collect())
-                        .unwrap_or_default();
-                    if to_delete.is_empty() {
-                        return Err(ApiError::not_found("no matching record found"));
-                    }
-                    let mut updated = old.clone();
-                    let changed = updated
-                        .apply_delta_in_place(to_delete, Vec::new())
-                        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-                    Ok((changed.then_some(updated), ()))
-                },
-                |candidate| {
-                    write_zone_file_with_anames_atomic(
-                        &file_path,
-                        &candidate.apex,
-                        &candidate.all_records(),
-                        &candidate.anames,
-                    )
-                    .map_err(ApiError::internal)
-                },
-            )?;
-            let updated =
-                maybe_updated.ok_or_else(|| ApiError::not_found(format!("no zone {zkey}")))?;
-            if updated.config.dnssec.enabled {
-                let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
-                    .map_err(ApiError::internal)?;
-            }
-            updated
-        };
-        if state.server.config_path.is_some()
-            && (zone.config.soa.is_some() || !zone.config.records.is_empty())
-        {
-            let new_serial = updated.serial;
-            let apex = zone.apex.clone();
-            let default_ttl = zone.config.default_ttl;
-            let zkey_for_edit = zkey.clone();
-            modify(
-                state,
-                None,
-                &format!("api: zone {zkey} record deleted"),
-                |cur, files, _| {
-                    let mut zones = cur.zones.clone();
-                    if let Some(pos) = find_zone_index(&zones, &zkey_for_edit) {
-                        let z = &mut zones[pos];
-                        z.records.retain(|rc| {
-                            parse_record_config(&apex, default_ttl, rc)
-                                .map(|r| !matches_rec(&r))
-                                .unwrap_or(true)
-                        });
-                        if let Some(soa) = z.soa.as_mut() {
-                            soa.serial = new_serial;
-                        }
-                    }
-                    let val =
-                        serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
-                    edit::set_section(files, &[], "zones", &val)
-                        .map_err(|e| ApiError::bad_request(format!("{e:#}")))
-                },
-            )
-            .await?;
+    if zone.config.file.is_some() {
+        let to_delete: Vec<Record> = zone
+            .get_rrset(&target_owner, target_rtype)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| matches_rec(r))
+            .cloned()
+            .collect();
+        if to_delete.is_empty() {
+            return Err(ApiError::not_found("no matching record found"));
         }
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
-        return ok(zone_detail_for_server(&state.server, &zkey)?);
+        let mut next = (*zone).clone();
+        next.apply_delta_in_place(to_delete, Vec::new())
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        next.config.records.retain(|rc| {
+            !parse_record_config(&zone.apex, zone.config.default_ttl, rc)
+                .is_ok_and(|r| matches_rec(&r))
+        });
+        return commit_file_zone(state, &zone, next).await;
     }
 
     let new_serial = next_serial(zone.serial);
@@ -1399,7 +1387,7 @@ pub async fn import(
     let replace = req.replace.unwrap_or(true);
     let zkey = zone_key(&zone.config);
 
-    if let Some(file_path) = zone.config.file.clone() {
+    if zone.config.file.is_some() {
         let mut final_records = Vec::new();
         let mut final_anames: BTreeMap<CanonicalName, Vec<AnameTarget>> = if replace {
             BTreeMap::new()
@@ -1443,10 +1431,6 @@ pub async fn import(
         } else {
             return Err(ApiError::bad_request("imported zone has no SOA record"));
         };
-        let new_soa_cfg = match &soa_rec.data {
-            RData::SOA(s) => Some(soa_to_config(s, Some(soa_rec.ttl), zone.config.default_ttl)),
-            _ => None,
-        };
         final_records.push(soa_rec);
 
         let mut new_data = ZoneData::from_records(
@@ -1461,50 +1445,10 @@ pub async fn import(
         new_data.anames = final_anames;
         new_data.client_nets = zone.client_nets.clone();
 
-        {
-            let _guard = state.server.sync.write_lock.lock().await;
-            resolver
-                .zones()
-                .put_zone_data_with_persist(new_data, |candidate| {
-                    write_zone_file_with_anames_atomic(
-                        &file_path,
-                        &candidate.apex,
-                        &candidate.all_records(),
-                        &candidate.anames,
-                    )
-                })
-                .map_err(ApiError::internal)?;
-            if zone.config.dnssec.enabled {
-                let state_dir = resolver.config().server.state_dir;
-                dnssec::sign_and_apply_by_key(resolver.zones(), &zkey, &state_dir, now_unix())
-                    .map_err(ApiError::internal)?;
-            }
+        if replace {
+            new_data.config.records.clear();
         }
-
-        if zone.config.soa.is_some()
-            && state.server.config_path.is_some()
-            && let Some(soa_cfg) = new_soa_cfg
-        {
-            let zkey_for_edit = zkey.clone();
-            modify(
-                state,
-                None,
-                &format!("api: zone {zkey} imported"),
-                |cur, files, _| {
-                    let mut zones = cur.zones.clone();
-                    if let Some(pos) = find_zone_index(&zones, &zkey_for_edit) {
-                        zones[pos].soa = Some(soa_cfg.clone());
-                    }
-                    let val =
-                        serde_json::to_value(&zones).map_err(|e| ApiError::internal(e.into()))?;
-                    edit::set_section(files, &[], "zones", &val)
-                        .map_err(|e| ApiError::bad_request(format!("{e:#}")))
-                },
-            )
-            .await?;
-        }
-        resolver.emit_zone_event(ZoneEvent::NotifySecondaries(zkey.clone()));
-        return ok(zone_detail_for_server(&state.server, &zkey)?);
+        return commit_file_zone(state, &zone, new_data).await;
     }
 
     // Config-backed primary zone: convert records to ZoneRecordConfig + ZoneSoaConfig.
@@ -2131,7 +2075,7 @@ mod tests {
     const ADMIN: &str = "zones-admin-tok";
     const READER: &str = "zones-read-tok";
 
-    async fn start_zones_server(extra_json: &str) -> (PathBuf, Arc<Server>, Arc<AppState>) {
+    fn write_zones_config(extra_json: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "warren-api-zones-{}-{}",
@@ -2165,6 +2109,12 @@ mod tests {
             ),
         )
         .unwrap();
+        dir
+    }
+
+    async fn start_zones_server(extra_json: &str) -> (PathBuf, Arc<Server>, Arc<AppState>) {
+        let dir = write_zones_config(extra_json);
+        let cfg_path = dir.join("config.jsonc");
         let cfg = Config::load(&cfg_path).unwrap();
         let server = crate::start_server(cfg, Some(cfg_path), None)
             .await
@@ -3278,6 +3228,253 @@ mail    IN A    192.0.2.20
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_edit_with_bare_config_path() {
+        // Give -c config.jsonc a private working directory without changing the test runner's cwd.
+        if std::env::var_os("WARREN_BARE_CONFIG_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("warren-bare-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&dir)
+                .env("WARREN_BARE_CONFIG_CHILD", "1")
+                .arg("file_backed_edit_with_bare_config_path")
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let path = PathBuf::from("config.jsonc");
+        std::fs::write("admin.tok", ADMIN).unwrap();
+        std::fs::write("bare.zone", "www 60 IN A 192.0.2.1\n").unwrap();
+        std::fs::write(&path, json!({
+            "server":{"listen":["127.0.0.1:0"],"http_listen":null,"state_dir":"state","control_socket":"c.sock"},
+            "upstream":{"servers":["udp://127.0.0.1:9"]},
+            "api":{"tokens":[{"name":"admin","role":"admin","secret":{"file":"admin.tok"}}]},
+            "zones":[{"name":"bare.test","file":"bare.zone","dnssec":{"key_dir":"keys"},
+                "soa":{"mname":"ns.bare.test.","rname":"admin.bare.test.","serial":7}}]
+        }).to_string()).unwrap();
+        let server = crate::start_server(Config::load(&path).unwrap(), Some(path.clone()), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+        let (status, body) = req(
+            &state,
+            "DELETE",
+            "/zones/bare.test/records",
+            ADMIN,
+            Some(json!({"name":"www","rtype":"A"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.zones[0].soa.as_ref().unwrap().serial, 8);
+        assert_eq!(ZoneData::from_config(&cfg.zones[0]).unwrap().serial, 8);
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_edit_compares_effective_zone_but_writes_only_shared_seeds() {
+        for directory in [false, true] {
+            let dir = write_zones_config(
+                r#""zones":[
+                {"name":"shared.test","file":"shared.zone","default_ttl":300,
+                 "soa":{"mname":"ns.shared.test.","rname":"admin.shared.test.","serial":7}},
+                {"name":"other.test"}]"#,
+            );
+            let shared = dir.join("config.jsonc");
+            let path = if directory { &dir } else { &shared };
+            let local = dir.join("local.jsonc");
+            let file = dir.join("shared.zone");
+            let original = "www 60 IN A 192.0.2.1\n";
+            std::fs::write(&file, original).unwrap();
+            let cfg = std::fs::read_to_string(&shared).unwrap();
+            let overlay = |ttl, other| {
+                json!({"zones":[{"name":"shared.test","default_ttl":ttl},
+                {"name":"other.test","default_ttl":other},{"name":"node.test"}]})
+                .to_string()
+            };
+            std::fs::write(&local, overlay(60, 90)).unwrap();
+            let server = crate::start_server(Config::load(path).unwrap(), Some(path.clone()), None)
+                .await
+                .unwrap();
+            let state = AppState::new(server.clone());
+            let delete = || {
+                req(
+                    &state,
+                    "DELETE",
+                    "/zones/shared.test/records",
+                    ADMIN,
+                    Some(json!({"name":"www","rtype":"A"})),
+                )
+            };
+            std::fs::write(&local, overlay(61, 90)).unwrap();
+            assert_eq!(delete().await.0, 409);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&shared).unwrap(), cfg);
+            // Only an unrelated zone differs from the running configuration now.
+            let changed = overlay(60, 91);
+            std::fs::write(&local, &changed).unwrap();
+            let (status, body) = delete().await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(std::fs::read_to_string(&local).unwrap(), changed);
+            let raw = edit::validate(&edit::read_sources(&shared).unwrap().1).unwrap();
+            assert_eq!(raw.zones.len(), 2);
+            assert_eq!(raw.zones[0].default_ttl, 300);
+            assert_eq!(raw.zones[0].soa.as_ref().unwrap().serial, 8);
+            assert_eq!(
+                raw.zones[0].file.as_deref(),
+                Some(std::path::Path::new("shared.zone"))
+            );
+            assert_eq!(raw.zones[1].default_ttl, 3600);
+            let reloaded = Config::load(path).unwrap();
+            let zone = ZoneData::from_config(&reloaded.zones[0]).unwrap();
+            assert_eq!(zone.config.default_ttl, 60);
+            assert_eq!(zone.serial, 8);
+            assert!(
+                zone.get_rrset(
+                    &canonical_name(&parse_fqdn("www.shared.test.").unwrap()),
+                    RecordType::A
+                )
+                .is_none()
+            );
+            server.shutdown().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_delete_of_local_seed_survives_reload_without_modifying_jsonc() {
+        let dir = write_zones_config(
+            r#""zones":[{"name":"mixed.test","file":"mixed.zone",
+            "soa":{"mname":"ns.mixed.test.","rname":"admin.mixed.test.","serial":7}}]"#,
+        );
+        let path = dir.join("config.jsonc");
+        let shared = std::fs::read_to_string(&path).unwrap();
+        let local = dir.join("local.jsonc");
+        let seeds = r#"{"zones":[{"name":"mixed.test","soa":{"serial":40},
+            "records":[{"name":"node","rtype":"A","value":"192.0.2.45"}]}]}"#;
+        std::fs::write(&local, seeds).unwrap();
+        std::fs::write(dir.join("mixed.zone"), "www 60 IN A 192.0.2.1\n").unwrap();
+        let server = crate::start_server(Config::load(&path).unwrap(), Some(path.clone()), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+        let (status, body) = req(
+            &state,
+            "DELETE",
+            "/zones/mixed.test/records",
+            ADMIN,
+            Some(json!({"name":"node","rtype":"A"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), seeds);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), shared);
+        let zone = ZoneData::from_config(&Config::load(&path).unwrap().zones[0]).unwrap();
+        assert_eq!(zone.serial, 41);
+        let node = canonical_name(&parse_fqdn("node.mixed.test.").unwrap());
+        assert!(zone.get_rrset(&node, RecordType::A).is_none());
+        server.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_edits_with_inline_soa_are_transactional() {
+        let dir = std::env::temp_dir().join(format!("warren-zone-tx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tx.zone");
+        let original = "www 300 IN A 192.0.2.1\n";
+        std::fs::write(&file, original).unwrap();
+        let sibling = dir.join("sibling.zone");
+        std::fs::write(&sibling, original).unwrap();
+        std::fs::write(dir.join("admin.tok"), ADMIN).unwrap();
+        let keys = dir.join("keys");
+        let cfg = json!({
+            "server": {"listen":["127.0.0.1:0"], "http_listen":null, "state_dir":dir.join("state"), "control_socket":dir.join("c.sock")},
+            "upstream": {"servers":["udp://127.0.0.1:9"]},
+            "api": {"tokens":[{"name":"admin", "role":"admin", "secret":{"file":"admin.tok"}}]},
+            "zones":[{"name":"tx.test", "file":"tx.zone", "dnssec":{"enabled":true,"key_dir":keys},
+                "soa":{"mname":"ns.tx.test.","rname":"admin.tx.test.","serial":41}},
+                {"name":"sibling.test", "file":"sibling.zone"}]
+        });
+        let config = dir.join("config.jsonc");
+        std::fs::write(&config, cfg.to_string()).unwrap();
+        let fragment = dir.join("other.jsonc");
+        std::fs::write(&fragment, r#"{"zones":[{"name":"other.test"}]}"#).unwrap();
+        let server = crate::start_server(Config::load(&dir).unwrap(), Some(dir.clone()), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+        let before = server.resolver.zones().get_zone("tx.test").unwrap();
+        let unchanged = || {
+            let live = server.resolver.zones().get_zone("tx.test").unwrap();
+            assert_eq!(live.serial, 41);
+            assert_eq!(live.records, before.records);
+            assert_eq!(live.dnssec_records, before.dnssec_records);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), cfg.to_string());
+        };
+        let import = json!({"bind":"new 300 IN A 192.0.2.2\n"});
+        for (path, body) in [
+            ("/zones/tx.test/import", import.clone()),
+            (
+                "/zones/tx.test/records",
+                json!({"record":{"name":"api","rtype":"A","value":"192.0.2.3"}}),
+            ),
+        ] {
+            let (status, err) = req(&state, "POST", path, ADMIN, Some(body)).await;
+            assert_eq!(status, 400, "{err}");
+            unchanged();
+        }
+        std::fs::remove_file(fragment).unwrap();
+        // The JSONC is editable now, but the signer cannot read its keys.
+        let saved = dir.join("saved-keys");
+        std::fs::rename(&keys, &saved).unwrap();
+        std::fs::write(&keys, "not a directory").unwrap();
+        let (status, err) = req(
+            &state,
+            "POST",
+            "/zones/tx.test/import",
+            ADMIN,
+            Some(import.clone()),
+        )
+        .await;
+        assert_eq!(status, 500, "{err}");
+        unchanged();
+        std::fs::remove_file(&keys).unwrap();
+        std::fs::rename(saved, keys).unwrap();
+        // A sibling file is only loaded during the server reload, after both writes.
+        std::fs::remove_file(&sibling).unwrap();
+        let (status, err) = req(
+            &state,
+            "POST",
+            "/zones/tx.test/import",
+            ADMIN,
+            Some(import.clone()),
+        )
+        .await;
+        assert_eq!(status, 400, "{err}");
+        unchanged();
+        std::fs::write(sibling, original).unwrap();
+        let (status, body) =
+            req(&state, "POST", "/zones/tx.test/import", ADMIN, Some(import)).await;
+        assert_eq!(status, 200, "{body}");
+        let live = server.resolver.zones().get_zone("tx.test").unwrap();
+        assert!(live.is_signed());
+        assert_eq!(live.serial, 42);
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.zones[0].soa.as_ref().unwrap().serial, 42);
+        let reopened = ZoneStore::from_config(&cfg)
+            .unwrap()
+            .get_zone("tx.test")
+            .unwrap();
+        assert_eq!(reopened.records, live.records);
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn file_backed_zone_mutations_persist_before_publish() {
         let dir = std::env::temp_dir().join(format!(
             "warren-zone-persist-first-{}-{}",
@@ -3326,6 +3523,29 @@ mail    IN A    192.0.2.20
             .get_zone("persist.test")
             .expect("zone loaded");
         assert_eq!(before.serial, 10);
+
+        // Even a file-only edit must not clobber a manual change pending reload.
+        let manual = "manual 60 IN A 192.0.2.100\n";
+        std::fs::write(&zone_file, manual).unwrap();
+        let (st, body) = req(
+            &state,
+            "DELETE",
+            "/zones/persist.test/records",
+            "zone-admin-tok",
+            Some(json!({"name":"www", "rtype":"A"})),
+        )
+        .await;
+        assert_eq!(st, 409, "{body}");
+        assert_eq!(std::fs::read_to_string(&zone_file).unwrap(), manual);
+        assert_eq!(
+            server
+                .resolver
+                .zones()
+                .get_zone("persist.test")
+                .unwrap()
+                .serial,
+            10
+        );
 
         // Replace the zone file with a directory so atomic rename onto `zone_file` fails cleanly.
         std::fs::remove_file(&zone_file).unwrap();

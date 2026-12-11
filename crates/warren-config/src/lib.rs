@@ -1961,6 +1961,15 @@ impl Config {
     /// `providers.pangolin.api_key_file`) against the config directory and installs process-wide
     /// `blocking.services_file` / `blocking.catalog_file` overrides.
     pub fn load(path: &Path) -> Result<Self> {
+        let (cfg, _) = Self::load_for_edit(path)?;
+        cfg.apply_overrides()?;
+        Ok(cfg)
+    }
+
+    /// Load the effective configuration and the exact inputs used, keyed by file name.
+    /// Includes the sibling `local.jsonc` even in file mode. Unlike `load`, a preflight
+    /// must not install process-wide overrides from a not-yet-reloaded configuration.
+    pub fn load_for_edit(path: &Path) -> Result<(Self, BTreeMap<String, String>)> {
         let files: Vec<PathBuf> = if path.is_dir() {
             let mut v: Vec<PathBuf> = std::fs::read_dir(path)
                 .with_context(|| format!("reading {}", path.display()))?
@@ -2032,8 +2041,16 @@ impl Config {
                 *d = base.join(&*d);
             }
         }
-        cfg.apply_overrides()?;
-        Ok(cfg)
+        let files = sources
+            .into_iter()
+            .map(|(origin, text)| {
+                let name = Path::new(&origin)
+                    .file_name()
+                    .context("config path has no file name")?;
+                Ok((name.to_string_lossy().into_owned(), text))
+            })
+            .collect::<Result<_>>()?;
+        Ok((cfg, files))
     }
 
     /// Install process-wide `blocking.services_file` and `blocking.catalog_file` overrides.
