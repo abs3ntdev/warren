@@ -8,11 +8,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::future::join_all;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{Name, RData, Record, RecordType, SerialNumber};
-use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 use rustls::pki_types::ServerName;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -464,9 +466,9 @@ fn default_xot_tls_connector() -> tokio_rustls::TlsConnector {
 
 /// Pull a `Secondary` zone from its configured `primaries` via `IXFR` (when warm) or `AXFR`
 /// (when cold or on fallback) over plain TCP or RFC 9103 XFR-over-TLS (`tls://`), publish into
-/// `zones`, persist a BIND cache file atomically, and return the resulting SOA serial.
+/// `zones`, persist a cache file atomically, and return the resulting SOA serial.
 /// Pull updates for a configured `Secondary` zone (`zone_name` may be an exact [`crate::zone_key`]
-/// or a bare apex name), persisting the updated BIND cache file atomically before publishing.
+/// or a bare apex name), persisting the updated cache file atomically before publishing.
 pub async fn pull_zone(
     zones: &ZoneStore,
     tsig: &TsigStore,
@@ -526,6 +528,58 @@ pub async fn pull_zone_by_key_with_tls_config(
     .await
 }
 
+// The master-file parser cannot round-trip DNSSEC RDATA. Frame each RR independently
+// so a cache isn't subject to the DNS message size limit. ANAME has no wire type.
+const SIGNED_CACHE_HEADER: &str = "WARREN-XFR-1\n";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SignedCache {
+    records: Vec<String>,
+    anames: String,
+}
+
+fn write_secondary_cache(path: &Path, zone: &ZoneData) -> Result<()> {
+    if !zone.is_signed() && zone.get_rrset(&zone.apex_key, RecordType::DNSKEY).is_none() {
+        return write_zone_file_with_anames_atomic(
+            path,
+            &zone.apex,
+            &zone.all_records(),
+            &zone.anames,
+        );
+    }
+    let records = zone
+        .all_records_with_dnssec()
+        .into_iter()
+        .map(|rr| Ok(BASE64_STANDARD.encode(rr.to_bytes()?)))
+        .collect::<Result<_>>()?;
+    let cache = SignedCache {
+        records,
+        anames: crate::bind::format_bind_zone_with_anames(&zone.apex, &[], &zone.anames),
+    };
+    let content = format!("{SIGNED_CACHE_HEADER}{}", serde_json::to_string(&cache)?);
+    crate::update::write_zone_file_content_atomic(path, &content)
+}
+
+pub(crate) fn read_secondary_cache(
+    path: &Path,
+    apex: &Name,
+    ttl: u32,
+) -> Result<(Vec<Record>, Vec<crate::bind::AnameEntry>)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading secondary cache {}", path.display()))?;
+    let Some(json) = text.strip_prefix(SIGNED_CACHE_HEADER) else {
+        return crate::bind::parse_bind_zone_inner(&text, Some(path.to_path_buf()), apex, ttl);
+    };
+    let cache: SignedCache = serde_json::from_str(json)?;
+    let records = cache
+        .records
+        .into_iter()
+        .map(|s| Ok(Record::from_bytes(&BASE64_STANDARD.decode(s)?)?))
+        .collect::<Result<_>>()?;
+    let (_, anames) = crate::bind::parse_bind_zone_extended(&cache.anames, apex, ttl)?;
+    Ok((records, anames))
+}
+
 fn touch_or_write_secondary_cache(cache_path: &Path, zone: &ZoneData) -> Result<()> {
     match std::fs::OpenOptions::new().write(true).open(cache_path) {
         Ok(file) => file.set_modified(SystemTime::now()).with_context(|| {
@@ -534,12 +588,9 @@ fn touch_or_write_secondary_cache(cache_path: &Path, zone: &ZoneData) -> Result<
                 cache_path.display()
             )
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_zone_file_with_anames_atomic(
-            cache_path,
-            &zone.apex,
-            &zone.all_records(),
-            &zone.anames,
-        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_secondary_cache(cache_path, zone)
+        }
         Err(e) => Err(anyhow::Error::new(e).context(format!(
             "opening secondary zone cache {} to refresh mtime",
             cache_path.display()
@@ -684,12 +735,7 @@ async fn pull_zone_with_tls(
                 new_zone.client_nets = zone.client_nets.clone();
                 new_zone.primary_endpoints = zone.primary_endpoints.clone();
                 zones.put_zone_data_with_persist(new_zone, |z| {
-                    write_zone_file_with_anames_atomic(
-                        &cache_path,
-                        &z.apex,
-                        &z.all_records(),
-                        &z.anames,
-                    )
+                    write_secondary_cache(&cache_path, z)
                 })?;
                 return Ok(new_serial);
             }
@@ -700,12 +746,7 @@ async fn pull_zone_with_tls(
             }) => {
                 let updated = apply_ixfr_deltas(&zone, *new_soa, new_serial, deltas)?;
                 zones.put_zone_data_with_persist(updated, |z| {
-                    write_zone_file_with_anames_atomic(
-                        &cache_path,
-                        &z.apex,
-                        &z.all_records(),
-                        &z.anames,
-                    )
+                    write_secondary_cache(&cache_path, z)
                 })?;
                 return Ok(new_serial);
             }
@@ -1364,7 +1405,7 @@ fn insert_or_update_record(
     }
 }
 
-/// Resolve the default on-disk BIND cache file path for a `Secondary` zone key under
+/// Resolve the default on-disk cache file path for a `Secondary` zone key under
 /// `<state_dir>/zones/`.
 ///
 /// Unscoped bare apex keys preserve the legacy `<apex>.zone` (or `root.zone`) filename, while
@@ -1402,7 +1443,7 @@ pub fn secondary_cache_path_for_key(state_dir: &Path, zone_key: &str) -> PathBuf
     state_dir.join("zones").join(filename)
 }
 
-/// Resolve the on-disk BIND cache file path for a `Secondary` zone
+/// Resolve the on-disk cache file path for a `Secondary` zone
 /// (`zone.config.file` or `<state_dir>/zones/<cache>.zone`).
 pub fn secondary_cache_path(zone: &ZoneData, state_dir: &Path) -> PathBuf {
     if let Some(path) = &zone.config.file {
@@ -1635,8 +1676,6 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use hickory_proto::rr::rdata::{A, TXT};
     use tokio::net::TcpListener;
 
@@ -1971,6 +2010,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_secondary_answers_after_restart_without_primary() {
+        let dir = std::env::temp_dir().join(format!("warren-signed-xfr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let primary = make_primary_store(
+            vec![ZoneAclEntry {
+                cidr: Some("127.0.0.1/32".into()),
+                tsig_key: None,
+            }],
+            vec![],
+            vec![],
+        );
+        let mut zone = (*primary.get_zone("example.com.").unwrap()).clone();
+        zone.config.dnssec.enabled = true;
+        primary.put_zone_data(zone);
+        crate::dnssec::sign_and_apply_by_key(&primary, "example.com.", &dir, now_unix()).unwrap();
+        let tsig = TsigStore::default();
+        let (addr, task) = spawn_mock_primary(primary, tsig.clone()).await;
+        let mut cfg = Config::default();
+        cfg.server.state_dir = dir.clone();
+        cfg.zones.push(
+            make_secondary_store(addr, None)
+                .get_zone("example.com.")
+                .unwrap()
+                .config
+                .clone(),
+        );
+        let secondary = ZoneStore::from_config(&cfg).unwrap();
+        pull_zone(&secondary, &tsig, "example.com.", &dir)
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        let transferred = secondary.get_zone("example.com.").unwrap();
+        assert!(transferred.is_signed());
+        let reopened = ZoneStore::from_config(&cfg).unwrap();
+        let zone = reopened.get_zone("example.com.").unwrap();
+        let resolve = |name, ty| {
+            let query = Query::query(Name::from_ascii(name).unwrap(), ty);
+            let crate::ZoneResolution::Authoritative { message, .. } = zone.resolve(&query, true)
+            else {
+                panic!("not authoritative")
+            };
+            message
+        };
+        let positive = resolve("www.example.com.", RecordType::A);
+        let keys = resolve("example.com.", RecordType::DNSKEY);
+        assert!(
+            keys.answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::DNSKEY)
+        );
+        assert!(
+            positive
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::A)
+        );
+        assert!(
+            positive
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::RRSIG)
+        );
+        let denial = resolve("missing.example.com.", RecordType::A);
+        assert_eq!(denial.metadata.response_code, ResponseCode::NXDomain);
+        assert!(
+            denial
+                .authorities
+                .iter()
+                .any(|r| r.record_type() == RecordType::NSEC3)
+        );
+        assert!(
+            denial
+                .authorities
+                .iter()
+                .any(|r| r.record_type() == RecordType::RRSIG)
+        );
+        assert_eq!(zone.dnssec_records, transferred.dnssec_records);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn pull_zone_cold_axfr_then_incremental_ixfr_and_up_to_date_over_loopback() {
         let tsig = make_tsig_store("sync-key.example.com.", b"loopback-sync-secret");
         let primary_store = make_primary_store(
@@ -1991,7 +2112,7 @@ mod tests {
             std::env::temp_dir().join(format!("warren-transfer-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state_dir);
 
-        // 1. Cold pull -> AXFR populates serial 100 and writes BIND cache file.
+        // 1. Cold pull -> AXFR populates serial 100 and writes cache file.
         let serial = pull_zone(&secondary_store, &tsig, "example.com.", &state_dir)
             .await
             .unwrap();

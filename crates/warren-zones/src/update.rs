@@ -23,6 +23,26 @@ use warren_config::ZoneKind;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const PRIMARY_SNAPSHOT: &str =
+    "; Warren primary snapshot v1: inline SOA and records already incorporated";
+
+/// Persist a complete primary snapshot and record the digest of the exact bytes written.
+pub fn persist_primary(zone: &mut ZoneData) -> Result<()> {
+    let path = zone
+        .config
+        .file
+        .as_deref()
+        .context("primary has no zone file")?;
+    let mut content =
+        crate::bind::format_bind_zone_with_anames(&zone.apex, &zone.all_records(), &zone.anames);
+    if zone.config.soa.is_some() || !zone.config.records.is_empty() {
+        content.insert_str(0, &format!("{PRIMARY_SNAPSHOT}\n"));
+    }
+    write_zone_file_content_atomic(path, &content)?;
+    zone.source_file_hash = Some(Sha256::digest(content.as_bytes()).into());
+    Ok(())
+}
+
 /// Result of processing an RFC 2136 DNS `UPDATE` request.
 #[derive(Debug, Clone)]
 pub struct UpdateOutcome {
@@ -196,35 +216,17 @@ pub fn handle_update(
                 return Ok((None, (zone_name, zone.serial)));
             }
 
-            if next_zone.config.file.is_some() {
-                let rendered = crate::bind::format_bind_zone_with_anames(
-                    &next_zone.apex,
-                    &next_zone.all_records(),
-                    &next_zone.anames,
-                );
-                next_zone.source_file_hash = Some(Sha256::digest(rendered.as_bytes()).into());
-            }
-
-            let new_serial = next_zone.serial;
-            Ok((Some(next_zone), (zone_name, new_serial)))
-        },
-        |next_zone| {
-            // 8. Persist BIND zone file atomically BEFORE publishing into live `ZoneStore`.
-            if let Some(path) = &next_zone.config.file {
-                write_zone_file_with_anames_atomic(
-                    path,
-                    &next_zone.apex,
-                    &next_zone.all_records(),
-                    &next_zone.anames,
-                )
-                .map_err(|err| UpdateTxError::PersistFailed {
+            if let Some(path) = next_zone.config.file.clone() {
+                persist_primary(&mut next_zone).map_err(|err| UpdateTxError::PersistFailed {
                     zone_name: next_zone.apex.to_string(),
-                    path: path.clone(),
+                    path,
                     err,
                 })?;
             }
-            Ok(())
+            let new_serial = next_zone.serial;
+            Ok((Some(next_zone), (zone_name, new_serial)))
         },
+        |_| Ok(()),
     );
 
     match tx_res {
@@ -641,7 +643,8 @@ pub fn write_zone_file_with_anames_atomic(
     write_zone_file_content_atomic(path, &content)
 }
 
-fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
+/// Atomically replace a zone file or restore its previous contents.
+pub fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
     use std::io::Write as _;
 
     if let Some(parent) = path.parent()
@@ -1193,6 +1196,11 @@ mod tests {
 
         let now = now_unix();
         let mut msg = update_msg(300, "example.com.");
+        msg.add_authority(prereq_update0(
+            "www.example.com.",
+            DNSClass::ANY,
+            RecordType::A,
+        ));
         msg.add_authority(Record::from_rdata(
             Name::from_ascii("_acme-challenge.example.com.").unwrap(),
             60,
@@ -1214,11 +1222,19 @@ mod tests {
         // Verify TSIG signature on the UPDATE response!
         assert!(verify_chained_message(&key, &out.wire, &req_mac, true, now_unix()).is_ok());
 
-        // Verify BIND file on disk contains the new TXT record and updated SOA serial.
-        let saved = std::fs::read_to_string(&zone_file).unwrap();
-        assert!(saved.contains("_acme-challenge"));
-        assert!(saved.contains("token-xyz"));
-        assert!(saved.contains(" 11 "));
+        // Reopen with the original inline SOA and records, not the live snapshot.
+        let reopened = make_zone_store(Vec::new(), Some(zone_file.clone()));
+        let zone = reopened.get_zone("example.com.").unwrap();
+        let www = canonical_name(&Name::from_ascii("www.example.com.").unwrap());
+        assert_eq!(
+            (zone.serial, zone.get_rrset(&www, RecordType::A)),
+            (11, None)
+        );
+        let challenge = canonical_name(&Name::from_ascii("_acme-challenge.example.com.").unwrap());
+        assert_eq!(
+            zone.get_rrset(&challenge, RecordType::TXT).unwrap()[0].data,
+            msg.authorities[1].data
+        );
 
         #[cfg(unix)]
         {
