@@ -26,6 +26,7 @@ use warren_blocking::{Blocker, BlockerGuard, Stage5Outcome};
 use warren_config::{
     BlockResponseMode, Config, EcsConfig, UpstreamMode, UpstreamStrategy, ZoneKind,
 };
+use warren_dns_data::cache::predict::Predictor;
 use warren_dns_data::cache::{Cache, CacheHit, CacheKeyParts, Freshness};
 use warren_dns_data::rewrite::{
     RewriteRule, RewriteStore, RewriteTargetRef, RichRecords, STATIC_PROVIDER, in_zone, normalize,
@@ -434,6 +435,10 @@ pub fn cache_policy_hash(cfg: &Config) -> u64 {
         kind: ZoneKind,
         views: &'a [String],
         clients: &'a [String],
+        // Invalidate legacy unqualified stub entries, including for clients
+        // outside the stub scope, without invalidating unrelated deployments.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stub_primaries: Option<&'a [String]>,
     }
 
     #[derive(Serialize)]
@@ -480,6 +485,7 @@ pub fn cache_policy_hash(cfg: &Config) -> u64 {
             kind: z.kind,
             views: &z.views,
             clients: &z.clients,
+            stub_primaries: (z.kind == ZoneKind::Stub).then_some(&z.primaries),
         })
         .collect();
     enabled_zones.sort_by(|a, b| {
@@ -529,6 +535,9 @@ struct Runtime {
     /// The cache generation travels with this runtime snapshot, so lookups need no
     /// extra lock or atomic load. Reload changes policy by replacing this Arc.
     cache: Arc<Cache>,
+    /// Queued observations and learned routes retire with their cache, even
+    /// when an old query records its observation after the reload.
+    predictor: Arc<Predictor<PredictCtx>>,
     /// Resolution-affecting policy fingerprint used for cache isolation across reloads/restarts.
     pub policy_hash: u64,
     /// Monotonic runtime generation bumped on every `reload` to isolate singleflight keys.
@@ -574,7 +583,7 @@ impl Runtime {
 
     fn new(
         cfg: &Config,
-        cache: Arc<Cache>,
+        reuse_cache: Option<&Runtime>,
         reuse_recursor: Option<Arc<warren_upstream::recursor::LocalRecursor>>,
         policy_hash: u64,
         generation: u64,
@@ -640,7 +649,12 @@ impl Runtime {
         }
         Ok(Self {
             cfg: cfg.clone(),
-            cache,
+            cache: reuse_cache
+                .map_or_else(|| Arc::new(Cache::new(&cfg.cache)), |rt| rt.cache.clone()),
+            predictor: reuse_cache.map_or_else(
+                || Arc::new(Predictor::new(cfg.cache.predictive.max_names)),
+                |rt| rt.predictor.clone(),
+            ),
             policy_hash,
             generation,
             nsid_bytes: cfg
@@ -710,8 +724,6 @@ struct Inner {
     flights: warren_dns_data::singleflight::Group<String, Flight>,
     /// Recently queried `name|qtype` counts (feeds `diff` and cache warming).
     top: TopNames,
-    /// Hour-of-week popularity for predictive prefetch (`cache.predictive`).
-    predictor: warren_dns_data::cache::predict::Predictor<PredictCtx>,
     /// Predictive prefetch loop started (lazily, on the first recorded query).
     predictor_started: std::sync::atomic::AtomicBool,
     /// Sandbox resolvers (used by `diff`) never cache, prefetch, count or emit metrics.
@@ -877,13 +889,7 @@ impl Resolver {
         let policy_hash = cache_policy_hash(cfg);
         let me = Self {
             inner: Arc::new(Inner {
-                rt: ArcSwap::from_pointee(Runtime::new(
-                    cfg,
-                    Arc::new(Cache::new(&cfg.cache)),
-                    None,
-                    policy_hash,
-                    1,
-                )?),
+                rt: ArcSwap::from_pointee(Runtime::new(cfg, None, None, policy_hash, 1)?),
                 runtime_gen: AtomicU64::new(1),
                 blocker: {
                     let b = Blocker::new(&cfg.blocking);
@@ -894,9 +900,6 @@ impl Resolver {
                 flights: Default::default(),
                 rewrites,
                 top: Default::default(),
-                predictor: warren_dns_data::cache::predict::Predictor::new(
-                    cfg.cache.predictive.max_names,
-                ),
                 predictor_started: Default::default(),
                 sandbox: false,
                 hot: Default::default(),
@@ -961,21 +964,17 @@ impl Resolver {
             None
         };
         let new_policy_hash = cache_policy_hash(cfg);
-        let cache = if current.policy_hash == new_policy_hash
+        let reuse_cache = (current.policy_hash == new_policy_hash
             && current.cache.matches_policy(&cfg.cache)
-            && !zones_changed
-        {
-            current.cache.clone()
-        } else {
-            Arc::new(Cache::new(&cfg.cache))
-        };
+            && !zones_changed)
+            .then_some(current.as_ref());
         let reuse_recursor = if same_recursor {
             current.recursor.clone()
         } else {
             None
         };
         let next_gen = self.inner.runtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let rt = Runtime::new(cfg, cache, reuse_recursor, new_policy_hash, next_gen)?;
+        let rt = Runtime::new(cfg, reuse_cache, reuse_recursor, new_policy_hash, next_gen)?;
         if zones_changed {
             self.inner.zones.reload(cfg)?;
             if !self.inner.sandbox
@@ -991,9 +990,7 @@ impl Resolver {
         }
         self.publish_static(cfg);
         self.inner.blocker.configure(&cfg.blocking);
-        self.inner
-            .predictor
-            .set_max_names(cfg.cache.predictive.max_names);
+        rt.predictor.set_max_names(cfg.cache.predictive.max_names);
         if !self.inner.sandbox {
             self.inner
                 .ratelimit
@@ -1245,20 +1242,13 @@ impl Resolver {
         let me = Self {
             inner: Arc::new(Inner {
                 // Fresh isolated cache so candidate diffing neither mutates live stats nor hides upstream diffs.
-                rt: ArcSwap::from_pointee(Runtime::new(
-                    cfg,
-                    Arc::new(Cache::new(&cfg.cache)),
-                    None,
-                    policy_hash,
-                    1,
-                )?),
+                rt: ArcSwap::from_pointee(Runtime::new(cfg, None, None, policy_hash, 1)?),
                 runtime_gen: AtomicU64::new(1),
                 blocker,
                 temp: self.inner.temp.detached_copy(),
                 flights: Default::default(),
                 rewrites,
                 top: Default::default(),
-                predictor: warren_dns_data::cache::predict::Predictor::new(1),
                 predictor_started: Default::default(),
                 sandbox: true,
                 hot: Default::default(),
@@ -1652,6 +1642,7 @@ impl Resolver {
             dnssec: want_do,
             cd,
             pool: pool_name,
+            stub: None, // Stage 3 falls back before probing any matching zone.
             ecs: ecs.and_then(|(net, derived)| derived.then_some(net)),
         };
         if peek_first {
@@ -2955,7 +2946,7 @@ impl Resolver {
         let Some(zone_data) = self
             .inner
             .zones
-            .find_zone_for_client_str(name, client, view_name)
+            .find_zone_for_query_str(name, q, client, view_name)
         else {
             meta.step_if::<TRACE>(Stage::Authoritative, "pass", || None, || None);
             return AuthSyncOutcome::Pass;
@@ -2992,10 +2983,20 @@ impl Resolver {
                 AuthSyncOutcome::Done(Outcome::Respond(Box::new(message)))
             }
             ZoneResolution::StubForward { zone, servers } => {
+                // ZonePrimary normalizes literal addresses (including IPv6 and default
+                // ports), but does not distinguish bare addresses from explicit TCP.
                 let ups: Arc<[Upstream]> = Arc::from(
                     servers
                         .into_iter()
-                        .filter_map(|sa| Upstream::parse(&format!("udp://{sa}")).ok())
+                        .zip(&zone_data.config.primaries)
+                        .filter_map(|(sa, primary)| {
+                            let scheme = if primary.trim_start().starts_with("tcp://") {
+                                "tcp"
+                            } else {
+                                "udp"
+                            };
+                            Upstream::parse(&format!("{scheme}://{sa}")).ok()
+                        })
                         .collect::<Vec<_>>(),
                 );
                 meta.step_if::<TRACE>(
@@ -3006,7 +3007,7 @@ impl Resolver {
                 );
                 AuthSyncOutcome::Stub {
                     servers: ups,
-                    route: format!("stub:{zone}"),
+                    route: format!("stub:{}", zone_data.zone_key()),
                 }
             }
             ZoneResolution::AnameFlatten {
@@ -3067,6 +3068,12 @@ impl Resolver {
             ResponseCode::NoError | ResponseCode::NXDomain => {
                 let mut msg = response_for(req, ResponseCode::NoError);
                 msg.metadata.authoritative = true;
+                // Flattening hides the alias chain; the result depends on every hop.
+                let ttl = sub_msg
+                    .answers
+                    .iter()
+                    .filter(|rec| rec.record_type() == RecordType::CNAME)
+                    .fold(ttl, |ttl, rec| ttl.min(rec.ttl));
                 for mut rec in sub_msg.answers {
                     if rec.record_type() == qtype {
                         rec.name = owner.clone();
@@ -3386,7 +3393,8 @@ impl Resolver {
         }
         let ecs = ecs_subnet(rt.cfg.upstream.ecs.as_ref(), norm_client);
 
-        // 6. Cache, then upstream. DO, CD, pool and client-derived ECS are cached separately.
+        // 6. Cache, then upstream. Local stub routes also need their selected
+        // variant in the cache key; the same name can use the public route.
         let dnssec = dnssec_ok(req);
         let cd = req.metadata.checking_disabled;
         let allow_ad = dnssec || req.metadata.authentic_data;
@@ -3397,6 +3405,11 @@ impl Resolver {
             dnssec,
             cd,
             pool: pool_name,
+            stub: if local {
+                route.strip_prefix("stub:")
+            } else {
+                None
+            },
             ecs: ecs.and_then(|(net, derived)| derived.then_some(net)),
         };
         if rt.cfg.cache.predictive.enabled
@@ -3405,11 +3418,27 @@ impl Resolver {
             && pool_name.is_none()
             && ecs.is_none()
         {
-            key_parts.with_str(|k| self.predict_record(k, route, q, dnssec, local));
+            key_parts.with_str(|key| {
+                rt.predictor.record(
+                    key,
+                    || PredictCtx {
+                        route: route.to_string(),
+                        servers: Arc::clone(servers),
+                        q: q.clone(),
+                        dnssec,
+                        local,
+                    },
+                    warren_dns_data::cache::predict::now(),
+                );
+            });
+            self.start_predict_loop();
         }
 
         let cache_ptr = Arc::as_ptr(&rt.cache) as usize;
+        // Early wire probes never include a stub key. Do not consume one if
+        // zone selection changed between the probe and this lookup.
         let hit = match pre_cache {
+            _ if key_parts.stub.is_some() => rt.cache.get_parts(&key_parts),
             PreCacheState::Hit { cache_ptr: p, hit } if p == cache_ptr => Some(hit),
             PreCacheState::Miss { cache_ptr: p } if p == cache_ptr => None,
             _ => rt.cache.get_parts(&key_parts),
@@ -3765,17 +3794,7 @@ impl Resolver {
         });
     }
 
-    /// Count a cache-eligible query for predictive prefetch; starts the loop on first use.
-    fn predict_record(&self, key: &str, route: &str, q: &Query, dnssec: bool, local: bool) {
-        let ctx = || PredictCtx {
-            route: route.to_string(),
-            q: q.clone(),
-            dnssec,
-            local,
-        };
-        self.inner
-            .predictor
-            .record(key, ctx, warren_dns_data::cache::predict::now());
+    fn start_predict_loop(&self) {
         if !self
             .inner
             .predictor_started
@@ -3799,9 +3818,9 @@ impl Resolver {
             {
                 let Some(inner) = weak.upgrade() else { return };
                 let me = Resolver { inner };
-                me.inner.predictor.drain();
+                let rt = me.inner.rt.load_full();
+                rt.predictor.drain();
                 if now >= next_pass {
-                    let rt = me.inner.rt.load_full();
                     let pc = rt.cfg.cache.predictive.clone();
                     if pc.enabled {
                         me.predict_pass(&rt, &pc).await;
@@ -3820,38 +3839,31 @@ impl Resolver {
         let limit = warren_dns_data::cache::predict::RateLimit::new(pc.max_qps);
         let budget = (pc.max_qps as u64 * pc.interval_secs.max(1)) as usize;
         let mut n = 0;
-        for (key, ctx, _) in self.inner.predictor.candidates(t, pc.min_count, budget) {
+        for (key, ctx, _) in rt.predictor.candidates(t, pc.min_count, budget) {
             if rt.cache.ttl_left(&key).is_some_and(|l| l > pc.lead_secs) {
                 continue;
             }
-            // Upstream set for the route as of now (forwarder zones may have changed on reload).
-            let servers = match rt.forwarders.iter().find(|f| f.route == ctx.route) {
-                Some(f) => Arc::clone(&f.servers),
-                None if ctx.route.is_empty() => Arc::clone(&rt.upstreams),
-                None => continue,
-            };
             while !limit.try_take() {
                 tokio::time::sleep(Duration::from_millis(1000 / pc.max_qps.max(1) as u64)).await;
             }
             warren_dns_data::cache::predict::PREFETCHED
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             n += 1;
-            let opts = FetchOpts {
-                strategy: None,
-                timeout: Duration::from_millis(rt.cfg.upstream.timeout_ms),
-                fallbacks: if !ctx.local && ctx.route.is_empty() {
-                    Arc::clone(&rt.fallback_upstreams)
-                } else {
-                    Arc::clone(&EMPTY_UPSTREAMS)
-                },
-                ecs: None,
-            };
+            let opts = build_fetch_opts(rt, ctx.local, &ctx.route, None, None);
             let me = self.clone();
             let rt = rt.clone();
             tokio::spawn(async move {
                 let _ = me
                     .fetch_coalesced_origin(
-                        key, &ctx.route, ctx.q, ctx.dnssec, false, servers, ctx.local, opts, rt,
+                        key,
+                        &ctx.route,
+                        ctx.q,
+                        ctx.dnssec,
+                        false,
+                        ctx.servers,
+                        ctx.local,
+                        opts,
+                        rt,
                         true,
                     )
                     .await;
@@ -4434,6 +4446,7 @@ fn answer_blocked<const TRACE: bool>(meta: &mut CoreMeta, b: warren_blocking::An
 #[derive(Clone)]
 struct PredictCtx {
     route: String,
+    servers: Arc<[Upstream]>,
     q: Query,
     dnssec: bool,
     local: bool,
@@ -5437,6 +5450,23 @@ mod tests {
             ..pc
         };
         assert_eq!(r.predict_pass(&rt, &pc2).await, 0);
+
+        // A new conditional forwarder owns the previously default-routed name.
+        // A prediction learned before reload must not race the first new lookup.
+        let (forwarder, _) = fixed_ip_upstream("203.0.113.42").await;
+        cfg.forwarders.push(warren_config::ForwarderConfig {
+            zone: "popular.test".into(),
+            adguard: None,
+            servers: vec![forwarder],
+        });
+        r.reload(&cfg).unwrap();
+        let current = Arc::clone(&r.rt());
+        assert_eq!(r.predict_pass(&current, &cfg.cache.predictive).await, 0);
+        let (out, _) = r.handle(client, &a_query("popular.test.", 11)).await;
+        assert_eq!(
+            out.into_message().unwrap().answers[0].data,
+            RData::A(A("203.0.113.42".parse().unwrap()))
+        );
     }
 
     #[tokio::test]
@@ -5448,7 +5478,7 @@ mod tests {
         let r = Resolver::new(&cfg).unwrap();
         r.handle("127.0.0.1".parse().unwrap(), &a_query("x.test.", 1))
             .await;
-        assert!(r.inner.predictor.is_empty());
+        assert!(r.rt().predictor.is_empty());
         assert!(
             !r.inner
                 .predictor_started
@@ -5947,6 +5977,43 @@ mod tests {
             }
         });
         (format!("udp://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn scoped_stubs_isolate_cold_flights_and_warm_wire_answers() {
+        let (one, seen_one) = fixed_ip_upstream("10.0.0.1").await;
+        let (two, seen_two) = fixed_ip_upstream("10.0.0.2").await;
+        let (default, seen_default) = fixed_ip_upstream("203.0.113.3").await;
+        let cfg = Config::from_jsonc(&format!(r#"{{
+            "acl": {{"allow": ["127.0.0.0/8"]}},
+            "upstream": {{"servers": ["{default}"]}},
+            "zones": [
+                {{"name":"stub.test", "kind":"stub", "clients":["127.0.0.1/32"], "primaries":["{}"]}},
+                {{"name":"stub.test", "kind":"stub", "clients":["127.0.0.2/32"], "primaries":["{}"]}}
+            ]
+        }}"#, one.trim_start_matches("udp://"), two.trim_start_matches("udp://")), "stub.jsonc").unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+        let wire = a_query("host.stub.test.", 1).to_vec().unwrap();
+        let query = async |client, expected: &str| {
+            let reply = r
+                .handle_bytes(IpAddr::from([127, 0, 0, client]), &wire)
+                .await
+                .unwrap();
+            let msg = Message::from_vec(&reply).unwrap();
+            assert_eq!(
+                msg.answers[0].data,
+                RData::A(A(expected.parse().unwrap())),
+                "client {client}"
+            );
+        };
+        tokio::join!(query(1, "10.0.0.1"), query(2, "10.0.0.2"));
+        query(3, "203.0.113.3").await;
+        query(1, "10.0.0.1").await;
+        query(2, "10.0.0.2").await;
+        query(3, "203.0.113.3").await;
+        for seen in [seen_one, seen_two, seen_default] {
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -6470,6 +6537,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_child_ds_uses_delegating_parent_in_client_view() {
+        let cfg = Config::from_jsonc(r#"{
+            "acl": {"allow": ["127.0.0.0/8"]},
+            "upstream": {"servers": ["127.0.0.1:9"]},
+            "views": [{"name":"corp", "clients":["127.0.0.1/32"]}],
+            "zones": [
+                {"name":"parent.test", "views":["corp"], "records":[
+                    {"name":"child", "rtype":"NS", "value":"ns.child.parent.test."},
+                    {"name":"child", "rtype":"DS", "value":"60485 13 2 2BB183AF5F22588179A53B0A98631FAD1A2921182BB183AF5F22588179A53B0A"}
+                ]},
+                {"name":"parent.test", "records":[
+                    {"name":"child", "rtype":"NS", "value":"ns.child.parent.test."}
+                ]},
+                {"name":"child.parent.test", "records":[
+                    {"name":"@", "rtype":"A", "value":"10.0.0.1"}
+                ]}
+            ]
+        }"#, "ds.jsonc").unwrap();
+        let r = Resolver::new(&cfg).unwrap();
+        let child = "child.parent.test.";
+        let ds = query_of(child, RecordType::DS, 1);
+        let corp = IpAddr::from([127, 0, 0, 1]);
+        let (out, _) = r.handle(corp, &ds).await;
+        let msg = out.into_message().unwrap();
+        assert!(msg.metadata.authoritative);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].record_type(), RecordType::DS);
+        let (out, _) = r.handle(IpAddr::from([127, 0, 0, 2]), &ds).await;
+        let msg = out.into_message().unwrap();
+        assert!(msg.metadata.authoritative && msg.answers.is_empty());
+        assert_eq!(
+            msg.authorities[0].name,
+            Name::from_ascii("parent.test.").unwrap()
+        );
+        let (out, _) = r.handle(corp, &a_query(child, 2)).await;
+        assert_eq!(
+            out.into_message().unwrap().answers[0].record_type(),
+            RecordType::A
+        );
+    }
+
+    #[tokio::test]
     async fn aname_flattening_and_view_scoped_zones_end_to_end() {
         // Fake UDP upstream returning A (TTL 600) and AAAA (TTL 600) for `edge.cdn.test.`.
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -6538,6 +6647,10 @@ mod tests {
                         {{ "name": "@", "rtype": "NS", "value": "ns1.example.test." }},
                         {{ "name": "@", "rtype": "TXT", "value": "\"v=spf1 -all\"" }},
                         {{ "name": "@", "rtype": "ANAME", "ttl": 120, "value": "edge.cdn.test." }},
+                        {{ "name": "flat", "rtype": "ANAME", "ttl": 120, "value": "first.example.test." }},
+                        {{ "name": "first", "rtype": "CNAME", "ttl": 80, "value": "second.example.test." }},
+                        {{ "name": "second", "rtype": "CNAME", "ttl": 15, "value": "end.example.test." }},
+                        {{ "name": "end", "rtype": "A", "ttl": 600, "value": "192.0.2.10" }},
                         {{ "name": "loopa", "rtype": "ANAME", "ttl": 60, "value": "loopb.example.test." }},
                         {{ "name": "loopb", "rtype": "ANAME", "ttl": 60, "value": "loopa.example.test." }}
                       ]
@@ -6602,6 +6715,15 @@ mod tests {
             msg_v6.answers[0].data,
             RData::AAAA(AAAA("2001:db8::42".parse::<Ipv6Addr>().unwrap()))
         );
+
+        // A flattened address must not outlive any intermediate alias.
+        let (out, _) = r
+            .handle(pub_client, &a_query("flat.example.test.", 43))
+            .await;
+        let flat = out.into_message().unwrap();
+        assert_eq!(flat.answers.len(), 1);
+        assert_eq!(flat.answers[0].record_type(), RecordType::A);
+        assert_eq!(flat.answers[0].ttl, 15);
 
         // 3. Apex TXT still answers authoritatively.
         let (out_txt, _) = r

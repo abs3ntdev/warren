@@ -415,7 +415,7 @@ const STACK_KEY_CAP: usize = 384;
 /// Borrowed cache key components for zero-allocation lookups via [`Cache::get_parts`].
 ///
 /// Formats identically to the canonical string cache key:
-/// `name|qtype[|CLASS][|do][|cd][|pool=name][|ecs=net]`.
+/// `name|qtype[|CLASS][|do][|cd][|pool=name][|ecs=net][|stub=zone_key]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheKeyParts<'a> {
     pub name: &'a str,
@@ -425,6 +425,7 @@ pub struct CacheKeyParts<'a> {
     pub cd: bool,
     pub pool: Option<&'a str>,
     pub ecs: Option<IpNet>,
+    pub stub: Option<&'a str>,
 }
 
 struct StackWriter<'a> {
@@ -517,6 +518,7 @@ impl<'a> CacheKeyParts<'a> {
             cd: false,
             pool: None,
             ecs: None,
+            stub: None,
         }
     }
 
@@ -551,6 +553,10 @@ impl<'a> CacheKeyParts<'a> {
                 return false;
             }
         }
+        if let Some(stub) = self.stub {
+            w.push_str("|stub=");
+            w.push_str(stub);
+        }
         !w.overflow
     }
 
@@ -573,6 +579,10 @@ impl<'a> CacheKeyParts<'a> {
         }
         if let Some(net) = self.ecs {
             let _ = write!(k, "|ecs={net}");
+        }
+        if let Some(stub) = self.stub {
+            k.push_str("|stub=");
+            k.push_str(stub);
         }
         k
     }
@@ -1641,6 +1651,7 @@ mod tests {
             cd: true,
             pool: Some("corp"),
             ecs: Some("198.51.100.0/24".parse().unwrap()),
+            stub: None,
         };
         let expected = "example.com|AAAA|CH|do|cd|pool=corp|ecs=198.51.100.0/24";
         assert_eq!(qualified.to_key_string(), expected);
