@@ -452,6 +452,8 @@ pub fn cache_policy_hash(cfg: &Config) -> u64 {
         upstream_ecs: &'a Option<EcsConfig>,
         upstream_recursor: &'a warren_config::RecursorConfig,
         upstream_dnssec_check: &'a warren_config::DnssecCheckConfig,
+        #[serde(skip_serializing_if = "warren_config::DnscryptConfig::is_default")]
+        upstream_dnscrypt: &'a warren_config::DnscryptConfig,
         forwarders: Vec<ForwarderPolicy<'a>>,
         rebinding: RebindingPolicy,
         cache: CacheTtlPolicy,
@@ -506,6 +508,7 @@ pub fn cache_policy_hash(cfg: &Config) -> u64 {
         upstream_ecs: &cfg.upstream.ecs,
         upstream_recursor: &cfg.upstream.recursor,
         upstream_dnssec_check: &cfg.upstream.dnssec_check,
+        upstream_dnscrypt: &cfg.upstream.dnscrypt,
         forwarders,
         rebinding,
         cache: CacheTtlPolicy {
@@ -6495,8 +6498,6 @@ mod tests {
         dnscrypt_cfg.upstream.timeout_ms = 2345;
         dnscrypt_cfg.upstream.servers = vec![resolver_stamp.clone()];
         dnscrypt_cfg.upstream.fallback_servers = vec![resolver_stamp.clone()];
-        dnscrypt_cfg.upstream.dnscrypt.relays = vec![relay_stamp.clone()];
-        dnscrypt_cfg.upstream.dnscrypt.require_anonymized = true;
         dnscrypt_cfg.upstream.dnscrypt.cert_refresh_secs = 7200;
         dnscrypt_cfg.upstream.pools.insert(
             "anon".into(),
@@ -6515,7 +6516,18 @@ mod tests {
                 servers: vec![resolver_stamp],
             });
         let r = Resolver::new(&dnscrypt_cfg).unwrap();
+
+        // Predictions capture parsed servers, so DNSCrypt-only changes must retire them.
+        let direct = r.rt();
+        dnscrypt_cfg.upstream.dnscrypt.relays = vec![relay_stamp.clone()];
+        r.reload(&dnscrypt_cfg).unwrap();
+        let relayed = r.rt();
+        assert!(!Arc::ptr_eq(&direct.predictor, &relayed.predictor));
+
+        dnscrypt_cfg.upstream.dnscrypt.require_anonymized = true;
+        r.reload(&dnscrypt_cfg).unwrap();
         let rt = r.rt();
+        assert!(!Arc::ptr_eq(&relayed.predictor, &rt.predictor));
         let check = |up: &Upstream| match up {
             Upstream::Stamp {
                 dnscrypt,
