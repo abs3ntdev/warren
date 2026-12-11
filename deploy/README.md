@@ -91,6 +91,10 @@ The host binary only validates and talks to the container over the mounted contr
 
 Copy `keepalived/keepalived.conf`, set `interface`, `priority`, `unicast_src_ip`/`unicast_peer` per node. `check_dns.sh`
 queries `WARREN_CHECK_NAME` (default `example.com`; any name works: NOERROR with answers or NXDOMAIN = healthy; SERVFAIL/timeout = unhealthy).
+Start both nodes as `BACKUP` with `nopreempt`. Priorities (Tower 150, DietPi 100) favor Tower in a simultaneous
+election, not on recovery. Keep `weight 0`: the check is mandatory. After two consecutive failures the instance
+enters `FAULT` and releases the VIP so a healthy peer can take over. A priority penalty alone would not force
+handoff with `nopreempt`. Two consecutive successes restore eligibility without displacing a healthy master.
 Every transition runs `notify.sh`, which records the state on `/metrics` (`warren_vrrp_state`) and sends an ntfy alert.
 
 ## Monitoring

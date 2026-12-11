@@ -71,10 +71,19 @@ struct Pair {
 }
 
 async fn pair(tag: &str, mode_a: &str, mode_b: &str) -> Pair {
+    pair_with_config(tag, mode_a, mode_b, "").await
+}
+
+async fn pair_with_config(tag: &str, mode_a: &str, mode_b: &str, extra: &str) -> Pair {
     let (da, db) = (tmpdir(&format!("{tag}-a")), tmpdir(&format!("{tag}-b")));
     let (pa, pb) = (free_port(), free_port());
     write_node(&da, "alpha", pa, pb, mode_a);
     write_node(&db, "beta", pb, pa, mode_b);
+    if !extra.is_empty() {
+        for d in [&da, &db] {
+            std::fs::write(d.join("cfg/20-extra.jsonc"), extra).unwrap();
+        }
+    }
     let a = start(&da).await;
     let b = start(&db).await;
     Pair { a, b, da, db }
@@ -242,6 +251,200 @@ async fn manual_mode_and_mode_toggle() {
     assert!(!has(&p.b, "n.lan"));
     p.a.shutdown().await;
     p.b.shutdown().await;
+}
+
+async fn signed_pair(tag: &str) -> Pair {
+    pair_with_config(
+        tag,
+        "manual",
+        "manual",
+        r#"{
+        "cluster":{"sync":{"sync_dnssec_keys":true}},
+        "zones":[{"name":"ha.test", "kind":"primary", "dnssec":{"enabled":true},
+        "soa":{"mname":"ns.ha.test.","rname":"hostmaster.ha.test.","serial":1,
+               "refresh":3600,"retry":600,"expire":604800,"minimum":300},
+        "records":[{"name":"@","rtype":"NS","value":"ns.ha.test."},
+                   {"name":"ns","rtype":"A","value":"192.0.2.1"}]}]}
+    "#,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn key_only_push_refreshes_live_signatures_and_retires_old_keys() {
+    use hickory_proto::dnssec::{PublicKey, TBS, rdata::DNSSECRData};
+    use hickory_proto::rr::{RData, RecordType};
+    let p = signed_pair("signed").await;
+    let records = |s: &Server| {
+        s.resolver
+            .zones()
+            .get_zone("ha.test")
+            .unwrap()
+            .all_records_with_dnssec()
+    };
+    let keys = |s: &Server| {
+        records(s)
+            .into_iter()
+            .filter_map(|r| match r.data {
+                RData::DNSSEC(DNSSECRData::DNSKEY(k)) => Some(k),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = keys(&p.a);
+    assert_ne!(keys(&p.b), expected);
+    let dir = p.db.join("dnssec/ha.test");
+    let retired: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().unwrap() == "pkcs8")
+        .collect();
+    let backup = dir.join("operator.pkcs8");
+    std::fs::write(&backup, b"local").unwrap();
+    let (_, v) = api(&p.a, "POST", "/cluster/sync", Some(json!({"force":true}))).await;
+    assert_eq!(v["results"][0]["result"], "applied", "{v}");
+    assert_eq!(keys(&p.b), expected);
+    let live = records(&p.b);
+    let rrset: Vec<_> = live
+        .iter()
+        .filter(|r| r.record_type() == RecordType::A)
+        .collect();
+    let sig = live
+        .iter()
+        .find_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(s)) if s.input().type_covered == RecordType::A => {
+                Some(s)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let tbs = TBS::from_input(
+        &rrset[0].name,
+        rrset[0].dns_class,
+        sig.input(),
+        rrset.into_iter(),
+    )
+    .unwrap();
+    assert!(
+        expected
+            .iter()
+            .any(|k| k.public_key().verify(tbs.as_ref(), sig.sig()).is_ok())
+    );
+    assert_eq!(retired.len(), 2);
+    assert!(retired.iter().all(|file| !file.exists()));
+    assert_eq!(std::fs::read(backup).unwrap(), b"local");
+    assert_eq!(p.a.sync.hash(), p.b.sync.hash());
+    p.a.shutdown().await;
+    p.b.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_private_key_rolls_back_peer_files_and_live_zone() {
+    let p = signed_pair("invalid-key").await;
+    let before = p.b.sync.hash();
+    let live = || {
+        p.b.resolver
+            .zones()
+            .get_zone("ha.test")
+            .unwrap()
+            .dnssec_records
+            .clone()
+    };
+    let signed = live();
+    // A files-only sender cannot authorize pruning, even on a forced push.
+    let mut files_only = p.a.sync.export(&p.a.resolver.config()).unwrap();
+    files_only.dnssec_keys.clear();
+    files_only.hash = warren::config_sync::shared_hash(&files_only.files);
+    files_only.force = true;
+    let (status, _) = api(
+        &p.b,
+        "POST",
+        "/cluster/sync/receive",
+        Some(json!(files_only)),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(p.b.sync.hash(), before);
+    let key = std::fs::read_dir(p.da.join("dnssec/ha.test"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().unwrap() == "pkcs8")
+        .unwrap();
+    std::fs::write(key, b"invalid").unwrap();
+    assert_eq!(add_rewrite(&p.a, "bad.lan", "10.0.0.1").await, 200);
+    let (_, v) = api(&p.a, "POST", "/cluster/sync", Some(json!({"force":true}))).await;
+    assert_eq!(v["results"][0]["result"], "error", "{v}");
+    assert_eq!(p.b.sync.hash(), before);
+    assert!(!has(&p.b, "bad.lan"));
+    assert_eq!(live(), signed);
+    p.a.shutdown().await;
+    p.b.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_temp_adds_survive_exchange_and_remote_delete() {
+    use warren::temp_rules::TempAction;
+    let p = pair("concurrent-temp", "manual", "manual").await;
+    let a = p.a.resolver.temp_rules();
+    let b = p.b.resolver.temp_rules();
+    // Both local mutations complete before either snapshot is delivered. Local ids collide.
+    a.add(
+        "alpha.test",
+        TempAction::Allow,
+        None,
+        Duration::from_secs(300),
+    );
+    b.add(
+        "beta.test",
+        TempAction::Block,
+        None,
+        Duration::from_secs(300),
+    );
+    let (ac, bc) = (p.a.resolver.config(), p.b.resolver.config());
+    let (left, right) = tokio::join!(
+        p.a.sync.push_temp_rules_now(&ac, a),
+        p.b.sync.push_temp_rules_now(&bc, b)
+    );
+    assert!(left[0].1.is_ok() && right[0].1.is_ok());
+    for store in [a, b] {
+        assert!(store.lookup("alpha.test", None).is_some());
+        assert!(store.lookup("beta.test", None).is_some());
+    }
+    let id = b.lookup("alpha.test", None).unwrap().id;
+    let (generation, rules, context) = a.sync_snapshot("alpha");
+    assert_eq!(
+        api(&p.b, "DELETE", &format!("/temp-rules/{id}"), None)
+            .await
+            .0,
+        200
+    );
+    assert!(eventually(|| a.lookup("alpha.test", None).is_none()).await);
+    assert_eq!(a.list().len(), 1);
+    // Delayed snapshot from before the deletion, but newer than the last one
+    // B received. Restart first to exercise persistence of the deletion.
+    p.b.shutdown().await;
+    let restarted = start(&p.db).await;
+    let (status, body) = api(
+        &restarted,
+        "POST",
+        "/cluster/sync/temp-rules",
+        Some(json!({
+            "node":"alpha", "rules":rules, "generation":generation,"context":context
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["applied"], true);
+    assert_eq!(body["count"], 1);
+    assert!(
+        restarted
+            .resolver
+            .temp_rules()
+            .lookup("beta.test", None)
+            .is_some()
+    );
+    p.a.shutdown().await;
+    restarted.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

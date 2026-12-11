@@ -2008,7 +2008,7 @@ pub fn temp_add(state: &AppState, r: TempRuleReq) -> ApiResult<ApiResponse> {
         Duration::from_secs(r.ttl_secs),
         r.reason,
     );
-    state.server.sync.push_temp_rules(temps.list());
+    state.server.sync.push_temp_rules(temps);
     state
         .server
         .emit_sse("status", || r#"{"kind":"pause"}"#.into());
@@ -2021,7 +2021,7 @@ pub fn temp_remove(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
     if !temps.remove(id) {
         return Err(ApiError::not_found(format!("no temporary rule {id}")));
     }
-    state.server.sync.push_temp_rules(temps.list());
+    state.server.sync.push_temp_rules(temps);
     state
         .server
         .emit_sse("status", || r#"{"kind":"pause"}"#.into());

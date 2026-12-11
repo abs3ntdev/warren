@@ -20,7 +20,7 @@
 //! VRRP-master-authoritative sync was rejected: a keepalived flap or split brain would
 //! silently revert edits made on the backup node.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use warren_config::{Config, LOCAL_FILE};
+use warren_config::{Config, LOCAL_FILE, ZoneKind};
+use warren_dns_data::temp_rules::{TempContext, TempRules};
+use warren_zones::dnssec;
 
 static DNSSEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -157,6 +159,34 @@ pub fn shared_hash_with_dnssec(
         .collect()
 }
 
+// Only the signer's metadata and generated private key names belong to sync.
+// In particular, never export or prune arbitrary .pkcs8 files or operator backups.
+fn managed_key_file(file: &str) -> bool {
+    if file == "keys.json" {
+        return true;
+    }
+    let Some(stem) = file.strip_suffix(".pkcs8") else {
+        return false;
+    };
+    let mut parts = stem.split('-');
+    if !matches!(parts.next(), Some("ksk" | "zsk"))
+        || !parts
+            .next()
+            .is_some_and(|tag| tag.len() == 5 && tag.parse::<u16>().is_ok())
+    {
+        return false;
+    }
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => true,
+        (Some(created), Some(suffix), None) => {
+            created.parse::<u64>().is_ok()
+                && suffix.len() == 8
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
+}
+
 /// Validate a relative DNSSEC key path of the exact form `<zone_dir>/<filename>`.
 fn validate_dnssec_rel_path(rel: &str) -> Result<(&str, &str)> {
     if rel.is_empty()
@@ -188,7 +218,7 @@ fn validate_dnssec_rel_path(rel: &str) -> Result<(&str, &str)> {
         || zone.starts_with('.')
         || file.starts_with('.')
         || zone.ends_with(".tmp")
-        || file.ends_with(".tmp")
+        || !managed_key_file(file)
         || rel != format!("{zone}/{file}")
     {
         bail!("unsafe DNSSEC key path {rel:?}");
@@ -368,85 +398,62 @@ pub fn write_dnssec_keys(state_dir: &Path, keys: &BTreeMap<String, String>) -> R
     Ok(changed)
 }
 
-/// Capture the pre-existing state of every DNSSEC key target path that `keys` would write, so
-/// failed config sync reloads can roll back overwritten or newly created peer key files.
-fn snapshot_dnssec_key_targets(
+/// Reconcile only paths present in a trusted local disk snapshot. The same operation
+/// in reverse restores overwritten and pruned files and removes newly installed keys.
+fn reconcile_dnssec_keys(
     state_dir: &Path,
-    keys: &BTreeMap<String, String>,
-) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Result<()> {
+    write_dnssec_keys(state_dir, after)?;
     let root = state_dir.join("dnssec");
-    let mut prior = Vec::with_capacity(keys.len());
-    for rel in keys.keys() {
+    for rel in before.keys().filter(|k| !after.contains_key(*k)) {
         let (zone, file) = validate_dnssec_rel_path(rel)?;
-        let target = root.join(zone).join(file);
-        let prev = match std::fs::symlink_metadata(&target) {
-            Ok(md) if md.file_type().is_file() => Some(
-                std::fs::read(&target)
-                    .with_context(|| format!("reading existing DNSSEC key {}", target.display()))?,
-            ),
-            _ => None,
-        };
-        prior.push((target, prev));
+        let dir = root.join(zone);
+        let target = dir.join(file);
+        if !root.symlink_metadata()?.is_dir()
+            || !dir.symlink_metadata()?.is_dir()
+            || !target.symlink_metadata()?.is_file()
+        {
+            bail!("unsafe DNSSEC deletion target {rel:?}");
+        }
+        std::fs::remove_file(&target).with_context(|| format!("removing retired key {rel}"))?;
+        let _ = std::fs::remove_dir(dir);
     }
-    Ok(prior)
+    Ok(())
 }
 
-/// Roll back DNSSEC key files to a prior snapshot captured by [`snapshot_dnssec_key_targets`].
-fn restore_dnssec_key_targets(state_dir: &Path, prior: &[(PathBuf, Option<Vec<u8>>)]) {
-    use std::io::Write as _;
-
-    for (target, prev) in prior {
-        match prev {
-            Some(bytes) => {
-                let Some(zone_dir) = target.parent() else {
-                    continue;
-                };
-                let file = target
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "key".into());
-                let seq = DNSSEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp =
-                    zone_dir.join(format!(".{file}.{}.{seq}.rollback.tmp", std::process::id()));
-                #[cfg(unix)]
-                let opened = {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&tmp)
-                };
-                #[cfg(not(unix))]
-                let opened = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp);
-                let Ok(mut f) = opened else { continue };
-                if f.write_all(bytes).and_then(|_| f.sync_all()).is_err() {
-                    drop(f);
-                    let _ = std::fs::remove_file(&tmp);
-                    continue;
-                }
-                drop(f);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                if std::fs::rename(&tmp, target).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-            None => {
-                let _ = std::fs::remove_file(target);
-                if let Some(zone_dir) = target.parent() {
-                    let _ = std::fs::remove_dir(zone_dir);
+/// A missing zone is not permission to delete a local key set. Require complete
+/// manifests, including every private file the signer will open (no symlink fallback).
+fn changed_key_dirs(
+    state_dir: &Path,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut changed = BTreeSet::new();
+    for rel in before.keys().chain(after.keys()) {
+        let (zone, _) = validate_dnssec_rel_path(rel)?;
+        if !after.contains_key(&format!("{zone}/keys.json")) {
+            bail!("missing DNSSEC key manifest for {zone}");
+        }
+        if before.get(rel) != after.get(rel) {
+            changed.insert(state_dir.join("dnssec").join(zone));
+        }
+    }
+    for (rel, encoded) in after {
+        let (zone, file) = validate_dnssec_rel_path(rel)?;
+        if file == "keys.json" {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&BASE64_STANDARD.decode(encoded)?)?;
+            for key in meta["keys"].as_array().context("missing DNSSEC keys")? {
+                let id = key["id"].as_str().context("missing DNSSEC key id")?;
+                if !after.contains_key(&format!("{zone}/{id}.pkcs8")) {
+                    bail!("incomplete DNSSEC key set for {zone}");
                 }
             }
         }
     }
-    let _ = std::fs::remove_dir(state_dir.join("dnssec"));
+    Ok(changed)
 }
 
 /// The synced part of the config at `path`: `(dir, files)` without `local.jsonc`. A single
@@ -522,6 +529,22 @@ pub struct TempRulesPayload {
     /// Monotonically increasing sender generation; receivers ignore stale generations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    /// Original identities and observed ids, absent on legacy peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub context: Option<TempContext>,
+}
+
+impl TempRulesPayload {
+    fn capture(node: String, store: &TempRules) -> Self {
+        let (generation, rules, context) = store.sync_snapshot(&node);
+        Self {
+            node,
+            rules,
+            generation: Some(generation),
+            context: Some(context),
+        }
+    }
 }
 
 /// Outcome of applying a peer temporary-rules sync payload on the receiver.
@@ -669,12 +692,6 @@ pub struct ConfigSync {
     state: Mutex<SyncState>,
     /// Serializes config writes (API edits, peer pushes, pulls).
     pub write_lock: tokio::sync::Mutex<()>,
-    /// Monotonic generation counter for outbound `temp_rules` pushes (seeded from wall-clock ms).
-    temp_rules_gen: AtomicU64,
-    /// Highest `temp_rules` generation applied from a peer on this node (`0` = none yet).
-    last_received_temp_gen: AtomicU64,
-    /// Serializes inbound `temp_rules` generation checks and store reconciliation.
-    temp_receive_lock: Mutex<()>,
     /// Serializes outbound `temp_rules` fan-outs so older pushes cannot overtake newer ones.
     temp_push_lock: Arc<tokio::sync::Mutex<()>>,
     /// Coalesced latest outbound `temp_rules` snapshot waiting for the serialized push worker.
@@ -687,14 +704,6 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn initial_temp_gen() -> u64 {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    ms.wrapping_shl(16).max(1)
 }
 
 /// Node name: `cluster.node_name`, else the hostname.
@@ -754,17 +763,10 @@ impl ConfigSync {
             path,
             state: Mutex::default(),
             write_lock: Default::default(),
-            temp_rules_gen: AtomicU64::new(initial_temp_gen()),
-            last_received_temp_gen: AtomicU64::new(0),
-            temp_receive_lock: Mutex::new(()),
             temp_push_lock: Arc::new(tokio::sync::Mutex::new(())),
             temp_push_pending: Arc::new(Mutex::new(None)),
             client,
         }
-    }
-
-    fn next_temp_gen(&self) -> u64 {
-        self.temp_rules_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn state_file(cfg: &Config) -> PathBuf {
@@ -976,7 +978,7 @@ impl ConfigSync {
     ///
     /// Outbound pushes are serialized and coalesced so an older snapshot can never overtake a
     /// newer one on the sender side.
-    pub fn push_temp_rules(&self, rules: Vec<warren_dns_data::temp_rules::TempRule>) {
+    pub fn push_temp_rules(&self, store: &TempRules) {
         let target = self.state.lock().unwrap().temp_target.clone();
         if !target.enabled || target.peers.is_empty() {
             return;
@@ -986,24 +988,13 @@ impl ConfigSync {
             tracing::debug!("temp_rules sync skipped: cluster.peer_token_file is not set or empty");
             return;
         };
-        let generation = self.next_temp_gen();
-        let job = PendingTempPush {
-            peers: target.peers,
-            token,
-            payload: TempRulesPayload {
-                node: target.node,
-                rules,
-                generation: Some(generation),
-            },
-        };
         {
             let mut slot = self.temp_push_pending.lock().unwrap();
-            if slot
-                .as_ref()
-                .is_none_or(|cur| cur.payload.generation.unwrap_or(0) < generation)
-            {
-                *slot = Some(job);
-            }
+            *slot = Some(PendingTempPush {
+                peers: target.peers,
+                token,
+                payload: TempRulesPayload::capture(target.node, store),
+            });
         }
         let lock = self.temp_push_lock.clone();
         let pending = self.temp_push_pending.clone();
@@ -1032,7 +1023,7 @@ impl ConfigSync {
     pub async fn push_temp_rules_now(
         &self,
         cfg: &Config,
-        rules: Vec<warren_dns_data::temp_rules::TempRule>,
+        store: &TempRules,
     ) -> Vec<(String, std::result::Result<(), String>)> {
         if cfg.cluster.sync.mode == SyncMode::Off
             || !cfg.cluster.sync.sync_temp_rules
@@ -1044,60 +1035,31 @@ impl ConfigSync {
             return vec![];
         };
         let _guard = self.temp_push_lock.lock().await;
-        let generation = self.next_temp_gen();
-        {
-            let mut slot = self.temp_push_pending.lock().unwrap();
-            if slot
-                .as_ref()
-                .is_some_and(|cur| cur.payload.generation.unwrap_or(0) <= generation)
-            {
-                *slot = None;
-            }
-        }
-        let payload = TempRulesPayload {
-            node: node_name(cfg),
-            rules,
-            generation: Some(generation),
-        };
+        self.temp_push_pending.lock().unwrap().take();
+        let payload = TempRulesPayload::capture(node_name(cfg), store);
         fan_out_temp_rules(&self.client, &cfg.cluster.peers, &token, &payload).await
     }
 
-    /// Apply an incoming peer `temp_rules` snapshot if its generation is newer than the last
-    /// applied generation (or if `generation` is omitted for backwards compatibility).
+    /// Merge one sender's snapshot; generations are ordered per sender, not across peers.
     pub fn receive_temp_rules(
         &self,
-        store: &warren_dns_data::temp_rules::TempRules,
+        store: &TempRules,
         payload: TempRulesPayload,
     ) -> TempRulesReceiveResult {
-        let _guard = self.temp_receive_lock.lock().unwrap();
-        if let Some(generation) = payload.generation {
-            let last = self.last_received_temp_gen.load(Ordering::Acquire);
-            if last > 0 && generation <= last {
-                return TempRulesReceiveResult {
-                    applied: false,
-                    stale: true,
-                    added: 0,
-                    removed: 0,
-                };
-            }
-            let (added, removed) = apply_temp_rules(store, payload.rules);
-            self.last_received_temp_gen
-                .store(generation, Ordering::Release);
-            self.temp_rules_gen.fetch_max(generation, Ordering::AcqRel);
-            TempRulesReceiveResult {
-                applied: true,
-                stale: false,
-                added,
-                removed,
-            }
-        } else {
-            let (added, removed) = apply_temp_rules(store, payload.rules);
-            TempRulesReceiveResult {
-                applied: true,
-                stale: false,
-                added,
-                removed,
-            }
+        let local = self.state.lock().unwrap().temp_target.node.clone();
+        let merged = store.merge_peer(
+            &local,
+            payload.node,
+            payload.generation,
+            payload.rules,
+            payload.context,
+        );
+        let (added, removed) = merged.unwrap_or_default();
+        TempRulesReceiveResult {
+            applied: merged.is_some(),
+            stale: merged.is_none(),
+            added,
+            removed,
         }
     }
 
@@ -1269,6 +1231,7 @@ impl ConfigSync {
         p: Payload,
         source: &str,
     ) -> Result<(bool, String), SyncError> {
+        let _g = self.write_lock.lock().await;
         let cfg = server.resolver.config();
         if cfg.cluster.sync.mode == SyncMode::Off {
             return Err(SyncError::Disabled(
@@ -1279,10 +1242,9 @@ impl ConfigSync {
             .path
             .clone()
             .context("server started without a config path")?;
-        let _g = self.write_lock.lock().await;
         let CurrentSync {
             dir,
-            files,
+            dnssec_keys: prior,
             hash: cur,
             ..
         } = self.current_for(&cfg)?;
@@ -1324,7 +1286,6 @@ impl ConfigSync {
             }
             Decision::Apply => {}
         }
-        let _ = files;
         // Full new source set: the peer's shared files + our own local.jsonc.
         let (_, mut all) = crate::snapshot::read_sources(&path)?;
         all.remove(LOCAL_FILE);
@@ -1356,51 +1317,59 @@ impl ConfigSync {
         warren_config::edit::validate(&check).map_err(|e| {
             SyncError::Invalid(format!("peer config does not validate here: {e:#}"))
         })?;
-        let mut prior_dnssec_keys = None;
-        if cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty() {
-            for (rel, b64) in &p.dnssec_keys {
-                validate_dnssec_rel_path(rel).map_err(|e| SyncError::Invalid(format!("{e:#}")))?;
-                BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
-                    SyncError::Invalid(format!("invalid base64 for DNSSEC key {rel:?}: {e}"))
-                })?;
-            }
-            prior_dnssec_keys = Some(
-                snapshot_dnssec_key_targets(&cfg.server.state_dir, &p.dnssec_keys).map_err(
-                    |e| SyncError::Invalid(format!("snapshotting local DNSSEC keys: {e:#}")),
-                )?,
-            );
-        }
+        let sd = &cfg.server.state_dir;
+        let sync_keys = cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty();
+        let changed = if sync_keys {
+            changed_key_dirs(sd, &prior, &p.dnssec_keys)
+                .map_err(|e| SyncError::Invalid(format!("invalid DNSSEC keys: {e:#}")))?
+        } else {
+            BTreeSet::new()
+        };
+        let zones = server.resolver.zones();
+        let affected = |z: &Arc<warren_zones::ZoneData>| {
+            z.config.enabled
+                && z.kind == ZoneKind::Primary
+                && z.config.dnssec.enabled
+                && changed.contains(&dnssec::resolve_key_dir(&z.apex, &z.config.dnssec, sd))
+        };
+        let previous: Vec<_> = zones.list_zones().into_iter().filter(affected).collect();
         let (_, old) = crate::snapshot::read_sources(&path)?;
-        let write_set = if dir { check.clone() } else { new.clone() };
+        let write_set = if dir { check } else { new };
         warren_config::edit::write_sources(&path, dir, &write_set)?;
-        if let Some(prior) = &prior_dnssec_keys {
-            match write_dnssec_keys(&cfg.server.state_dir, &p.dnssec_keys) {
-                Ok(keys_changed) => {
-                    if keys_changed {
-                        tracing::info!(
-                            peer = p.node,
-                            files = p.dnssec_keys.len(),
-                            "synced DNSSEC key files from peer"
-                        );
-                    }
-                }
-                Err(e) => {
-                    restore_dnssec_key_targets(&cfg.server.state_dir, prior);
-                    let _ = warren_config::edit::write_sources(&path, dir, &old);
-                    return Err(SyncError::Invalid(format!(
-                        "writing synced DNSSEC keys: {e:#}"
-                    )));
-                }
+        let apply: Result<()> = async {
+            if sync_keys {
+                reconcile_dnssec_keys(sd, &prior, &p.dnssec_keys)?;
             }
+            server.reload_with_reason(source).await?;
+            // A key-only edit doesn't invalidate zone sources. Sign the live variants,
+            // not a new store built from config (which could discard dynamic updates).
+            for zone in zones.list_zones().into_iter().filter(affected) {
+                let key = warren_zones::zone_key(&zone.config);
+                dnssec::sign_and_apply_by_key(zones, &key, sd, now())
+                    .with_context(|| format!("signing {key} with synced keys"))?;
+            }
+            if self.current_for(&server.resolver.config())?.hash != p.hash {
+                bail!("post-reload shared hash differs from peer");
+            }
+            Ok(())
         }
-        if let Err(e) = server.reload_with_reason(source).await {
-            if let Some(prior) = &prior_dnssec_keys {
-                restore_dnssec_key_targets(&cfg.server.state_dir, prior);
+        .await;
+        if let Err(e) = apply {
+            if sync_keys
+                && let Err(err) = read_dnssec_keys(sd)
+                    .and_then(|current| reconcile_dnssec_keys(sd, &current, &prior))
+            {
+                tracing::error!("restoring DNSSEC keys after failed sync: {err:#}");
             }
-            let _ = warren_config::edit::write_sources(&path, dir, &old);
-            let _ = server.reload_with_reason("peer: revert failed sync").await;
+            warren_config::edit::write_sources(&path, dir, &old)
+                .context("restoring config after failed sync")?;
+            let reverted = server.reload_with_reason("peer: revert failed sync").await;
+            for zone in previous {
+                zones.put_zone_data((*zone).clone());
+            }
+            reverted.context("reloading previous config after failed sync")?;
             return Err(SyncError::Invalid(format!(
-                "reload failed, change reverted: {e:#}"
+                "peer sync failed, change reverted: {e:#}"
             )));
         }
         let mut st = self.state.lock().unwrap();
@@ -1787,69 +1756,6 @@ async fn fan_out_temp_rules(
     futures::future::join_all(futs).await
 }
 
-fn temp_rule_matches(
-    a: &warren_dns_data::temp_rules::TempRule,
-    b: &warren_dns_data::temp_rules::TempRule,
-) -> bool {
-    warren_dns_data::rewrite::normalize(&a.domain) == warren_dns_data::rewrite::normalize(&b.domain)
-        && a.action == b.action
-        && a.group == b.group
-        && a.client == b.client
-        && a.reason == b.reason
-        && a.expires_at.abs_diff(b.expires_at) <= 2
-}
-
-/// Reconcile a local [`TempRules`](warren_dns_data::temp_rules::TempRules) store against a peer snapshot.
-/// Idempotent: matching live rules (same scope, action, reason and expiry within 2 s) stay untouched.
-/// Returns `(added, removed)`.
-pub fn apply_temp_rules(
-    store: &warren_dns_data::temp_rules::TempRules,
-    incoming: Vec<warren_dns_data::temp_rules::TempRule>,
-) -> (usize, usize) {
-    let now_s = now();
-    let incoming: Vec<warren_dns_data::temp_rules::TempRule> = incoming
-        .into_iter()
-        .filter(|r| r.expires_at > now_s)
-        .collect();
-    let existing = store.list();
-    let mut matched_incoming = vec![false; incoming.len()];
-    let mut removed = 0usize;
-
-    for cur in &existing {
-        if let Some((idx, _)) = incoming
-            .iter()
-            .enumerate()
-            .find(|(i, inc)| !matched_incoming[*i] && temp_rule_matches(cur, inc))
-        {
-            matched_incoming[idx] = true;
-        } else if store.remove(cur.id) {
-            removed += 1;
-        }
-    }
-
-    let mut added = 0usize;
-    for (i, inc) in incoming.into_iter().enumerate() {
-        if matched_incoming[i] {
-            continue;
-        }
-        let ttl_secs = inc.expires_at.saturating_sub(now_s);
-        if ttl_secs == 0 {
-            continue;
-        }
-        store.add_for_client(
-            &inc.domain,
-            inc.action,
-            inc.group,
-            inc.client,
-            Duration::from_secs(ttl_secs),
-            inc.reason,
-        );
-        added += 1;
-    }
-
-    (added, removed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2018,12 +1924,25 @@ mod tests {
             },
         ];
 
-        assert_eq!(apply_temp_rules(&store, snapshot.clone()), (1, 0));
+        let sync = ConfigSync::new(None);
+        let apply = |rules| {
+            let result = sync.receive_temp_rules(
+                &store,
+                TempRulesPayload {
+                    node: "legacy".into(),
+                    rules,
+                    generation: None,
+                    context: None,
+                },
+            );
+            (result.added, result.removed)
+        };
+        assert_eq!(apply(snapshot.clone()), (1, 0));
         assert_eq!(store.list().len(), 1);
         // Second identical snapshot is a no-op (idempotent).
-        assert_eq!(apply_temp_rules(&store, snapshot), (0, 0));
+        assert_eq!(apply(snapshot), (0, 0));
         // Empty snapshot removes the rule.
-        assert_eq!(apply_temp_rules(&store, vec![]), (0, 1));
+        assert_eq!(apply(vec![]), (0, 1));
         assert!(store.list().is_empty());
     }
 
@@ -2081,16 +2000,14 @@ mod tests {
         cfg.cluster.sync.sync_temp_rules = true;
 
         let sync = ConfigSync::new(None);
-        let rules = vec![warren_dns_data::temp_rules::TempRule {
-            id: 1,
-            domain: "ads.example.com".into(),
-            action: warren_dns_data::temp_rules::TempAction::Allow,
-            group: Some("lan".into()),
-            client: None,
-            expires_at: now() + 600,
-            reason: None,
-        }];
-        let res = sync.push_temp_rules_now(&cfg, rules.clone()).await;
+        let store = TempRules::default();
+        store.add(
+            "ads.example.com",
+            warren_dns_data::temp_rules::TempAction::Allow,
+            Some("lan".into()),
+            Duration::from_secs(600),
+        );
+        let res = sync.push_temp_rules_now(&cfg, &store).await;
         assert_eq!(res.len(), 1);
         assert!(res[0].1.is_ok(), "{res:?}");
 
@@ -2106,7 +2023,7 @@ mod tests {
 
         // Disabled -> no-op.
         cfg.cluster.sync.sync_temp_rules = false;
-        assert!(sync.push_temp_rules_now(&cfg, rules).await.is_empty());
+        assert!(sync.push_temp_rules_now(&cfg, &store).await.is_empty());
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2130,6 +2047,7 @@ mod tests {
             &store,
             TempRulesPayload {
                 node: "alpha".into(),
+                context: None,
                 rules: vec![rule("gen11.example")],
                 generation: Some(11),
             },
@@ -2148,6 +2066,7 @@ mod tests {
             &store,
             TempRulesPayload {
                 node: "alpha".into(),
+                context: None,
                 rules: vec![rule("gen10.example")],
                 generation: Some(10),
             },
@@ -2169,6 +2088,7 @@ mod tests {
             &store,
             TempRulesPayload {
                 node: "alpha".into(),
+                context: None,
                 rules: vec![rule("gen11-dup.example")],
                 generation: Some(11),
             },
@@ -2180,12 +2100,27 @@ mod tests {
             &store,
             TempRulesPayload {
                 node: "alpha".into(),
+                context: None,
                 rules: vec![rule("gen12.example")],
                 generation: Some(12),
             },
         );
         assert!(r12.applied && !r12.stale);
         assert_eq!(store.list()[0].domain, "gen12.example");
+        let mut other = TempRulesPayload {
+            node: "beta".into(),
+            rules: vec![rule("beta.example")],
+            generation: Some(1),
+            context: None,
+        };
+        assert_eq!(sync.receive_temp_rules(&store, other.clone()).added, 1);
+        other.rules.clear();
+        other.generation = None;
+        assert!(sync.receive_temp_rules(&store, other.clone()).stale);
+        assert!(store.lookup("beta.example", None).is_some());
+        other.generation = Some(2);
+        assert_eq!(sync.receive_temp_rules(&store, other).removed, 1);
+        assert!(store.lookup("gen12.example", None).is_some());
     }
 
     #[test]
@@ -2337,26 +2272,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let zone_dir = base.join("dnssec").join("example.com");
         std::fs::create_dir_all(&zone_dir).unwrap();
-        let existing = zone_dir.join("ksk.pkcs8");
+        let existing = zone_dir.join("ksk-12345.pkcs8");
         std::fs::write(&existing, b"original-local-ksk").unwrap();
 
         let mut incoming = BTreeMap::new();
         incoming.insert(
-            "example.com/ksk.pkcs8".into(),
+            "example.com/ksk-12345.pkcs8".into(),
             BASE64_STANDARD.encode(b"peer-overwritten-ksk"),
         );
         incoming.insert(
-            "newzone.test/zsk.pkcs8".into(),
+            "newzone.test/zsk-12345.pkcs8".into(),
             BASE64_STANDARD.encode(b"peer-new-zsk"),
         );
 
-        let prior = snapshot_dnssec_key_targets(&base, &incoming).unwrap();
-        assert!(write_dnssec_keys(&base, &incoming).unwrap());
+        let prior = read_dnssec_keys(&base).unwrap();
+        reconcile_dnssec_keys(&base, &prior, &incoming).unwrap();
         assert_eq!(std::fs::read(&existing).unwrap(), b"peer-overwritten-ksk");
-        let created = base.join("dnssec").join("newzone.test").join("zsk.pkcs8");
+        let created = base
+            .join("dnssec")
+            .join("newzone.test")
+            .join("zsk-12345.pkcs8");
         assert!(created.exists());
 
-        restore_dnssec_key_targets(&base, &prior);
+        reconcile_dnssec_keys(&base, &incoming, &prior).unwrap();
         assert_eq!(std::fs::read(&existing).unwrap(), b"original-local-ksk");
         assert!(
             !created.exists(),

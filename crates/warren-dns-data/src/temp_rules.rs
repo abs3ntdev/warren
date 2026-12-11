@@ -4,6 +4,7 @@
 //! over the control socket. When attached to a file ([`TempRules::attach`]) every
 //! change is persisted so live rules survive restarts; expired rules are pruned.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,8 +48,41 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Rule ids are local API handles. An imported rule keeps its original (node, id)
+/// across hops. `seen` records the highest observed id per origin, even after
+/// deletion, so removing a rule doesn't require an unbounded list of tombstones.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TempContext {
+    seen: BTreeMap<String, u64>,
+    origins: BTreeMap<u64, (String, u64)>,
+}
+
+impl TempContext {
+    fn origin(&self, node: &str, id: u64) -> (String, u64) {
+        self.origins
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| (node.to_owned(), id))
+    }
+
+    fn observe(&mut self, node: String, id: u64) {
+        let last = self.seen.entry(node).or_default();
+        *last = (*last).max(id);
+    }
+
+    fn observed(&self, (node, id): &(String, u64)) -> bool {
+        self.seen.get(node).is_some_and(|last| last >= id)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    context: TempContext,
+    #[serde(default)]
+    received: BTreeMap<String, u64>,
+    #[serde(default)]
+    generation: u64,
     next_id: u64,
     rules: Vec<TempRule>,
     #[serde(skip)]
@@ -78,6 +112,9 @@ impl TempRules {
             let loaded: State =
                 serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
             let t = now();
+            g.context = loaded.context;
+            g.received = loaded.received;
+            g.generation = loaded.generation;
             g.next_id = g.next_id.max(loaded.next_id);
             for r in loaded.rules.into_iter().filter(|r| r.expires_at > t) {
                 if !g.rules.iter().any(|x| x.id == r.id) {
@@ -93,6 +130,9 @@ impl TempRules {
     fn save(g: &mut State, max_expires_at: &AtomicU64) {
         let t = now();
         g.rules.retain(|r| r.expires_at > t);
+        g.context
+            .origins
+            .retain(|id, _| g.rules.iter().any(|r| r.id == *id));
         let max_exp = g.rules.iter().map(|r| r.expires_at).max().unwrap_or(0);
         max_expires_at.store(max_exp, Ordering::Release);
         let Some(p) = g.file.clone() else { return };
@@ -176,6 +216,107 @@ impl TempRules {
             .filter(|r| r.expires_at > t)
             .cloned()
             .collect()
+    }
+
+    /// Assign the generation under the same lock as snapshot capture. A slow caller
+    /// cannot label an earlier list with a later generation.
+    pub fn sync_snapshot(&self, node: &str) -> (u64, Vec<TempRule>, TempContext) {
+        let mut g = self.inner.write().unwrap();
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        g.generation = (g.generation + 1).max(millis << 16);
+        let next_id = g.next_id;
+        g.context.observe(node.to_owned(), next_id);
+        Self::save(&mut g, &self.max_expires_at);
+        (g.generation, g.rules.clone(), g.context.clone())
+    }
+
+    /// Merge a full observed set under the mutation lock. Absence means deletion
+    /// only when that side has observed the addition. This works in either direction:
+    /// a stale echo can't resurrect a locally deleted rule, even via a third node.
+    pub fn merge_peer(
+        &self,
+        local: &str,
+        peer: String,
+        generation: Option<u64>,
+        rules: Vec<TempRule>,
+        context: Option<TempContext>,
+    ) -> Option<(usize, usize)> {
+        let mut g = self.inner.write().unwrap();
+        if peer == local
+            || g.received
+                .get(&peer)
+                .is_some_and(|last| generation.is_none_or(|n| n <= *last))
+        {
+            return None;
+        }
+        let t = now();
+        let legacy = context.is_none();
+        let mut remote = context.unwrap_or_default();
+        if legacy {
+            // Older snapshots can only speak for rules attributed to their sender.
+            if let Some(last) = g.context.seen.get(&peer) {
+                remote.observe(peer.clone(), *last);
+            }
+        }
+        let mut incoming = BTreeMap::new();
+        for mut rule in rules {
+            let origin = remote.origin(&peer, rule.id);
+            remote.observe(origin.0.clone(), origin.1);
+            if rule.expires_at > t {
+                rule.domain = crate::rewrite::normalize(&rule.domain);
+                incoming.insert(origin, rule);
+            }
+        }
+        let next_id = g.next_id;
+        g.context.observe(local.to_owned(), next_id);
+        let mut removed = 0;
+        let State { context, rules, .. } = &mut *g;
+        rules.retain_mut(|rule| {
+            let origin = context.origin(local, rule.id);
+            if let Some(mut other) = incoming.remove(&origin) {
+                if legacy && origin.0 != local {
+                    other.id = rule.id;
+                    *rule = other;
+                }
+                true
+            } else if remote.observed(&origin) {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        let mut added = 0;
+        for (origin, mut rule) in incoming {
+            if g.context.observed(&origin) || origin.0 == local {
+                continue;
+            }
+            g.next_id += 1;
+            rule.id = g.next_id;
+            g.context.origins.insert(rule.id, origin);
+            g.rules.push(rule);
+            added += 1;
+        }
+        for (node, id) in remote.seen {
+            if node != local {
+                g.context.observe(node, id);
+            }
+        }
+        if let Some(n) = generation {
+            g.received.insert(peer, n);
+        }
+        // Equally specific rules use the last match. Break concurrent ties the
+        // same way everywhere, independent of delivery order and local handles.
+        let State { context, rules, .. } = &mut *g;
+        rules.sort_by_cached_key(|rule| {
+            let (node, id) = context.origin(local, rule.id);
+            (id, node)
+        });
+        Self::save(&mut g, &self.max_expires_at);
+        Some((added, removed))
     }
 
     /// Most specific live rule matching name + group (any client).
@@ -272,7 +413,7 @@ impl TempRules {
             inner: Arc::new(RwLock::new(State {
                 next_id: g.next_id,
                 rules,
-                file: None,
+                ..State::default()
             })),
             max_expires_at: Arc::new(AtomicU64::new(max_exp)),
         }
