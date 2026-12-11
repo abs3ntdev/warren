@@ -6,6 +6,7 @@
 //! section is edited; a section defined in several fragments is refused (edit by hand).
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -136,65 +137,204 @@ fn stage_file(dest: &Path, content: &str) -> Result<PathBuf> {
     Ok(tmp)
 }
 
-/// Write `files` to `path` atomically per file, preserving existing file permissions.
-/// Directory mode stages all new files first, renames them into place, and deletes obsolete
-/// config files last.
+/// Replace the shared sources only. A sibling local.jsonc is never part of a peer write.
 pub fn write_sources(path: &Path, dir: bool, files: &BTreeMap<String, String>) -> Result<()> {
-    for n in files.keys() {
-        check_name(n)?;
+    WriteLock::acquire(path)?.replace(dir, files, &Sibling::Untracked, None)?;
+    Ok(())
+}
+
+/// Only local single-file snapshots manage a sibling overlay. Legacy snapshots
+/// and ordinary edits do not know its prior state and must leave it alone.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Sibling {
+    #[default]
+    Untracked,
+    Absent,
+    Present(String),
+}
+
+/// Lock the containing directory, whose inode survives file replacement. Never
+/// block a runtime worker waiting for another process to release the lock.
+pub struct WriteLock<'a> {
+    path: &'a Path,
+    _lock: fs::File,
+}
+
+impl<'a> WriteLock<'a> {
+    pub fn acquire(path: &'a Path) -> Result<Self> {
+        let parent = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+        };
+        let lock = fs::File::open(parent)?;
+        lock.try_lock()
+            .context("cannot lock config for writing; retry the edit")?;
+        Ok(Self { path, _lock: lock })
     }
-    if dir {
-        anyhow::ensure!(path.is_dir(), "{} is not a directory", path.display());
-        let mut obsolete = Vec::new();
-        for e in std::fs::read_dir(path)? {
-            let p = e?.path();
-            if is_config_file(&p) && !files.contains_key(&*p.file_name().unwrap().to_string_lossy())
-            {
-                obsolete.push(p);
-            }
-        }
-        // Stage all new files first so a staging failure leaves the live directory intact.
-        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
-        for (n, s) in files {
-            let dest = path.join(n);
-            match stage_file(&dest, s) {
-                Ok(tmp) => staged.push((tmp, dest)),
-                Err(e) => {
-                    for (t, _) in staged {
-                        let _ = std::fs::remove_file(t);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        // Rename all staged files into place.
-        let mut idx = 0;
-        while idx < staged.len() {
-            let (tmp, dest) = &staged[idx];
-            if let Err(e) = std::fs::rename(tmp, dest) {
-                for (t, _) in &staged[idx..] {
-                    let _ = std::fs::remove_file(t);
-                }
-                return Err(e).with_context(|| format!("renaming to {}", dest.display()));
-            }
-            idx += 1;
-        }
-        // Delete obsolete config files last, after all new files are live.
-        for p in obsolete {
-            std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
-        }
-    } else {
+
+    /// Stage changes before touching live files. When editing an existing set,
+    /// skip unchanged fragments and check the read set again just before commit.
+    pub fn replace(
+        self,
+        dir: bool,
+        files: &BTreeMap<String, String>,
+        sibling: &Sibling,
+        expected: Option<&BTreeMap<String, String>>,
+    ) -> Result<DiskBackup> {
+        let path = self.path;
         anyhow::ensure!(
-            files.len() == 1,
+            dir == path.is_dir(),
+            "config layout changed at {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            dir || files.len() == 1,
             "single-file config takes exactly one file"
         );
-        let tmp = stage_file(path, files.values().next().unwrap())?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("renaming to {}", path.display()));
+        let mut staged = Vec::new();
+        for (name, text) in files {
+            check_name(name)?;
+            if expected.and_then(|old| old.get(name)) == Some(text) {
+                continue;
+            }
+            let dest = if dir {
+                path.join(name)
+            } else {
+                path.to_owned()
+            };
+            staged.push((Some(Temp(stage_file(&dest, text)?)), dest));
+        }
+        if dir {
+            for entry in fs::read_dir(path)? {
+                let p = entry?.path();
+                if is_config_file(&p)
+                    && !files.contains_key(&*p.file_name().unwrap().to_string_lossy())
+                {
+                    staged.push((None, p));
+                }
+            }
+        } else if !matches!(sibling, Sibling::Untracked) {
+            let local = path.with_file_name(super::LOCAL_FILE);
+            anyhow::ensure!(
+                path != local,
+                "cannot restore a sibling over the main config"
+            );
+            if let Sibling::Present(text) = sibling {
+                staged.push((Some(Temp(stage_file(&local, text)?)), local));
+            } else if local.is_file() {
+                staged.push((None, local));
+            }
+        }
+        if let Some(old) = expected {
+            let (current_dir, current) = read_sources(path)?;
+            anyhow::ensure!(
+                dir == current_dir && *old == current,
+                "config changed during edit; retry"
+            );
+        }
+        let mut backup = DiskBackup {
+            originals: Vec::new(),
+            _lock: self._lock,
+        };
+        for (tmp, dest) in staged {
+            if let Err(err) = backup
+                .install(tmp, &dest)
+                .with_context(|| format!("updating {}", dest.display()))
+            {
+                return Err(backup.revert(err));
+            }
+        }
+        Ok(backup)
+    }
+}
+
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+// Protected hard links can deny linking a readable file owned by another user.
+#[cfg(unix)]
+fn copy_backup(dest: &Path, prior: PathBuf) -> Result<Temp> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // The path could have changed since symlink_metadata. Don't follow a link
+    // or block on a FIFO, and check the opened file before copying any bytes.
+    let mut src = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dest)?;
+    anyhow::ensure!(src.metadata()?.is_file(), "not a regular config file");
+    let mut out = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&prior)?;
+    let backup = Temp(prior);
+    std::io::copy(&mut src, &mut out)?;
+    out.sync_all()?;
+    Ok(backup)
+}
+
+/// Undo only successful operations, in reverse order. Prefer same-directory
+/// links to preserve mode and ownership; copied backups stay private.
+/// Drop after a successful reload to discard the backups.
+pub struct DiskBackup {
+    originals: Vec<(PathBuf, Option<Temp>)>,
+    _lock: fs::File,
+}
+
+impl DiskBackup {
+    fn install(&mut self, tmp: Option<Temp>, dest: &Path) -> Result<()> {
+        let prior = dest.with_file_name(format!(".warren-old-{}", random_hex(12)));
+        let old = match fs::hard_link(dest, &prior) {
+            Ok(()) => Some(Temp(prior)),
+            Err(e) => match fs::symlink_metadata(dest) {
+                #[cfg(unix)]
+                Ok(m) if m.is_file() => Some(copy_backup(dest, prior)?),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound && tmp.is_some() => {
+                    None
+                }
+                _ => return Err(e.into()),
+            },
+        };
+        match tmp {
+            Some(t) => fs::rename(&t.0, dest)?,
+            None => fs::remove_file(dest)?,
+        }
+        self.originals.push((dest.to_owned(), old));
+        Ok(())
+    }
+
+    pub fn revert(self, cause: anyhow::Error) -> anyhow::Error {
+        let mut errors = vec![];
+        for (dest, old) in self.originals.into_iter().rev() {
+            let result = match old {
+                Some(mut t) => fs::rename(&t.0, &dest).map_err(|e| {
+                    let saved = std::mem::take(&mut t.0);
+                    format!("{e} (original saved at {})", saved.display())
+                }),
+                None => fs::remove_file(&dest).map_err(|e| e.to_string()),
+            };
+            if let Err(err) = result {
+                errors.push(format!("{}: {err}", dest.display()));
+            }
+        }
+        if errors.is_empty() {
+            cause
+        } else {
+            anyhow::anyhow!(
+                "{cause:#}; additionally failed to restore previous config on disk: {}",
+                errors.join("; ")
+            )
         }
     }
-    Ok(())
 }
 
 /// Navigate `path` (object keys) from the root object, optionally creating objects.
@@ -575,6 +715,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_directory_write_leaves_original_sources() {
+        let dir = std::env::temp_dir().join(format!("warren-write-{}", random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), "old").unwrap();
+        std::fs::write(dir.join("obsolete.json"), "keep").unwrap();
+        // Staging succeeds, but the last rename cannot replace a directory.
+        std::fs::create_dir(dir.join("z.json")).unwrap();
+        let files = BTreeMap::from([
+            ("a.json".into(), "changed".into()),
+            ("b.json".into(), "new".into()),
+            ("z.json".into(), "blocked".into()),
+        ]);
+        assert!(write_sources(&dir, true, &files).is_err());
+        assert_eq!(std::fs::read(dir.join("a.json")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("obsolete.json")).unwrap(), b"keep");
+        assert!(dir.join("z.json").is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn names_and_write() {
         assert!(check_name("../x.jsonc").is_err());
         assert!(check_name(".hidden.jsonc").is_err());
@@ -596,6 +757,37 @@ mod tests {
                 && d.join("keep.txt").exists()
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_backup_is_private_and_never_follows_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("warren-backup-{}", random_hex(8)));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("warren.jsonc");
+        let prior = dir.join("backup");
+        fs::write(&file, "original").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let backup = copy_backup(&file, prior.clone()).unwrap();
+        fs::write(&file, "changed").unwrap();
+        assert_eq!(fs::read(&prior).unwrap(), b"original");
+        assert_eq!(
+            fs::metadata(&prior).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(backup);
+        assert!(!prior.exists());
+
+        let link = dir.join("link");
+        symlink(&file, &link).unwrap();
+        assert!(copy_backup(&link, prior.clone()).is_err());
+        assert!(!prior.exists());
+        assert!(copy_backup(&file, link.clone()).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&file).unwrap(), b"changed");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

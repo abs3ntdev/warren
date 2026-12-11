@@ -8,16 +8,19 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use futures::StreamExt;
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
 use serde::{Deserialize, Serialize};
 
-use warren_config::Config;
+pub use warren_config::edit::read_sources;
+use warren_config::{
+    Config, LOCAL_FILE,
+    edit::{DiskBackup, Sibling, WriteLock},
+};
 use warren_pipeline::Resolver;
 pub use warren_pipeline::{TopEntry, TopNames};
 
@@ -47,38 +50,15 @@ pub struct Snapshot {
     pub dir: bool,
     /// File name (relative to the config dir, or the file name) -> contents.
     pub files: BTreeMap<String, String>,
+    // Private to local snapshots; never part of shared sources or snapshot GET.
+    #[serde(default)]
+    pub(crate) sibling: Sibling,
 }
 
 pub struct SnapshotStore {
     dir: PathBuf,
     /// Max snapshots kept (oldest pruned).
     keep: usize,
-}
-
-/// Raw `*.jsonc` / `*.json` sources for a config path.
-pub fn read_sources(path: &Path) -> Result<(bool, BTreeMap<String, String>)> {
-    let mut files = BTreeMap::new();
-    if path.is_dir() {
-        for e in std::fs::read_dir(path)? {
-            let p = e?.path();
-            if warren_config::is_config_file(&p) {
-                let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                files.insert(n, std::fs::read_to_string(&p)?);
-            }
-        }
-        Ok((true, files))
-    } else {
-        let n = path
-            .file_name()
-            .context("config path has no file name")?
-            .to_string_lossy()
-            .into_owned();
-        files.insert(
-            n,
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
-        );
-        Ok((false, files))
-    }
 }
 
 impl SnapshotStore {
@@ -93,9 +73,21 @@ impl SnapshotStore {
     /// newest snapshot has identical sources. Returns the snapshot taken, if any.
     pub fn record(&self, path: &Path, cfg: &Config, reason: &str) -> Result<Option<SnapshotMeta>> {
         let (dir, files) = read_sources(path)?;
+        let sibling = if dir || path.file_name().is_some_and(|n| n == LOCAL_FILE) {
+            Sibling::Untracked
+        } else {
+            let local = path.with_file_name(LOCAL_FILE);
+            if local.is_file() {
+                Sibling::Present(std::fs::read_to_string(local)?)
+            } else {
+                Sibling::Absent
+            }
+        };
         let existing = self.list()?;
         if let Some(last) = existing.first()
             && let Ok(prev) = self.get(&last.id)
+            && prev.dir == dir
+            && prev.sibling == sibling
             && prev.files == files
         {
             return Ok(None);
@@ -120,6 +112,7 @@ impl SnapshotStore {
             },
             dir,
             files,
+            sibling,
         };
         create_dir_private(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
@@ -203,199 +196,36 @@ impl SnapshotStore {
 impl Snapshot {
     /// Parse the snapshot's config without touching disk.
     pub fn config(&self) -> Result<Config> {
-        let sources: Vec<(String, String)> = self
+        let mut sources: Vec<(String, String)> = self
             .files
             .iter()
             .map(|(n, s)| (format!("snapshot {}/{n}", self.meta.id), s.clone()))
             .collect();
+        if let Sibling::Present(text) = &self.sibling {
+            sources.push((LOCAL_FILE.into(), text.clone()));
+        }
         Config::from_sources(&sources)
     }
 
-    /// Write this snapshot's sources back to `path` (a file or directory).
-    /// In directory mode, all restored files are staged to unique temp files and renamed into
-    /// place before obsolete config files are removed.
-    pub fn restore(&self, path: &Path) -> Result<()> {
+    /// Keep the prior files available until the caller completes runtime reload.
+    pub fn restore(&self, path: &Path) -> Result<DiskBackup> {
         self.config()
             .context("snapshot does not validate, refusing to restore")?;
-        if self.dir {
-            if !path.is_dir() {
-                bail!(
-                    "snapshot is of a config directory but {} is not a directory",
-                    path.display()
-                );
-            }
-            // Stage every file into a unique temp file first so a write error leaves the live
-            // directory untouched.
-            let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(self.files.len());
-            for (n, s) in &self.files {
-                if n.is_empty() || n.contains(['/', '\\']) {
-                    cleanup_staged(&staged);
-                    bail!("invalid snapshot file name {n:?}");
+        let writer = WriteLock::acquire(path)?;
+        let backup = writer.replace(self.dir, &self.files, &self.sibling, None)?;
+        // Legacy single-file snapshots have no overlay data. Preserve today's
+        // sibling and refuse to claim success if the resulting config differs.
+        if !self.dir && self.sibling == Sibling::Untracked && !self.meta.hash.is_empty() {
+            match Config::load(path) {
+                Ok(cfg) if crate::cluster::config_hash(&cfg) == self.meta.hash => (),
+                _ => {
+                    return Err(backup.revert(anyhow::anyhow!(
+                        "cannot reproduce legacy snapshot with current local.jsonc"
+                    )));
                 }
-                let dst = path.join(n);
-                match stage_temp(&dst, s) {
-                    Ok(tmp) => staged.push((tmp, dst)),
-                    Err(e) => {
-                        cleanup_staged(&staged);
-                        return Err(e);
-                    }
-                }
-            }
-            for (i, (tmp, dst)) in staged.iter().enumerate() {
-                if let Err(e) = std::fs::rename(tmp, dst)
-                    .with_context(|| format!("renaming to {}", dst.display()))
-                {
-                    cleanup_staged(&staged[i..]);
-                    return Err(e);
-                }
-            }
-            // Delete obsolete config files LAST, after every restored file is safely in place.
-            for e in std::fs::read_dir(path)? {
-                let p = e?.path();
-                let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                if warren_config::is_config_file(&p) && !self.files.contains_key(&n) {
-                    std::fs::remove_file(&p)?;
-                }
-            }
-        } else {
-            if path.is_dir() {
-                bail!(
-                    "snapshot is of a single config file but {} is a directory",
-                    path.display()
-                );
-            }
-            let s = self.files.values().next().context("empty snapshot")?;
-            write_atomic(path, s)?;
-        }
-        Ok(())
-    }
-}
-
-/// Snapshot of on-disk config bytes, existence, and permissions taken before a write so a failed
-/// apply or reload can restore the exact prior disk state.
-pub struct DiskBackup {
-    dir: bool,
-    single: Option<(Vec<u8>, std::fs::Permissions)>,
-    files: BTreeMap<String, (Vec<u8>, std::fs::Permissions)>,
-}
-
-impl DiskBackup {
-    /// Capture the current on-disk config file(s) at `path`.
-    pub fn capture(path: &Path, dir: bool) -> Result<Self> {
-        if dir {
-            if !path.is_dir() {
-                bail!("config path {} is not a directory", path.display());
-            }
-            let mut files = BTreeMap::new();
-            for e in std::fs::read_dir(path)
-                .with_context(|| format!("reading config dir {}", path.display()))?
-            {
-                let p = e?.path();
-                if warren_config::is_config_file(&p) {
-                    let name = p
-                        .file_name()
-                        .context("config entry has no file name")?
-                        .to_string_lossy()
-                        .into_owned();
-                    let bytes = std::fs::read(&p)
-                        .with_context(|| format!("reading prior config {}", p.display()))?;
-                    let perms = std::fs::metadata(&p)
-                        .with_context(|| format!("stat prior config {}", p.display()))?
-                        .permissions();
-                    files.insert(name, (bytes, perms));
-                }
-            }
-            Ok(Self {
-                dir: true,
-                single: None,
-                files,
-            })
-        } else {
-            if path.is_dir() {
-                bail!(
-                    "config path {} is a directory, expected a file",
-                    path.display()
-                );
-            }
-            let single = match std::fs::read(path) {
-                Ok(bytes) => {
-                    let perms = std::fs::metadata(path)
-                        .with_context(|| format!("stat prior config {}", path.display()))?
-                        .permissions();
-                    Some((bytes, perms))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("reading prior config {}", path.display()));
-                }
-            };
-            Ok(Self {
-                dir: false,
-                single,
-                files: BTreeMap::new(),
-            })
-        }
-    }
-
-    /// Atomically restore the captured prior on-disk config state (and remove newly created
-    /// config files that did not exist before the failed apply).
-    pub fn restore(&self, path: &Path) -> Result<()> {
-        if self.dir {
-            let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(self.files.len());
-            for (name, (bytes, perms)) in &self.files {
-                let dst = path.join(name);
-                match stage_temp_bytes(&dst, bytes, Some(perms)) {
-                    Ok(tmp) => staged.push((tmp, dst)),
-                    Err(e) => {
-                        cleanup_staged(&staged);
-                        return Err(e);
-                    }
-                }
-            }
-            for (i, (tmp, dst)) in staged.iter().enumerate() {
-                if let Err(e) = std::fs::rename(tmp, dst)
-                    .with_context(|| format!("restoring {}", dst.display()))
-                {
-                    cleanup_staged(&staged[i..]);
-                    return Err(e);
-                }
-            }
-            for e in std::fs::read_dir(path)
-                .with_context(|| format!("reading config dir {}", path.display()))?
-            {
-                let p = e?.path();
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if warren_config::is_config_file(&p) && !self.files.contains_key(&name) {
-                    std::fs::remove_file(&p)
-                        .with_context(|| format!("removing newly created {}", p.display()))?;
-                }
-            }
-        } else {
-            match &self.single {
-                Some((bytes, perms)) => {
-                    let tmp = stage_temp_bytes(path, bytes, Some(perms))?;
-                    if let Err(e) = std::fs::rename(&tmp, path)
-                        .with_context(|| format!("restoring {}", path.display()))
-                    {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(e);
-                    }
-                }
-                None => match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("removing newly created {}", path.display()));
-                    }
-                },
             }
         }
-        Ok(())
+        Ok(backup)
     }
 }
 
@@ -429,63 +259,6 @@ fn id_millis(id: &str) -> u128 {
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
-}
-
-fn unique_temp_path(p: &Path) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".into());
-    let tmp_name = format!(".{name}.warren-tmp-{}-{seq}", std::process::id());
-    match p.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    }
-}
-
-fn stage_temp_bytes(
-    dst: &Path,
-    bytes: &[u8],
-    perms: Option<&std::fs::Permissions>,
-) -> Result<PathBuf> {
-    use std::io::Write as _;
-
-    let tmp = unique_temp_path(dst);
-    let mut f = create_private_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("writing {}", tmp.display()));
-    }
-    drop(f);
-    if let Some(p) = perms {
-        let _ = std::fs::set_permissions(&tmp, p.clone());
-    } else if let Ok(md) = std::fs::metadata(dst) {
-        let _ = std::fs::set_permissions(&tmp, md.permissions());
-    }
-    Ok(tmp)
-}
-
-fn stage_temp(dst: &Path, s: &str) -> Result<PathBuf> {
-    stage_temp_bytes(dst, s.as_bytes(), None)
-}
-
-fn cleanup_staged(staged: &[(PathBuf, PathBuf)]) {
-    for (tmp, _) in staged {
-        let _ = std::fs::remove_file(tmp);
-    }
-}
-
-fn write_atomic(p: &Path, s: &str) -> Result<()> {
-    let tmp = stage_temp(p, s)?;
-    if let Err(e) = std::fs::rename(&tmp, p).with_context(|| format!("renaming to {}", p.display()))
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +395,32 @@ mod tests {
         assert_eq!(top[0].name, "a.com");
         assert_eq!(top[1].name, "b.com");
         assert!(t.len() <= 4);
+    }
+
+    #[test]
+    fn legacy_snapshot_preserves_unknown_sibling_and_refuses_wrong_config() {
+        let base =
+            std::env::temp_dir().join(format!("warren-legacy-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("config.json");
+        let local = base.join(LOCAL_FILE);
+        let legacy: Snapshot = serde_json::from_value(serde_json::json!({
+            "id":"1-old", "created_at":1, "reason":"start", "dir":false,
+            "hash":crate::cluster::config_hash(&Config::from_sources(&[("config.json".into(), "{}".into())]).unwrap()),
+            "files":{"config.json":"{}"}
+        })).unwrap();
+        let current = r#"{"cache":{"min_ttl":123}}"#;
+        let overlay = r#"{"rewrites":[{"name":"app.test","answer":"10.0.0.9"}]}"#;
+        std::fs::write(&path, current).unwrap();
+        std::fs::write(&local, overlay).unwrap();
+        assert!(legacy.restore(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), overlay);
+        std::fs::write(&local, "// keep\n{}").unwrap();
+        legacy.restore(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "// keep\n{}");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -1734,6 +1734,7 @@ async fn modify(
         state.server.config_path.clone().ok_or_else(|| {
             ApiError::new(409, "conflict", "server started without a config path")
         })?;
+    let writer = edit::WriteLock::acquire(&path)?;
     let (dir, old) = edit::read_sources(&path)?;
     if let Some(h) = expect_hash
         && h != files_hash(&old)
@@ -1763,19 +1764,16 @@ async fn modify(
     if new == old {
         return Ok(state.cfg());
     }
-    edit::write_sources(&path, dir, &new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let backup = writer
+        .replace(dir, &new, &edit::Sibling::Untracked, Some(&old))
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     if let Err(e) = state.server.reload_with_reason(source).await {
-        let rb = edit::write_sources(&path, dir, &old);
+        let err = backup.revert(e.context("reload failed"));
         let _ = state
             .server
             .reload_with_reason("api: revert failed change")
             .await;
-        return Err(match rb {
-            Ok(()) => ApiError::bad_request(format!("reload failed, change reverted: {e:#}")),
-            Err(rb_err) => ApiError::internal(anyhow::anyhow!(
-                "reload failed ({e:#}); additionally failed to revert config on disk: {rb_err:#}"
-            )),
-        });
+        return Err(ApiError::bad_request(format!("{err:#}")));
     }
     Ok(state.cfg())
 }
@@ -2449,41 +2447,39 @@ fn snapshot_get_for(state: &AppState, id: &str, admin: bool) -> ApiResult<ApiRes
 }
 
 pub async fn snapshot_rollback(state: &AppState, id: &str) -> ApiResult<ApiResponse> {
+    let _guard = state.server.sync.write_lock.lock().await;
     let snap = state
         .server
         .snapshots()
         .get(id)
         .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    let files = snap.files.clone();
-    let dir = snap.dir;
-    modify(
-        state,
-        None,
-        &format!("rollback to {id}"),
-        |_, cur, cur_dir| {
-            if dir != cur_dir {
-                return Err(ApiError::conflict(
-                    "snapshot layout (file vs directory) differs from the current config path",
-                ));
-            }
-            Ok(if dir {
-                files
-            } else {
-                cur.keys()
-                    .map(|n| {
-                        (
-                            n.clone(),
-                            files.values().next().cloned().unwrap_or_default(),
-                        )
-                    })
-                    .collect()
-            })
-        },
+    let path = state
+        .server
+        .config_path
+        .as_deref()
+        .ok_or_else(|| ApiError::conflict("server started without a config path"))?;
+    if snap.dir != path.is_dir() {
+        return Err(ApiError::conflict(
+            "snapshot layout (file vs directory) differs from the current config path",
+        ));
+    }
+    let cfg = snap
+        .config()
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Auth::with_state_dir(
+        &cfg.api,
+        &warren_plugins::base_dir(Some(path)),
+        Some(&cfg.server.state_dir),
     )
-    .await?;
+    .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let config_hash = state
+        .server
+        .apply_snapshot_locked(&snap, &format!("rollback to {id}"))
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     ok(Rollback {
         rolled_back_to: id.into(),
-        config_hash: warren_server::cluster::config_hash(&state.cfg()),
+        config_hash,
     })
 }
 

@@ -30,6 +30,57 @@ fn warren(cfg: &std::path::Path, args: &[&str], stdin: Option<&str>) -> (bool, S
     )
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn user_add_preserves_edits_made_during_password_prompt() {
+    use std::time::{Duration, Instant};
+
+    let d = common::tmpdir("user-prompt");
+    let cfg = d.join("api.jsonc");
+    std::fs::write(&cfg, r#"{"api":{"users":[]}}"#).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_warren"))
+        .arg("-c")
+        .arg(&d)
+        .args(["user", "add", "alice", "--password-stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait for the prompt rather than racing process startup.
+    let wait = format!("/proc/{}/wchan", child.id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&wait)
+        .unwrap()
+        .contains("pipe_read")
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let extra = d.join("extra.jsonc");
+    std::fs::write(&extra, "{}").unwrap();
+    std::fs::hard_link(&extra, d.join("original")).unwrap();
+    std::fs::write(&cfg, "// concurrent edit\n{\"api\":{\"users\":[]}}").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"password-1\n")
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(extra.exists());
+    assert!(
+        std::fs::read_to_string(cfg)
+            .unwrap()
+            .contains("concurrent edit")
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        extra.metadata().unwrap().nlink(),
+        2,
+        "unrelated fragment rewritten"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn user_cli_edits_config_without_echo() {
     let d = common::tmpdir("user-cli");
