@@ -477,10 +477,6 @@ impl Server {
         source: &str,
     ) -> Result<String> {
         let _guard = self.sync.write_lock.lock().await;
-        let path = self
-            .config_path
-            .as_ref()
-            .context("server started without a config path")?;
         let snap = crate::snapshot::Snapshot {
             meta: crate::snapshot::SnapshotMeta {
                 id: "apply".into(),
@@ -490,24 +486,24 @@ impl Server {
             },
             dir,
             files,
+            sibling: Default::default(),
         };
-        snap.config().context("config does not validate")?;
-        let backup = crate::snapshot::DiskBackup::capture(path, dir)?;
-        if let Err(write_err) = snap.restore(path) {
-            return Err(match backup.restore(path) {
-                Ok(()) => write_err,
-                Err(rb_err) => anyhow::anyhow!(
-                    "{write_err:#}; additionally failed to restore previous config on disk: {rb_err:#}"
-                ),
-            });
-        }
-        if let Err(reload_err) = self.reload_with_reason(source).await {
-            return Err(match backup.restore(path) {
-                Ok(()) => reload_err.context("reload failed; restored previous config on disk"),
-                Err(rb_err) => anyhow::anyhow!(
-                    "reload failed: {reload_err:#}; additionally failed to restore previous config on disk: {rb_err:#}"
-                ),
-            });
+        self.apply_snapshot_locked(&snap, source).await
+    }
+
+    /// Caller holds sync.write_lock across target selection and reload.
+    pub async fn apply_snapshot_locked(
+        &self,
+        snap: &crate::snapshot::Snapshot,
+        source: &str,
+    ) -> Result<String> {
+        let path = self
+            .config_path
+            .as_ref()
+            .context("server started without a config path")?;
+        let backup = snap.restore(path)?;
+        if let Err(err) = self.reload_with_reason(source).await {
+            return Err(backup.revert(err.context("reload failed")));
         }
         Ok(crate::cluster::config_hash(&self.resolver.config()))
     }

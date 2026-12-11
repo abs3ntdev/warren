@@ -429,6 +429,34 @@ async fn temp_rules_cli_expiry_and_persistence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_rollback_restores_sibling_overlay_and_dns() {
+    let h = H::start("rollback-local").await;
+    let local = h.dir.join("local.jsonc");
+    let overlay =
+        "// node override\n{\"rewrites\":[{\"name\":\"app.test\",\"answer\":\"10.0.0.9\"}]}";
+    std::fs::write(&local, overlay).unwrap();
+    h.cli(&["reload"]).await;
+    let snaps = h.cli(&["snapshots"]).await;
+    assert_eq!(snaps.as_array().unwrap().len(), 2);
+    for (index, ip) in [(1, "10.0.0.1"), (0, "10.0.0.9")] {
+        let result = h
+            .cli(&["rollback", snaps[index]["id"].as_str().unwrap()])
+            .await;
+        assert_eq!(result["config_hash"], snaps[index]["hash"]);
+        assert_eq!(
+            ips(&h.query("127.0.0.1", "app.test.").await),
+            vec![ip.parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&local).ok().as_deref(),
+            (index == 0).then_some(overlay)
+        );
+    }
+    h.server.shutdown().await;
+    std::fs::remove_dir_all(h.dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_rollback_roundtrip() {
     let h = H::start("rollback").await;
     let original = std::fs::read_to_string(&h.cfg).unwrap();

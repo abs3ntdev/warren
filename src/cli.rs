@@ -1622,11 +1622,9 @@ fn read_new_password(from_stdin: bool) -> Result<String> {
 fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
     use crate::api::edit::{self, Sel};
     let path = &cli.config;
-    let (dir, files) = edit::read_sources(path)?;
-    let cfg = edit::validate(&files).context("current config does not validate")?;
-    let exists = |n: &str| cfg.api.users.iter().any(|u| u.name == n);
-    let users = [Sel::Key("api"), Sel::Key("users")];
-    let (out, msg) = match cmd {
+    let (before_dir, before) = edit::read_sources(path)?;
+    let cfg = edit::validate(&before).context("current config does not validate")?;
+    let (name, password_stdin) = match cmd {
         UserCmd::List => {
             let v: Vec<Value> = cfg
                 .api
@@ -1652,22 +1650,54 @@ fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
         }
         UserCmd::Add {
             name,
-            role,
             password_stdin,
+            ..
         } => {
             anyhow::ensure!(
                 !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_whitespace),
                 "bad user name {name:?}"
             );
             anyhow::ensure!(
-                !exists(name),
+                !cfg.api.users.iter().any(|u| &u.name == name),
                 "user {name} already exists (use `warren user passwd`)"
             );
             anyhow::ensure!(
                 !cfg.api.tokens.iter().any(|t| &t.name == name),
                 "{name} is already an api token name"
             );
-            let hash = crate::api::auth::hash_password(&read_new_password(*password_stdin)?)?;
+            (name, Some(*password_stdin))
+        }
+        UserCmd::Passwd {
+            name,
+            password_stdin,
+            ..
+        } => (name, Some(*password_stdin)),
+        UserCmd::Remove { name } => (name, None),
+    };
+    let original = cfg.api.users.iter().find(|u| &u.name == name);
+    anyhow::ensure!(
+        original.is_some() || matches!(cmd, UserCmd::Add { .. }),
+        "no user {name}"
+    );
+    // Neither the password prompt nor Argon2 should block other writers.
+    let hash = password_stdin
+        .map(|stdin| crate::api::auth::hash_password(&read_new_password(stdin)?))
+        .transpose()?;
+    let writer = edit::WriteLock::acquire(path)?;
+    let (dir, files) = edit::read_sources(path)?;
+    let current = edit::validate(&files).context("current config does not validate")?;
+    anyhow::ensure!(
+        before_dir == dir && current.api.users.iter().find(|u| &u.name == name) == original,
+        "user {name} or config layout changed during edit; retry"
+    );
+    let users = [Sel::Key("api"), Sel::Key("users")];
+    let (out, msg) = match cmd {
+        UserCmd::List => unreachable!(),
+        UserCmd::Add { role, .. } => {
+            anyhow::ensure!(
+                !current.api.tokens.iter().any(|t| &t.name == name),
+                "{name} is already an api token name"
+            );
             (
                 edit::append_element(
                     &files,
@@ -1678,13 +1708,7 @@ fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
                 format!("added user {name} ({role})"),
             )
         }
-        UserCmd::Passwd {
-            name,
-            role,
-            password_stdin,
-        } => {
-            anyhow::ensure!(exists(name), "no user {name}");
-            let hash = crate::api::auth::hash_password(&read_new_password(*password_stdin)?)?;
+        UserCmd::Passwd { role, .. } => {
             let p = [users[0], users[1], Sel::Named("name", name)];
             let (mut out, _) = edit::set_element_field(&files, &p, "password_hash", &json!(hash))?;
             if let Some(r) = role {
@@ -1692,16 +1716,13 @@ fn user_cmd(cli: &Cli, cmd: &UserCmd) -> Result<()> {
             }
             (out, format!("updated user {name}"))
         }
-        UserCmd::Remove { name } => {
-            anyhow::ensure!(exists(name), "no user {name}");
-            (
-                edit::remove_element(&files, &[users[0], users[1], Sel::Named("name", name)])?.0,
-                format!("removed user {name}"),
-            )
-        }
+        UserCmd::Remove { .. } => (
+            edit::remove_element(&files, &[users[0], users[1], Sel::Named("name", name)])?.0,
+            format!("removed user {name}"),
+        ),
     };
     edit::validate(&out).context("edited config does not validate (nothing written)")?;
-    edit::write_sources(path, dir, &out)?;
+    writer.replace(dir, &out, &edit::Sibling::Untracked, Some(&files))?;
     print(cli.json, &json!({"ok": true, "message": msg}), |_| {
         format!("{msg}; run `warren reload` to apply")
     });

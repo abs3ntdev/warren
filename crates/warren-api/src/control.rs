@@ -376,34 +376,12 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
         "snapshots.list" => serde_json::to_value(server.snapshots().list()?)?,
         "snapshots.rollback" => {
             let _guard = server.sync.write_lock.lock().await;
-            let path = server
-                .config_path
-                .as_ref()
-                .context("server started without a config path")?;
             let current = warren_server::cluster::config_hash(&r.config());
             let snap = server.snapshots().target(param(&p, "id"), &current)?;
-            let backup = warren_server::snapshot::DiskBackup::capture(path, snap.dir)?;
-            if let Err(write_err) = snap.restore(path) {
-                return Err(match backup.restore(path) {
-                    Ok(()) => write_err,
-                    Err(rb_err) => anyhow!(
-                        "{write_err:#}; additionally failed to restore previous config on disk: {rb_err:#}"
-                    ),
-                });
-            }
-            if let Err(reload_err) = server
-                .reload_with_reason(&format!("rollback to {}", snap.meta.id))
-                .await
-            {
-                return Err(match backup.restore(path) {
-                    Ok(()) => reload_err
-                        .context("rollback reload failed; restored previous config on disk"),
-                    Err(rb_err) => anyhow!(
-                        "rollback reload failed: {reload_err:#}; additionally failed to restore previous config on disk: {rb_err:#}"
-                    ),
-                });
-            }
-            json!({"rolled_back_to": snap.meta, "config_hash": warren_server::cluster::config_hash(&r.config())})
+            let hash = server
+                .apply_snapshot_locked(&snap, &format!("rollback to {}", snap.meta.id))
+                .await?;
+            json!({"rolled_back_to": snap.meta, "config_hash": hash})
         }
         "plugins.list" => {
             let mut v = server.plugins.info().await;
