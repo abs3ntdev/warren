@@ -1067,6 +1067,54 @@ async fn authoritative_dnssec_signed_zone_verifies_cryptographically_and_resigns
 }
 
 #[tokio::test]
+async fn tcp_stub_does_not_downgrade_or_warm_a_different_primary() {
+    let dir = temp_dir("stub-tcp");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let primary = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; stream.read_u16().await.unwrap() as usize];
+        stream.read_exact(&mut buf).await.unwrap();
+        let req = Message::from_vec(&buf).unwrap();
+        let q = req.queries[0].clone();
+        let mut resp = Message::response(req.metadata.id, OpCode::Query);
+        resp.add_query(q.clone());
+        resp.add_answer(Record::from_rdata(
+            q.name,
+            120,
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+        ));
+        let wire = resp.to_vec().unwrap();
+        stream.write_u16(wire.len() as u16).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+    });
+    let mut cfg = base_config(&dir);
+    cfg.cache.enabled = true;
+    cfg.zones.push(
+        serde_json::from_value(serde_json::json!({
+            "name": "stub.test", "kind": "stub", "primaries": [format!("tcp://{addr}")]
+        }))
+        .unwrap(),
+    );
+    let resolver = warren::pipeline::Resolver::new(&cfg).unwrap();
+    let req = build_query(1, "host.stub.test.", RecordType::A, false);
+    let (out, _) = resolver.handle(Ipv4Addr::LOCALHOST.into(), &req).await;
+    let msg = out.into_message().unwrap();
+    assert_eq!(msg.response_code, ResponseCode::NoError);
+    assert_eq!(msg.answers[0].data, RData::A(A(Ipv4Addr::LOCALHOST)));
+    primary.await.unwrap();
+
+    let path = dir.join("cache.bin");
+    let (cache, policy) = resolver.cache_and_policy();
+    assert_eq!(cache.save_with_policy(&path, policy).unwrap(), 1);
+    cfg.zones[0].primaries = vec![addr.to_string()];
+    let restarted = warren::pipeline::Resolver::new(&cfg).unwrap();
+    let (cache, policy) = restarted.cache_and_policy();
+    assert_eq!(cache.load_with_policy(&path, policy).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn stub_zone_forwards_to_authoritative_primary_skipping_blocking() {
     let dir = temp_dir("stub");
 

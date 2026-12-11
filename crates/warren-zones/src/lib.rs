@@ -1450,6 +1450,49 @@ impl ZoneStore {
         })
     }
 
+    /// Query-aware lookup for the pipeline's normalized-name path.
+    pub fn find_zone_for_query_str(
+        &self,
+        qname_norm: &str,
+        query: &Query,
+        client: IpAddr,
+        view: Option<&str>,
+    ) -> Option<Arc<ZoneData>> {
+        if query.query_type == RecordType::DS {
+            return self.find_ds_zone(query.name(), |variants| {
+                select_variant_for_client(variants, client, view)
+            });
+        }
+        self.find_zone_for_client_str(qname_norm, client, view)
+    }
+
+    /// RFC 4035 §3.1.4.1: DS belongs to the parent at an actual delegation.
+    /// Select both sides of the cut from one snapshot and the same client view.
+    fn find_ds_zone(
+        &self,
+        name: &Name,
+        select: impl Fn(&[Arc<ZoneData>]) -> Option<Arc<ZoneData>>,
+    ) -> Option<Arc<ZoneData>> {
+        let idx = self.index.load();
+        let owner = fast_canonical_name(name);
+        let lookup = |key: &CanonicalName| idx.enabled.get(key).and_then(|v| select(v));
+        let child = lookup(&owner);
+        let mut ancestor = owner.clone();
+        while !ancestor.is_root() {
+            ancestor = ancestor.base_name();
+            if let Some(parent) = lookup(&ancestor) {
+                if child.is_none()
+                    || (parent.kind != ZoneKind::Stub
+                        && find_zone_cut(&parent, &owner).as_ref() == Some(&owner))
+                {
+                    return Some(parent);
+                }
+                break;
+            }
+        }
+        child
+    }
+
     fn find_zone_for_client_inner(
         &self,
         qname: &Name,
@@ -1797,7 +1840,11 @@ impl ZoneStore {
     ///
     /// Returns `None` if no enabled unscoped zone covers `query.name()`.
     pub fn resolve(&self, query: &Query, dnssec_ok: bool) -> Option<ZoneResolution> {
-        let zone = self.find_zone(query.name())?;
+        let zone = if query.query_type == RecordType::DS {
+            self.find_ds_zone(query.name(), select_unscoped_variant)
+        } else {
+            self.find_zone(query.name())
+        }?;
         Some(resolve_with_zone(&zone, query, None, dnssec_ok))
     }
 
@@ -1810,6 +1857,12 @@ impl ZoneStore {
         client: IpAddr,
         dnssec_ok: bool,
     ) -> Option<ZoneResolution> {
+        if query.query_type == RecordType::DS {
+            let zone = self.find_ds_zone(query.name(), |variants| {
+                select_variant_for_client(variants, client, None)
+            })?;
+            return Some(zone.resolve(query, dnssec_ok));
+        }
         let (zone, canon) = self.find_zone_for_client_inner(query.name(), client, None)?;
         Some(resolve_with_zone(&zone, query, canon, dnssec_ok))
     }
@@ -1824,7 +1877,7 @@ impl ZoneStore {
         view: Option<&str>,
         dnssec_ok: bool,
     ) -> Option<ZoneResolution> {
-        let zone = self.find_zone_for_client_str(qname_norm, client_ip, view)?;
+        let zone = self.find_zone_for_query_str(qname_norm, query, client_ip, view)?;
         Some(resolve_with_zone(&zone, query, None, dnssec_ok))
     }
 }
