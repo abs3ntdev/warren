@@ -43,6 +43,26 @@ export function normalizeZoneName(name: string): string {
 	return name.trim().toLowerCase().replace(/\.+$/, '');
 }
 
+export type ZoneRef = Pick<ZoneConfig, 'name' | 'views' | 'clients'>;
+
+// Use the API's explicit apex|views|clients selector even for an unscoped zone:
+// a bare name can fall back to a sibling if the default zone disappears.
+export function zoneKey(zone: ZoneRef): string {
+	const list = (items: string[]) => [...new Set(items)].sort().join(',');
+	return `${normalizeZoneName(zone.name) || '.'}|${list(zone.views)}|${list(zone.clients)}`;
+}
+
+export function zoneScope(zone: ZoneRef): string {
+	const parts = [];
+	if (zone.views.length) parts.push(`Views: ${zone.views.join(', ')}`);
+	if (zone.clients.length) parts.push(`Clients: ${zone.clients.join(', ')}`);
+	return parts.join(' · ') || 'Unscoped';
+}
+
+export function zoneLabel(zone: ZoneRef): string {
+	return `${zone.name} (${zoneScope(zone)})`;
+}
+
 export function fqdn(name: string): string {
 	const n = normalizeZoneName(name);
 	return n ? `${n}.` : '.';
@@ -76,10 +96,27 @@ export function defaultDnssecConfig(): ZoneDnssecConfig {
 		algorithm: 'ecdsa-p256-sha256',
 		nsec3: true,
 		nsec3_iterations: 0,
-		nsec3_salt_len: 8,
-		sig_validity_days: 30,
-		resign_before_days: 7,
+		nsec3_salt_len: 0,
+		sig_validity_days: 14,
+		resign_before_days: 3,
 		key_dir: null
+	};
+}
+
+// Serde omits empty vectors and the default DNSSEC config. Unlike the create
+// form, reading a zone must not invent an SOA or change the configured apex.
+export function normalizeZoneConfig(c: Partial<ZoneConfig> & { name: string }): ZoneConfig {
+	return {
+		kind: 'primary', enabled: true, default_ttl: 3600,
+		...c,
+		records: c.records ?? [],
+		primaries: c.primaries ?? [],
+		allow_transfer: c.allow_transfer ?? [],
+		allow_update: c.allow_update ?? [],
+		also_notify: c.also_notify ?? [],
+		views: c.views ?? [],
+		clients: c.clients ?? [],
+		dnssec: { ...defaultDnssecConfig(), ...c.dnssec }
 	};
 }
 

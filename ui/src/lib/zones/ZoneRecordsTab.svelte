@@ -2,7 +2,7 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type { ZoneDetailResp, ZoneRecordView } from '#lib/types.ts';
-	import { copyText, downloadText, RECORD_TYPE_MAP, RECORD_TYPES } from '#lib/zones.ts';
+	import { copyText, downloadText, RECORD_TYPE_MAP, RECORD_TYPES, zoneLabel } from '#lib/zones.ts';
 	import Modal from '#lib/components/Modal.svelte';
 
 	let {
@@ -79,7 +79,7 @@
 		}
 		busy = true;
 		try {
-			const next = await api.addZoneRecord(detail.config.name, {
+			const next = await api.addZoneRecord(detail.config, {
 				name,
 				rtype: recType,
 				ttl,
@@ -99,9 +99,10 @@
 
 	async function removeRecord(r: ZoneRecordView) {
 		if (!canDelete(r)) return;
+		if (!confirm(`Delete ${r.name} ${r.rtype} ${r.value} from ${zoneLabel(detail.config)}?`)) return;
 		busy = true;
 		try {
-			const next = await api.deleteZoneRecord(detail.config.name, {
+			const next = await api.deleteZoneRecord(detail.config, {
 				name: r.name,
 				rtype: r.rtype,
 				value: r.value
@@ -126,7 +127,7 @@
 		exportLoading = true;
 		exportBind = '';
 		try {
-			const res = await api.exportZone(detail.config.name);
+			const res = await api.exportZone(detail.config);
 			exportBind = res.bind;
 			exportSerial = res.serial;
 		} catch (err) {
@@ -169,7 +170,7 @@
 		importBusy = true;
 		importError = '';
 		try {
-			const next = await api.importZone(detail.config.name, importBind, importReplace);
+			const next = await api.importZone(detail.config, importBind, importReplace);
 			onupdate(next);
 			importOpen = false;
 			app.notify(`Imported BIND records into ${detail.config.name} (serial ${next.serial})`);
@@ -303,7 +304,7 @@
 	</div>
 </div>
 
-<Modal bind:open={exportOpen} title="Export BIND — {detail.config.name}" wide>
+<Modal bind:open={exportOpen} title="Export BIND — {zoneLabel(detail.config)}" wide>
 	{#if exportLoading}
 		<p class="text-sm text-muted">Exporting zone…</p>
 	{:else}
@@ -320,7 +321,7 @@
 	{/if}
 </Modal>
 
-<Modal bind:open={importOpen} title="Import BIND — {detail.config.name}" wide>
+<Modal bind:open={importOpen} title="Import BIND — {zoneLabel(detail.config)}" wide>
 	<form class="space-y-3" onsubmit={submitImport}>
 		<p class="text-xs text-muted">
 			Paste BIND zone-file records (supports <span class="font-mono">$ORIGIN</span>, <span class="font-mono">$TTL</span>, relative or FQDN owner names).

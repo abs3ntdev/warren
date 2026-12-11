@@ -12,7 +12,7 @@
 		ZoneNotifyTarget,
 		ZoneSoaConfig
 	} from '#lib/types.ts';
-	import { defaultSoa } from '#lib/zones.ts';
+	import { defaultSoa, zoneKey, zoneLabel } from '#lib/zones.ts';
 
 	let {
 		detail,
@@ -24,14 +24,15 @@
 		detail: ZoneDetailResp;
 		tsigKeys?: TsigKeyMeta[];
 		canWrite?: boolean;
-		onupdate: (next: ZoneDetailResp) => void;
+		onupdate: (next: ZoneDetailResp, previousKey: string) => void;
 		onreload: () => Promise<void>;
 	} = $props();
 
 	let enabled = $state(true);
 	let defaultTtl = $state(300);
 	let filePath = $state('');
-	let soa = $state<ZoneSoaConfig>(defaultSoa(''));
+	let baseSoa = defaultSoa('');
+	let soa = $state<ZoneSoaConfig>({ ...baseSoa });
 	let soaTtlStr = $state('');
 	let primaries = $state<string[]>([]);
 	let primaryTsig = $state('');
@@ -65,36 +66,27 @@
 		enabled = c.enabled;
 		defaultTtl = c.default_ttl;
 		filePath = c.file ?? '';
-		const baseSoa = c.soa ? { ...c.soa } : defaultSoa(c.name);
-		soa = baseSoa;
+		baseSoa = c.soa ?? defaultSoa(c.name);
+		soa = { ...baseSoa };
 		soaTtlStr = baseSoa.ttl != null ? String(baseSoa.ttl) : '';
 		primaries = c.primaries.length ? [...c.primaries] : [''];
 		primaryTsig = c.primary_tsig ?? '';
 		allowTransfer = c.allow_transfer.map((e) => ({ cidr: e.cidr ?? '', tsig_key: e.tsig_key ?? '' }));
 		allowUpdate = c.allow_update.map((e) => ({ cidr: e.cidr ?? '', tsig_key: e.tsig_key ?? '' }));
 		alsoNotify = c.also_notify.map((t) => ({ addr: t.addr, tsig_key: t.tsig_key ?? '' }));
-		viewsText = (c.views ?? []).join(', ');
-		clientsText = (c.clients ?? []).join(', ');
+		viewsText = c.views.join(', ');
+		clientsText = c.clients.join(', ');
 		saveError = '';
 		conflict = false;
 		dirty = false;
 	}
 
 	let syncedKey = $state('');
-	let syncedZoneName = $state('');
 	$effect(() => {
-		const key = `${detail.config.name}|${detail.hash}|${detail.serial}`;
+		const key = `${zoneKey(detail.config)}|${detail.hash}|${detail.serial}`;
 		if (key !== syncedKey) {
-			const zoneChanged = detail.config.name !== syncedZoneName;
 			syncedKey = key;
-			syncedZoneName = detail.config.name;
 			notifyResults = null;
-			if (zoneChanged) {
-				replicateResult = null;
-				replicateError = '';
-				repUseTls = false;
-				repPrimaryAddr = '';
-			}
 			hydrate(detail);
 		}
 	});
@@ -167,36 +159,32 @@
 			enabled,
 			default_ttl: Number(defaultTtl),
 			file: filePath.trim() || null,
-			soa: isPrimary
-				? {
-						mname: soa.mname.trim(),
-						rname: soa.rname.trim(),
-						serial: Number(soa.serial),
-						refresh: Number(soa.refresh),
-						retry: Number(soa.retry),
-						expire: Number(soa.expire),
-						minimum: Number(soa.minimum),
-						ttl: parsedSoaTtl
-					}
-				: null,
 			primaries: isPrimary ? [] : cleanPrimaries,
 			primary_tsig: isSecondary ? primaryTsig.trim() || null : null,
 			allow_transfer: isPrimary || isSecondary ? cleanAcl(allowTransfer) : [],
 			allow_update: isPrimary ? cleanAcl(allowUpdate) : [],
 			also_notify: isPrimary ? cleanNotify(alsoNotify) : [],
-			views: parseCsvList(viewsText),
-			clients: parseCsvList(clientsText)
+			views: parsedViews,
+			clients: parsedClients
 		};
 
+		// Display defaults must not become inline seeds for a file-backed zone.
+		if (isPrimary) {
+			const edited = { ...soa, mname: soa.mname.trim(), rname: soa.rname.trim(), ttl: parsedSoaTtl };
+			const fields = Object.keys(edited) as (keyof ZoneSoaConfig)[];
+			if (fields.some((k) => edited[k] !== (baseSoa[k] ?? null))) nextZone.soa = edited;
+		}
+
+		const previousKey = zoneKey(detail.config);
 		saving = true;
 		try {
-			const updated = await api.updateZone(detail.config.name, {
+			const updated = await api.updateZone(detail.config, {
 				hash: detail.hash,
 				zone: nextZone
 			});
-			syncedKey = `${updated.config.name}|${updated.hash}|${updated.serial}`;
+			syncedKey = `${zoneKey(updated.config)}|${updated.hash}|${updated.serial}`;
 			hydrate(updated);
-			onupdate(updated);
+			onupdate(updated, previousKey);
 			app.notify(`Saved settings for ${updated.config.name}`);
 		} catch (err) {
 			if (err instanceof ApiError && err.conflict) {
@@ -212,7 +200,7 @@
 	async function triggerTransfer() {
 		transferring = true;
 		try {
-			const res = await api.transferZone(detail.config.name);
+			const res = await api.transferZone(detail.config);
 			app.notify(`Transfer succeeded (serial ${res.serial})`);
 			await onreload();
 		} catch (err) {
@@ -226,7 +214,7 @@
 		notifying = true;
 		notifyResults = null;
 		try {
-			const res = await api.notifyZone(detail.config.name);
+			const res = await api.notifyZone(detail.config);
 			notifyResults = res.sent;
 			const failed = res.sent.filter((s) => !s.ok).length;
 			app.notify(
@@ -252,7 +240,7 @@
 		replicateResult = null;
 		try {
 			const primaryAddr = repPrimaryAddr.trim();
-			const res = await api.replicateZoneToPeer(detail.config.name, {
+			const res = await api.replicateZoneToPeer(detail.config, {
 				use_tls: repUseTls,
 				...(primaryAddr ? { primary_addr: primaryAddr } : {})
 			});
@@ -714,7 +702,7 @@
 			<div>
 				<h3 class="label">Replicate to HA peer</h3>
 				<p class="text-xs text-muted">
-					Provisions a secondary copy of <span class="font-mono text-fg">{detail.config.name}</span> on your HA cluster peer using a shared <span class="font-mono">ha-zone-sync</span> TSIG key, updates transfer ACLs, and triggers NOTIFY.
+					Provisions a secondary copy of <span class="font-mono text-fg">{zoneLabel(detail.config)}</span> on your HA cluster peer using a shared <span class="font-mono">ha-zone-sync</span> TSIG key, updates transfer ACLs, and triggers NOTIFY.
 				</p>
 			</div>
 			{#if canWrite}

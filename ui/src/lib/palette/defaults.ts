@@ -3,6 +3,7 @@
  * by other features register themselves the same way (see `registry.ts` and ui/README.md).
  */
 import { api } from '../api';
+import { zoneKey, zoneScope } from '../zones';
 import { app } from '../stores.svelte';
 import type { Explain } from '../types';
 import { pauseStore } from '../clients/state.svelte';
@@ -149,11 +150,11 @@ registerSource({
 	group: 'Zones',
 	load: async () =>
 		(await api.zones()).zones.map((z) => ({
-			id: `zone:${z.name}`,
+			id: `zone:${zoneKey(z)}`,
 			title: z.name,
-			subtitle: `${z.kind} · serial ${z.serial} · ${z.record_count} records${z.dnssec_signed ? ' · DNSSEC' : ''}`,
-			keywords: [z.kind, z.dnssec_enabled ? 'dnssec' : ''],
-			href: `/zones?zone=${enc(z.name)}`
+			subtitle: `${zoneScope(z)} · ${z.kind} · serial ${z.serial} · ${z.record_count} records${z.dnssec_signed ? ' · DNSSEC' : ''}`,
+			keywords: [z.kind, ...z.views, ...z.clients, z.dnssec_enabled ? 'dnssec' : ''],
+			href: `/zones?zone=${enc(z.name)}&key=${enc(zoneKey(z))}`
 		}))
 });
 registerSource({

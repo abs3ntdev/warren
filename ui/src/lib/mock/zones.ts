@@ -17,7 +17,7 @@ import type {
 	ZoneSummary,
 	ZoneSyncStatus
 } from '../types';
-import { defaultDnssecConfig, defaultSoa, normalizeZoneName } from '../zones';
+import { defaultDnssecConfig, defaultSoa, normalizeZoneConfig, normalizeZoneName, zoneKey } from '../zones';
 
 interface MockZonesCtx {
 	hash: () => string;
@@ -357,12 +357,13 @@ function toDetail(z: StoredZone, hash: string): ZoneDetailResp {
 	};
 }
 
-function findZone(rawName: string): StoredZone | undefined {
-	const name = normalizeZoneName(rawName);
-	return zonesState.find((z) => normalizeZoneName(z.config.name) === name);
-}
-
 export async function zonesMock(c: MockZonesCtx, method: string, path: string, req: Request): Promise<Response> {
+	const key = new URL(req.url).searchParams.get('key');
+	function findZone(rawName: string): StoredZone | undefined {
+		if (key) return zonesState.find(z => zoneKey(z.config) === key);
+		const matches = zonesState.filter(z => normalizeZoneName(z.config.name) === normalizeZoneName(rawName));
+		return matches.find(z => !z.config.views.length && !z.config.clients.length) ?? matches[0];
+	}
 	const body = async <T>() => (await req.json()) as T;
 
 	// ---- TSIG endpoints ----
@@ -413,14 +414,12 @@ export async function zonesMock(c: MockZonesCtx, method: string, path: string, r
 	if (path === '/zones' && method === 'POST') {
 		const b = await body<ZoneMutationReq>();
 		if (b.hash && b.hash !== c.hash()) return c.err(409, 'conflict', 'config changed since it was read (stale hash)');
-		const cfg = structuredClone(b.zone);
+		const cfg = normalizeZoneConfig(b.zone);
 		cfg.name = normalizeZoneName(cfg.name);
 		if (!cfg.name) return c.err(400, 'bad_request', 'zone name is required');
-		if (findZone(cfg.name)) return c.err(409, 'conflict', `zone ${cfg.name} already exists`);
+		if (zonesState.some(z => zoneKey(z.config) === zoneKey(cfg))) return c.err(409, 'conflict', `zone ${cfg.name} already exists`);
 		if (cfg.kind === 'primary' && !cfg.soa) cfg.soa = defaultSoa(cfg.name);
 		if (!cfg.dnssec) cfg.dnssec = defaultDnssecConfig();
-		cfg.views = cfg.views ?? [];
-		cfg.clients = cfg.clients ?? [];
 		const serial = cfg.soa?.serial ?? 2026120801;
 		const stored: StoredZone = {
 			config: cfg,
@@ -629,22 +628,22 @@ export async function zonesMock(c: MockZonesCtx, method: string, path: string, r
 	// ---- Single zone GET / PUT / DELETE ----
 	if ((mt = path.match(/^\/zones\/([^/]+)$/))) {
 		const name = decodeURIComponent(mt[1]);
-		const idx = zonesState.findIndex((z) => normalizeZoneName(z.config.name) === normalizeZoneName(name));
-		if (idx < 0) return c.err(404, 'not_found', `no zone ${name}`);
-		if (method === 'GET') return c.json(toDetail(zonesState[idx], c.hash()));
+		const cur = findZone(name);
+		if (!cur) return c.err(404, 'not_found', `no zone ${name}`);
+		if (method === 'GET') return c.json(toDetail(cur, c.hash()));
 		if (method === 'DELETE') {
-			zonesState.splice(idx, 1);
+			zonesState.splice(zonesState.indexOf(cur), 1);
 			c.bumpHash();
 			return c.json({ ok: true, hash: c.hash() });
 		}
 		if (method === 'PUT') {
 			const b = await body<ZoneMutationReq>();
 			if (b.hash && b.hash !== c.hash()) return c.err(409, 'conflict', 'config changed since it was read (stale hash)');
-			const cur = zonesState[idx];
-			const nextCfg = structuredClone(b.zone);
+			const nextCfg = normalizeZoneConfig(b.zone);
 			nextCfg.name = normalizeZoneName(nextCfg.name || cur.config.name);
-			nextCfg.views = nextCfg.views ?? [];
-			nextCfg.clients = nextCfg.clients ?? [];
+			if (zonesState.some(z => z !== cur && zoneKey(z.config) === zoneKey(nextCfg))) {
+				return c.err(409, 'conflict', `zone ${nextCfg.name} already exists`);
+			}
 			if (nextCfg.kind === 'primary') {
 				if (!nextCfg.soa) nextCfg.soa = defaultSoa(nextCfg.name);
 				cur.serial = Math.max(nextCfg.soa.serial, cur.serial);

@@ -118,7 +118,7 @@
 			});
 			if (kind === 'primary' && initialBind.trim()) {
 				try {
-					created = await api.importZone(created.config.name, initialBind, false);
+					created = await api.importZone(created.config, initialBind, false);
 				} catch (impErr) {
 					app.notify(`Zone created, but initial BIND import failed: ${errText(impErr)}`, 'err');
 					open = false;
