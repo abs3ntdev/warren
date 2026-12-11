@@ -584,6 +584,25 @@ pub struct RewriteStore {
 }
 
 impl RewriteStore {
+    /// Place these providers after all others, preserving the order of built-ins.
+    /// Rebuild even without new snapshots: a previously shadowed rule can now win.
+    pub fn set_provider_tail(&self, providers: &[String]) {
+        let mut side = self.side.write().unwrap();
+        let old = self.inner.load();
+        let mut order = old.order.clone();
+        order.sort_by_key(|name| providers.iter().position(|p| p == name));
+        if order == old.order {
+            return;
+        }
+        let mut next = Index {
+            order,
+            rules: old.rules.clone(),
+            ..Default::default()
+        };
+        next.rebuild(&mut side);
+        self.inner.store(Arc::new(next));
+    }
+
     pub fn sink(&self, provider: &str) -> RewriteSink {
         let _side = self.side.write().unwrap();
         let old = self.inner.load();

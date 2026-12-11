@@ -142,6 +142,50 @@ async fn query_log_batches_events_with_decisions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reload_drains_partial_log_batch_before_reopening_spool() {
+    let d = tmpdir("bg-log-reload");
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let mut buffered = probe(
+        json!({"batch_size": 10, "flush_ms": 60000, "spool_max_mb": 1, "spool_retry_secs": 1}),
+        json!({"log_fail": true}),
+    );
+    buffered["name"] = json!("buffered");
+    let mut slow = probe(json!({"batch_size": 1}), json!({"log_sleep_ms": 10000}));
+    slow["name"] = json!("slow");
+    let mut witness = probe(json!({"batch_size": 1}), json!({}));
+    witness["name"] = json!("witness");
+    let server = start(&d, &base(&d, up, json!([buffered, slow, witness]))).await;
+    query_rcode(server.dns_addrs[0], "static.test")
+        .await
+        .unwrap();
+    // Last sink in dispatch order: the other two have received this event, not just the ring.
+    eventually(|| async {
+        let v = call(&d, "witness", "log", Value::Null).await.unwrap();
+        (v["batches"] == json!([1])).then_some(())
+    })
+    .await;
+
+    buffered["config"] = json!({});
+    write_cfg(&d, &base(&d, up, json!([buffered, witness])));
+    server.reload().await.unwrap();
+    // The replacement must see the batch rejected by its predecessor, even with no new traffic.
+    eventually(|| async {
+        let v = call(&d, "buffered", "log", Value::Null).await.unwrap();
+        (v["lines"] == json!(["static.test 1 0 rewrite:answer 10.0.0.1"])).then_some(())
+    })
+    .await;
+    assert_eq!(
+        metric(
+            &server.render_metrics(),
+            r#"warren_plugin_log_dropped_total{plugin="slow",reason="batch_failed"}"#
+        ),
+        1.0
+    );
+    server.shutdown().await;
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn query_log_full_queue_drops_without_blocking_and_failures_count() {
     let d = tmpdir("bg-log-drop");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;

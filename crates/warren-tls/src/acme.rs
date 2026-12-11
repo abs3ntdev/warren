@@ -62,7 +62,19 @@ fn read_stored_account(
     }
 }
 
-fn stored_directory_url(dir: &Path) -> Option<String> {
+const ISSUED_DIRECTORY: &str = "issued-directory";
+
+fn issued_directory_url(dir: &Path) -> Option<String> {
+    match std::fs::read_to_string(dir.join(ISSUED_DIRECTORY)) {
+        Ok(url) => return Some(url),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!("acme: cannot read issuing directory: {e}");
+            return Some(String::new()); // unknown issuer: keep renewal pending
+        }
+    }
+    // Legacy installations only have account metadata. Preserve this hint before
+    // replacing the account, even if the subsequent order never completes.
     let (acct_file, _, _) = files(dir);
     let text = std::fs::read_to_string(&acct_file).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -142,7 +154,7 @@ pub fn needs_renewal(store: &CertStore, cfg: &AcmeConfig, dir: &Path, now: Syste
     if !domains_match(store.leaf_dns_names().as_ref(), &cfg.domains) {
         return true;
     }
-    stored_directory_url(dir).is_some_and(|d| d != cfg.directory_url)
+    issued_directory_url(dir).is_some_and(|d| d != cfg.directory_url)
 }
 
 /// Background task: issue when missing, renew `renew_before_days` before expiry, or re-issue
@@ -402,6 +414,13 @@ async fn account(
         directory_url: cfg.directory_url.clone(),
         credentials: creds,
     };
+    let marker = dir.join(ISSUED_DIRECTORY);
+    if !marker.try_exists()? {
+        write_private(
+            &marker,
+            issued_directory_url(dir).unwrap_or_default().as_bytes(),
+        )?;
+    }
     write_private(&acct_file, serde_json::to_string(&stored)?.as_bytes())?;
     Ok(acct)
 }
@@ -572,6 +591,7 @@ pub async fn issue_with_stop(
         .install_pem(chain.as_bytes(), key_pem.as_bytes())
         .context("issued certificate unusable")?;
     persist_cert_and_key(dir, chain.as_bytes(), key_pem.as_bytes())?;
+    write_private(&dir.join(ISSUED_DIRECTORY), cfg.directory_url.as_bytes())?;
     Ok(())
 }
 
@@ -1044,6 +1064,19 @@ mod tests {
         // Switching directory_url marks renewal due and creates account #2.
         cfg.directory_url = format!("{BASE}/dir-staging");
         assert!(needs_renewal(&store, &cfg, &dir, SystemTime::now()));
+        ca.reset_order();
+        ca.set_fail_challenge(true);
+        issue(&cfg, &dir, &store, Some(Box::new(ca.clone())))
+            .await
+            .unwrap_err();
+        assert_eq!(ca.acct_creates(), 2);
+        assert!(needs_renewal(&store, &cfg, &dir, SystemTime::now()));
+
+        // Restart with the old certificate and the new account. Retry the order, not registration.
+        let store = CertStore::default();
+        assert!(load_existing(&store, &dir).unwrap());
+        assert!(needs_renewal(&store, &cfg, &dir, SystemTime::now()));
+        ca.set_fail_challenge(false);
         ca.reset_order();
         issue(&cfg, &dir, &store, Some(Box::new(ca.clone())))
             .await

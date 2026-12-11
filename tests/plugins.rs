@@ -365,6 +365,95 @@ async fn runaway_plugins_are_stopped_by_fuel_timeout_and_memory_limits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cached_rules_follow_failed_first_load_rename_and_disable() {
+    let d = tmpdir("plugin-cache-owner");
+    let guest = misbehave(&build_plugin("misbehave"), "owner", "ok", "{}", "");
+    let path = write_cfg(
+        &d,
+        &format!(r#"{{ {} "plugins": [{guest}] }}"#, base(&d, None)),
+    );
+    let server = start(&path).await;
+    wait_for(|| {
+        server
+            .providers
+            .get("plugin:owner")
+            .is_some_and(|s| s.state == "ok")
+    })
+    .await;
+    server.shutdown().await;
+
+    let mut cfg = Config::load(&path).unwrap();
+    cfg.plugins[0].path = Some(d.join("missing.wasm"));
+    let server = warren::server::start(cfg.clone(), Some(path))
+        .await
+        .unwrap();
+    let lookup = || {
+        server
+            .resolver
+            .rewrites()
+            .lookup("ok.test")
+            .map(|m| m.provider)
+    };
+    assert!(server.plugins.info().await[0].load_error.is_some());
+    assert_eq!(lookup().as_deref(), Some("plugin:owner"));
+    cfg.plugins[0].hooks.rules.as_mut().unwrap().provider = Some("renamed".into());
+    server.plugins.apply(&cfg.plugins).await;
+    assert_eq!(lookup().as_deref(), Some("renamed"));
+    assert!(server.providers.get("plugin:owner").is_none());
+    cfg.plugins[0].enabled = false;
+    server.plugins.apply(&cfg.plugins).await;
+    assert!(lookup().is_none());
+    assert!(server.providers.get("renamed").is_none());
+    assert!(server.plugins.info().await[0].load_error.is_none());
+    server.shutdown().await;
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_ties_follow_config_order_across_reload() {
+    let d = tmpdir("plugin-order");
+    let wasm = build_plugin("misbehave");
+    let plugin = |name| misbehave(&wasm, name, "ok", "{}", "");
+    let (z, a) = (plugin("z"), plugin("a"));
+    let write = |plugins: &str, rewrites: &str| {
+        write_cfg(
+            &d,
+            &format!(
+                r#"{{ {} "plugins": [{plugins}], "rewrites": [{rewrites}] }}"#,
+                base(&d, None)
+            ),
+        )
+    };
+    let server = start(&write(&format!("{z},{a}"), "")).await;
+    wait_for(|| {
+        ["plugin:z", "plugin:a"]
+            .iter()
+            .all(|p| server.providers.get(p).is_some_and(|s| s.state == "ok"))
+    })
+    .await;
+    let winner = || {
+        server
+            .resolver
+            .rewrites()
+            .lookup("ok.test")
+            .unwrap()
+            .provider
+    };
+    assert_eq!(winner(), "plugin:z");
+    write(&format!("{a},{z}"), "");
+    server.reload().await.unwrap();
+    assert_eq!(winner(), "plugin:a");
+    write(
+        &format!("{z},{a}"),
+        r#"{"name":"ok.test","answer":"10.0.0.1"}"#,
+    );
+    server.reload().await.unwrap();
+    assert_eq!(winner(), "static");
+    server.shutdown().await;
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hot_reload_swaps_plugins_and_failed_init_keeps_previous() {
     let wasm = build_plugin("misbehave");
     let d = tmpdir("plugin-reload");
