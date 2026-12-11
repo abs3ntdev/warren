@@ -1622,13 +1622,27 @@ async fn cluster_sync_handlers() {
         std::fs::read_to_string(d.join("warren.jsonc")).unwrap(),
         before
     );
-    // Fast-forward: the sender has our hash in its history -> applied, origin recorded, local kept.
+    // Fast-forward from a directory with a single, non-canonical filename.
     let ours = s.server.sync.hash();
-    let p =
-        json!({"node": "x", "dir": false, "files": files, "hash": hash, "history": [ours, hash]});
-    let (st, v) = call(&s, "POST", "/cluster/sync/receive", Some(ADMIN), Some(p)).await;
+    let fragments =
+        std::collections::BTreeMap::from([("10-shared.jsonc".to_string(), text.clone())]);
+    let peer_hash = warren_server::config_sync::shared_hash(&fragments);
+    let p = json!({"node": "x", "dir": true, "files": fragments, "hash": peer_hash, "history": [ours, peer_hash]});
+    let (st, v) = call(
+        &s,
+        "POST",
+        "/cluster/sync/receive",
+        Some(ADMIN),
+        Some(p.clone()),
+    )
+    .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["applied"], true);
+    assert_eq!(v["hash"], hash);
+    assert_eq!(s.server.sync.hash(), hash);
+    let (st, v) = call(&s, "POST", "/cluster/sync/receive", Some(ADMIN), Some(p)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["applied"], false);
     assert_eq!(
         std::fs::read_to_string(d.join("warren.jsonc")).unwrap(),
         text

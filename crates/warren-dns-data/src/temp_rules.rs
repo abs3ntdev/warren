@@ -58,6 +58,33 @@ pub struct TempContext {
 }
 
 impl TempContext {
+    /// Old replicas assigned different handles to the same rule. Give each distinct
+    /// value its own origin so missing unrelated rules never imply deletion.
+    fn legacy_node(rule: &TempRule) -> String {
+        let value = serde_json::to_string(&(
+            &rule.domain,
+            rule.action,
+            &rule.group,
+            rule.client,
+            rule.expires_at,
+            &rule.reason,
+        ))
+        .expect("serializing legacy rule fields");
+        format!("legacy:{}", crate::provider_state::key_hash(&[&value]))
+    }
+
+    fn migrate(rules: &[TempRule]) -> Self {
+        let mut context = Self::default();
+        for rule in rules {
+            let node = Self::legacy_node(rule);
+            // Keep duplicate copies distinct by occurrence, not by local handle.
+            let count = context.seen.entry(node.clone()).or_default();
+            *count += 1;
+            context.origins.insert(rule.id, (node, *count));
+        }
+        context
+    }
+
     fn origin(&self, node: &str, id: u64) -> (String, u64) {
         self.origins
             .get(&id)
@@ -76,9 +103,9 @@ impl TempContext {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct State {
+struct State<C = TempContext> {
     #[serde(default)]
-    context: TempContext,
+    context: C,
     #[serde(default)]
     received: BTreeMap<String, u64>,
     #[serde(default)]
@@ -109,13 +136,20 @@ impl TempRules {
         if path.exists() {
             let s = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            let loaded: State =
+            // Only a missing context marks pre-upgrade state. A present, empty
+            // context is normal for new local rules before the first snapshot.
+            let loaded: State<Option<TempContext>> =
                 serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
             let t = now();
-            g.context = loaded.context;
+            g.context = loaded
+                .context
+                .unwrap_or_else(|| TempContext::migrate(&loaded.rules));
             g.received = loaded.received;
             g.generation = loaded.generation;
-            g.next_id = g.next_id.max(loaded.next_id);
+            g.next_id = g
+                .next_id
+                .max(loaded.next_id)
+                .max(g.context.seen.values().copied().max().unwrap_or(0));
             for r in loaded.rules.into_iter().filter(|r| r.expires_at > t) {
                 if !g.rules.iter().any(|x| x.id == r.id) {
                     g.rules.push(r);
@@ -263,12 +297,25 @@ impl TempRules {
         }
         let mut incoming = BTreeMap::new();
         for mut rule in rules {
-            let origin = remote.origin(&peer, rule.id);
+            rule.domain = crate::rewrite::normalize(&rule.domain);
+            let mut origin = remote.origin(&peer, rule.id);
+            if legacy {
+                // A delayed pre-upgrade snapshot may echo a migrated rule even
+                // after a resume. Only remap identities known from migration.
+                let node = TempContext::legacy_node(&rule);
+                let occurrence = remote.seen.get(&node).copied().unwrap_or(0) + 1;
+                if g.context.seen.get(&node).is_some_and(|n| occurrence <= *n) {
+                    origin = (node, occurrence);
+                }
+            }
             remote.observe(origin.0.clone(), origin.1);
             if rule.expires_at > t {
-                rule.domain = crate::rewrite::normalize(&rule.domain);
                 incoming.insert(origin, rule);
             }
+        }
+        // Don't let a peer exhaust the local counter with a near-u64::MAX id.
+        if remote.seen.values().any(|&id| id > i64::MAX as u64) {
+            return None;
         }
         let next_id = g.next_id;
         g.context.observe(local.to_owned(), next_id);
@@ -302,6 +349,9 @@ impl TempRules {
         }
         for (node, id) in remote.seen {
             if node != local {
+                // Local ids double as a logical clock. The next addition must
+                // sort after everything observed, including relayed updates.
+                g.next_id = g.next_id.max(id);
                 g.context.observe(node, id);
             }
         }
@@ -481,6 +531,71 @@ mod tests {
         let c = TempRules::default();
         assert_eq!(c.attach(&p).unwrap(), 1);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn later_block_wins_on_both_peers_after_observing_a_high_id_allow() {
+        let a = TempRules::default();
+        let b = TempRules::default();
+        for _ in 0..5 {
+            a.add("expired.example", TempAction::Allow, None, Duration::ZERO);
+        }
+        a.add("ads.example", TempAction::Allow, None, FOREVER);
+        let (n, rules, ctx) = a.sync_snapshot("alpha");
+        b.merge_peer("beta", "alpha".into(), Some(n), rules, Some(ctx))
+            .unwrap();
+        b.add("ads.example", TempAction::Block, None, FOREVER);
+        let (n, rules, ctx) = b.sync_snapshot("beta");
+        a.merge_peer("alpha", "beta".into(), Some(n), rules, Some(ctx))
+            .unwrap();
+        for store in [&a, &b] {
+            assert_eq!(
+                store.lookup("ads.example", None).unwrap().action,
+                TempAction::Block
+            );
+        }
+    }
+
+    #[test]
+    fn resume_before_first_sync_removes_migrated_pause_despite_delayed_copies() {
+        let expires = now() + 3600;
+        let upgrade = |id, group| {
+            let path = std::env::temp_dir()
+                .join(format!("warren-legacy-{}-{id}.json", std::process::id()));
+            let old = serde_json::json!({"next_id": id, "rules": [
+                {"id": id - 1, "domain": "*", "action": "allow", "expires_at": expires},
+                {"id": id, "domain": "*", "action": "allow", "expires_at": expires, "group": group},
+            ]});
+            std::fs::write(&path, old.to_string()).unwrap();
+            let store = TempRules::default();
+            store.attach(&path).unwrap();
+            (store, path)
+        };
+        // Before origin tracking, each peer allocated its own local handle.
+        let (a, pa) = upgrade(3, "lan");
+        let (b, pb) = upgrade(27, "guests");
+        let (n, delayed, ctx) = b.sync_snapshot("beta");
+        assert_eq!(a.resume(None, None), 1);
+        let restarted = TempRules::default();
+        restarted.attach(&pa).unwrap();
+        let (m, rules, context) = restarted.sync_snapshot("alpha");
+        b.merge_peer("beta", "alpha".into(), Some(m), rules, Some(context))
+            .unwrap();
+        assert!(b.pause_for(None, None).is_none());
+        restarted
+            .merge_peer("alpha", "beta".into(), Some(n), delayed.clone(), Some(ctx))
+            .unwrap();
+        assert!(restarted.pause_for(None, None).is_none());
+        b.merge_peer("beta", "old".into(), None, delayed, None)
+            .unwrap();
+        assert!(b.pause_for(None, None).is_none());
+        for store in [&restarted, &b] {
+            assert!(store.pause_for(Some("lan"), None).is_some());
+            assert!(store.pause_for(Some("guests"), None).is_some());
+            assert_eq!(store.list().len(), 2);
+        }
+        std::fs::remove_file(pa).unwrap();
+        std::fs::remove_file(pb).unwrap();
     }
 
     #[test]

@@ -1248,14 +1248,23 @@ impl ConfigSync {
             hash: cur,
             ..
         } = self.current_for(&cfg)?;
-        let expected_hash =
-            shared_hash_with_dnssec(&p.files, &p.dnssec_keys, cfg.cluster.sync.sync_dnssec_keys);
-        if expected_hash != p.hash {
+        let hash_files = |files: &BTreeMap<String, String>| {
+            shared_hash_with_dnssec(files, &p.dnssec_keys, cfg.cluster.sync.sync_dnssec_keys)
+        };
+        if hash_files(&p.files) != p.hash {
             return Err(SyncError::Invalid(
                 "payload hash does not match its files".into(),
             ));
         }
-        match decide(&cur, &p.hash, &p.history, p.force) {
+        // Verify the sender's names above, but compare the result in our layout.
+        // A directory's sole fragment becomes config.jsonc on a single-file node.
+        let expected_hash = if !dir && p.files.len() == 1 && !p.files.contains_key(SINGLE) {
+            let text = p.files.values().next().unwrap();
+            hash_files(&BTreeMap::from([(SINGLE.to_owned(), text.clone())]))
+        } else {
+            p.hash.clone()
+        };
+        match decide(&cur, &expected_hash, &p.history, p.force) {
             Decision::Noop => {
                 let mut st = self.state.lock().unwrap();
                 self.remember(&mut st, &cfg, std::slice::from_ref(&cur));
@@ -1348,8 +1357,8 @@ impl ConfigSync {
                 dnssec::sign_and_apply_by_key(zones, &key, sd, now())
                     .with_context(|| format!("signing {key} with synced keys"))?;
             }
-            if self.current_for(&server.resolver.config())?.hash != p.hash {
-                bail!("post-reload shared hash differs from peer");
+            if self.current_for(&server.resolver.config())?.hash != expected_hash {
+                bail!("post-reload shared hash differs from expected config");
             }
             Ok(())
         }
@@ -1379,8 +1388,12 @@ impl ConfigSync {
         st.clear_conflicts_for(None, Some(&p.node));
         st.dirty_since = None;
         st.clear_retry();
-        tracing::info!(peer = p.node, hash = p.hash, "config synced from peer");
-        Ok((true, p.hash))
+        tracing::info!(
+            peer = p.node,
+            hash = expected_hash,
+            "config synced from peer"
+        );
+        Ok((true, expected_hash))
     }
 
     /// Fetch `peer`'s shared config and apply it here (forced).
