@@ -40,7 +40,7 @@ pub use warren_dns_data::log_sinks::HotSet;
 struct Running {
     instance: Arc<runtime::Loaded>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// Dedicated handle for `start_log` so `shutdown()` can give it a bounded drain window.
+    /// Separate from abortable tasks: reload and shutdown drain accepted events.
     log_task: Option<tokio::task::JoinHandle<()>>,
     /// Other background tasks (`events.on`, `blocklist-source`).
     bg: Vec<tokio::task::JoinHandle<()>>,
@@ -49,17 +49,28 @@ struct Running {
 
 impl Running {
     async fn stop(mut self) {
+        // The manager has already detached this sink. Closing the channel flushes
+        // even a partial batch, without waiting for the configured flush interval.
+        self.log = None;
         let tasks: Vec<_> = self
             .task
             .take()
             .into_iter()
-            .chain(self.log_task.take())
             .chain(std::mem::take(&mut self.bg))
             .collect();
         for t in &tasks {
             t.abort();
         }
         for t in tasks {
+            let _ = t.await;
+        }
+        if let Some(t) = &mut self.log_task
+            && tokio::time::timeout(Duration::from_secs(2), &mut *t)
+                .await
+                .is_err()
+        {
+            // Join after cancellation so the next worker cannot race a spool write.
+            t.abort();
             let _ = t.await;
         }
     }
@@ -104,6 +115,21 @@ pub struct PluginInfo {
     pub config_schema: Option<serde_json::Value>,
 }
 
+/// A cache and its status can be live even when there has never been a running guest.
+#[derive(Default)]
+struct Publications {
+    rules: Option<String>,
+    list: Option<String>,
+}
+
+#[derive(Default)]
+struct ManagerState {
+    configs: Vec<PluginConfig>,
+    running: BTreeMap<String, Running>,
+    published: BTreeMap<String, Publications>,
+    load_errors: BTreeMap<String, String>,
+}
+
 pub struct PluginManager {
     /// Name -> running v0.2 instance, for `host.call-plugin` (kept in sync with `running`
     /// so callers never take the `running` lock from inside a plugin call).
@@ -112,11 +138,9 @@ pub struct PluginManager {
     statuses: ProviderStatuses,
     state_dir: PathBuf,
     base_dir: PathBuf,
-    running: tokio::sync::Mutex<BTreeMap<String, Running>>,
+    state: tokio::sync::Mutex<ManagerState>,
     hot: HotSet,
     services: std::sync::Mutex<Option<Arc<dyn hot::HostServices>>>,
-    configs: std::sync::Mutex<Vec<PluginConfig>>,
-    load_errors: std::sync::Mutex<BTreeMap<String, String>>,
     list_sink: std::sync::Mutex<Option<Arc<dyn blocklist::ListSink>>>,
     /// Where `hooks.rules.groups` plugins publish dynamic group membership.
     group_sink: std::sync::Mutex<Option<warren_blocking::Blocker>>,
@@ -138,9 +162,7 @@ impl PluginManager {
             statuses,
             state_dir,
             base_dir,
-            running: Default::default(),
-            configs: Default::default(),
-            load_errors: Default::default(),
+            state: Default::default(),
             list_sink: Default::default(),
             group_sink: Default::default(),
         }
@@ -187,42 +209,64 @@ impl PluginManager {
         )
     }
 
+    // Another plugin may already have claimed the name earlier in this apply.
+    fn withdraw(&self, old: Publications, state: &ManagerState) {
+        if let Some(provider) = old.rules
+            && !state
+                .published
+                .values()
+                .any(|p| p.rules.as_ref() == Some(&provider))
+        {
+            self.store.sink(&provider).publish(vec![]);
+            self.statuses.remove(&provider);
+        }
+        if let Some(list) = old.list
+            && !state
+                .published
+                .values()
+                .any(|p| p.list.as_ref() == Some(&list))
+        {
+            if let Some(sink) = self.list_sink.lock().unwrap().clone() {
+                sink.set_plugin_list(&list, &blocklist::ListData::default());
+            }
+            self.statuses.remove(&blocklist::status_name(&list));
+        }
+    }
+
+    fn sync_logs(&self, state: &ManagerState) {
+        self.hot.logs.set(
+            state
+                .configs
+                .iter()
+                .filter_map(|c| state.running.get(&c.name)?.log.clone())
+                .collect(),
+        );
+    }
+
     /// Apply a (new) plugin list. Never fails: per-plugin errors are logged and recorded.
     pub async fn apply(&self, plugins: &[PluginConfig]) {
-        *self.configs.lock().unwrap() = plugins.to_vec();
-        let mut running = self.running.lock().await;
-        let wanted: BTreeMap<&str, &PluginConfig> = plugins
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| (p.name.as_str(), p))
-            .collect();
+        let mut state = self.state.lock().await;
+        state.configs = plugins.to_vec();
+        let wanted = plugins.iter().filter(|p| p.enabled);
 
         // Stop removed / disabled plugins and withdraw their rules.
-        let gone: Vec<String> = running
+        let gone: Vec<String> = state
+            .published
             .keys()
-            .filter(|n| !wanted.contains_key(n.as_str()))
+            .filter(|n| !wanted.clone().any(|cfg| cfg.name == **n))
             .cloned()
             .collect();
+        let stopping: Vec<_> = gone
+            .iter()
+            .filter_map(|n| state.running.remove(n))
+            .collect();
+        if !stopping.is_empty() {
+            self.sync_logs(&state);
+            futures::future::join_all(stopping.into_iter().map(Running::stop)).await;
+        }
         for n in gone {
-            if let Some(r) = running.remove(&n) {
-                let pname = r.instance.cfg().provider();
-                let old_blocklist = r
-                    .instance
-                    .v2()
-                    .is_some_and(|h| h.exports.blocklist)
-                    .then(|| r.instance.cfg().blocklist_name());
-                // Abort and wait first: a task mid-poll on another worker could otherwise write its
-                // status or rules after we remove them below, leaving stale entries.
-                r.stop().await;
-                self.store.sink(&pname).publish(vec![]);
-                self.statuses.remove(&pname);
-                if let Some(list) = old_blocklist {
-                    if let Some(s) = self.list_sink.lock().unwrap().clone() {
-                        s.set_plugin_list(&list, &blocklist::ListData::default());
-                    }
-                    self.statuses.remove(&blocklist::status_name(&list));
-                }
-            }
+            self.withdraw(state.published.remove(&n).unwrap(), &state);
+            state.load_errors.remove(&n);
             if let Some(b) = self.group_sink.lock().unwrap().as_ref() {
                 b.set_dynamic(&n, Default::default());
             }
@@ -231,20 +275,36 @@ impl PluginManager {
             tracing::info!(plugin = %n, "plugin stopped");
         }
 
-        for (name, cfg) in wanted {
+        for cfg in wanted {
+            let name = cfg.name.as_str();
             let pname = cfg.provider();
-            if let Some(r) = running.get(name)
+            if let Some(r) = state.running.get(name)
                 && r.instance.cfg() == cfg
                 && file_sha(&cfg.module_path(&self.base_dir, &self.state_dir))
                     .await
                     .as_deref()
                     == Some(r.instance.sha256())
             {
+                state.load_errors.remove(name);
                 continue;
             }
-            let first = !running.contains_key(name);
+            let first = !state.running.contains_key(name);
             let sink = self.store.sink(&pname);
             let list_sink = self.list_sink.lock().unwrap().clone();
+            if first {
+                let cached = Publications {
+                    rules: cfg.hooks.rules.as_ref().map(|_| pname.clone()),
+                    list: cfg
+                        .hooks
+                        .blocklist
+                        .as_ref()
+                        .and(list_sink.as_ref())
+                        .map(|_| cfg.blocklist_name()),
+                };
+                if let Some(old) = state.published.insert(cfg.name.clone(), cached) {
+                    self.withdraw(old, &state);
+                }
+            }
             if first
                 && cfg.hooks.blocklist.is_some()
                 && let Some(ls) = &list_sink
@@ -283,46 +343,45 @@ impl PluginManager {
                 Ok(inst) => {
                     let inst = Arc::new(inst);
                     tracing::info!(plugin = %name, sha256 = %inst.sha256(), api = inst.api(), "plugin loaded");
-                    self.load_errors.lock().unwrap().remove(name);
-                    // Only after load succeeds: stop & await the previous instance's tasks
-                    // before starting new ones (no races on spool, status, or disk caches)
-                    // and clean up any renamed/removed provider, blocklist, group, or spool state.
-                    if let Some(prev) = running.remove(name) {
-                        let old_pname = prev.instance.cfg().provider();
-                        let old_blocklist = prev
-                            .instance
-                            .v2()
-                            .is_some_and(|h| h.exports.blocklist)
-                            .then(|| prev.instance.cfg().blocklist_name());
+                    state.load_errors.remove(name);
+                    // Swap directly to the new bounded queue. Its worker must not open
+                    // the spool until the previous generation finishes draining.
+                    let (log, worker) = inst
+                        .v2()
+                        .filter(|h| h.exports.log || h.exports.log_ext)
+                        .map(|h| bg::prepare_log(inst.clone(), h, &self.state_dir))
+                        .unzip();
+                    let next = Running {
+                        instance: inst.clone(),
+                        task: None,
+                        log_task: None,
+                        bg: vec![],
+                        log,
+                    };
+                    if let Some(prev) = state.running.insert(name.to_string(), next) {
+                        self.sync_logs(&state);
                         prev.stop().await;
-                        if old_pname != pname {
-                            self.store.sink(&old_pname).publish(vec![]);
-                            self.statuses.remove(&old_pname);
-                        }
-                        if let Some(old_list) = old_blocklist {
-                            let keep_same = inst.v2().is_some_and(|h| h.exports.blocklist)
-                                && cfg.blocklist_name() == old_list;
-                            if !keep_same {
-                                if let Some(ls) = &list_sink {
-                                    ls.set_plugin_list(&old_list, &blocklist::ListData::default());
-                                }
-                                self.statuses.remove(&blocklist::status_name(&old_list));
-                            }
-                        }
-                        let new_has_spool = inst
-                            .v2()
-                            .is_some_and(|h| h.exports.log || h.exports.log_ext)
-                            && cfg.hooks.log.spool_max_mb > 0;
-                        if !new_has_spool {
+                        if worker.is_none() || cfg.hooks.log.spool_max_mb == 0 {
                             spool::remove(name);
                         }
+                    }
+                    let live = Publications {
+                        rules: inst.has_rules().then(|| pname.clone()),
+                        list: (list_sink.is_some()
+                            && inst.v2().is_some_and(|h| h.exports.blocklist))
+                        .then(|| cfg.blocklist_name()),
+                    };
+                    if let Some(old) = state.published.insert(cfg.name.clone(), live) {
+                        self.withdraw(old, &state);
                     }
                     if (!inst.has_rules() || !cfg.hooks.rules.as_ref().is_some_and(|r| r.groups))
                         && let Some(b) = self.group_sink.lock().unwrap().as_ref()
                     {
                         b.set_dynamic(name, Default::default());
                     }
-                    let task = if inst.has_rules() {
+                    let running = state.running.get_mut(name).unwrap();
+                    running.log_task = worker.map(|w| bg::bg_runtime().spawn(w));
+                    running.task = if inst.has_rules() {
                         if !first || cfg.hooks.rules.is_none() {
                             self.statuses.register(&pname);
                         }
@@ -341,32 +400,21 @@ impl PluginManager {
                             groups,
                         )))
                     } else {
-                        // Hot-only plugin: no rule provider status, withdraw stale rules.
-                        sink.publish(vec![]);
-                        self.statuses.remove(&pname);
                         None
                     };
-                    let mut bgt = vec![];
-                    let mut log = None;
-                    let mut log_task = None;
                     if let Some(h) = inst.v2() {
-                        if h.exports.log || h.exports.log_ext {
-                            let (s, t) = bg::start_log(inst.clone(), h, &self.state_dir);
-                            log = Some(s);
-                            log_task = Some(t);
-                        }
                         if h.exports.events {
-                            bgt.push(bg::start_events(inst.clone()));
+                            running.bg.push(bg::start_events(inst.clone()));
                         }
                         if h.exports.blocklist {
                             match &list_sink {
                                 Some(ls) => {
-                                    if !first {
+                                    if !first || cfg.hooks.blocklist.is_none() {
                                         self.statuses.register(&blocklist::status_name(
                                             &cfg.blocklist_name(),
                                         ));
                                     }
-                                    bgt.push(bg::bg_runtime().spawn(blocklist::run(
+                                    running.bg.push(bg::bg_runtime().spawn(blocklist::run(
                                         inst.clone(),
                                         ls.clone(),
                                         self.list_cache_for(cfg),
@@ -379,36 +427,35 @@ impl PluginManager {
                             }
                         }
                     }
-                    running.insert(
-                        name.to_string(),
-                        Running {
-                            instance: inst,
-                            task,
-                            log_task,
-                            bg: bgt,
-                            log,
-                        },
-                    );
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::error!(plugin = %name, "plugin load failed{}: {msg}", if first { "" } else { ", keeping previous instance" });
-                    if cfg.hooks.rules.is_some() {
-                        self.statuses.failed(&pname, &e);
+                    if first {
+                        let owned = &state.published[name];
+                        if let Some(provider) = &owned.rules {
+                            self.statuses.failed(provider, &e);
+                        }
+                        if let Some(list) = &owned.list {
+                            self.statuses.failed(&blocklist::status_name(list), &e);
+                        }
                     }
-                    self.load_errors
-                        .lock()
-                        .unwrap()
-                        .insert(name.to_string(), msg);
+                    state.load_errors.insert(name.to_string(), msg);
                 }
             }
         }
-        // Hot set in config order.
+        // Reorder even unchanged guests, using the actual publication on failed replacements.
+        let running = &state.running;
         let order: Vec<&str> = plugins
             .iter()
             .filter(|p| p.enabled)
             .map(|p| p.name.as_str())
             .collect();
+        let providers: Vec<_> = order
+            .iter()
+            .filter_map(|n| state.published.get(*n)?.rules.clone())
+            .collect();
+        self.store.set_provider_tail(&providers);
         let hot: Vec<Arc<dyn warren_observability::events::HotPlugin>> = order
             .iter()
             .filter_map(|n| running.get(*n))
@@ -416,12 +463,7 @@ impl PluginManager {
             .map(|r| r.instance.clone() as Arc<dyn warren_observability::events::HotPlugin>)
             .collect();
         self.hot.set(hot);
-        self.hot.logs.set(
-            order
-                .iter()
-                .filter_map(|n| running.get(*n)?.log.clone())
-                .collect(),
-        );
+        self.sync_logs(&state);
         *self.callable.write().unwrap() = running
             .iter()
             .filter(|(_, r)| r.instance.v2().is_some())
@@ -438,9 +480,10 @@ impl PluginManager {
     /// `control.call` on a running plugin.
     pub async fn call(&self, name: &str, method: &str, params: &str) -> anyhow::Result<String> {
         let inst = self
-            .running
+            .state
             .lock()
             .await
+            .running
             .get(name)
             .map(|r| r.instance.clone());
         let inst = inst.ok_or_else(|| anyhow::anyhow!("plugin {name} is not running"))?;
@@ -451,14 +494,14 @@ impl PluginManager {
     }
 
     pub async fn info(&self) -> Vec<PluginInfo> {
-        let running = self.running.lock().await;
-        let configs = self.configs.lock().unwrap().clone();
-        let errs = self.load_errors.lock().unwrap().clone();
-        configs
+        let state = self.state.lock().await;
+        state
+            .configs
+            .clone()
             .into_iter()
             .map(|c| {
-                let r = running.get(&c.name);
-                let provider = c.provider();
+                let r = state.running.get(&c.name);
+                let provider = r.map_or_else(|| c.provider(), |r| r.instance.cfg().provider());
                 PluginInfo {
                     status: self.statuses.get(&provider),
                     provider,
@@ -466,7 +509,7 @@ impl PluginManager {
                     path: c.module_path(&self.base_dir, &self.state_dir),
                     source: c.source.clone(),
                     sha256: r.map(|r| r.instance.sha256().to_string()),
-                    load_error: errs.get(&c.name).cloned(),
+                    load_error: state.load_errors.get(&c.name).cloned(),
                     config_schema: r.map(|r| r.instance.schema().clone()),
                     api: r.map(|r| r.instance.api()),
                     exports: r
@@ -489,38 +532,12 @@ impl PluginManager {
 
     /// Stop all plugin tasks, giving query-log tasks a bounded window to flush buffered logs.
     pub async fn shutdown(&self) {
+        let mut state = self.state.lock().await;
         self.hot.set(vec![]);
         self.hot.logs.set(vec![]);
         self.callable.write().unwrap().clear();
-        let drained: BTreeMap<String, Running> = {
-            let mut running = self.running.lock().await;
-            std::mem::take(&mut *running)
-        };
-        let mut log_tasks = vec![];
-        let mut log_aborts = vec![];
-        for (_name, mut r) in drained {
-            if let Some(t) = r.task.take() {
-                t.abort();
-            }
-            for t in std::mem::take(&mut r.bg) {
-                t.abort();
-            }
-            // Drop the last LogSink so `start_log` drains remaining queued events and exits.
-            r.log = None;
-            if let Some(t) = r.log_task.take() {
-                log_aborts.push(t.abort_handle());
-                log_tasks.push(t);
-            }
-        }
-        if !log_tasks.is_empty()
-            && tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(log_tasks))
-                .await
-                .is_err()
-        {
-            for a in log_aborts {
-                a.abort();
-            }
-        }
+        let drained = std::mem::take(&mut state.running);
+        futures::future::join_all(drained.into_values().map(Running::stop)).await;
     }
 }
 

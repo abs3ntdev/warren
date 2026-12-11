@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -142,6 +142,23 @@ pub(crate) struct State {
     plugin: Arc<PluginEnv>,
 }
 
+type KvCache = Mutex<Option<BTreeMap<String, String>>>;
+
+// Replacement init can read KV while the previous instance still has batches to
+// flush. Serialize both generations' reads and writes on the same live cache.
+fn shared_kv(path: &Path) -> Arc<KvCache> {
+    static LIVE: LazyLock<Mutex<BTreeMap<PathBuf, Weak<KvCache>>>> =
+        LazyLock::new(Default::default);
+    let mut live = LIVE.lock().unwrap();
+    if let Some(kv) = live.get(path).and_then(Weak::upgrade) {
+        return kv;
+    }
+    live.retain(|_, kv| kv.strong_count() != 0);
+    let kv = Arc::new(Mutex::new(None));
+    live.insert(path.to_owned(), Arc::downgrade(&kv));
+    kv
+}
+
 /// Per-plugin environment shared by all calls and instances.
 pub struct PluginEnv {
     pub name: String,
@@ -149,7 +166,7 @@ pub struct PluginEnv {
     pub base_dir: PathBuf,
     pub kv_file: Option<PathBuf>,
     /// In-memory kv (loaded once, written through to `kv_file`), shared by every instance.
-    kv: Mutex<Option<BTreeMap<String, String>>>,
+    kv: Arc<KvCache>,
 }
 
 impl WasiView for State {
@@ -503,15 +520,16 @@ impl host::Host for State {
 
 impl PluginEnv {
     pub(crate) fn new(cfg: &PluginConfig, base_dir: &Path, state_dir: &Path) -> Self {
+        let kv_file = cfg
+            .capabilities
+            .kv
+            .then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json"));
         Self {
             name: cfg.name.clone(),
             secrets: cfg.secrets.clone(),
             base_dir: base_dir.to_path_buf(),
-            kv_file: cfg
-                .capabilities
-                .kv
-                .then(|| state_dir.join("plugins").join(&cfg.name).join("kv.json")),
-            kv: Mutex::new(None),
+            kv: kv_file.as_deref().map(shared_kv).unwrap_or_default(),
+            kv_file,
         }
     }
 
@@ -550,33 +568,40 @@ impl PluginEnv {
         Some(v.trim_end().to_string())
     }
 
-    fn kv_with<R>(&self, f: impl FnOnce(&BTreeMap<String, String>) -> R) -> R {
-        let mut g = self.kv.lock().unwrap();
-        let m = g.get_or_insert_with(|| {
-            self.kv_file
-                .as_ref()
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_default()
-        });
-        f(m)
+    // Failed reads must leave the cache uninitialized: the WIT read APIs cannot report
+    // errors, but a later mutation must retry the load rather than overwrite unknown data.
+    fn kv_load<'a>(
+        &self,
+        cache: &'a mut Option<BTreeMap<String, String>>,
+    ) -> Result<&'a mut BTreeMap<String, String>, String> {
+        if let Some(m) = cache {
+            return Ok(m);
+        }
+        let path = self.kv_file.as_ref().ok_or("kv capability not enabled")?;
+        let map = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "invalid kv store")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("kv read failed: {}", e.kind())),
+        };
+        Ok(cache.insert(map))
     }
 
     pub(crate) fn kv_get(&self, key: &str) -> Option<String> {
-        self.kv_file.as_ref()?;
-        self.kv_with(|m| m.get(key).cloned())
+        self.kv_load(&mut self.kv.lock().unwrap())
+            .ok()?
+            .get(key)
+            .cloned()
     }
 
     pub(crate) fn kv_keys(&self, prefix: &str) -> Vec<String> {
-        if self.kv_file.is_none() {
+        let mut g = self.kv.lock().unwrap();
+        let Ok(m) = self.kv_load(&mut g) else {
             return vec![];
-        }
-        self.kv_with(|m| {
-            m.keys()
-                .filter(|k| k.starts_with(prefix))
-                .cloned()
-                .collect()
-        })
+        };
+        m.keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn kv_update(
@@ -586,9 +611,8 @@ impl PluginEnv {
         let Some(path) = &self.kv_file else {
             return Err("kv capability not enabled".into());
         };
-        self.kv_with(|_| ());
         let mut g = self.kv.lock().unwrap();
-        let m = g.as_mut().expect("kv loaded");
+        let m = self.kv_load(&mut g)?;
         let mut next = m.clone();
         f(&mut next);
         if next == *m {
@@ -1465,6 +1489,39 @@ mod tests {
     }
 
     #[test]
+    fn kv_update_refuses_bad_storage_and_retries_after_repair() {
+        let dir = std::env::temp_dir().join(format!("warren-kv-load-{}", std::process::id()));
+        let cfg = serde_json::from_value(serde_json::json!({
+            "name":"kvtest", "path":"guest.wasm", "capabilities":{"kv":true}
+        }))
+        .unwrap();
+        let env = PluginEnv::new(&cfg, &dir, &dir);
+        let path = env.kv_file.as_ref().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let put = || {
+            env.kv_update(|m| {
+                m.insert("new".into(), "2".into());
+            })
+        };
+        for bad in [b"{broken".as_slice(), b"\xff"] {
+            std::fs::write(path, bad).unwrap();
+            assert_eq!(env.kv_get("old"), None);
+            assert!(put().is_err());
+            assert_eq!(std::fs::read(path).unwrap(), bad);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(env.kv_update(|m| m.clear()).is_err());
+        std::fs::remove_dir(path).unwrap();
+        std::fs::write(path, br#"{"old":"1"}"#).unwrap();
+        put().unwrap();
+        drop(env);
+        let fresh = PluginEnv::new(&cfg, &dir, &dir);
+        assert_eq!(fresh.kv_keys(""), ["new", "old"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn kv_update_keeps_memory_unchanged_on_write_error() {
         let dir = std::env::temp_dir().join(format!(
             "warren-kv-err-{}-{}",
@@ -1472,16 +1529,17 @@ mod tests {
             super::super::bg::now_ms()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // Create a regular file where the parent directory of kv.json is expected so create_dir_all fails.
         let blocker = dir.join("not-a-dir");
-        std::fs::write(&blocker, b"x").unwrap();
         let env = PluginEnv {
             name: "kvtest".into(),
             secrets: Default::default(),
             base_dir: dir.clone(),
             kv_file: Some(blocker.join("kv.json")),
-            kv: Mutex::new(None),
+            kv: Default::default(),
         };
+        // Finish the initial read first so this exercises a write failure, not a read failure.
+        assert_eq!(env.kv_get("k"), None);
+        std::fs::write(&blocker, b"x").unwrap();
         let err = env.kv_update(|m| {
             m.insert("k".into(), "v".into());
         });
@@ -1678,7 +1736,7 @@ mod tests {
             secrets: Default::default(),
             base_dir: root.clone(),
             kv_file: Some(kv_file.clone()),
-            kv: Mutex::new(None),
+            kv: Default::default(),
         };
         env.kv_update(|m| {
             m.insert("token".into(), "secret".into());

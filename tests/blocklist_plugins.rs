@@ -181,6 +181,34 @@ async fn plugin_list_blocks_for_groups_caches_and_keeps_last_on_failure() {
     let st5 = server.providers.clone();
     wait_for(|| st5.get("blocklist:remote-ads").is_none()).await;
     server.shutdown().await;
+
+    // Failed first load still publishes the cache. Keep the group referencing the list
+    // while removing the plugin so an empty group cannot mask a stale publication.
+    let mut broken = plugin(lists, 1);
+    broken["path"] = json!(d.join("missing.wasm"));
+    write_cfg(&d, &cfg(&d, up, json!([broken]), json!(["remote-ads"])));
+    let server = start(&path).await;
+    assert!(server.plugins.info().await[0].load_error.is_some());
+    let dns = server.dns_addrs[0];
+    poll_until("cached list with missing guest", || nx(dns, "ads.test")).await;
+    let cached = Config::load(&path).unwrap().plugins.remove(0);
+    let mut previous = cached.clone();
+    previous.name = "previous".into();
+    server.plugins.apply(std::slice::from_ref(&previous)).await;
+    previous.hooks.blocklist.as_mut().unwrap().list_name = None;
+    server.plugins.apply(&[cached, previous]).await;
+    assert_eq!(
+        server.providers.get("blocklist:remote-ads").unwrap().state,
+        "stale"
+    );
+    poll_until("reassigned list served from cache", || nx(dns, "ads.test")).await;
+    server.plugins.apply(&[]).await;
+    assert!(server.providers.get("blocklist:remote-ads").is_none());
+    poll_until("cached list withdrawn", || async {
+        !nx(dns, "ads.test").await
+    })
+    .await;
+    server.shutdown().await;
     std::fs::remove_dir_all(&d).ok();
 }
 

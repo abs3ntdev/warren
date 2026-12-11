@@ -142,6 +142,146 @@ async fn query_log_batches_events_with_decisions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reload_drains_partial_log_batch_before_reopening_spool() {
+    let d = tmpdir("bg-log-reload");
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let mut buffered = probe(
+        json!({"batch_size": 10, "flush_ms": 60000, "spool_max_mb": 1, "spool_retry_secs": 1}),
+        json!({"log_fail": true}),
+    );
+    buffered["name"] = json!("buffered");
+    let mut slow = probe(json!({"batch_size": 1}), json!({"log_sleep_ms": 10000}));
+    slow["name"] = json!("slow");
+    let mut witness = probe(json!({"batch_size": 1}), json!({}));
+    witness["name"] = json!("witness");
+    let server = start(&d, &base(&d, up, json!([buffered, slow, witness]))).await;
+    query_rcode(server.dns_addrs[0], "static.test")
+        .await
+        .unwrap();
+    // Last sink in dispatch order: the other two have received this event, not just the ring.
+    eventually(|| async {
+        let v = call(&d, "witness", "log", Value::Null).await.unwrap();
+        (v["batches"] == json!([1])).then_some(())
+    })
+    .await;
+
+    buffered["config"] = json!({});
+    write_cfg(&d, &base(&d, up, json!([buffered, witness])));
+    server.reload().await.unwrap();
+    // The replacement must see the batch rejected by its predecessor, even with no new traffic.
+    eventually(|| async {
+        let v = call(&d, "buffered", "log", Value::Null).await.unwrap();
+        (v["lines"] == json!(["static.test 1 0 rewrite:answer 10.0.0.1"])).then_some(())
+    })
+    .await;
+    assert_eq!(
+        metric(
+            &server.render_metrics(),
+            r#"warren_plugin_log_dropped_total{plugin="slow",reason="batch_failed"}"#
+        ),
+        1.0
+    );
+    server.shutdown().await;
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+// The last sink witnesses dispatch, so reload cannot overtake the first record in the ring.
+async fn queue_before_reload(d: &Path, server: &Server) {
+    query_rcode(server.dns_addrs[0], "static.test")
+        .await
+        .unwrap();
+    eventually(|| async {
+        let v = call(d, "probe", "log", Value::Null).await.unwrap();
+        (v["batches"] == json!([1])).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_accounts_for_queries_during_log_drain() {
+    let d = tmpdir("bg-log-handoff");
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let mut p = probe(json!({"batch_size": 1}), json!({"log_sleep_ms": 10000}));
+    p["name"] = json!("handoff");
+    let witness = probe(json!({"batch_size": 1}), json!({}));
+    let server = start(&d, &base(&d, up, json!([p, witness]))).await;
+    let dns = server.dns_addrs[0];
+    queue_before_reload(&d, &server).await;
+    p["config"] = json!({});
+    write_cfg(&d, &base(&d, up, json!([p, witness])));
+    let reload = server.reload();
+    tokio::pin!(reload);
+    let mut sent = 1;
+    loop {
+        tokio::select! {
+            result = &mut reload => { result.unwrap(); break; }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                query_rcode(dns, "static.test").await.unwrap();
+                sent += 1;
+            }
+        }
+    }
+    assert!(sent > 1);
+    // A final marker lets us count all earlier deliveries without a sleep.
+    query_rcode(dns, "end.test").await.unwrap();
+    let delivered = eventually(|| async {
+        let v = call(&d, "handoff", "log", Value::Null).await.unwrap();
+        let lines = v["lines"].as_array().unwrap();
+        lines
+            .last()?
+            .as_str()?
+            .starts_with("end.test ")
+            .then_some(lines.len() - 1)
+    })
+    .await;
+    let metrics = server.render_metrics();
+    let failed = metric(
+        &metrics,
+        r#"warren_plugin_log_dropped_total{plugin="handoff",reason="batch_failed"}"#,
+    );
+    let full = metric(
+        &metrics,
+        r#"warren_plugin_log_dropped_total{plugin="handoff",reason="queue_full"}"#,
+    );
+    assert_eq!(delivered + (failed + full) as usize, sent);
+    server.shutdown().await;
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_keeps_device_discovered_by_final_log_batch() {
+    let d = tmpdir("bg-devices-reload");
+    let up = fake_upstream_ips(&["203.0.113.7"]).await;
+    let mut devices = json!({
+        "name": "devices", "path": build_plugin("devices"),
+        "capabilities": {"kv": true}, "config": {"ptr": false},
+        "hooks": {"log": {"batch_size": 10, "flush_ms": 60000}}
+    });
+    let witness = probe(json!({"batch_size": 1}), json!({}));
+    let server = start(&d, &base(&d, up, json!([devices, witness]))).await;
+    queue_before_reload(&d, &server).await;
+    devices["hooks"]["log"]["batch_size"] = json!(1);
+    write_cfg(&d, &base(&d, up, json!([devices, witness])));
+    server.reload().await.unwrap();
+    let path = d.join("plugins/devices/kv.json");
+    let kv = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(kv()["dev:127.0.0.1"].is_string());
+    call(
+        &d,
+        "devices",
+        "label",
+        json!({"ip":"127.0.0.1", "name":"local"}),
+    )
+    .await
+    .unwrap();
+    assert!(kv()["dev:127.0.0.1"].is_string());
+    let list = call(&d, "devices", "list", json!({})).await.unwrap();
+    assert_eq!(list[0]["queries"], 1);
+    server.shutdown().await;
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn query_log_full_queue_drops_without_blocking_and_failures_count() {
     let d = tmpdir("bg-log-drop");
     let up = fake_upstream_ips(&["203.0.113.7"]).await;
