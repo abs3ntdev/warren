@@ -19,12 +19,39 @@ use crate::tsig::{
     verify_message,
 };
 use crate::{CanonicalName, ZoneData, ZoneStore, canonical_name};
-use warren_config::ZoneKind;
+use warren_config::{ZoneConfig, ZoneKind};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) const PRIMARY_SNAPSHOT: &str =
+const PRIMARY_SNAPSHOT: &str =
     "; Warren primary snapshot v1: inline SOA and records already incorporated";
+const SEED_HASH: &str = "; Warren inline seed sha256: ";
+
+fn seed_hash(cfg: &ZoneConfig) -> Result<String> {
+    let seed = serde_json::to_vec(&(&cfg.soa, &cfg.records))?;
+    Ok(hex::encode(Sha256::digest(seed)))
+}
+
+/// A snapshot owns even absent records. Detect edits to the seeds rather than
+/// silently ignoring them or replaying previously deleted data.
+pub(crate) fn is_primary_snapshot(text: &str, cfg: &ZoneConfig) -> Result<bool> {
+    let mut lines = text.lines();
+    if lines.next() != Some(PRIMARY_SNAPSHOT) {
+        return Ok(false);
+    }
+    if cfg.soa.is_some() || !cfg.records.is_empty() {
+        if let Some(hash) = lines.next().and_then(|s| s.strip_prefix(SEED_HASH)) {
+            anyhow::ensure!(
+                hash == seed_hash(cfg)?,
+                "{}: inline SOA or records changed after the primary snapshot; restore or remove the seeds and edit the zone file instead",
+                cfg.name
+            );
+        } else {
+            tracing::warn!(zone = %cfg.name, "primary snapshot has no seed hash; ignoring inline SOA and records");
+        }
+    }
+    Ok(true)
+}
 
 /// Persist a complete primary snapshot and record the digest of the exact bytes written.
 pub fn persist_primary(zone: &mut ZoneData) -> Result<()> {
@@ -36,7 +63,8 @@ pub fn persist_primary(zone: &mut ZoneData) -> Result<()> {
     let mut content =
         crate::bind::format_bind_zone_with_anames(&zone.apex, &zone.all_records(), &zone.anames);
     if zone.config.soa.is_some() || !zone.config.records.is_empty() {
-        content.insert_str(0, &format!("{PRIMARY_SNAPSHOT}\n"));
+        let hash = seed_hash(&zone.config)?;
+        content.insert_str(0, &format!("{PRIMARY_SNAPSHOT}\n{SEED_HASH}{hash}\n"));
     }
     write_zone_file_content_atomic(path, &content)?;
     zone.source_file_hash = Some(Sha256::digest(content.as_bytes()).into());
@@ -1235,6 +1263,17 @@ mod tests {
             zone.get_rrset(&challenge, RecordType::TXT).unwrap()[0].data,
             msg.authorities[1].data
         );
+
+        // Later seed edits must not appear to succeed or resurrect the deleted RR.
+        let mut changed = zone.config.clone();
+        changed
+            .records
+            .iter_mut()
+            .find(|r| r.rtype == "A")
+            .unwrap()
+            .value = "192.0.2.99".into();
+        let err = crate::ZoneData::from_config(&changed).unwrap_err();
+        assert!(err.to_string().contains("snapshot"), "{err}");
 
         #[cfg(unix)]
         {

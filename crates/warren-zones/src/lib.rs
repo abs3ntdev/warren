@@ -350,7 +350,7 @@ impl ZoneData {
                     let text = std::fs::read_to_string(path)
                         .with_context(|| format!("reading zone file {}", path.display()))?;
                     source_file_hash = Some(Sha256::digest(text.as_bytes()).into());
-                    snapshot = text.lines().next() == Some(update::PRIMARY_SNAPSHOT);
+                    snapshot = update::is_primary_snapshot(&text, zc)?;
                     (all_records, raw_anames) = bind::parse_bind_zone_inner(
                         &text,
                         Some(path.clone()),

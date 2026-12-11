@@ -13,6 +13,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::edit::{self, Sel};
 use super::{ApiError, ApiResponse, ApiResult, AppState, files_hash, modify, ok};
@@ -842,51 +843,81 @@ fn prepare_zone_edit(
     {
         next.config.soa = Some(soa_to_config(soa, Some(rr.ttl), next.config.default_ttl));
     }
-    if next.config == old.config {
-        return Ok(None);
-    }
-    let (dir, files) = edit::read_sources(path)?;
-    let mut zones = edit::validate(&files)
-        .map_err(|e| ApiError::conflict(format!("invalid config: {e:#}")))?
-        .zones;
+    // Check the effective source even for mutations that only write the BIND file.
+    let (effective, mut files) = warren_config::Config::load_for_edit(path)
+        .map_err(|e| ApiError::conflict(format!("invalid config: {e:#}")))?;
     let key = old.zone_key();
-    let zone = zones
-        .iter_mut()
-        .find(|z| zone_key(z) == key)
+    let pos = effective
+        .zones
+        .iter()
+        .position(|z| zone_key(z) == key)
         .ok_or_else(|| ApiError::conflict("zone removed from config"))?;
-    let mut resolved = zone.clone();
-    let base = warren_plugins::base_dir(Some(path));
-    for file in [&mut resolved.file, &mut resolved.dnssec.key_dir]
-        .into_iter()
-        .flatten()
-    {
-        if file.is_relative() {
-            *file = base.join(&*file);
-        }
-    }
-    if resolved != old.config {
+    if effective.zones[pos] != old.config {
         return Err(ApiError::conflict(
             "zone config changed; reload before editing",
         ));
     }
-    zone.soa.clone_from(&next.config.soa);
-    zone.records.clone_from(&next.config.records);
-    let val = serde_json::to_value(zones).map_err(|e| ApiError::internal(e.into()))?;
-    let new = edit::set_section(&files, &[], "zones", &val)
+    if next.config == old.config {
+        return Ok(None);
+    }
+
+    // A node-local file or seed can be a partial override. Don't materialize it
+    // in shared JSONC: like a server without a config path, persist the complete
+    // snapshot against the original seeds instead.
+    let local = files.remove(warren_config::LOCAL_FILE);
+    if let Some(text) = &local {
+        let overlay: serde_json::Value =
+            warren_config::parse_jsonc(text, warren_config::LOCAL_FILE)?;
+        if overlay["zones"].as_array().is_some_and(|zones| {
+            zones.iter().any(|z| {
+                z["name"] == old.config.name
+                    && ["file", "soa", "records"]
+                        .iter()
+                        .any(|k| z.get(k).is_some())
+            })
+        }) {
+            next.config.clone_from(&old.config);
+            return Ok(None);
+        }
+    }
+
+    // Named overlays preserve the shared array's order and only append new
+    // names. Edit the raw array, not the path-resolved or merged zone list.
+    let source = edit::locate(&files, &[Sel::Key("zones")])
+        .ok_or_else(|| ApiError::conflict("missing shared zones"))?;
+    let mut raw: serde_json::Value = warren_config::parse_jsonc(&files[&source], &source)?;
+    let zone = raw["zones"]
+        .get_mut(pos)
+        .filter(|z| z["name"] == old.config.name)
+        .ok_or_else(|| ApiError::bad_request("zones split across files; edit them by hand"))?;
+    if next.config.soa != old.config.soa {
+        zone["soa"] = serde_json::to_value(&next.config.soa).context("serializing SOA")?;
+    }
+    if next.config.records != old.config.records {
+        zone["records"] =
+            serde_json::to_value(&next.config.records).context("serializing records")?;
+    }
+    let mut new = edit::set_section(&files, &[], "zones", &raw["zones"])
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    if let Some(text) = local {
+        new.insert(warren_config::LOCAL_FILE.into(), text);
+    }
     let validated = edit::validate(&new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let base = warren_plugins::base_dir(Some(path));
     super::Auth::with_state_dir(&validated.api, &base, Some(&validated.server.state_dir))
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    let Some((name, text)) = new
-        .into_iter()
-        .find(|(name, text)| files.get(name) != Some(text))
-    else {
-        return Ok(None);
-    };
     Ok(Some(ZoneConfigEdit {
-        path: if dir { path.join(&name) } else { path.clone() },
-        old: BTreeMap::from([(name.clone(), files[&name].clone())]),
-        new: BTreeMap::from([(name, text)]),
+        path: if path.is_dir() {
+            path.join(&source)
+        } else {
+            path.clone()
+        },
+        old: BTreeMap::from([files
+            .remove_entry(&source)
+            .context("missing original zone config")?]),
+        new: BTreeMap::from([new
+            .remove_entry(&source)
+            .context("missing edited zone config")?]),
     }))
 }
 
@@ -920,9 +951,14 @@ async fn commit_file_zone(
             if !current.is_some_and(|z| std::ptr::eq(z, old)) {
                 return Err(ApiError::conflict("zone changed; retry the edit"));
             }
+            let original =
+                std::fs::read_to_string(path).map_err(|e| ApiError::internal(e.into()))?;
+            if old.source_file_hash != Some(Sha256::digest(original.as_bytes()).into()) {
+                return Err(ApiError::conflict(
+                    "zone file changed; reload before editing",
+                ));
+            }
             let backup = if let Some(edit) = &config {
-                let original =
-                    std::fs::read_to_string(path).map_err(|e| ApiError::internal(e.into()))?;
                 edit::write_sources(&edit.path, false, &edit.new)
                     .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
                 Some(original)
@@ -2039,7 +2075,7 @@ mod tests {
     const ADMIN: &str = "zones-admin-tok";
     const READER: &str = "zones-read-tok";
 
-    async fn start_zones_server(extra_json: &str) -> (PathBuf, Arc<Server>, Arc<AppState>) {
+    fn write_zones_config(extra_json: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "warren-api-zones-{}-{}",
@@ -2073,6 +2109,12 @@ mod tests {
             ),
         )
         .unwrap();
+        dir
+    }
+
+    async fn start_zones_server(extra_json: &str) -> (PathBuf, Arc<Server>, Arc<AppState>) {
+        let dir = write_zones_config(extra_json);
+        let cfg_path = dir.join("config.jsonc");
         let cfg = Config::load(&cfg_path).unwrap();
         let server = crate::start_server(cfg, Some(cfg_path), None)
             .await
@@ -3186,6 +3228,157 @@ mail    IN A    192.0.2.20
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_edit_with_bare_config_path() {
+        // Give -c config.jsonc a private working directory without changing the test runner's cwd.
+        if std::env::var_os("WARREN_BARE_CONFIG_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("warren-bare-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&dir)
+                .env("WARREN_BARE_CONFIG_CHILD", "1")
+                .arg("file_backed_edit_with_bare_config_path")
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let path = PathBuf::from("config.jsonc");
+        std::fs::write("admin.tok", ADMIN).unwrap();
+        std::fs::write("bare.zone", "www 60 IN A 192.0.2.1\n").unwrap();
+        std::fs::write(&path, json!({
+            "server":{"listen":["127.0.0.1:0"],"http_listen":null,"state_dir":"state","control_socket":"c.sock"},
+            "upstream":{"servers":["udp://127.0.0.1:9"]},
+            "api":{"tokens":[{"name":"admin","role":"admin","secret":{"file":"admin.tok"}}]},
+            "zones":[{"name":"bare.test","file":"bare.zone","dnssec":{"key_dir":"keys"},
+                "soa":{"mname":"ns.bare.test.","rname":"admin.bare.test.","serial":7}}]
+        }).to_string()).unwrap();
+        let server = crate::start_server(Config::load(&path).unwrap(), Some(path.clone()), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+        let (status, body) = req(
+            &state,
+            "DELETE",
+            "/zones/bare.test/records",
+            ADMIN,
+            Some(json!({"name":"www","rtype":"A"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.zones[0].soa.as_ref().unwrap().serial, 8);
+        assert_eq!(ZoneData::from_config(&cfg.zones[0]).unwrap().serial, 8);
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_edit_compares_effective_zone_but_writes_only_shared_seeds() {
+        for directory in [false, true] {
+            let dir = write_zones_config(
+                r#""zones":[
+                {"name":"shared.test","file":"shared.zone","default_ttl":300,
+                 "soa":{"mname":"ns.shared.test.","rname":"admin.shared.test.","serial":7}},
+                {"name":"other.test"}]"#,
+            );
+            let shared = dir.join("config.jsonc");
+            let path = if directory { &dir } else { &shared };
+            let local = dir.join("local.jsonc");
+            let file = dir.join("shared.zone");
+            let original = "www 60 IN A 192.0.2.1\n";
+            std::fs::write(&file, original).unwrap();
+            let cfg = std::fs::read_to_string(&shared).unwrap();
+            let overlay = |ttl, other| {
+                json!({"zones":[{"name":"shared.test","default_ttl":ttl},
+                {"name":"other.test","default_ttl":other},{"name":"node.test"}]})
+                .to_string()
+            };
+            std::fs::write(&local, overlay(60, 90)).unwrap();
+            let server = crate::start_server(Config::load(path).unwrap(), Some(path.clone()), None)
+                .await
+                .unwrap();
+            let state = AppState::new(server.clone());
+            let delete = || {
+                req(
+                    &state,
+                    "DELETE",
+                    "/zones/shared.test/records",
+                    ADMIN,
+                    Some(json!({"name":"www","rtype":"A"})),
+                )
+            };
+            std::fs::write(&local, overlay(61, 90)).unwrap();
+            assert_eq!(delete().await.0, 409);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&shared).unwrap(), cfg);
+            // Only an unrelated zone differs from the running configuration now.
+            let changed = overlay(60, 91);
+            std::fs::write(&local, &changed).unwrap();
+            let (status, body) = delete().await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(std::fs::read_to_string(&local).unwrap(), changed);
+            let raw = edit::validate(&edit::read_sources(&shared).unwrap().1).unwrap();
+            assert_eq!(raw.zones.len(), 2);
+            assert_eq!(raw.zones[0].default_ttl, 300);
+            assert_eq!(raw.zones[0].soa.as_ref().unwrap().serial, 8);
+            assert_eq!(
+                raw.zones[0].file.as_deref(),
+                Some(std::path::Path::new("shared.zone"))
+            );
+            assert_eq!(raw.zones[1].default_ttl, 3600);
+            let reloaded = Config::load(path).unwrap();
+            let zone = ZoneData::from_config(&reloaded.zones[0]).unwrap();
+            assert_eq!(zone.config.default_ttl, 60);
+            assert_eq!(zone.serial, 8);
+            assert!(
+                zone.get_rrset(
+                    &canonical_name(&parse_fqdn("www.shared.test.").unwrap()),
+                    RecordType::A
+                )
+                .is_none()
+            );
+            server.shutdown().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_backed_delete_of_local_seed_survives_reload_without_modifying_jsonc() {
+        let dir = write_zones_config(
+            r#""zones":[{"name":"mixed.test","file":"mixed.zone",
+            "soa":{"mname":"ns.mixed.test.","rname":"admin.mixed.test.","serial":7}}]"#,
+        );
+        let path = dir.join("config.jsonc");
+        let shared = std::fs::read_to_string(&path).unwrap();
+        let local = dir.join("local.jsonc");
+        let seeds = r#"{"zones":[{"name":"mixed.test","soa":{"serial":40},
+            "records":[{"name":"node","rtype":"A","value":"192.0.2.45"}]}]}"#;
+        std::fs::write(&local, seeds).unwrap();
+        std::fs::write(dir.join("mixed.zone"), "www 60 IN A 192.0.2.1\n").unwrap();
+        let server = crate::start_server(Config::load(&path).unwrap(), Some(path.clone()), None)
+            .await
+            .unwrap();
+        let state = AppState::new(server.clone());
+        let (status, body) = req(
+            &state,
+            "DELETE",
+            "/zones/mixed.test/records",
+            ADMIN,
+            Some(json!({"name":"node","rtype":"A"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), seeds);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), shared);
+        let zone = ZoneData::from_config(&Config::load(&path).unwrap().zones[0]).unwrap();
+        assert_eq!(zone.serial, 41);
+        let node = canonical_name(&parse_fqdn("node.mixed.test.").unwrap());
+        assert!(zone.get_rrset(&node, RecordType::A).is_none());
+        server.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn file_backed_edits_with_inline_soa_are_transactional() {
         let dir = std::env::temp_dir().join(format!("warren-zone-tx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3330,6 +3523,29 @@ mail    IN A    192.0.2.20
             .get_zone("persist.test")
             .expect("zone loaded");
         assert_eq!(before.serial, 10);
+
+        // Even a file-only edit must not clobber a manual change pending reload.
+        let manual = "manual 60 IN A 192.0.2.100\n";
+        std::fs::write(&zone_file, manual).unwrap();
+        let (st, body) = req(
+            &state,
+            "DELETE",
+            "/zones/persist.test/records",
+            "zone-admin-tok",
+            Some(json!({"name":"www", "rtype":"A"})),
+        )
+        .await;
+        assert_eq!(st, 409, "{body}");
+        assert_eq!(std::fs::read_to_string(&zone_file).unwrap(), manual);
+        assert_eq!(
+            server
+                .resolver
+                .zones()
+                .get_zone("persist.test")
+                .unwrap()
+                .serial,
+            10
+        );
 
         // Replace the zone file with a directory so atomic rename onto `zone_file` fails cleanly.
         std::fs::remove_file(&zone_file).unwrap();
