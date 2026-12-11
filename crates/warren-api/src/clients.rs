@@ -308,7 +308,7 @@ pub fn client_pause(state: &AppState, ip: &str, r: PauseReq) -> ApiResult<ApiRes
         ttl(r.ttl_secs)?,
         Some("pause".into()),
     );
-    state.server.sync.push_temp_rules(t.list());
+    state.server.sync.push_temp_rules(t);
     ok(client_info(state, ip)?)
 }
 
@@ -316,7 +316,7 @@ pub fn client_resume(state: &AppState, ip: &str) -> ApiResult<ApiResponse> {
     let addr = parse_ip(ip)?;
     let t = state.server.resolver.temp_rules();
     t.resume(None, Some(addr));
-    state.server.sync.push_temp_rules(t.list());
+    state.server.sync.push_temp_rules(t);
     ok(client_info(state, ip)?)
 }
 
@@ -473,7 +473,7 @@ pub async fn rule_add(state: &AppState, r: RuleReq) -> ApiResult<ApiResponse> {
             ttl(Some(s))?,
             r.reason.clone(),
         );
-        state.server.sync.push_temp_rules(temps.list());
+        state.server.sync.push_temp_rules(temps);
         return created(RuleResult {
             kind: "temp".into(),
             rule: Some(rule),

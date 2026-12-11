@@ -588,11 +588,23 @@ config keyed as `config.jsonc`), also exposed as `sync_hash` on `GET /health`.
 | POST | `/cluster/sync/pull` | `{peer?}` (default first peer) | fetch the peer's shared files and apply them here (overwrites local divergence): `{applied, hash, peer, status}` |
 | PUT | `/cluster/sync/mode` (alias `/sync/mode`) | `{mode?: auto\|manual\|off, sync_dnssec_keys?: bool}` (at least one required) | updates `cluster.sync.mode` and/or `cluster.sync.sync_dnssec_keys` in this node's `local.jsonc` (comments kept), reloads, returns `SyncStatus` |
 | POST | `/cluster/sync/receive` | `SyncPayload` `{node, dir, files, hash, history, force, dnssec_keys?}` | peer endpoint (admin = the peer token). `{applied, hash, node}`; `409 sync_conflict` with `error.theirs` (receiver hash) when the receiver's hash is not in `history`; `400` if the files do not validate with the receiver's `local.jsonc`. When `cluster.sync.sync_dnssec_keys` is `true`, `dnssec_keys` (`{ "<zone>/<file>": "<base64>" }`) is included in the payload and shared hash and written atomically (`0700`/`0600`) to `state_dir/dnssec/` so HA primary nodes sign with identical KSK/ZSK keys |
-| POST | `/cluster/sync/temp-rules` | `TempRulesPayload` `{node, rules: [TempRule]}` | peer endpoint (admin = the peer token). Applies peer temporary rules idempotently: `{applied: true, added, removed, count}`; `409` if `cluster.sync.mode == off` or `cluster.sync.sync_temp_rules` is `false` |
+| POST | `/cluster/sync/temp-rules` | `TempRulesPayload` `{node, rules: [TempRule], generation?, context?}` | peer endpoint (admin = the peer token). Merges active rules: `{applied, stale, added, removed, count}`; `409` if `cluster.sync.mode == off` or `cluster.sync.sync_temp_rules` is `false` |
 | GET | `/cluster/sync/export` | none (admin) | `SyncPayload` of this node (used by `pull`; includes `dnssec_keys` when `sync_dnssec_keys` is `true`) |
 
 Times are unix seconds. A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
 snapshots and the config-history plugin record it, and the `config-reloaded` event carries `origin: "peer"`.
+
+Key sync manages `keys.json` and Warren-generated KSK/ZSK `.pkcs8` files only. A complete zone manifest
+allows removal of retired keys. Missing key material never authorizes clearing local keys. The receiver
+re-signs affected primary views and checks the resulting shared hash before acknowledging; if the hashes
+cannot converge (for example, only one node syncs keys), the push fails.
+
+Use stable, unique `cluster.node_name` values. Temp-rule ids are local handles. `context.origins` maps imported
+handles to `[origin node, original id]`; `context.seen` records the highest observed id per origin. An omitted
+rule means deletion only if the sender already observed its addition. Generations are ordered **per sender**;
+duplicates, older pushes and unnumbered pushes following numbered ones are ignored. Legacy snapshots without
+context can remove only the sender's own imports. Upgrade all peers for concurrent edits and cross-node removal;
+older receivers still replace their entire set. Delivery remains best effort.
 
 ## Connect a device (onboarding)
 

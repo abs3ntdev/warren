@@ -327,7 +327,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
                 Duration::from_secs(ttl),
                 reason,
             );
-            server.sync.push_temp_rules(r.temp_rules().list());
+            server.sync.push_temp_rules(r.temp_rules());
             serde_json::to_value(rule)?
         }
         "temp.list" => serde_json::to_value(r.temp_rules().list())?,
@@ -335,7 +335,7 @@ async fn dispatch(server: &Server, method: &str, p: Value) -> Result<Value> {
             let id = p.get("id").and_then(|v| v.as_u64()).context("missing id")?;
             let removed = r.temp_rules().remove(id);
             if removed {
-                server.sync.push_temp_rules(r.temp_rules().list());
+                server.sync.push_temp_rules(r.temp_rules());
             }
             json!({"removed": removed})
         }
