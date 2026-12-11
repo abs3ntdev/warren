@@ -494,6 +494,8 @@ Hosted `primary`, `secondary`, and `stub` DNS zones (`zones[]`) and RFC 8945 TSI
 | GET | `/history/{rev}` | none (admin) | plugin `show`: `{rev, id, time_ms, source, hash, dir, files}` |
 
 For `read` callers, `GET /config` and `GET /snapshots/{id}` replace inline string literals on sensitive keys (`password_hash`, `password`, `secret`, `client_secret`, `api_key`, `private_key`, `token`, `access_token`, `refresh_token`) with `"<redacted>"`; `hash` still reflects the raw files on disk. `GET /history/diff` and `GET /history/{rev}` require `admin`.
+Local single-file snapshots also record whether a sibling `local.jsonc` existed and its exact contents. Rollback restores or removes it accordingly. The sibling is not returned by snapshot GET, sent to peers or included in portable backups. Older single-file snapshots leave the sibling untouched and rollback fails if the resulting config hash differs from the recorded hash.
+
 Rolling back a history revision: `GET /history/{rev}`, then `POST /config/apply {files, source: "rollback to N"}`.
 
 ### Structured DNS settings

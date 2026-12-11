@@ -32,6 +32,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use warren_config::edit::{Sibling, WriteLock};
 use warren_config::{Config, LOCAL_FILE, ZoneKind};
 use warren_dns_data::temp_rules::{TempContext, TempRules};
 use warren_zones::dnssec;
@@ -1240,8 +1241,11 @@ impl ConfigSync {
         }
         let path = self
             .path
-            .clone()
+            .as_deref()
             .context("server started without a config path")?;
+        // Serialize with CLI edits from the fast-forward check through verification.
+        // replace transfers this lock to the disk backup, including during rollback.
+        let writer = WriteLock::acquire(path)?;
         let CurrentSync {
             dir,
             dnssec_keys: prior,
@@ -1296,10 +1300,8 @@ impl ConfigSync {
             Decision::Apply => {}
         }
         // Full new source set: the peer's shared files + our own local.jsonc.
-        let (_, mut all) = crate::snapshot::read_sources(&path)?;
-        all.remove(LOCAL_FILE);
-        let local = std::fs::read_to_string(local_path(&path)).ok();
-        let new: BTreeMap<String, String> = if dir {
+        let (_, old) = crate::snapshot::read_sources(path)?;
+        let mut write_set = if dir {
             for n in p.files.keys() {
                 warren_config::edit::check_name(n)
                     .map_err(|e| SyncError::Invalid(e.to_string()))?;
@@ -1309,23 +1311,34 @@ impl ConfigSync {
                     ));
                 }
             }
-            p.files.clone()
+            p.files
         } else {
             if p.files.len() != 1 {
                 return Err(SyncError::Invalid(
                     "this node has a single-file config; the peer sent several files".into(),
                 ));
             }
-            let name = all.keys().next().cloned().context("no config file")?;
-            BTreeMap::from([(name, p.files.values().next().cloned().unwrap_or_default())])
+            let name = old.keys().next().cloned().context("no config file")?;
+            BTreeMap::from([(name, p.files.into_values().next().unwrap())])
         };
-        let mut check = new.clone();
-        if let Some(l) = &local {
-            check.insert(LOCAL_FILE.into(), l.clone());
+        if dir {
+            if let Some(text) = old.get(LOCAL_FILE) {
+                write_set.insert(LOCAL_FILE.into(), text.clone());
+            }
+        } else {
+            // A single-file sibling participates in validation only.
+            let sibling = local_path(path);
+            if sibling.is_file() {
+                let text = std::fs::read_to_string(sibling).context("reading local.jsonc")?;
+                write_set.insert(LOCAL_FILE.into(), text);
+            }
         }
-        warren_config::edit::validate(&check).map_err(|e| {
+        warren_config::edit::validate(&write_set).map_err(|e| {
             SyncError::Invalid(format!("peer config does not validate here: {e:#}"))
         })?;
+        if !dir {
+            write_set.remove(LOCAL_FILE);
+        }
         let sd = &cfg.server.state_dir;
         let sync_keys = cfg.cluster.sync.sync_dnssec_keys && !p.dnssec_keys.is_empty();
         let changed = if sync_keys {
@@ -1342,9 +1355,7 @@ impl ConfigSync {
                 && changed.contains(&dnssec::resolve_key_dir(&z.apex, &z.config.dnssec, sd))
         };
         let previous: Vec<_> = zones.list_zones().into_iter().filter(affected).collect();
-        let (_, old) = crate::snapshot::read_sources(&path)?;
-        let write_set = if dir { check } else { new };
-        warren_config::edit::write_sources(&path, dir, &write_set)?;
+        let backup = writer.replace(dir, &write_set, &Sibling::Untracked, Some(&old))?;
         let apply: Result<()> = async {
             if sync_keys {
                 reconcile_dnssec_keys(sd, &prior, &p.dnssec_keys)?;
@@ -1370,16 +1381,14 @@ impl ConfigSync {
             {
                 tracing::error!("restoring DNSSEC keys after failed sync: {err:#}");
             }
-            warren_config::edit::write_sources(&path, dir, &old)
-                .context("restoring config after failed sync")?;
+            let err = backup.revert(e.context("peer sync failed"));
             let reverted = server.reload_with_reason("peer: revert failed sync").await;
             for zone in previous {
                 zones.put_zone_data((*zone).clone());
             }
-            reverted.context("reloading previous config after failed sync")?;
-            return Err(SyncError::Invalid(format!(
-                "peer sync failed, change reverted: {e:#}"
-            )));
+            reverted
+                .with_context(|| format!("{err:#}; reloading previous config after failed sync"))?;
+            return Err(SyncError::Invalid(format!("{err:#}")));
         }
         let mut st = self.state.lock().unwrap();
         let cfg = server.resolver.config();
@@ -1793,6 +1802,84 @@ mod tests {
         assert_eq!(decide("x", "y", &[], true), Decision::Apply);
         // Ping-pong back after the receiver applied: the original sender already has it.
         assert_eq!(decide("n", "n", &h(&["o", "n"]), false), Decision::Noop);
+    }
+
+    #[tokio::test]
+    async fn peer_receive_excludes_cli_edits_through_reload() {
+        use std::task::{Context, Wake, Waker};
+
+        // Probe synchronously when reload emits its event, before receive checks the hash.
+        struct CliProbe {
+            path: PathBuf,
+            blocked: std::sync::OnceLock<bool>,
+        }
+        impl Wake for CliProbe {
+            fn wake(self: Arc<Self>) {
+                self.blocked
+                    .get_or_init(|| WriteLock::acquire(&self.path).is_err());
+            }
+        }
+
+        let d = std::env::temp_dir().join(format!("warren-sync-lock-{}", std::process::id()));
+        let path = d.join("cfg");
+        std::fs::create_dir_all(&path).unwrap();
+        let local = path.join(LOCAL_FILE);
+        let settings = serde_json::json!({
+            "server": {"listen": ["127.0.0.1:0"], "http_listen": null,
+                       "state_dir": d, "control_socket": d.join("c.sock")}
+        });
+        std::fs::write(&local, settings.to_string()).unwrap();
+        let ino = file_ino(&local.metadata().unwrap());
+        std::fs::write(
+            path.join(SINGLE),
+            r#"{"upstream":{"servers":["udp://127.0.0.1:9"]}}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        let server = crate::server::Server::start_with(cfg, Some(path.clone()), Default::default())
+            .await
+            .unwrap();
+        let mut peer = server.sync.export(&server.resolver.config()).unwrap();
+        peer.files
+            .get_mut(SINGLE)
+            .unwrap()
+            .push_str("\n// peer edit\n");
+        peer.hash = shared_hash(&peer.files);
+
+        let expected = peer.hash.clone();
+        let probe = Arc::new(CliProbe {
+            path: path.clone(),
+            blocked: Default::default(),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut events = server.events_tx.subscribe();
+        let mut event = std::pin::pin!(events.recv());
+        assert!(
+            event
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let result = server
+            .sync
+            .receive(&server, peer, "peer:test")
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.blocked.get(),
+            Some(&true),
+            "CLI must be locked out at reload"
+        );
+        assert_eq!(server.sync.hash(), expected);
+        assert_eq!(result, (true, expected));
+        assert_eq!(
+            file_ino(&local.metadata().unwrap()),
+            ino,
+            "local overlay was rewritten"
+        );
+        WriteLock::acquire(&path).unwrap();
+        server.shutdown().await;
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

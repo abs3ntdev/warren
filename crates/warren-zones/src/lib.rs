@@ -254,7 +254,7 @@ impl ZoneData {
                     && path.is_file()
                 {
                     let (recs, raw_anames) =
-                        bind::parse_bind_zone_file_extended(path, &apex, zc.default_ttl)?;
+                        transfer::read_secondary_cache(path, &apex, zc.default_ttl)?;
                     let mtime = std::fs::metadata(path)
                         .ok()
                         .and_then(|m| m.modified().ok())
@@ -274,7 +274,7 @@ impl ZoneData {
                 } else if let Some(path) = default_cache.as_deref()
                     && path.is_file()
                 {
-                    match bind::parse_bind_zone_file_extended(path, &apex, zc.default_ttl) {
+                    match transfer::read_secondary_cache(path, &apex, zc.default_ttl) {
                         Ok((recs, raw_anames)) => {
                             let mtime = std::fs::metadata(path)
                                 .ok()
@@ -318,7 +318,7 @@ impl ZoneData {
                                 zone = %apex,
                                 path = %path.display(),
                                 error = %e,
-                                "failed to parse cached secondary BIND zone file"
+                                "failed to parse cached secondary zone file"
                             );
                             Self::from_records(
                                 apex,
@@ -345,29 +345,44 @@ impl ZoneData {
                 let mut all_records = Vec::new();
                 let mut raw_anames = Vec::new();
                 let mut source_file_hash = None;
+                let mut snapshot = false;
                 if let Some(path) = &zc.file {
-                    let (file_records, file_anames, file_hash) =
-                        bind::parse_bind_zone_file_extended_with_hash(path, &apex, zc.default_ttl)?;
-                    all_records.extend(file_records);
-                    raw_anames.extend(file_anames);
-                    source_file_hash = Some(file_hash);
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("reading zone file {}", path.display()))?;
+                    source_file_hash = Some(Sha256::digest(text.as_bytes()).into());
+                    snapshot = update::is_primary_snapshot(&text, zc)?;
+                    (all_records, raw_anames) = bind::parse_bind_zone_inner(
+                        &text,
+                        Some(path.clone()),
+                        &apex,
+                        zc.default_ttl,
+                    )
+                    .with_context(|| format!("parsing zone file {}", path.display()))?;
                 }
-                for rec_cfg in &zc.records {
-                    if let Some(aname) = bind::parse_aname_config(&apex, zc.default_ttl, rec_cfg)? {
-                        raw_anames.push(aname);
-                    } else {
-                        let rec = bind::parse_record_config(&apex, zc.default_ttl, rec_cfg)?;
-                        all_records.push(rec);
+                // Unmarked BIND files still merge with inline configuration. Once written,
+                // a complete snapshot owns the SOA and records, including deletions.
+                if !snapshot {
+                    for rec_cfg in &zc.records {
+                        if let Some(aname) =
+                            bind::parse_aname_config(&apex, zc.default_ttl, rec_cfg)?
+                        {
+                            raw_anames.push(aname);
+                        } else {
+                            let rec = bind::parse_record_config(&apex, zc.default_ttl, rec_cfg)?;
+                            all_records.push(rec);
+                        }
+                    }
+                    if let Some(soa_cfg) = &zc.soa {
+                        let soa_rec = build_soa_record(&apex, zc.default_ttl, soa_cfg)?;
+                        // Explicit `soa` config overrides any SOA from file/records.
+                        all_records.retain(|r| {
+                            !(r.record_type() == RecordType::SOA
+                                && canonical_name(&r.name) == apex_key)
+                        });
+                        all_records.push(soa_rec);
                     }
                 }
-                if let Some(soa_cfg) = &zc.soa {
-                    let soa_rec = build_soa_record(&apex, zc.default_ttl, soa_cfg)?;
-                    // Explicit `soa` config overrides any SOA from file/records.
-                    all_records.retain(|r| {
-                        !(r.record_type() == RecordType::SOA && canonical_name(&r.name) == apex_key)
-                    });
-                    all_records.push(soa_rec);
-                } else if !all_records.iter().any(|r| {
+                if !all_records.iter().any(|r| {
                     r.record_type() == RecordType::SOA && canonical_name(&r.name) == apex_key
                 }) {
                     // Synthesize a sensible default SOA so NXDOMAIN/NODATA always carry a valid RFC 2308 SOA.
@@ -1450,6 +1465,49 @@ impl ZoneStore {
         })
     }
 
+    /// Query-aware lookup for the pipeline's normalized-name path.
+    pub fn find_zone_for_query_str(
+        &self,
+        qname_norm: &str,
+        query: &Query,
+        client: IpAddr,
+        view: Option<&str>,
+    ) -> Option<Arc<ZoneData>> {
+        if query.query_type == RecordType::DS {
+            return self.find_ds_zone(query.name(), |variants| {
+                select_variant_for_client(variants, client, view)
+            });
+        }
+        self.find_zone_for_client_str(qname_norm, client, view)
+    }
+
+    /// RFC 4035 §3.1.4.1: DS belongs to the parent at an actual delegation.
+    /// Select both sides of the cut from one snapshot and the same client view.
+    fn find_ds_zone(
+        &self,
+        name: &Name,
+        select: impl Fn(&[Arc<ZoneData>]) -> Option<Arc<ZoneData>>,
+    ) -> Option<Arc<ZoneData>> {
+        let idx = self.index.load();
+        let owner = fast_canonical_name(name);
+        let lookup = |key: &CanonicalName| idx.enabled.get(key).and_then(|v| select(v));
+        let child = lookup(&owner);
+        let mut ancestor = owner.clone();
+        while !ancestor.is_root() {
+            ancestor = ancestor.base_name();
+            if let Some(parent) = lookup(&ancestor) {
+                if child.is_none()
+                    || (parent.kind != ZoneKind::Stub
+                        && find_zone_cut(&parent, &owner).as_ref() == Some(&owner))
+                {
+                    return Some(parent);
+                }
+                break;
+            }
+        }
+        child
+    }
+
     fn find_zone_for_client_inner(
         &self,
         qname: &Name,
@@ -1797,7 +1855,11 @@ impl ZoneStore {
     ///
     /// Returns `None` if no enabled unscoped zone covers `query.name()`.
     pub fn resolve(&self, query: &Query, dnssec_ok: bool) -> Option<ZoneResolution> {
-        let zone = self.find_zone(query.name())?;
+        let zone = if query.query_type == RecordType::DS {
+            self.find_ds_zone(query.name(), select_unscoped_variant)
+        } else {
+            self.find_zone(query.name())
+        }?;
         Some(resolve_with_zone(&zone, query, None, dnssec_ok))
     }
 
@@ -1810,6 +1872,12 @@ impl ZoneStore {
         client: IpAddr,
         dnssec_ok: bool,
     ) -> Option<ZoneResolution> {
+        if query.query_type == RecordType::DS {
+            let zone = self.find_ds_zone(query.name(), |variants| {
+                select_variant_for_client(variants, client, None)
+            })?;
+            return Some(zone.resolve(query, dnssec_ok));
+        }
         let (zone, canon) = self.find_zone_for_client_inner(query.name(), client, None)?;
         Some(resolve_with_zone(&zone, query, canon, dnssec_ok))
     }
@@ -1824,7 +1892,7 @@ impl ZoneStore {
         view: Option<&str>,
         dnssec_ok: bool,
     ) -> Option<ZoneResolution> {
-        let zone = self.find_zone_for_client_str(qname_norm, client_ip, view)?;
+        let zone = self.find_zone_for_query_str(qname_norm, query, client_ip, view)?;
         Some(resolve_with_zone(&zone, query, None, dnssec_ok))
     }
 }

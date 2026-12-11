@@ -21,7 +21,16 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 cd "$REPO"
+clean_at() {
+  [ "$(git rev-parse HEAD)" = "$1" ] &&
+    git diff --quiet -- && git diff --cached --quiet "$1" --
+}
+
 old="$(git rev-parse HEAD)"
+if ! clean_at "$old"; then
+  log "tracked files or index changed; refusing to sync"
+  exit 1
+fi
 git fetch --quiet origin "$BRANCH"
 new="$(git rev-parse "origin/$BRANCH")"
 if [ "$old" = "$new" ]; then
@@ -29,11 +38,18 @@ if [ "$old" = "$new" ]; then
 fi
 
 log "updating $old -> $new"
-git merge --ff-only --quiet "origin/$BRANCH" || { log "non fast-forward, refusing"; exit 1; }
+if ! clean_at "$old" || ! git merge-base --is-ancestor "$old" "$new"; then
+  log "local changes or non fast-forward, refusing"
+  exit 1
+fi
+git merge --ff-only --quiet "$new"
 
 rollback() {
-  log "$1, rolling back to $old"
-  git reset --hard --quiet "$old"
+  log "$1, attempting rollback to $old"
+  if ! clean_at "$new" || ! git reset --keep --quiet "$old"; then
+    log "unsafe to roll back automatically; check HEAD, index and working tree before manual recovery"
+    exit 1
+  fi
   "$WARREN" -c "$CONFIG" reload >/dev/null 2>&1 || true
   exit 1
 }

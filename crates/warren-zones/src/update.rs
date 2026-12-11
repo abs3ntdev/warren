@@ -19,9 +19,57 @@ use crate::tsig::{
     verify_message,
 };
 use crate::{CanonicalName, ZoneData, ZoneStore, canonical_name};
-use warren_config::ZoneKind;
+use warren_config::{ZoneConfig, ZoneKind};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const PRIMARY_SNAPSHOT: &str =
+    "; Warren primary snapshot v1: inline SOA and records already incorporated";
+const SEED_HASH: &str = "; Warren inline seed sha256: ";
+
+fn seed_hash(cfg: &ZoneConfig) -> Result<String> {
+    let seed = serde_json::to_vec(&(&cfg.soa, &cfg.records))?;
+    Ok(hex::encode(Sha256::digest(seed)))
+}
+
+/// A snapshot owns even absent records. Detect edits to the seeds rather than
+/// silently ignoring them or replaying previously deleted data.
+pub(crate) fn is_primary_snapshot(text: &str, cfg: &ZoneConfig) -> Result<bool> {
+    let mut lines = text.lines();
+    if lines.next() != Some(PRIMARY_SNAPSHOT) {
+        return Ok(false);
+    }
+    if cfg.soa.is_some() || !cfg.records.is_empty() {
+        if let Some(hash) = lines.next().and_then(|s| s.strip_prefix(SEED_HASH)) {
+            anyhow::ensure!(
+                hash == seed_hash(cfg)?,
+                "{}: inline SOA or records changed after the primary snapshot; restore or remove the seeds and edit the zone file instead",
+                cfg.name
+            );
+        } else {
+            tracing::warn!(zone = %cfg.name, "primary snapshot has no seed hash; ignoring inline SOA and records");
+        }
+    }
+    Ok(true)
+}
+
+/// Persist a complete primary snapshot and record the digest of the exact bytes written.
+pub fn persist_primary(zone: &mut ZoneData) -> Result<()> {
+    let path = zone
+        .config
+        .file
+        .as_deref()
+        .context("primary has no zone file")?;
+    let mut content =
+        crate::bind::format_bind_zone_with_anames(&zone.apex, &zone.all_records(), &zone.anames);
+    if zone.config.soa.is_some() || !zone.config.records.is_empty() {
+        let hash = seed_hash(&zone.config)?;
+        content.insert_str(0, &format!("{PRIMARY_SNAPSHOT}\n{SEED_HASH}{hash}\n"));
+    }
+    write_zone_file_content_atomic(path, &content)?;
+    zone.source_file_hash = Some(Sha256::digest(content.as_bytes()).into());
+    Ok(())
+}
 
 /// Result of processing an RFC 2136 DNS `UPDATE` request.
 #[derive(Debug, Clone)]
@@ -196,35 +244,17 @@ pub fn handle_update(
                 return Ok((None, (zone_name, zone.serial)));
             }
 
-            if next_zone.config.file.is_some() {
-                let rendered = crate::bind::format_bind_zone_with_anames(
-                    &next_zone.apex,
-                    &next_zone.all_records(),
-                    &next_zone.anames,
-                );
-                next_zone.source_file_hash = Some(Sha256::digest(rendered.as_bytes()).into());
-            }
-
-            let new_serial = next_zone.serial;
-            Ok((Some(next_zone), (zone_name, new_serial)))
-        },
-        |next_zone| {
-            // 8. Persist BIND zone file atomically BEFORE publishing into live `ZoneStore`.
-            if let Some(path) = &next_zone.config.file {
-                write_zone_file_with_anames_atomic(
-                    path,
-                    &next_zone.apex,
-                    &next_zone.all_records(),
-                    &next_zone.anames,
-                )
-                .map_err(|err| UpdateTxError::PersistFailed {
+            if let Some(path) = next_zone.config.file.clone() {
+                persist_primary(&mut next_zone).map_err(|err| UpdateTxError::PersistFailed {
                     zone_name: next_zone.apex.to_string(),
-                    path: path.clone(),
+                    path,
                     err,
                 })?;
             }
-            Ok(())
+            let new_serial = next_zone.serial;
+            Ok((Some(next_zone), (zone_name, new_serial)))
         },
+        |_| Ok(()),
     );
 
     match tx_res {
@@ -641,7 +671,8 @@ pub fn write_zone_file_with_anames_atomic(
     write_zone_file_content_atomic(path, &content)
 }
 
-fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
+/// Atomically replace a zone file or restore its previous contents.
+pub fn write_zone_file_content_atomic(path: &Path, content: &str) -> Result<()> {
     use std::io::Write as _;
 
     if let Some(parent) = path.parent()
@@ -1193,6 +1224,11 @@ mod tests {
 
         let now = now_unix();
         let mut msg = update_msg(300, "example.com.");
+        msg.add_authority(prereq_update0(
+            "www.example.com.",
+            DNSClass::ANY,
+            RecordType::A,
+        ));
         msg.add_authority(Record::from_rdata(
             Name::from_ascii("_acme-challenge.example.com.").unwrap(),
             60,
@@ -1214,11 +1250,30 @@ mod tests {
         // Verify TSIG signature on the UPDATE response!
         assert!(verify_chained_message(&key, &out.wire, &req_mac, true, now_unix()).is_ok());
 
-        // Verify BIND file on disk contains the new TXT record and updated SOA serial.
-        let saved = std::fs::read_to_string(&zone_file).unwrap();
-        assert!(saved.contains("_acme-challenge"));
-        assert!(saved.contains("token-xyz"));
-        assert!(saved.contains(" 11 "));
+        // Reopen with the original inline SOA and records, not the live snapshot.
+        let reopened = make_zone_store(Vec::new(), Some(zone_file.clone()));
+        let zone = reopened.get_zone("example.com.").unwrap();
+        let www = canonical_name(&Name::from_ascii("www.example.com.").unwrap());
+        assert_eq!(
+            (zone.serial, zone.get_rrset(&www, RecordType::A)),
+            (11, None)
+        );
+        let challenge = canonical_name(&Name::from_ascii("_acme-challenge.example.com.").unwrap());
+        assert_eq!(
+            zone.get_rrset(&challenge, RecordType::TXT).unwrap()[0].data,
+            msg.authorities[1].data
+        );
+
+        // Later seed edits must not appear to succeed or resurrect the deleted RR.
+        let mut changed = zone.config.clone();
+        changed
+            .records
+            .iter_mut()
+            .find(|r| r.rtype == "A")
+            .unwrap()
+            .value = "192.0.2.99".into();
+        let err = crate::ZoneData::from_config(&changed).unwrap_err();
+        assert!(err.to_string().contains("snapshot"), "{err}");
 
         #[cfg(unix)]
         {

@@ -858,6 +858,29 @@ async fn groups_allow_lists_rewrites_edit_config_preserving_comments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn snapshot_rollback_applies_local_change_without_exposing_overlay() {
+    let (d, s) = setup("rollback-local").await;
+    let local = d.join("local.jsonc");
+    let overlay = "// private-node-note\n{\"cache\":{\"enabled\":true}}";
+    std::fs::write(&local, overlay).unwrap();
+    s.server.reload_with_reason("local").await.unwrap();
+    let snap = s.server.snapshots().list().unwrap().remove(0);
+    let path = format!("/snapshots/{}", snap.id);
+    let (status, body) = call(&s, "GET", &path, Some(READER), None).await;
+    assert_eq!(status, 200);
+    assert!(!body.to_string().contains("private-node-note"));
+    std::fs::remove_file(&local).unwrap();
+    s.server.reload_with_reason("no local").await.unwrap();
+    assert!(!s.cfg().cache.enabled);
+    let (status, body) = call(&s, "POST", &format!("{path}/rollback"), Some(ADMIN), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(s.cfg().cache.enabled);
+    assert_eq!(std::fs::read_to_string(local).unwrap(), overlay);
+    s.server.shutdown().await;
+    std::fs::remove_dir_all(d).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn config_get_put_apply_rollback() {
     let (d, s) = setup("config").await;
     let (_, doc) = call(&s, "GET", "/config", Some(READER), None).await;

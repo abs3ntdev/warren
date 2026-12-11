@@ -46,6 +46,7 @@ systemctl enable --now warren warren-sync.timer keepalived
 
 The service runs as a `DynamicUser` with `CAP_NET_BIND_SERVICE`. The control socket is `/var/lib/warren/control.sock`; run CLI commands as root.
 `sync.sh` uses `WARREN_CONFIG_REPO` (default `/etc/warren`) and `WARREN_BRANCH` (default `main`).
+Tracked files and the index must be clean. If HEAD, tracked files or the index change during a failed update, sync stops for manual recovery rather than discarding edits. Check `git status` and the sync log before retrying.
 
 ### DietPi listen addresses (VIP holder)
 

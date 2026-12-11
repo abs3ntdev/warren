@@ -301,8 +301,21 @@ async fn dispatch_tool(name: &str, args: &Value, ctx: &McpContext) -> ToolOutcom
                 .into()
         }
         "warren_rollback" => {
-            let snap_id = opt_str(args, "id");
-            control::call(&ctx.socket, "snapshots.rollback", json!({ "id": snap_id }))
+            // Only an omitted id requests the previous snapshot. Never coerce
+            // an invalid argument (including explicit null) to that default.
+            let valid = match args.get("id") {
+                None => args.as_object().is_some_and(|a| a.is_empty()),
+                Some(Value::String(id)) => {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }
+                _ => false,
+            };
+            if !valid {
+                return ToolOutcome::InvalidParams(
+                    "expected a non-empty snapshot `id` or no arguments".into(),
+                );
+            }
+            control::call(&ctx.socket, "snapshots.rollback", args.clone())
                 .await
                 .into()
         }
@@ -607,6 +620,30 @@ mod tests {
                 rw_names.contains(w),
                 "write tool {w} missing with allow_writes"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_rejects_invalid_ids_before_contacting_control() {
+        let c = ctx(true, PathBuf::new());
+        for value in [
+            json!(null),
+            json!(false),
+            json!(7),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("  "),
+            json!("../bad"),
+        ] {
+            let response = handle_rpc(
+                json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"warren_rollback", "arguments":{"id":value}}}),
+                &c,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["error"]["code"], -32602, "{value}: {response}");
         }
     }
 

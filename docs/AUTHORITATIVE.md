@@ -73,6 +73,19 @@ www     IN A    192.0.2.20
 mail    IN A    192.0.2.30
 ```
 
+**Mixing a file with inline values.** Inline `soa` and `records` are seeds for an
+unmarked primary file. Warren adds the inline records and gives the inline SOA
+precedence. A management edit or DNS `UPDATE` that persists the mixed zone writes
+a complete BIND snapshot marked `; Warren primary snapshot v1` on the first line.
+The snapshot now owns the SOA and records, including deletions. Keep the header
+and make later changes through the records API, DNS `UPDATE`, or the BIND file
+(bump the serial and reload). Editing the seeds does not update a snapshot.
+
+New snapshots include a seed hash. If a reload finds changed inline values, it
+fails rather than silently ignoring the edit. Restore the original seeds or remove
+both `soa` and `records`, then apply the change to the snapshot. Older marked
+files without a hash still ignore inline values and log a warning.
+
 Validate a zone file offline before reloading:
 
 ```sh
