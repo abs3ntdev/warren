@@ -683,15 +683,25 @@ async fn pg_querylog_writes_rows_and_prunes() {
         n = psql(&pg, "SELECT count(*) FROM qlog")
             .parse::<u64>()
             .unwrap_or(0);
-        if n >= 23 {
+        if n >= 24 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        n >= 23,
+    assert_eq!(
+        n,
+        24,
         "rows {n}, plugin stats {:?}",
         call(&d, "pglog", "stats", Value::Null).await
+    );
+    assert!(
+        call(&d, "pglog", "system_minutes", Value::Null)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        psql(&pg, "SELECT to_regclass('qlog_system_minutes') IS NULL"),
+        "t"
     );
     let row = psql(
         &pg,
@@ -1008,10 +1018,10 @@ async fn pg_querylog_writes_rows_and_prunes() {
     assert_eq!(v["top_clients"][0]["key"], "127.0.0.1", "{v}");
     assert_eq!(v["top_blocked"].as_array().unwrap().len(), 3);
     assert_eq!(v["top_domains"].as_array().unwrap().len(), 3);
-    assert!(
-        v["inserted"].as_u64().unwrap() >= 21,
-        "status counters merged: {v}"
-    );
+    assert_eq!(v["inserted"], 23, "status counters merged: {v}");
+    assert_eq!(v["system_raw"], 1);
+    assert_eq!(v["system_skipped"], 0);
+    assert_eq!(v["system_aggregated"], 0);
     let v = call(&d, "pglog", "stats", json!({"bucket": "1h"}))
         .await
         .unwrap();
@@ -1075,7 +1085,204 @@ async fn pg_querylog_writes_rows_and_prunes() {
     );
 
     server.shutdown().await;
+    system_logging(&pg, &d).await;
     std::fs::remove_dir_all(&d).ok();
+}
+
+/// Feed the same events to each policy, comparing minute summaries against the default raw sink.
+async fn system_logging(pg: &Pg, d: &Path) {
+    use hickory_proto::op::Message;
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let up = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        // Only slow.test goes upstream. Other queries are local rewrites / search leaks.
+        let mut buf = [0; 4096];
+        let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+        let req = Message::from_vec(&buf[..n]).unwrap();
+        let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+        resp.add_query(req.queries[0].clone());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        sock.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+    });
+    // Enable aggregation on the already migrated table, now in a non-default schema.
+    psql(
+        pg,
+        "CREATE SCHEMA audit; TRUNCATE qlog; ALTER TABLE qlog SET SCHEMA audit; ALTER TABLE qlog_meta SET SCHEMA audit",
+    );
+    let mut plugins = vec![];
+    for name in ["baseline", "sample", "errors", "off", "aggregate"] {
+        let table = if name == "aggregate" {
+            "audit.qlog".to_string()
+        } else {
+            format!("log_{name}")
+        };
+        let mut plugin = json!({
+            "name": name, "path": build_plugin("pg-querylog"),
+            "capabilities": { "allow_net": [format!("127.0.0.1:{}", pg.port)] },
+            "secrets": { "password": { "file": d.join("pgpass") } },
+            "hooks": { "log": { "batch_size": 2, "flush_ms": 5000 } },
+            "limits": { "bg_timeout_ms": 10000 },
+            "config": { "host": "127.0.0.1", "port": pg.port, "db": "dns", "user": "warren", "table": table, "retention_days": 7 },
+        });
+        if name != "baseline" {
+            plugin["config"]["system_logging"] =
+                json!({"mode": name, "sample_percent": 0, "slow_ms": 150});
+        }
+        plugins.push(plugin);
+    }
+    let mut cfg = base(d, up, json!(plugins));
+    cfg["upstream"]["timeout_ms"] = json!(1500);
+    cfg["rewrites"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "ordinary.test", "answer": "10.0.0.2"}));
+    cfg["stats"] = json!({"system": {"domains": ["static.test", "slow.test", "sentry.io.lan"]}});
+    cfg["search_leaks"] = json!({"suffixes": ["lan"], "answer": true});
+    let server = start(d, &cfg).await;
+    let dns = server.dns_addrs[0];
+    // Mixed, aggregate-only and raw-only batches. The negative answer carries both tags.
+    for name in [
+        "ordinary.test",
+        "static.test",
+        "static.test",
+        "static.test",
+        "slow.test",
+        "sentry.io.lan",
+    ] {
+        query_rcode(dns, name).await.unwrap();
+    }
+    for (name, table, raw, skipped, aggregated, names) in [
+        (
+            "baseline",
+            "log_baseline",
+            5,
+            0,
+            0,
+            "ordinary.test,sentry.io.lan,slow.test,static.test,static.test,static.test",
+        ),
+        (
+            "sample",
+            "log_sample",
+            2,
+            3,
+            0,
+            "ordinary.test,sentry.io.lan,slow.test",
+        ),
+        (
+            "errors",
+            "log_errors",
+            1,
+            4,
+            0,
+            "ordinary.test,sentry.io.lan",
+        ),
+        ("off", "log_off", 0, 5, 0, "ordinary.test"),
+        (
+            "aggregate",
+            "audit.qlog",
+            2,
+            0,
+            3,
+            "ordinary.test,sentry.io.lan,slow.test",
+        ),
+    ] {
+        eventually(|| async {
+            let v = call(d, name, "status", Value::Null).await.unwrap();
+            assert_eq!(v["failed"], 0, "{name}: {v}");
+            (v["inserted"].as_u64()?
+                + v["system_skipped"].as_u64()?
+                + v["system_aggregated"].as_u64()?
+                == 6)
+                .then_some(())
+        })
+        .await;
+        let v = call(d, name, "stats", Value::Null).await.unwrap();
+        assert_eq!(v["inserted"], raw + 1, "{name}: {v}");
+        assert_eq!(v["system_raw"], raw);
+        assert_eq!(v["system_skipped"], skipped);
+        assert_eq!(v["system_aggregated"], aggregated);
+        assert_eq!(v["totals"]["total"], 1);
+        assert_eq!(v["totals"]["system_hidden"], raw);
+        assert_eq!(
+            psql(
+                pg,
+                &format!("SELECT string_agg(qname, ',' ORDER BY qname) FROM {table}")
+            ),
+            names,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        psql(
+            pg,
+            "SELECT rcode,tags FROM audit.qlog WHERE qname='sentry.io.lan'"
+        ),
+        "3|3"
+    );
+    assert_eq!(
+        psql(
+            pg,
+            "SELECT rcode,latency_us >= 150000 FROM audit.qlog WHERE qname='slow.test'"
+        ),
+        "0|t"
+    );
+    assert_eq!(
+        psql(
+            pg,
+            "SELECT schemaname,tablename FROM pg_tables WHERE tablename LIKE '%_system_minutes'"
+        ),
+        "audit|qlog_system_minutes"
+    );
+    let expected: Value = serde_json::from_str(&psql(pg,
+        "SELECT json_agg(s ORDER BY t DESC) FROM (
+           SELECT (extract(epoch FROM date_trunc('minute',ts))*1000)::bigint AS t, count(*) AS total,
+                  sum(latency_us) AS latency_sum_us, max(latency_us) AS latency_max_us, round(avg(latency_us)) AS latency_avg_us
+           FROM log_baseline WHERE qname = 'static.test' GROUP BY 1) s")).unwrap();
+    let minutes = |p| call(d, "aggregate", "system_minutes", p);
+    assert_eq!(minutes(Value::Null).await.unwrap()["rows"], expected);
+    let t = expected[0]["t"].as_i64().unwrap();
+    assert_eq!(
+        minutes(json!({"since":t, "until":t+60000, "limit":1}))
+            .await
+            .unwrap()["rows"],
+        json!([expected[0]])
+    );
+    assert!(minutes(json!({"bogus":true})).await.is_err());
+
+    // Reject the summary half of a mixed batch after the raw insert. Neither may commit.
+    psql(
+        pg,
+        "ALTER TABLE audit.qlog_system_minutes ADD CONSTRAINT reject_summary CHECK (total < 0) NOT VALID",
+    );
+    for name in ["ordinary.test", "static.test"] {
+        query_rcode(dns, name).await.unwrap();
+    }
+    let failed = eventually(|| async {
+        let v = call(d, "aggregate", "status", Value::Null).await.unwrap();
+        (v["failed"] == 2).then_some(v)
+    })
+    .await;
+    assert!(
+        failed["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("reject_summary"),
+        "{failed}"
+    );
+    assert_eq!(failed["inserted"], 3);
+    assert_eq!(failed["system_aggregated"], 3);
+    assert_eq!(psql(pg, "SELECT count(*) FROM audit.qlog"), "3");
+    psql(
+        pg,
+        "ALTER TABLE audit.qlog_system_minutes DROP CONSTRAINT reject_summary;
+              INSERT INTO audit.qlog_system_minutes VALUES (now() - interval '8 days', 1, 5, 5)",
+    );
+    assert_eq!(
+        call(d, "aggregate", "prune", Value::Null).await.unwrap()["deleted"],
+        1
+    );
+    assert_eq!(minutes(json!({"since":0})).await.unwrap()["rows"], expected);
+    server.shutdown().await;
 }
 
 /// Serve `body` for every HTTP request (a candidate blocklist URL).

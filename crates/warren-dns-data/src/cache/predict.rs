@@ -7,10 +7,108 @@
 //! path by the background `predict_loop`. Cache hits are not changed.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crossbeam_queue::ArrayQueue;
+use hickory_proto::op::Message;
+
+/// Track only successful insertions. A weak reference distinguishes replacements of
+/// the same key without retaining the answer or changing the size of every cache entry.
+struct Prediction {
+    answer: Weak<Message>,
+    expires: u64,
+    outcome: AtomicU8,
+    strikes: usize,
+}
+
+/// Bounded, best-effort feedback per cache generation. No allocation until first use.
+#[derive(Default)]
+pub struct Feedback {
+    recent: OnceLock<quick_cache::sync::Cache<String, Arc<Prediction>>>,
+    unused: AtomicU64,
+    hits: AtomicU64,
+}
+
+const PENDING: u8 = 0;
+const USED: u8 = 1;
+const UNUSED: u8 = 2;
+
+impl Feedback {
+    fn retire(&self, p: &Prediction) {
+        if p.outcome
+            .compare_exchange(PENDING, UNUSED, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.unused.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn insert(&self, key: &str, answer: &Arc<Message>, expires: u64) {
+        let recent = self
+            .recent
+            .get_or_init(|| quick_cache::sync::Cache::new(8192));
+        let strikes = recent.peek(key).map_or(0, |p| {
+            self.retire(&p);
+            if p.outcome.load(Ordering::Relaxed) == USED {
+                0
+            } else {
+                (p.strikes + 1).min(8)
+            }
+        });
+        recent.insert(
+            key.to_owned(),
+            Arc::new(Prediction {
+                answer: Arc::downgrade(answer),
+                expires,
+                outcome: AtomicU8::new(PENDING),
+                strikes,
+            }),
+        );
+    }
+
+    pub fn served(&self, key: &str, hit: &super::CacheHit) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(p) = self.recent.get().and_then(|r| r.peek(key))
+            && std::ptr::eq(p.answer.as_ptr(), Arc::as_ptr(&hit.stored))
+        {
+            let _ = p
+                .outcome
+                .compare_exchange(PENDING, USED, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    pub fn totals(&self) -> (u64, u64) {
+        if let Some(recent) = self.recent.get() {
+            let t = super::now();
+            for (_, p) in recent.iter() {
+                if t >= p.expires || p.answer.strong_count() == 0 {
+                    self.retire(&p);
+                }
+            }
+        }
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.unused.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Reduce demand exponentially after consecutive unused fills. A hit resets it.
+    pub fn score(&self, key: &str, demand: u16) -> u16 {
+        let Some(p) = self.recent.get().and_then(|r| r.peek(key)) else {
+            return demand;
+        };
+        if p.outcome.load(Ordering::Relaxed) == USED {
+            return demand;
+        }
+        let expired = super::now() >= p.expires || p.answer.strong_count() == 0;
+        if expired {
+            self.retire(&p);
+        }
+        demand >> (p.strikes + usize::from(expired))
+    }
+}
 
 /// Bounded lock-free queue between query threads and the background predictor drain.
 const QUEUE_CAP: usize = 8192;
@@ -110,7 +208,7 @@ impl<C: Clone> Predictor<C> {
                 e.ctx = ctx;
                 continue;
             }
-            if m.len() >= max * 2 {
+            if m.len() >= max.saturating_mul(2) {
                 Self::prune(&mut m, max);
             }
             let mut hours = Box::new([0u16; SLOTS]);
@@ -145,6 +243,18 @@ impl<C: Clone> Predictor<C> {
     /// slot, plus names busy in the current slot: candidates to keep warm. Sorted by expected
     /// demand, highest first. `min_count`: minimum historical count in the target slot.
     pub fn candidates(&self, t: u64, min_count: u16, limit: usize) -> Vec<(String, C, u16)> {
+        self.ranked(t, min_count, limit, |_, demand| demand)
+    }
+
+    /// Apply feedback before truncation so a frequently wasted prediction cannot
+    /// monopolize a small standby budget. A zero score sits out this pass.
+    pub fn ranked(
+        &self,
+        t: u64,
+        min_count: u16,
+        limit: usize,
+        score: impl Fn(&str, u16) -> u16,
+    ) -> Vec<(String, C, u16)> {
         self.drain();
         let (cur, next) = (slot_of(t), slot_of(t + 3600));
         let m = self.inner.lock().unwrap();
@@ -152,9 +262,14 @@ impl<C: Clone> Predictor<C> {
             .iter()
             .filter_map(|(k, e)| {
                 let demand = e.hours[cur].max(e.hours[next]);
-                (demand >= min_count).then(|| (k.clone(), e.ctx.clone(), demand))
+                if demand < min_count {
+                    return None;
+                }
+                let adjusted = score(k, demand);
+                (adjusted > 0 || demand == 0).then(|| (k.clone(), e.ctx.clone(), adjusted))
             })
             .collect();
+        drop(m);
         v.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         v.truncate(limit);
         v

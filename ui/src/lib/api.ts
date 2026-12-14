@@ -72,6 +72,7 @@ import type {
 	OkHashResp
 } from './types';
 import type { RewritesDocument } from './rewrites';
+import type { Readiness, ResolutionDiagnostics } from './diagnostics';
 import { normalizeZoneConfig, zoneKey, type ZoneRef } from './zones';
 
 export const BASE = '/api/v1';
@@ -183,6 +184,8 @@ export const api = {
 
 	// status
 	status: () => request<Status>('GET', '/status'),
+	readiness: () => request<Readiness>('GET', '/readiness'),
+	resolutionDiagnostics: () => request<ResolutionDiagnostics>('GET', '/resolution-diagnostics'),
 	upstreams: () => request<Upstreams>('GET', '/upstreams'),
 	upstreamFailures: (label: string) => request<UpstreamFailures>('GET', `/upstreams/${enc(label)}/failures`),
 	recursor: () => request<RecursorApiResp>('GET', '/recursor'),

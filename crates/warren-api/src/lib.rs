@@ -22,6 +22,7 @@ pub mod http_server;
 pub mod impact;
 pub mod onboarding;
 pub mod plugins;
+mod readiness;
 pub mod rewrites;
 pub mod settings;
 pub mod stale;
@@ -689,6 +690,7 @@ fn route_access(method: &str, p: &[&str]) -> Access {
         | ("GET", ["history", "diff"])
         | ("GET", ["history", _])
         | ("GET", ["cluster", "sync", "export"])
+        | ("GET", ["cluster", "parity"])
         | ("POST", ["config", "diff"]) => Access::Admin,
         ("POST", ["settings", "dns", "preview"]) | ("POST", ["dnscrypt", "decode"]) => Access::Read,
         ("POST", ["plugins", _, "call", _]) => Access::PluginCall,
@@ -798,6 +800,12 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         }
         ("GET", ["auth", "me"]) => ok(who),
         ("GET", ["status"]) | ("GET", ["overview"]) => ok(status(state).await),
+        ("GET", ["readiness"]) => ok(&*state.server.readiness.snapshot()),
+        ("GET", ["resolution-diagnostics"]) => ok(json!({
+            "upstream": warren_upstream::diagnostics(),
+            "cache": state.server.resolver.cache_diagnostics(),
+        })),
+        ("GET", ["cluster", "parity"]) => readiness::peer_snapshot(state, req).await,
         ("GET", ["stats"]) => ok(stats(state, from_query(q)?)),
         ("GET", ["clients", "attribution"]) => ok(warren_server::providers::docker::attributions()
             .iter()
@@ -1042,6 +1050,8 @@ fn known_path(p: &[&str]) -> bool {
                 | "rules"
                 | "auth"
                 | "status"
+                | "readiness"
+                | "resolution-diagnostics"
                 | "overview"
                 | "stats"
                 | "explain"
@@ -1097,6 +1107,7 @@ pub(crate) const READ_METHODS: &[(&str, &str)] = &[
     ("*", "upstreams"),
     ("*", "new_domains"),
     ("*", "search_leaks"),
+    ("*", "system_minutes"),
     ("*", "anomalies"),
     ("*", "top"),
     ("insights", "summary"),

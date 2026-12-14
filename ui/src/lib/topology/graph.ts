@@ -352,6 +352,7 @@ export function buildGraph(cur: Sample, prev: Sample | null, devices: Device[]):
 	const fallbackUps = activeUps.filter((u) => u.role === 'fallback' || (isRecursive && !u.role));
 	const inactiveUps = ups.filter((u) => u.role === 'inactive');
 	const healthy = activeUps.filter((u) => u.state === 'closed').length;
+	const servfails = haveDecisions ? fmtN(decidedAction(t, 'upstream', /^(?:servfail|server failure)$/i)) : 'n/a';
 	stage('upstream', {
 		title: isRecursive ? 'Resolution' : 'Upstreams',
 		sub: isRecursive
@@ -366,12 +367,12 @@ export function buildGraph(cur: Sample, prev: Sample | null, devices: Device[]):
 					...(recSnap ? ([['recursive queries', fmtN(recSnap.queries_total)], ['timeouts / errors', `${fmtN(recSnap.timeouts)} / ${fmtN(recSnap.errors)}`]] as [string, string][]) : []),
 					...(fallbackUps.length ? ([['fallback upstreams', `${fallbackUps.length} (${t.upstream.strategy})`]] as [string, string][]) : []),
 					...(inactiveUps.length ? ([['inactive servers', String(inactiveUps.length)]] as [string, string][]) : []),
-					['servfail since start', haveDecisions ? fmtN(decidedAction(t, 'upstream', /servfail/)) : 'n/a']
+					['servfail since start', servfails]
 				]
 			: [
 					['strategy', t.upstream.strategy],
 					['answer divergences', fmtN(t.upstream.divergence_total)],
-					['servfail since start', haveDecisions ? fmtN(decidedAction(t, 'upstream', /servfail/)) : 'n/a']
+					['servfail since start', servfails]
 				],
 		links: [{ label: 'Upstreams', href: '/upstreams' }, qlog({ result: 'allowed' }), qlog({ result: 'error' })].map((l, i) => (i === 2 ? { ...l, label: 'Query log (errors)' } : l))
 	});

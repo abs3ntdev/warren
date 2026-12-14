@@ -8,6 +8,8 @@
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import RecursorCard from '#lib/components/RecursorCard.svelte';
 	import UpstreamHistory from '#lib/components/UpstreamHistory.svelte';
+	import { ResolutionSnapshot } from '#lib/resolution.svelte.ts';
+	import Efficiency from './Efficiency.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 
 	let drawer = $state(false);
@@ -45,7 +47,9 @@
 
 	let u = $state<Upstreams | null>(null);
 	let recursor = $state<RecursorApiResp | null>(null);
+	const diagnostics = new ResolutionSnapshot();
 	async function load() {
+		void diagnostics.refresh();
 		const [uRes, rRes] = await Promise.allSettled([api.upstreams(), api.recursor()]);
 		if (uRes.status === 'fulfilled') u = uRes.value;
 		else app.notify(errText(uRes.reason), 'err');
@@ -414,6 +418,12 @@
 
 {#if !primaryRows.length && !fallbackRows.length && !inactiveRows.length && !isRecursive && u}
 	<div class="card text-sm text-muted">No upstream forwarders configured.</div>
+{/if}
+
+{#if diagnostics.data?.upstream}
+	<Efficiency data={diagnostics.data.upstream} />
+{:else if diagnostics.data !== undefined}
+	<p class="mt-4 text-xs text-muted">Upstream diagnostics unavailable on this node.</p>
 {/if}
 
 <UpstreamHistory live={u} {recursor} />

@@ -947,6 +947,10 @@ export async function handle(req: Request): Promise<Response> {
 				const { anomalies } = await import('./analytics');
 				return json(anomalies(p));
 			}
+			case m === 'GET' && path === '/readiness':
+				return json((await import('./resolution')).readiness());
+			case m === 'GET' && path === '/resolution-diagnostics':
+				return json((await import('./resolution')).resolution);
 			case path === '/upstreams': {
 				const dnscryptDemo = typeof localStorage !== 'undefined' && localStorage.getItem('warren.mock.dnscrypt') === '1';
 				const baseRows = upstreamRows();

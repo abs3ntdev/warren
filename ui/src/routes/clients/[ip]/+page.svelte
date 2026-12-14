@@ -59,6 +59,7 @@
 
 <PageHeader title={dev?.name ?? app.attribution[ip]?.name ?? ip} sub={`${ip}${info?.group ? ` · group ${info.group}` : ''}`}>
 	{#snippet actions()}
+		<a class="btn" href={`/insights/workloads?client=${encodeURIComponent(ip)}`}>Blocked retries</a>
 		<a class="btn" href={`/broken?client=${encodeURIComponent(ip)}`}>Site broken?</a>
 		<a class="btn" href={`/querylog?client=${encodeURIComponent(ip)}`}>Query log →</a>
 	{/snippet}
@@ -68,8 +69,16 @@
 {#if app.attribution[ip]?.kind === 'gateway'}
 	{@const a = app.attribution[ip]}
 	<div class="card mb-4 text-sm" aria-label="docker gateway">
-		Docker bridge gateway for network <span class="font-mono">{a.network}</span>: containers on this bridge without their own DNS route through this IP, so their queries are counted here.
-		{#if a.containers?.length}<div class="mt-1 text-muted">Behind it: {a.containers.join(', ')}</div>{/if}
+		<strong class="text-warn">Shared Docker gateway · {a.network}</strong>
+		<p>NAT hides the originating container. Counts and client settings apply to this IP, not an individual container.</p>
+		{#if a.containers?.length}<div class="mt-1 text-muted">Bridge members, not confirmed sources: {a.containers.join(', ')}</div>{/if}
+		<a class="underline" href="/insights/workloads">Compare Docker sources</a>
+	</div>
+{:else if app.attribution[ip]?.kind === 'container'}
+	{@const a = app.attribution[ip]}
+	<div class="card mb-4 text-sm" aria-label="docker container">
+		<strong class="text-cache">Direct Docker container · {a.name}</strong> on {a.network}. This is the current IP mapping, not proof of past ownership.
+		<a class="underline" href="/insights/workloads">Compare Docker sources</a>
 	</div>
 {/if}
 

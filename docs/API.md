@@ -65,7 +65,7 @@ accepted inline. Changing `api` takes effect on reload.
 - **Auth:** `Authorization: Bearer <token>`. A token is either a configured static token or a session token
   from `POST /auth/login` / the OIDC flow. Static token comparisons are constant time (SHA-256 digests).
   See [Authentication](#authentication) for sessions, users, OIDC and lockout.
-- **Roles:** `read` may call every `GET` (except admin-only `GET /history/diff`, `GET /history/{rev}`, `GET /cluster/sync/export`, and `GET /onboarding/apple/profile`), `POST /config/diff`, `POST /settings/dns/preview`, `POST /auth/logout` and allowlisted plugin
+- **Roles:** `read` may call every `GET` (except admin-only `GET /history/diff`, `GET /history/{rev}`, `GET /cluster/sync/export`, `GET /onboarding/apple/profile`, and peer-only `GET /cluster/parity`), `POST /dnscrypt/decode`, `POST /settings/dns/preview`, `POST /auth/logout` and allowlisted plugin
   methods. Everything else needs `admin`.
 - **Errors:** non-2xx with `{"error": {"code", "message"}}`. Codes: `unauthorized` (401), `invalid_credentials`
   (401, login), `too_many_attempts` (429, login lockout, with `Retry-After`), `forbidden` (403, read token on an admin route), `not_found` (404, also: API disabled, plugin
@@ -180,6 +180,9 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 | method | path | response |
 |---|---|---|
 | GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, pause: Pause \| null, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}, log_spool: {plugin: {events, bytes, max_bytes, spooled, replayed, dropped, oldest_ms, last_error}}, commit, plugin_hashes: {plugin: sha256}, build_drift: [{peer, kind: version\|commit\|plugin, plugin?, ours, theirs}]}` (`commit` is the git sha baked in at build time, `unknown` without git; `build_drift` compares this node with each peer's `/health` `build` from the last drift check, and the UI shows it as a banner together with UI-bundle vs server mismatches; `reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
+| GET | `/resolution-diagnostics` | [Resolution diagnostics](#resolution-diagnostics): `{upstream, cache}` (read). |
+| GET | `/readiness` | [Failover readiness](#failover-readiness-and-parity): `{status, ready, current, parity, incidents}` (read). |
+| GET | `/cluster/parity` | [Peer snapshot](#failover-readiness-and-parity): `{health, rewrites, warm?}` (peer admin token only). |
 | GET | `/stats?top=20&include_system=false` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}`. `top_names` hides `stats.system` names / clients unless `include_system=true` (read-time filter; the counter also feeds `diff`). |
 | GET | `/explain?name&qtype=A&client=127.0.0.1` | `{name, qtype, client, group, steps: [{stage, decision, rule?, detail?}], decided_by, rcode, answers}` |
 | GET | `/triage?client=IP&since=5m&limit=10` | `{client, since_secs, candidates: [{domain, count, last_seen, rule, group, cname_chain, score, suggestion}]}`: ranks recent blocked domains for `client` within `since` (`limit` 1..100, default 10), filtering common telemetry/ad noise and enriching top candidates via `explain`. Uses the query-log plugin or built-in `querylog` (`404` when neither is configured). |
@@ -191,6 +194,33 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 | POST | `/cache/purge` | Body `{domain}` → `{domain, removed, scope: "node"}` (admin). Exact hostname, all cached types, classes, DNSSEC and other key variants. |
 | POST | `/cache/flush` | `{flushed: true}` (admin, unchanged). Clears this node's entire cache. |
 | GET | `/topology` | `Topology` (below) |
+
+### Resolution diagnostics
+
+`GET /resolution-diagnostics` returns a node-local snapshot without issuing DNS queries.
+
+- `upstream.failures` counts final upstream-stage SERVFAIL decisions by reason (`returned`, `recursive`, `timeout`, `transport`, `refused`, `protocol`, `unavailable`). `upstream.recursive` counts native failures **before** forwarding fallback (`timeout`, `rate_limited`, `validation`, `limit`, `transport`, `rcode`, `other`). A recovered failure need not cause SERVFAIL.
+- `upstream.efficiency` contains `{upstream, attempts, wins, win_ms}` rows. Attempts count dispatches, including cancelled racers. Only the selected clean answer wins. `win_ms` is mean winning exchange time in milliseconds, zero without wins. These process counters use redacted endpoint labels (up to 256 plus `other`).
+- `cache` reports `fresh`, `stale`, `misses`, `refresh_ok`, `refresh_failed`, `predictive_prefetch`, `predictive_hits` and `predictive_unused` for the current cache generation. `stale_age` is an array of cumulative `{le_secs, count}` buckets measuring seconds past expiry on served stale answers. `le_secs: null` means +Inf; its count equals `stale`. `stale_age_sum_secs` is the sum of observed ages.
+- `cache.top_stale` contains up to ten approximate `{name, count}` rows, reset on reload. Names require local query logging without client anonymization. System traffic and query-log exclusions are omitted.
+
+`/metrics` exports aggregates only, never `top_stale`. The histogram is `warren_cache_stale_age_seconds`.
+Counters are `warren_cache_refresh_total{result="ok|failed"}`, `warren_cache_predictive_unused_total`,
+`warren_recursive_failures_total{reason}`, `warren_servfail_total{reason}`,
+`warren_upstream_attempts_total{upstream}` and `warren_upstream_wins_total{upstream}`.
+The gauge `warren_upstream_win_latency_seconds{upstream}` converts `win_ms` to seconds.
+
+### Failover readiness and parity
+
+`GET /readiness` reads the latest passive sample (every five seconds), not a live probe.
+`status` is `unknown`, `disabled`, `ready` or `degraded`; `ready` is true only for `ready`.
+`current` includes the sample window, VRRP role, provider/upstream health, traffic, affected domain/client counts when available, peer counts and parity status.
+`incidents` holds up to 64 `{kind, started_at_ms, recovered_at_ms, previous_vrrp, context}` records; an open incident has `recovered_at_ms: null`.
+
+`parity` is `{checked_at_ms, status, patterns, wildcards, peers: [{index, reachable, drift, status, health}]}`.
+It compares effective rewrite answers across views separately from configuration drift. Status is `match`, `ttl_only`, `mismatch`, `unknown` (no usable comparison) or `disabled` (no peers or peer credential). Only `mismatch` degrades readiness on its own. The reader report omits rewrite names and peer hints.
+
+`GET /cluster/parity` requires the raw `cluster.peer_token_file` bearer token **and** admin authorization; an unrelated admin token gets `403`. It returns health and `rewrites: {answers, with_ttl, patterns, wildcards}` (two SHA-256 byte arrays and counts), or `rewrites: null` when the comparison exceeds its work limit. `?warm=1` may include up to ten `warm: [{name, qtype}]` popularity hints (A/AAAA) only with `cache.predictive.share_popularity` enabled. Busy checks return `503`.
 
 ### DNS cache inspection and purge
 
@@ -644,7 +674,7 @@ encrypted connection was seen.
 |---|---|---|---|
 | GET | `/plugins` | none | `[PluginInfo]` (as `warren plugin list --json`) |
 | GET | `/plugins/{name}` | none | `PluginInfo` |
-| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, name, events, trends, upstreams, new_domains, search_leaks, anomalies, top`, plus `insights:summary`, `insights:client`, and `api.read_methods`) |
+| POST | `/plugins/{name}/call/{method}` | JSON params (or empty) | plugin result verbatim. A read token may only call allowlisted methods (`list, stats, status, search, count, client_summary, history, name, events, trends, upstreams, new_domains, search_leaks, system_minutes, anomalies, top`, plus `insights:summary`, `insights:client`, and `api.read_methods`) |
 | GET | `/plugins/store` | none | `[{sha256, size, used_by}]`: modules in `state_dir/plugins/store/` |
 | POST | `/plugins/inspect` | `InspectReq {source, sha256?}` | `Inspected`. Admin. Pulls an OCI ref (registry in `api.plugin_registries`, else `403 registry_not_allowed`; `api.plugin_max_mb`, `api.plugin_pull_timeout_secs`; `502 pull_failed`) into the store, verifies the digest, compiles and inspects it offline (no capabilities, `init` not run; `422 invalid_plugin`). Nothing is configured or enabled |
 | POST | `/plugins/upload` | raw `.wasm` bytes | `201 Inspected` (`source: null`, `path` = store file). Admin. Body capped by `api.plugin_max_mb` (`413`) |
@@ -666,6 +696,10 @@ reachable, running, sha256, same_module}]` from the drift checker, empty without
 editor with the usual `hash` / `409` flow and reload (snapshots, config-history, peer sync).
 Config: `api.plugin_registries` (default `["ghcr.io"]`), `api.plugin_max_mb` (32),
 `api.plugin_pull_timeout_secs` (60). UI walkthrough: PLUGINS.md "Managing plugins from the web UI".
+
+For pg-querylog in aggregate mode, readers can call `POST /plugins/{name}/call/system_minutes`
+with `{since?, until?, limit?}` (epoch ms, default last 24 hours; limit 1–10080, default 1440).
+Returns `{rows: [{t, total, latency_sum_us, latency_max_us, latency_avg_us}]}` for nonempty system-traffic minutes, newest first.
 
 ### Plugin-backed routes
 

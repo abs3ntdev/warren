@@ -419,7 +419,9 @@ async fn auth_roles_and_sessions() {
         code(&call(&s, "GET", "/nope", Some(READER), None).await.1),
         "not_found"
     );
-    assert_eq!(call(&s, "PATCH", "/groups", Some(ADMIN), None).await.0, 405);
+    for path in ["/groups", "/resolution-diagnostics"] {
+        assert_eq!(call(&s, "PATCH", path, Some(ADMIN), None).await.0, 405);
+    }
     s.server.shutdown().await;
     std::fs::remove_dir_all(d).ok();
 }
@@ -595,7 +597,13 @@ fn ct_eq_and_read_allowlist() {
     assert!(!auth::ct_eq(&a, &b));
     let mut api = ApiConfig::default();
     assert!(read_allowed(&api, "querylog", "search"));
-    for m in ["trends", "upstreams", "new_domains", "anomalies"] {
+    for m in [
+        "trends",
+        "upstreams",
+        "new_domains",
+        "anomalies",
+        "system_minutes",
+    ] {
         assert!(read_allowed(&api, "querylog", m), "{m}");
     }
     assert!(!read_allowed(&api, "querylog", "rollup"));

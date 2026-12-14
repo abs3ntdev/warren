@@ -1,8 +1,22 @@
 import { test, expect } from './fixtures';
+import { mockTopology } from '../src/lib/mock/topology';
+import { buildGraph } from '../src/lib/topology/graph';
 
 const node = (id: string) => `[data-node="${id}"]`;
 
 test.describe('topology', () => {
+	test('upstream SERVFAIL totals include legacy server failure but exclude other stages and actions', async () => {
+		const t = await mockTopology(async <T>(path: string) => (path === '/upstreams' ? { upstreams: [], strategy: 'race_all', divergence_total: 0 } : []) as T);
+		t.decisions = [
+			{ stage: 'upstream', action: 'server failure', count: 7 },
+			{ stage: 'upstream', action: 'servfail', count: 3 },
+			{ stage: 'plugin', action: 'servfail', count: 5 },
+			{ stage: 'upstream', action: 'no error', count: 80 }
+		];
+		const graph = buildGraph({ t, at: Date.now() }, null, []);
+		expect(graph.nodes.find((n) => n.id === 'upstream')?.stats).toContainEqual(['servfail since start', '10']);
+	});
+
 	test('renders the pipeline, sources and cluster from /topology', async ({ page, apiCalls }) => {
 		const errors: string[] = [];
 		page.on('pageerror', (e) => errors.push(e.message));

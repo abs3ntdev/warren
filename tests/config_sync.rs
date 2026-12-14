@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use warren::config::Config;
 use warren::server::Server;
 
+mod common;
+
 const PEER: &str = "peer-secret-token";
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -130,6 +132,245 @@ async fn eventually(mut f: impl FnMut() -> bool) -> bool {
 
 fn local(d: &Path) -> String {
     std::fs::read_to_string(d.join("cfg/local.jsonc")).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authenticated_parity_warms_backup_from_master() {
+    // VRRP state is per process. Run the MASTER in a separate process with its
+    // own restored role and use only the loopback fake DNS server on both nodes.
+    let upstream = common::fake_upstream().await;
+    let (a, b) = (tmpdir("warm-a"), tmpdir("warm-b"));
+    let (pa, pb) = (free_port(), free_port());
+    for (dir, role, port, peer) in [(&a, "MASTER", pa, pb), (&b, "BACKUP", pb, pa)] {
+        write_node(dir, role, port, peer, "off");
+        std::fs::write(
+            dir.join("vrrp_state.json"),
+            json!({"state":role}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("cfg/other.token"), "other-admin").unwrap();
+        let shared = SHARED.replace("127.0.0.1:9", &upstream.to_string());
+        std::fs::write(dir.join("cfg/10-shared.jsonc"), shared).unwrap();
+        std::fs::write(dir.join("cfg/20-extra.jsonc"), r#"{
+          "upstream":{"dnssec_check":{"enabled":false}},
+          "api":{"tokens":[{"name":"other","role":"admin","secret":{"file":"other.token"}}]},
+          "cache":{"enabled":true,"predictive":{"enabled":true,"share_popularity":true,"lead_secs":0}},
+          "querylog":{"exclude_domains":["secret.example.com"]},
+          "stats":{"system":{"domains":["health.example.com"]}}
+        }"#).unwrap();
+    }
+    let mut master = tokio::process::Command::new(env!("CARGO_BIN_EXE_warren"))
+        .env_remove("WARREN_CONFIG")
+        .env_remove("WARREN_SOCKET")
+        .arg("-c")
+        .arg(a.join("cfg"))
+        .arg("serve")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(eventually(|| std::net::TcpStream::connect(("127.0.0.1", pa)).is_ok()).await);
+    let client = reqwest::Client::new();
+    let status = client
+        .get(format!("http://127.0.0.1:{pa}/api/v1/status"))
+        .bearer_auth(PEER)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let status: Value = serde_json::from_str(&status).unwrap();
+    let dns = status["dns_listen"][0].as_str().unwrap().parse().unwrap();
+    for name in [
+        "popular.example.com",
+        "a.secret.example.com",
+        "health.example.com",
+    ] {
+        for _ in 0..3 {
+            assert_eq!(common::query_a(dns, name).await, ["203.0.113.7"]);
+        }
+    }
+    let url = format!("http://127.0.0.1:{pa}/api/v1/cluster/parity");
+    let request = |token| client.get(format!("{url}?warm=1")).bearer_auth(token);
+    assert_eq!(request("other-admin").send().await.unwrap().status(), 403);
+    let plain = client
+        .get(&url)
+        .bearer_auth(PEER)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!plain.contains("example.com"));
+    let snapshot = request(PEER).send().await.unwrap().text().await.unwrap();
+    let body: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(
+        body["warm"],
+        json!([{"name":"popular.example.com","qtype":"A"}]),
+        "{snapshot}"
+    );
+    let backup = start(&b).await;
+    assert!(
+        eventually(|| backup.resolver.cache_diagnostics()["refresh_ok"] == 1).await,
+        "{:?}",
+        api(&backup, "GET", "/readiness", None).await
+    );
+    assert_eq!(
+        common::query_a(backup.dns_addrs[0], "popular.example.com").await,
+        ["203.0.113.7"]
+    );
+    let diag = backup.resolver.cache_diagnostics();
+    assert_eq!(diag["predictive_hits"], 1, "{diag}");
+    assert_eq!(diag["misses"], 0);
+    // A fresh resolver has a full standby bucket. Even a credentialed peer
+    // cannot supply routes, send local-policy exclusions or override rewrites.
+    let mut cfg = backup.resolver.config();
+    cfg.forwarders.push(warren::config::ForwarderConfig {
+        zone: "split.example.com".into(),
+        adguard: None,
+        servers: vec![format!("udp://{upstream}")],
+    });
+    let mut group = warren::config::GroupConfig::new("local-policy");
+    group.block.push("blocked.example.com".into());
+    cfg.blocking.groups.push(group);
+    let local = warren::pipeline::Resolver::new(&cfg).unwrap();
+    assert!(local.wants_popularity());
+    for name in [
+        "bad|A.example.com",
+        "host.lan",
+        "split.example.com",
+        "blocked.example.com",
+        "health.example.com",
+        "secret.example.com",
+    ] {
+        let hint = serde_json::from_value(json!({"name":name,"qtype":"A"})).unwrap();
+        local.warm_from_peer(&[hint]);
+    }
+    assert!(
+        serde_json::from_value::<warren::pipeline::WarmHint>(
+            json!({"name":"valid.example.com","qtype":"A","route":"custom"})
+        )
+        .is_err()
+    );
+    assert_eq!(local.cache_diagnostics()["predictive_prefetch"], 0);
+    local.warm_from_peer(&[serde_json::from_value(body["warm"][0].clone()).unwrap()]);
+    assert_eq!(local.cache_diagnostics()["predictive_prefetch"], 1);
+    assert!(
+        !api(&backup, "GET", "/readiness", None)
+            .await
+            .1
+            .to_string()
+            .contains("popular.example.com")
+    );
+    backup.shutdown().await;
+    master.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readiness_checks_live_rewrites_without_disclosing_names() {
+    use warren::rewrite::{RewriteRule, RewriteTarget};
+
+    let (a, b) = (tmpdir("ready-a"), tmpdir("ready-b"));
+    let (pa, pb) = (free_port(), free_port());
+    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    for (dir, name, port, peer) in [(&a, "a", pa, pb), (&b, "b", pb, pa)] {
+        write_node(dir, name, port, peer, "off");
+        std::fs::write(dir.join("cfg/other.token"), "other-admin").unwrap();
+        let shared = SHARED
+            .replace("3600", "5")
+            .replace("127.0.0.1:9", &upstream.local_addr().unwrap().to_string());
+        std::fs::write(dir.join("cfg/10-shared.jsonc"), shared).unwrap();
+        std::fs::write(
+            dir.join("cfg/20-extra.jsonc"),
+            r#"{
+            "upstream":{"dnssec_check":{"enabled":false}},
+            "api":{"tokens":[{"name":"other","role":"admin","secret":{"file":"other.token"}}]},
+            "rewrites":[{"name":"*.private.test","answer":"10.1.1.1","ttl":60}]
+        }"#,
+        )
+        .unwrap();
+    }
+    let a = start(&a).await;
+    let b = start(&b).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", b.http_addr.unwrap());
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/readiness"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let other = |path| {
+        client
+            .get(format!("{base}/api/v1/{path}"))
+            .bearer_auth("other-admin")
+    };
+    assert_eq!(other("cluster/parity").send().await.unwrap().status(), 403);
+    assert_eq!(other("readiness").send().await.unwrap().status(), 200);
+    let docker = a.resolver.rewrites().sink("docker");
+    let publish = |ip: &str, ttl| {
+        docker.publish(vec![RewriteRule {
+            pattern: "docker.private.test".into(),
+            target: RewriteTarget::Answer {
+                ips: vec![ip.parse().unwrap()],
+                ttl,
+            },
+            view: Default::default(),
+        }])
+    };
+    let wait = async |expected: &str| {
+        for _ in 0..140 {
+            let (code, body) = api(&b, "GET", "/readiness", None).await;
+            assert_eq!(code, 200);
+            if body["parity"]["status"] == expected {
+                assert!(!body.to_string().contains("private.test"));
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "no {expected}: {:?}",
+            api(&b, "GET", "/readiness", None).await
+        );
+    };
+    publish("10.1.1.2", 60);
+    let mismatch = wait("mismatch").await;
+    assert_eq!(mismatch["ready"], false);
+    assert_eq!(mismatch["parity"]["wildcards"], 1);
+    assert_eq!(mismatch["parity"]["peers"][0]["drift"], false);
+    publish("10.1.1.1", 90);
+    assert_eq!(wait("ttl_only").await["ready"], true);
+    a.providers
+        .failed("docker", &anyhow::anyhow!("private.test unreachable"));
+    publish("10.1.1.1", 60);
+    let report = wait("match").await;
+    assert_eq!(report["current"]["peers_unhealthy"], 1);
+    assert_eq!(report["ready"], false);
+    assert!(
+        report["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "rewrite_mismatch" && i["recovered_at_ms"].is_number())
+    );
+    assert!(
+        !api(&a, "GET", "/cluster/parity", None)
+            .await
+            .1
+            .to_string()
+            .contains("private.test")
+    );
+    assert_eq!(
+        upstream.recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

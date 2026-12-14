@@ -90,6 +90,8 @@
 
 <PageHeader title="Devices" sub={`${app.devices.length} known · ${app.devices.filter((d) => online(d.last_seen)).length} active in the last 10 minutes`}>
 	{#snippet actions()}
+		<a class="btn" href="/insights/workloads">Docker and blocked retries</a>
+		<a class="btn" href="/devices/conflicts">UniFi name conflicts</a>
 		<input class="input w-56" placeholder="filter name, IP, MAC" bind:value={filter} />
 	{/snippet}
 </PageHeader>

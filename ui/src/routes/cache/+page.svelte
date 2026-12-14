@@ -4,6 +4,8 @@
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import type { CachePage } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import { ResolutionSnapshot } from '#lib/resolution.svelte.ts';
+	import CacheDiagnostics from './CacheDiagnostics.svelte';
 
 	let data = $state<CachePage | null>(null);
 	let search = $state('');
@@ -17,8 +19,10 @@
 	let error = $state('');
 	let loadedAt = $state('');
 	const busy = $derived(loading || mutating);
+	const diagnostics = new ResolutionSnapshot();
 
 	async function load() {
+		void diagnostics.refresh();
 		loading = true;
 		error = '';
 		try {
@@ -85,6 +89,12 @@
 		{#if app.role === 'admin'}<button class="btn-danger" disabled={busy} onclick={clearAll}>Clear all</button>{/if}
 	{/snippet}
 </PageHeader>
+
+{#if diagnostics.data?.cache}
+	<CacheDiagnostics data={diagnostics.data.cache} />
+{:else if diagnostics.data !== undefined}
+	<p class="mb-4 text-xs text-muted">Cache diagnostics unavailable on this node.</p>
+{/if}
 
 <section class="card mb-4 border-l-4 border-l-cache" aria-label="Purge a hostname">
 	<div class="mb-3 flex flex-wrap items-center gap-2"><span class="chip bg-cache/15 text-cache">This node only</span><p class="text-sm text-muted">Other nodes, browsers and client DNS caches are unchanged.</p></div>

@@ -173,8 +173,11 @@ impl Tagger {
 
     /// `stats.system` match (client CIDR or name suffix).
     pub fn is_system(&self, client: std::net::IpAddr, name: &str) -> bool {
-        self.clients.iter().any(|n| n.contains(&client))
-            || self.domains.iter().any(|d| warren_config::in_zone(name, d))
+        self.clients.iter().any(|n| n.contains(&client)) || self.is_system_domain(name)
+    }
+
+    pub fn is_system_domain(&self, name: &str) -> bool {
+        self.domains.iter().any(|d| warren_config::in_zone(name, d))
     }
 
     pub fn tags(&self, client: std::net::IpAddr, name: &str) -> u32 {

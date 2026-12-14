@@ -10,6 +10,7 @@
 //!   PLUGINS.md; params/results are a stable JSON contract). `stats` also carries the
 //!   plugin counters below.
 //! - `search_leaks`: leaked `<fqdn>.<search suffix>` names and the clients sending them (tag bit 2).
+//! - `system_minutes`: per-minute counts and latency for aggregated system traffic.
 //! - `pairs`: distinct (client, qname) with counts over a window, for the impact simulator.
 //! - `status`: inserted / failed / pruned counters and the last error (no database access).
 //! - `prune`: run retention now.
@@ -27,6 +28,7 @@
 mod pg;
 mod query;
 mod rollup;
+mod system;
 
 use std::cell::RefCell;
 use std::net::IpAddr;
@@ -49,6 +51,15 @@ const SCHEMA: &str = r#"{
     "table": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$", "default": "warren_querylog" },
     "retention_days": { "type": "integer", "minimum": 0, "default": 30, "description": "Rows older than this are deleted on each rules.refresh tick. 0 = keep forever." },
     "rollup_retention_days": { "type": "integer", "minimum": 0, "default": 400, "description": "Hourly/daily rollups, first-seen pairs and upstream events older than this are deleted. Keep it longer than retention_days. 0 = keep forever." },
+    "system_logging": {
+      "type": "object", "additionalProperties": false,
+      "description": "Only applies to events tagged by stats.system. Sample and aggregate always retain errors and slow queries as raw rows.",
+      "properties": {
+        "mode": { "type": "string", "enum": ["all", "sample", "errors", "aggregate", "off"], "default": "all" },
+        "sample_percent": { "type": "integer", "minimum": 0, "maximum": 100, "default": 10 },
+        "slow_ms": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1000, "description": "Slow threshold (inclusive); 0 disables." }
+      }
+    },
     "create_table": { "type": "boolean", "default": true },
     "connect_timeout_ms": { "type": "integer", "minimum": 100, "default": 3000 },
     "sslmode": {
@@ -94,6 +105,8 @@ struct Cfg {
     user: String,
     #[serde(default = "d_table")]
     table: String,
+    #[serde(default)]
+    system_logging: system::Policy,
     #[serde(default = "d_ret")]
     retention_days: u32,
     #[serde(default = "d_rret")]
@@ -114,6 +127,9 @@ struct St {
     conn: Option<pg::Conn>,
     table_ready: bool,
     inserted: u64,
+    system_raw: u64,
+    system_skipped: u64,
+    system_aggregated: u64,
     failed: u64,
     pruned: u64,
     rollup_at_ms: i64,
@@ -130,26 +146,37 @@ fn valid_ident(t: &str) -> bool {
         && t.split('.').all(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
-/// Fast check: has the schema already been migrated to the current version?
-/// Avoids taking the DDL lock or running the v2 backfill `UPDATE ... WHERE result IS NULL`
-/// on every fresh `rules.refresh` WASM instance.
+fn table_exists(c: &mut pg::Conn, table: String) -> Result<bool, String> {
+    let r = c.query_params("SELECT to_regclass($1)::text", &[Some(table)])?;
+    Ok(r.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()).is_some())
+}
+
+/// Avoid taking the DDL lock or running the v2 backfill on every fresh `rules.refresh` instance.
 fn schema_current(c: &mut pg::Conn, table: &str) -> Result<bool, String> {
-    let r = c.query_params("SELECT to_regclass($1)::text", &[Some(format!("{table}_meta"))])?;
-    let exists = r.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()).is_some();
-    if !exists {
+    if !table_exists(c, format!("{table}_meta"))? {
         return Ok(false);
     }
     Ok(rollup::schema_version(c, table)?.is_some_and(|v| v >= rollup::SCHEMA_VERSION))
 }
 
-fn ensure_table(c: &mut pg::Conn, table: &str) -> Result<(), String> {
-    if schema_current(c, table)? {
+fn ensure_table(c: &mut pg::Conn, cfg: &Cfg) -> Result<(), String> {
+    let table = &cfg.table;
+    let aggregate = cfg.system_logging.mode == system::Mode::Aggregate;
+    if schema_current(c, table)? && (!aggregate || table_exists(c, format!("{table}_system_minutes"))?) {
         return Ok(());
     }
     // Several instances (log, events, control) may connect at once: serialize the
     // idempotent migration, since concurrent CREATE ... IF NOT EXISTS can still collide.
     c.query("SELECT pg_advisory_lock(7346217801)")?;
     let r = (|| -> Result<(), String> {
+        // Optional, independent of schema v3: existing installations can opt in later.
+        if aggregate {
+            c.query(&format!(
+                "CREATE TABLE IF NOT EXISTS {table}_system_minutes (
+                    ts timestamptz PRIMARY KEY, total bigint NOT NULL CHECK (total > 0),
+                    latency_sum_us bigint NOT NULL, latency_max_us bigint NOT NULL)"
+            ))?;
+        }
         if schema_current(c, table)? {
             return Ok(());
         }
@@ -190,7 +217,7 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
                 cfg.ssl_sni.as_deref(),
             )?;
             if cfg.create_table && !st.table_ready {
-                ensure_table(&mut c, &cfg.table)?;
+                ensure_table(&mut c, &cfg)?;
             }
             st.table_ready = true;
             st.conn = Some(c);
@@ -220,8 +247,16 @@ fn prune(st: &mut St) -> Result<u64, String> {
     if days == 0 {
         return Ok(0);
     }
-    let r = with_conn(st, |c, cfg| c.query(&format!("DELETE FROM {} WHERE ts < now() - interval '{days} days'", cfg.table)))?;
-    let n = r.tags.first().and_then(|t| t.strip_prefix("DELETE ")).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let r = with_conn(st, |c, cfg| {
+        let table = &cfg.table;
+        let cutoff = format!("ts < now() - interval '{days} days'");
+        let mut sql = format!("DELETE FROM {table} WHERE {cutoff}");
+        if cfg.system_logging.mode == system::Mode::Aggregate {
+            sql.push_str(&format!("; DELETE FROM {table}_system_minutes WHERE {cutoff}"));
+        }
+        c.query(&sql)
+    })?;
+    let n: u64 = r.tags.iter().filter_map(|t| t.strip_prefix("DELETE ")?.parse::<u64>().ok()).sum();
     st.pruned += n;
     Ok(n)
 }
@@ -263,6 +298,16 @@ impl Plugin for P {
         if !valid_ident(&cfg.table) {
             return Err(format!("invalid table name {:?}", cfg.table));
         }
+        if cfg.system_logging.sample_percent > 100 {
+            return Err("system_logging.sample_percent must be 0..100".into());
+        }
+        // PostgreSQL silently truncates each identifier at 63 bytes, risking collisions.
+        if cfg.system_logging.mode == system::Mode::Aggregate {
+            let derived = format!("{}_system_minutes", cfg.table);
+            if derived.split('.').any(|part| part.len() > 63) {
+                return Err(format!("schema or table name too long for {derived}"));
+            }
+        }
         // IP literal or host name; names resolve at connect time (net.resolve is not
         // available in init).
         let h = cfg.host.trim_start_matches('[').trim_end_matches(']');
@@ -275,6 +320,7 @@ impl Plugin for P {
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.conn = None;
+            s.table_ready = false;
             s.cfg = Some(cfg);
         });
         Ok(Filters::default())
@@ -285,27 +331,31 @@ impl Plugin for P {
     }
 
     fn log_batch_tagged(events: Vec<TaggedEvent>) -> Result<(), String> {
-        let events: Vec<(QueryEvent, u32)> = events.into_iter().map(|e| (e.event, e.tags)).collect();
         if events.is_empty() {
             return Ok(());
         }
         ST.with(|s| {
             let mut s = s.borrow_mut();
-            let n = events.len() as u64;
-            match with_conn(&mut s, |c, cfg| query::insert(c, &cfg.table, &events)) {
-                Ok(_) => {
-                    s.inserted += n;
-                    host::counter("rows_inserted", &[], n);
-                    Ok(())
-                }
-                Err(e) => {
-                    s.failed += n;
-                    s.last_error = Some(e.clone());
-                    s.conn = None;
-                    host::counter("rows_failed", &[], n);
-                    Err(e)
-                }
+            let policy = s.cfg.as_ref().ok_or("not initialized")?.system_logging;
+            let batch = system::Batch::new(events, policy);
+            let n = batch.raw_count() + batch.aggregated;
+            if n > 0
+                && let Err(e) = with_conn(&mut s, |c, cfg| batch.write(c, &cfg.table))
+            {
+                s.failed += n;
+                s.last_error = Some(e.clone());
+                s.conn = None;
+                host::counter("rows_failed", &[], n);
+                return Err(e);
             }
+            s.inserted += batch.raw_count();
+            s.system_raw += batch.system_raw;
+            s.system_skipped += batch.skipped;
+            s.system_aggregated += batch.aggregated;
+            if batch.raw_count() > 0 {
+                host::counter("rows_inserted", &[], batch.raw_count());
+            }
+            Ok(())
         })
     }
 
@@ -348,12 +398,19 @@ impl Plugin for P {
             let status = |s: &St| {
                 serde_json::json!({
                     "inserted": s.inserted, "failed": s.failed, "pruned": s.pruned,
+                    "system_raw": s.system_raw, "system_skipped": s.system_skipped, "system_aggregated": s.system_aggregated,
                     "connected": s.conn.is_some(), "last_error": s.last_error,
                 })
             };
             let now = host_now_ms();
             let v = match method.as_str() {
                 "status" => status(&s),
+                "system_minutes" => {
+                    if !s.cfg.as_ref().is_some_and(|cfg| cfg.system_logging.mode == system::Mode::Aggregate) {
+                        return Err("system_minutes requires system_logging.mode = aggregate".into());
+                    }
+                    with_conn(&mut s, |c, cfg| query::system_minutes(c, &cfg.table, &params, now))?
+                }
                 "stats" => {
                     let r = with_conn(&mut s, |c, cfg| query::stats(c, &cfg.table, &params, now));
                     let mut v = match r {
@@ -396,7 +453,7 @@ impl Plugin for P {
                     let n: u64 = r.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
                     serde_json::json!({ "rows": n })
                 }
-                m => return Err(format!("unknown method {m} (search, stats, client_summary, pairs, answer_ips, search_leaks, rule_hits, trends, upstreams, new_domains, status, prune, rollup, count)")),
+                m => return Err(format!("unknown method {m} (search, stats, system_minutes, client_summary, pairs, answer_ips, search_leaks, rule_hits, trends, upstreams, new_domains, status, prune, rollup, count)")),
             };
             Ok(v.to_string())
         })
@@ -412,6 +469,32 @@ fn host_now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_config_validation() {
+        use serde_json::json;
+        let init = |table: &str, policy| {
+            let cfg = json!({"host":"127.0.0.1", "db":"dns", "user":"warren", "table":table, "system_logging":policy});
+            P::init(cfg.to_string())
+        };
+        for policy in [
+            json!({"mode":"unknown"}),
+            json!({"sample_percent":101}),
+            json!({"sample_percent":-1}),
+            json!({"slow_ms":-1}),
+            json!({"slow_ms":1.5}),
+            json!({"slow_us":1}),
+        ] {
+            assert!(init("audit.qlog", policy.clone()).is_err(), "{policy}");
+        }
+        let aggregate = json!({"mode":"aggregate"});
+        for table in ["bad.name.table", "audit.q;drop", "audit.", &format!("{}.qlog", "s".repeat(64)), &"q".repeat(49)] {
+            assert!(init(table, aggregate.clone()).is_err(), "{table}");
+        }
+        // The opt-in suffix must not restrict old configurations.
+        assert!(init(&"q".repeat(49), json!({})).is_ok());
+        assert!(init(&format!("audit.{}", "q".repeat(48)), aggregate).is_ok());
+    }
 
     #[test]
     fn schema_declares_sslmode_and_ssl_sni() {

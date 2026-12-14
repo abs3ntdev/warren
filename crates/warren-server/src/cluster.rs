@@ -258,15 +258,21 @@ pub async fn run(
     server: std::sync::Arc<crate::server::Server>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let client = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default();
+    else {
+        tracing::error!("cluster checks disabled: HTTP client initialization failed");
+        return;
+    };
     let mut tracker = DriftTracker::default();
     loop {
+        let generation = server.reload_generation();
         let cfg = server.resolver.config();
         if !cfg.cluster.peers.is_empty() {
-            check_once_with(&client, &mut tracker, &cfg, Some(&server.sync)).await;
+            let states = check_once_with(&client, &mut tracker, &cfg, Some(&server.sync)).await;
+            server.check_parity(&client, &cfg, generation, states).await;
         }
         tokio::select! {
             _ = stop.changed() => return,

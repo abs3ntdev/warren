@@ -1,5 +1,7 @@
 //! Network listeners (UDP/TCP DNS, HTTP health), background jobs and lifecycle.
 
+mod resolution_metrics;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,6 +124,7 @@ pub struct Server {
     pub plugins: warren_plugins::PluginManager,
     /// Peer config sync (`cluster.sync`).
     pub sync: crate::config_sync::ConfigSync,
+    pub readiness: crate::readiness::Readiness,
     /// Built-in local query log ring buffer (`querylog`).
     pub querylog: Arc<warren_dns_data::querylog::LocalQueryLog>,
     /// Broadcast channel for authenticated SSE live events (`GET /api/v1/events`).
@@ -285,6 +288,7 @@ impl Server {
                 resolver.plugin_hot_set().clone(),
             ),
             sync: crate::config_sync::ConfigSync::new(config_path.clone()),
+            readiness: Default::default(),
             querylog,
             events_tx,
             acl,
@@ -308,6 +312,7 @@ impl Server {
         }
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
         tasks.spawn(zone_daemon(server.clone(), zone_rx, rx.clone()));
+        tasks.spawn(crate::readiness::run(server.clone(), rx.clone()));
         tasks.spawn(crate::cluster::run(server.clone(), rx.clone()));
         tasks.spawn(crate::config_sync::run(server.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
@@ -1782,7 +1787,9 @@ pub fn render_metrics_with(
         |o| {
             warren_upstream::score::board().render(o);
             warren_upstream::dnssec::render(o);
+            resolution_metrics::upstream(o, &warren_upstream::diagnostics());
             if let Some(r) = resolver {
+                resolution_metrics::cache(o, &r.cache_diagnostics());
                 if let Some(rec) = r.recursor() {
                     warren_upstream::recursor::render(o, &rec.snapshot());
                 }

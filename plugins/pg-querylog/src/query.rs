@@ -5,7 +5,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use warren_plugin_sdk::QueryEvent;
+use warren_plugin_sdk::TaggedEvent;
 
 use crate::pg::Conn;
 
@@ -102,13 +102,13 @@ fn s(v: impl ToString) -> Option<String> {
 }
 
 /// Insert a batch with parameterized multi-row INSERTs (chunked under the parameter limit).
-pub fn insert(c: &mut Conn, table: &str, events: &[(QueryEvent, u32)]) -> Result<(), String> {
+pub fn insert(c: &mut Conn, table: &str, events: &[TaggedEvent]) -> Result<(), String> {
     for chunk in events.chunks(MAX_PARAMS / INSERT_COLS) {
         let mut sql = format!(
             "INSERT INTO {table} (ts, client, qname, qtype, rcode, answer, decision, rule, client_group, latency_us, stage, action, result, upstream, tags) VALUES "
         );
         let mut params = Vec::with_capacity(chunk.len() * INSERT_COLS);
-        for (i, (e, tags)) in chunk.iter().enumerate() {
+        for (i, TaggedEvent { event: e, tags }) in chunk.iter().enumerate() {
             let b = i * INSERT_COLS;
             if i > 0 {
                 sql.push(',');
@@ -336,6 +336,38 @@ fn top(c: &mut Conn, table: &str, p: &[Option<String>], w: &str, column: &str, e
 
 fn default_since(r: Option<Time>, hours: i64, now_ms: i64) -> Time {
     r.unwrap_or(Time::Ms(now_ms - hours * 3_600_000))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct MinutesReq {
+    since: Option<Time>,
+    until: Option<Time>,
+    limit: Option<u32>,
+}
+
+pub fn system_minutes(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Value, String> {
+    let r: MinutesReq = parse_params(params)?;
+    let mut p = Params::default();
+    let since = p.time(&default_since(r.since, 24, now_ms));
+    let until = p.time(&r.until.unwrap_or(Time::Ms(now_ms)));
+    let limit = p.push(r.limit.unwrap_or(1440).clamp(1, 10_080).to_string());
+    let sql = format!(
+        "SELECT (extract(epoch FROM ts) * 1000)::bigint, total, latency_sum_us, latency_max_us,
+                round(latency_sum_us::numeric / total)::bigint
+         FROM {table}_system_minutes WHERE ts >= {since} AND ts < {until} ORDER BY ts DESC LIMIT {limit}::bigint"
+    );
+    let rows = c.query_params(&sql, &p.0)?.rows;
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "t": num(r, 0), "total": num(r, 1), "latency_sum_us": num(r, 2),
+                "latency_max_us": num(r, 3), "latency_avg_us": num(r, 4),
+            })
+        })
+        .collect();
+    Ok(json!({ "rows": rows }))
 }
 
 pub fn stats(c: &mut Conn, table: &str, params: &str, now_ms: i64) -> Result<Value, String> {

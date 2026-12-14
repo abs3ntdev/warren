@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use warren_config::{QNameMinimizationMode, RecursorConfig};
 
+use crate::diagnostics::RECURSIVE;
+
 /// Built-in IANA root server hints (`a..m.root-servers.net`, IPv4 + IPv6).
 pub const IANA_ROOT_HINTS: [IpAddr; 26] = [
     // a.root-servers.net
@@ -468,6 +470,7 @@ impl LocalRecursor {
     }
 
     fn record_answer_outcome(&self, msg: &Message) {
+        record_error_rcode(msg);
         if msg.metadata.authentic_data {
             self.stats.dnssec_secure.fetch_add(1, Ordering::Relaxed);
         } else if matches!(
@@ -605,6 +608,7 @@ impl LocalRecursor {
         if let Some(limiter) = &self.outbound_limiter
             && !limiter.try_acquire()
         {
+            RECURSIVE.rate_limited.fetch_add(1, Ordering::Relaxed);
             self.stats
                 .outbound_rate_limited
                 .fetch_add(1, Ordering::Relaxed);
@@ -636,10 +640,10 @@ impl LocalRecursor {
             std::borrow::Cow::Owned(owned)
         };
 
-        let (rec, validating) = if self.dnssec && cd {
-            (self.unchecked.as_ref().unwrap_or(&self.primary), false)
+        let rec = if self.dnssec && cd {
+            self.unchecked.as_ref().unwrap_or(&self.primary)
         } else {
-            (&self.primary, self.dnssec)
+            &self.primary
         };
 
         let deadline = Instant::now() + timeout;
@@ -652,6 +656,7 @@ impl LocalRecursor {
             Ok(res) => res,
             Err(_) => {
                 if record_stats {
+                    RECURSIVE.timeout.fetch_add(1, Ordering::Relaxed);
                     self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
                 }
                 return Err(anyhow!(
@@ -661,8 +666,26 @@ impl LocalRecursor {
             }
         };
 
+        self.finish_resolution(query, res, dnssec_ok, cd, deadline, record_stats)
+            .await
+    }
+
+    // Classify Hickory's typed results here, before errors become trace text.
+    // Count only terminal validation failures, after all permitted retries.
+    async fn finish_resolution(
+        &self,
+        query: std::borrow::Cow<'_, Query>,
+        res: Result<Message, RecursorError>,
+        dnssec_ok: bool,
+        cd: bool,
+        deadline: Instant,
+        record_stats: bool,
+    ) -> Result<Message> {
+        let validating = self.dnssec && !cd;
+        let rec = &self.primary;
         match res {
             Ok(msg) => {
+                let original_rcode = msg.metadata.response_code;
                 let out = finalize_positive(&query, msg, validating, cd);
                 if validating && out.metadata.response_code == ResponseCode::ServFail {
                     if let Some(unchecked) = &self.unchecked
@@ -672,6 +695,7 @@ impl LocalRecursor {
                         .await
                     {
                         if record_stats {
+                            record_error_rcode(&fallback);
                             self.stats
                                 .dnssec_ds_fallback
                                 .fetch_add(1, Ordering::Relaxed);
@@ -679,7 +703,7 @@ impl LocalRecursor {
                         return Ok(fallback);
                     }
                     if record_stats {
-                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                        self.record_bogus(original_rcode == ResponseCode::ServFail);
                     }
                     return Ok(out);
                 }
@@ -711,6 +735,7 @@ impl LocalRecursor {
                         .await
                     {
                         if record_stats {
+                            record_error_rcode(&fallback);
                             self.stats
                                 .dnssec_ds_fallback
                                 .fetch_add(1, Ordering::Relaxed);
@@ -718,7 +743,7 @@ impl LocalRecursor {
                         return Ok(fallback);
                     }
                     if record_stats {
-                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                        self.record_bogus(false);
                     }
                     return Ok(out);
                 }
@@ -745,6 +770,7 @@ impl LocalRecursor {
                         .await
                     {
                         if record_stats {
+                            record_error_rcode(&fallback);
                             self.stats
                                 .dnssec_ds_fallback
                                 .fetch_add(1, Ordering::Relaxed);
@@ -752,7 +778,7 @@ impl LocalRecursor {
                         return Ok(fallback);
                     }
                     if record_stats {
-                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                        self.record_bogus(nr.response_code == ResponseCode::ServFail);
                     }
                     return Ok(out);
                 }
@@ -784,6 +810,7 @@ impl LocalRecursor {
                         .await
                     {
                         if record_stats {
+                            record_error_rcode(&fallback);
                             self.stats
                                 .dnssec_ds_fallback
                                 .fetch_add(1, Ordering::Relaxed);
@@ -791,7 +818,7 @@ impl LocalRecursor {
                         return Ok(fallback);
                     }
                     if record_stats {
-                        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                        self.record_bogus(false);
                     }
                     return Ok(empty_response(&query, ResponseCode::ServFail, cd));
                 }
@@ -819,6 +846,7 @@ impl LocalRecursor {
                             .await
                 {
                     if record_stats {
+                        record_error_rcode(&fallback);
                         self.stats
                             .dnssec_ds_fallback
                             .fetch_add(1, Ordering::Relaxed);
@@ -826,7 +854,7 @@ impl LocalRecursor {
                     return Ok(fallback);
                 }
                 if record_stats {
-                    self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                    self.record_bogus(false);
                 }
                 Ok(empty_response(&query, ResponseCode::ServFail, cd))
             }
@@ -842,10 +870,52 @@ impl LocalRecursor {
             Err(e) => {
                 if record_stats {
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    let counter = match &e {
+                        RecursorError::Timeout | RecursorError::Net(NetError::Timeout) => {
+                            &RECURSIVE.timeout
+                        }
+                        RecursorError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            &RECURSIVE.timeout
+                        }
+                        RecursorError::Net(NetError::Io(e))
+                            if e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            &RECURSIVE.timeout
+                        }
+                        RecursorError::QueryBudgetExceeded
+                        | RecursorError::RecursionLimitExceeded { .. }
+                        | RecursorError::MaxRecordLimitExceeded { .. } => &RECURSIVE.limit,
+                        RecursorError::Net(NetError::Dns(DnsError::ResponseCode(_))) => {
+                            &RECURSIVE.rcode
+                        }
+                        RecursorError::Net(_) | RecursorError::Io(_) => &RECURSIVE.transport,
+                        _ => &RECURSIVE.other,
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(anyhow!("recursive resolution failed: {e}"))
             }
         }
+    }
+
+    fn record_bogus(&self, already_servfail: bool) {
+        self.stats.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+        // Preserve the existing bogus stat, but distinguish wire SERVFAILs
+        // from SERVFAILs generated by the validator in diagnostics.
+        if already_servfail {
+            RECURSIVE.rcode.fetch_add(1, Ordering::Relaxed);
+        } else {
+            RECURSIVE.validation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn record_error_rcode(msg: &Message) {
+    if !matches!(
+        msg.metadata.response_code,
+        ResponseCode::NoError | ResponseCode::NXDomain
+    ) {
+        RECURSIVE.rcode.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2271,6 +2341,7 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         let q = Query::query(Name::from_ascii("example.test.").unwrap(), RecordType::A);
 
         // First 2 queries pass the QPS guard and time out at hickory (Duration::ZERO).
+        let before = crate::diagnostics();
         let e1 = rec
             .query(&q, false, false, Duration::ZERO)
             .await
@@ -2311,6 +2382,55 @@ A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4
         assert_eq!(snap.queries_total, 2);
         assert_eq!(snap.timeouts, 2);
         assert_eq!(snap.outbound_rate_limited, 2);
+        let after = crate::diagnostics();
+        for reason in ["timeout", "rate_limited"] {
+            assert!(
+                after["recursive"][reason].as_u64().unwrap()
+                    >= before["recursive"][reason].as_u64().unwrap() + 2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_error_diagnostics_preserve_dnssec_servfail_and_hard_errors() {
+        let cfg = RecursorConfig {
+            dnssec: true,
+            ipv4_only: true,
+            ..Default::default()
+        };
+        let rec =
+            LocalRecursor::with_roots(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &cfg, true).unwrap();
+        let q = Query::query(Name::from_ascii("broken.test.").unwrap(), RecordType::A);
+        for (error, reason) in [
+            (
+                RecursorError::Net(NetError::Dns(DnsError::DnssecBogus)),
+                "validation",
+            ),
+            (RecursorError::QueryBudgetExceeded, "limit"),
+            (RecursorError::Net(NetError::NoConnections), "transport"),
+            (RecursorError::Net(NetError::Timeout), "timeout"),
+        ] {
+            let before = crate::diagnostics()["recursive"][reason].as_u64().unwrap();
+            // An expired deadline precludes any DS retry traffic.
+            let result = rec
+                .finish_resolution(
+                    std::borrow::Cow::Borrowed(&q),
+                    Err(error),
+                    true,
+                    false,
+                    Instant::now(),
+                    true,
+                )
+                .await;
+            if reason == "validation" {
+                let msg = result.unwrap();
+                assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
+                assert!(!msg.metadata.authentic_data);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(crate::diagnostics()["recursive"][reason].as_u64().unwrap() > before);
+        }
     }
 
     #[tokio::test]

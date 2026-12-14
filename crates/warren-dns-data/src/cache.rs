@@ -300,6 +300,8 @@ pub struct CacheHit {
     pub remaining: u32,
     /// Elapsed seconds since insertion (subtracted from stored RR TTLs when fresh/prefetch).
     pub age: u32,
+    /// Seconds beyond the original TTL, not the replacement answer TTL.
+    pub stale_age_secs: u64,
     stored: Arc<Message>,
     wire: Arc<Wire>,
     pub info: Arc<AnswerInfo>,
@@ -401,6 +403,7 @@ pub struct Cache {
     hits: AtomicU64,
     stale_hits: AtomicU64,
     misses: AtomicU64,
+    pub predictions: predict::Feedback,
     save_lock: Mutex<()>,
 }
 
@@ -617,6 +620,7 @@ impl Cache {
             hits: AtomicU64::new(0),
             stale_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            predictions: Default::default(),
             save_lock: Mutex::new(()),
         }
     }
@@ -784,12 +788,17 @@ impl Cache {
         };
         let message = Arc::new(m);
         let wire = Arc::new(wire);
+        let stored_at = now();
+        if predicted {
+            self.predictions
+                .insert(&key, &message, stored_at + u64::from(entry_ttl));
+        }
         self.inner.insert(
             key,
             Entry {
                 message: Arc::clone(&message),
                 wire: Arc::clone(&wire),
-                stored_at: now(),
+                stored_at,
                 ttl: entry_ttl,
                 info: Arc::clone(&info),
                 verdict,
@@ -800,6 +809,7 @@ impl Cache {
             freshness: Freshness::Fresh,
             remaining: entry_ttl,
             age: 0,
+            stale_age_secs: 0,
             stored: message,
             wire,
             info,
@@ -887,6 +897,7 @@ impl Cache {
             freshness,
             remaining,
             age: age.min(u32::MAX as u64) as u32,
+            stale_age_secs: age.saturating_sub(ttl),
             stored: e.message,
             wire: e.wire,
             info: e.info,
@@ -1167,15 +1178,34 @@ mod tests {
         };
         let c = Cache::new(&cfg);
         c.insert("k".into(), &msg(60));
-        let t = now();
+        let t = c.inner.peek("k").unwrap().stored_at;
         assert_eq!(c.get_at("k", t).unwrap().freshness, Freshness::Fresh);
         let p = c.get_at("k", t + 55).unwrap();
         assert_eq!(p.freshness, Freshness::Prefetch);
         assert!(p.message().answers[0].ttl <= 5);
         let s = c.get_at("k", t + 100).unwrap();
         assert_eq!(s.freshness, Freshness::Stale);
+        assert_eq!(s.stale_age_secs, 40);
         assert_eq!(s.message().answers[0].ttl, 30);
         assert!(c.get_at("k", t + 200).is_none());
+    }
+
+    #[test]
+    fn unused_predictions_count_once_and_lose_priority_until_a_hit() {
+        let c = Cache::new(&CacheConfig::default());
+        let fill = || c.insert_origin("cold".into(), &msg(60), Arc::default(), None, true);
+        fill();
+        fill();
+        fill();
+        assert_eq!(c.predictions.totals(), (0, 2));
+        assert!(c.predictions.score("cold", 8) < c.predictions.score("new", 4));
+        c.predictions.served("cold", &c.get("cold").unwrap());
+        fill();
+        assert_eq!(c.predictions.score("cold", 8), 8);
+        assert_eq!(c.predictions.totals(), (1, 2));
+        c.clear();
+        assert_eq!(c.predictions.totals(), (1, 3));
+        assert_eq!(c.predictions.totals(), (1, 3));
     }
 
     /// The patched wire answer decodes to exactly `message()` with the new ID/RD, including

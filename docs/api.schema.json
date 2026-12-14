@@ -4017,7 +4017,7 @@
         },
         "max_qps": {
           "default": 20,
-          "description": "Maximum predictive upstream refreshes per second.",
+          "description": "Maximum predictive upstream refreshes per second. BACKUP is capped at one per\nsecond, including peer hints. FAULT and STOP suspend prediction.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -4029,6 +4029,10 @@
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
+        },
+        "share_popularity": {
+          "description": "Opt in on both peers to share up to 10 popular default-route A/AAAA names\nfrom MASTER to BACKUP over authenticated parity checks. Use trusted, encrypted links.\nExcludes stats.system and querylog exclusions. No clients, answers or routes are sent.",
+          "type": "boolean"
         }
       },
       "type": "object"

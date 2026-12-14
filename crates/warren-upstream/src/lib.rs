@@ -1,6 +1,7 @@
 //! Upstream DNS transports (UDP, TCP, DoT, DoH) and parallel racing.
 
 pub(crate) mod bootstrap;
+mod diagnostics;
 pub mod dnscrypt_catalog;
 pub mod dnssec;
 mod doh;
@@ -12,6 +13,7 @@ pub mod recursor;
 pub mod score;
 pub mod stamp;
 
+pub use diagnostics::{FailureReason, diagnostics};
 pub use stamp::{DnscryptProbeResult, DnscryptUpstreamStatus, StampInfo};
 
 use std::collections::HashMap;
@@ -890,9 +892,8 @@ fn classify_response(resp: &Message) -> AnswerClass {
 }
 
 enum RacerOutcome {
-    Clean(Message),
+    Clean(Message, Duration),
     ServFail(Message),
-    RefusedOrError(hickory_proto::op::ResponseCode),
     Err(anyhow::Error),
 }
 
@@ -961,7 +962,7 @@ async fn query_one(
                     if let Some(g) = probe_guard.as_mut() {
                         g.disarm();
                     }
-                    RacerOutcome::Clean(resp)
+                    RacerOutcome::Clean(resp, elapsed)
                 }
                 AnswerClass::ServFail => {
                     // Do not reward SERVFAIL as a fast healthy answer; probe_guard
@@ -975,7 +976,12 @@ async fn query_one(
                     if let Some(g) = probe_guard.as_mut() {
                         g.disarm();
                     }
-                    RacerOutcome::RefusedOrError(rc)
+                    let reason = if rc == hickory_proto::op::ResponseCode::Refused {
+                        FailureReason::Refused
+                    } else {
+                        FailureReason::Protocol
+                    };
+                    RacerOutcome::Err(reason.error(format!("{label}: upstream answered {rc}")))
                 }
             }
         }
@@ -998,7 +1004,15 @@ async fn query_one(
                 label.to_string(),
                 e.to_string(),
             );
-            RacerOutcome::Err(anyhow!("{label}: {e}"))
+            let reason = if e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            {
+                FailureReason::Timeout
+            } else {
+                FailureReason::Transport
+            };
+            RacerOutcome::Err(reason.error(format!("{label}: {e}")))
         }
         Err(_) | Ok(Err(_)) => {
             failures::log().record(
@@ -1019,7 +1033,7 @@ async fn query_one(
                 label.to_string(),
                 "timeout",
             );
-            RacerOutcome::Err(anyhow!("{label}: timeout"))
+            RacerOutcome::Err(FailureReason::Timeout.error(format!("{label}: timeout")))
         }
     }
 }
@@ -1076,16 +1090,15 @@ async fn race_with(
         let mut last_err = None;
         for (i, mut probe_guard) in chosen {
             let label = upstreams[i].label_arc();
+            let cost = diagnostics::attempt(&label);
             match query_one(&upstreams[i], &label, req, timeout, &cfg, &mut probe_guard).await {
-                RacerOutcome::Clean(msg) => {
+                RacerOutcome::Clean(msg, elapsed) => {
+                    cost.win(elapsed);
                     resolve_upstreams_alert(upstreams);
                     return Ok((msg, label.to_string()));
                 }
                 RacerOutcome::ServFail(msg) => {
                     servfail_resp = Some((msg, label));
-                }
-                RacerOutcome::RefusedOrError(rc) => {
-                    last_err = Some(anyhow!("{label}: upstream answered {rc}"));
                 }
                 RacerOutcome::Err(e) => last_err = Some(e),
             }
@@ -1116,13 +1129,18 @@ async fn race_with(
     if chosen.len() == 1 && !sample {
         let (i, mut probe_guard) = chosen.into_iter().next().unwrap();
         let label = upstreams[i].label_arc();
+        let cost = diagnostics::attempt(&label);
         let err = match query_one(&upstreams[i], &label, req, timeout, &cfg, &mut probe_guard).await
         {
-            RacerOutcome::Clean(msg) | RacerOutcome::ServFail(msg) => {
+            RacerOutcome::Clean(msg, elapsed) => {
+                cost.win(elapsed);
                 resolve_upstreams_alert(upstreams);
                 return Ok((msg, label.to_string()));
             }
-            RacerOutcome::RefusedOrError(rc) => anyhow!("{label}: upstream answered {rc}"),
+            RacerOutcome::ServFail(msg) => {
+                resolve_upstreams_alert(upstreams);
+                return Ok((msg, label.to_string()));
+            }
             RacerOutcome::Err(e) => e,
         };
         let set = format_upstream_set(upstreams);
@@ -1135,26 +1153,28 @@ async fn race_with(
         return Err(err);
     }
     let req_arc = Arc::new(req.clone());
-    let mut tasks: tokio::task::JoinSet<(Arc<str>, RacerOutcome)> = tokio::task::JoinSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
     for (i, mut probe_guard) in chosen {
         let u = upstreams[i].clone();
         let label = u.label_arc();
+        let cost = diagnostics::attempt(&label);
         let req = Arc::clone(&req_arc);
         let cfg = Arc::clone(&cfg);
         tasks.spawn(async move {
             let outcome = query_one(&u, &label, &req, timeout, &cfg, &mut probe_guard).await;
-            (label, outcome)
+            (label, cost, outcome)
         });
     }
     let mut sigs: Vec<(String, score::Signature)> = vec![];
     let mut servfail_resp: Option<(Message, Arc<str>)> = None;
     let mut last_err = None;
     while let Some(joined) = tasks.join_next().await {
-        let Ok((label, outcome)) = joined else {
+        let Ok((label, cost, outcome)) = joined else {
             continue;
         };
         match outcome {
-            RacerOutcome::Clean(msg) => {
+            RacerOutcome::Clean(msg, elapsed) => {
+                cost.win(elapsed);
                 resolve_upstreams_alert(upstreams);
                 if sample {
                     sigs.push((label.to_string(), score::Signature::of(&msg)));
@@ -1165,7 +1185,7 @@ async fn race_with(
                         .unwrap_or_default();
                     tokio::spawn(async move {
                         while let Some(res) = tasks.join_next().await {
-                            if let Ok((l, RacerOutcome::Clean(m))) = res {
+                            if let Ok((l, _, RacerOutcome::Clean(m, _))) = res {
                                 sigs.push((l.to_string(), score::Signature::of(&m)));
                             }
                         }
@@ -1180,9 +1200,6 @@ async fn race_with(
                 if servfail_resp.is_none() {
                     servfail_resp = Some((msg, label));
                 }
-            }
-            RacerOutcome::RefusedOrError(rc) => {
-                last_err = Some(anyhow!("{label}: upstream answered {rc}"));
             }
             RacerOutcome::Err(e) => last_err = Some(e),
         }
@@ -1381,11 +1398,27 @@ mod tests {
         assert_eq!(m.answers.len(), 1);
         for _ in 0..100 {
             if score::board().rows(&[bad.label()])[0].divergences > before {
+                assert_eq!(
+                    ups.iter()
+                        .map(|u| efficiency(u)["wins"].as_u64().unwrap())
+                        .sum::<u64>(),
+                    1
+                );
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("divergence not recorded");
+    }
+
+    fn efficiency(u: &Upstream) -> serde_json::Value {
+        diagnostics()["efficiency"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["upstream"] == u.label_str())
+            .cloned()
+            .unwrap_or_default()
     }
 
     #[tokio::test]
@@ -1416,6 +1449,10 @@ mod tests {
         );
 
         // Two direct timeouts eject the dead upstream.
+        let loser = efficiency(&dead);
+        assert_eq!(loser["attempts"], 1);
+        assert_eq!(loser["wins"], 0);
+        assert_eq!(loser["win_ms"], 0.0);
         for id in 0..2 {
             assert!(
                 race_with(
@@ -1446,6 +1483,8 @@ mod tests {
         assert_eq!(label, good.label());
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(score::board().rows(&[dead.label()])[0].failures, failures);
+        assert_eq!(efficiency(&dead)["attempts"], 3);
+        assert_eq!(efficiency(&good)["wins"], 2);
     }
 
     #[tokio::test]
@@ -1702,6 +1741,8 @@ mod tests {
         .unwrap();
         assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
         assert_eq!(winner, good1.label());
+        assert!(efficiency(&good1)["win_ms"].as_f64().unwrap() >= 15.0);
+        assert!(efficiency(&good2).is_null());
         assert_eq!(
             score::board().rows(&[good2.label()])[0].queries,
             before2,
@@ -1732,6 +1773,7 @@ mod tests {
         .unwrap();
         assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(winner, servfail2.label());
+        assert_eq!(efficiency(&servfail2)["wins"], 0);
     }
 
     #[test]

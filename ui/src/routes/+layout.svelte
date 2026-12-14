@@ -2,6 +2,7 @@
 	import '../app.css';
 	import type { Component } from 'svelte';
 	import {
+		Activity,
 		Archive,
 		ArrowLeftRight,
 		Blocks,
@@ -63,6 +64,7 @@
 				{ href: '/querylog', label: 'Query log', icon: ScrollText },
 				{ href: '/trends', label: 'Trends', icon: TrendingUp },
 				{ href: '/topology', label: 'Topology', icon: Network },
+				{ href: '/readiness', label: 'Readiness', icon: Activity },
 				{ href: '/insights/new-domains', label: 'New domains', icon: Sparkles },
 				{ href: '/insights/search-leaks', label: 'Search leaks', icon: ShieldExclamationPoint }
 			]

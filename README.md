@@ -6,7 +6,7 @@
 
 - **Resolution & Caching**
   - Forwarding over UDP, TCP, DoT (`tls://`), DoH (`https://`), HTTP/3 (`h3://`), DoQ (`quic://`), and `sdns://` stamps with `race_all`, `fastest_n`, and `strict_order` routing, EWMA health scoring, circuit breakers, and optional fallback servers.
-  - Native iterative recursive resolver (`upstream.mode: "recursive"`) from IANA root hints with strict QNAME minimization, local cryptographic DNSSEC validation, IPv4-only auto-detection, and root/TLD priming.
+  - Native iterative recursive resolver (`upstream.mode: "recursive"`) from IANA root hints with configurable QNAME minimization (relaxed by default), local cryptographic DNSSEC validation, IPv4-only auto-detection, and root/TLD priming.
   - In-memory cache with RFC 8767 serve-stale, background prefetch, optional hour-of-week predictive prefetch, and disk persistence (`cache.bin`).
 - **Authoritative DNS**
   - `primary`, `secondary`, and `stub` zones defined inline in JSONC or loaded from BIND master zone files.
@@ -108,6 +108,16 @@ Verify DNS resolution and health:
 dig @127.0.0.1 example.com
 curl -s http://127.0.0.1:8053/health
 ```
+
+## Diagnostics in the Web UI
+
+- **DNS → Upstreams** compares attempts (including cancelled races) with wins. Recursive failures occur before fallback, so they need not cause a final SERVFAIL. In **Topology**, select **Upstreams** (or **Resolution** in recursive mode) for the final count since start.
+- **DNS → Cache** shows stale age, refresh outcomes and predictive hits. Top stale names are approximate since reload and require `querylog.enabled` with `anonymize_client_ip` off. They exclude `stats.system` and query-log exclusions and never appear in `/metrics`.
+- **Observe → Readiness** shows passive health samples, rewrite parity and recent incidents. It neither probes DNS nor moves the VIP. Standby popularity sharing is off by default.
+- **Devices → Docker and blocked retries** (or **Blocked retries** on a client) groups the last hour of available history by IP and name. Repeats don't prove retries. Current Docker mappings can't identify the sender behind shared NAT.
+- **Devices → UniFi name conflicts** compares claims from the `devices` plugin (`unifi.records`) with rewrites. Read-only users need `devices:names` and `devices:unifi` in `api.read_methods` to see this inventory. Admins can add a static alias or pin an address across views. Neither follows DHCP or clears the UniFi conflict.
+
+**Keep pg-querylog unchanged:** omit `config.system_logging` in the plugin. The default `all` writes every event it receives, including system traffic hidden in the UI. [Other modes](PLUGINS.md#system-query-logging) are opt-in. See [rolling upgrades](deploy/README.md#rolling-upgrade) and the [implementation walkthrough](specs/warren-diagnostics.md).
 
 ## CLI Quick Reference
 

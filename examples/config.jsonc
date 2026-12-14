@@ -72,7 +72,15 @@
     "persist_interval_secs": 300,
     // Predictive prefetch: learn hour-of-week popularity (top max_names) and refresh names
     // expected now or in the next hour before they expire. Off by default.
-    // "predictive": { "enabled": true, "max_names": 5000, "max_qps": 20, "lead_secs": 300, "min_count": 3 },
+    // BACKUP caps predictions at 1/s; FAULT and STOP suspend them. Excludes stats.system
+    // and querylog exclusions. Stale names only appear with non-anonymized query logging.
+    // Optional share_popularity requires prediction and explicit opt-in on both nodes,
+    // matching config and rewrite parity, and a trusted peer admin token. Use encrypted
+    // links: a token holder can request up to 10 popular public A/AAAA names from MASTER
+    // (no client IDs, routes or answers). BACKUP warms at most one cold name per check
+    // via its own default route. No ECS, views, hot hooks or group pools. Client CIDR
+    // exclusions apply at source only; keep them aligned. Exclude sensitive suffixes.
+    // "predictive": { "enabled": true, "max_names": 5000, "max_qps": 20, "lead_secs": 300, "min_count": 3, "share_popularity": false },
   },
   "rebinding": {
     "enabled": true,

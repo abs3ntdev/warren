@@ -33,11 +33,14 @@ use warren_dns_data::rewrite::{
 };
 use warren_dns_data::temp_rules::{TempAction, TempRules};
 use warren_observability::events::{Inline, LogRecord, Transport};
-use warren_upstream::{self as upstream, Upstream};
+use warren_upstream::{self as upstream, FailureReason, Upstream};
 use warren_zones::tsig::TsigStore;
 use warren_zones::{ZoneData, ZoneResolution, ZoneStore};
 pub use warren_zones::{ZoneEvent, ZoneSyncStatus};
 
+mod cache_diagnostics;
+mod popularity;
+pub use popularity::WarmHint;
 pub mod contract_test;
 
 pub use warren_observability::events::{Stage, TAG_WOULD_BLOCK, Trace, TraceStep};
@@ -102,7 +105,8 @@ pub(crate) struct Fetched {
     info: Arc<warren_dns_data::cache::AnswerInfo>,
     verdict: Option<(u64, u64)>,
 }
-type Flight = std::result::Result<Arc<Fetched>, Arc<str>>;
+type FetchError = (FailureReason, Arc<str>);
+type Flight = std::result::Result<Arc<Fetched>, FetchError>;
 
 /// Whether the client set the EDNS DNSSEC OK bit.
 fn dnssec_ok(req: &Message) -> bool {
@@ -541,6 +545,10 @@ struct Runtime {
     /// Queued observations and learned routes retire with their cache, even
     /// when an old query records its observation after the reload.
     predictor: Arc<Predictor<PredictCtx>>,
+    counters: Arc<cache_diagnostics::Counters>,
+    stale_names: Mutex<HashMap<String, u64>>,
+    privacy: warren_dns_data::querylog::PrivacyFilter,
+    tagger: warren_dns_data::log_sinks::Tagger,
     /// Resolution-affecting policy fingerprint used for cache isolation across reloads/restarts.
     pub policy_hash: u64,
     /// Monotonic runtime generation bumped on every `reload` to isolate singleflight keys.
@@ -654,10 +662,25 @@ impl Runtime {
             cfg: cfg.clone(),
             cache: reuse_cache
                 .map_or_else(|| Arc::new(Cache::new(&cfg.cache)), |rt| rt.cache.clone()),
-            predictor: reuse_cache.map_or_else(
-                || Arc::new(Predictor::new(cfg.cache.predictive.max_names)),
-                |rt| rt.predictor.clone(),
-            ),
+            counters: reuse_cache
+                .map(|rt| rt.counters.clone())
+                .unwrap_or_default(),
+            stale_names: Default::default(),
+            privacy: warren_dns_data::querylog::PrivacyFilter::from_config(&cfg.querylog),
+            tagger: warren_dns_data::log_sinks::Tagger::new(cfg),
+            // No client identities are retained, so exclusions cannot be applied retroactively.
+            predictor: reuse_cache
+                .filter(|rt| {
+                    rt.cfg.stats.system == cfg.stats.system
+                        && rt.cfg.querylog == cfg.querylog
+                        && rt.cfg.cache.predictive.share_popularity
+                            == cfg.cache.predictive.share_popularity
+                        && rt.cfg.cache.predictive.enabled == cfg.cache.predictive.enabled
+                })
+                .map_or_else(
+                    || Arc::new(Predictor::new(cfg.cache.predictive.max_names)),
+                    |rt| rt.predictor.clone(),
+                ),
             policy_hash,
             generation,
             nsid_bytes: cfg
@@ -729,6 +752,7 @@ struct Inner {
     top: TopNames,
     /// Predictive prefetch loop started (lazily, on the first recorded query).
     predictor_started: std::sync::atomic::AtomicBool,
+    standby_limit: warren_dns_data::cache::predict::RateLimit,
     /// Sandbox resolvers (used by `diff`) never cache, prefetch, count or emit metrics.
     sandbox: bool,
     /// Hot-hook plugins (empty for sandboxes: `diff` never runs plugins).
@@ -783,6 +807,34 @@ fn soa_record(zone: &Name, ttl: u32) -> Record {
         LazyLock::new(|| Name::from_ascii("hostmaster.warren.invalid.").unwrap());
     let soa = SOA::new(MNAME.clone(), RNAME.clone(), 1, 3600, 600, 86400, ttl);
     Record::from_rdata(zone.clone(), ttl, RData::SOA(soa))
+}
+
+/// Stable action keys for traces, metrics and query logs. Display strings are
+/// human-readable descriptions, not DNS mnemonics. Bound unassigned wire codes.
+fn rcode_action(rcode: ResponseCode) -> &'static str {
+    match rcode {
+        ResponseCode::NoError => "noerror",
+        ResponseCode::FormErr => "formerr",
+        ResponseCode::ServFail => "servfail",
+        ResponseCode::NXDomain => "nxdomain",
+        ResponseCode::NotImp => "notimp",
+        ResponseCode::Refused => "refused",
+        ResponseCode::YXDomain => "yxdomain",
+        ResponseCode::YXRRSet => "yxrrset",
+        ResponseCode::NXRRSet => "nxrrset",
+        ResponseCode::NotAuth => "notauth",
+        ResponseCode::NotZone => "notzone",
+        ResponseCode::BADVERS => "badvers",
+        ResponseCode::BADSIG => "badsig",
+        ResponseCode::BADKEY => "badkey",
+        ResponseCode::BADTIME => "badtime",
+        ResponseCode::BADMODE => "badmode",
+        ResponseCode::BADNAME => "badname",
+        ResponseCode::BADALG => "badalg",
+        ResponseCode::BADTRUNC => "badtrunc",
+        ResponseCode::BADCOOKIE => "badcookie",
+        ResponseCode::Unknown(_) => "unknown",
+    }
 }
 
 /// Build a response skeleton for `req` (id, opcode, RD, queries, RA).
@@ -904,6 +956,7 @@ impl Resolver {
                 rewrites,
                 top: Default::default(),
                 predictor_started: Default::default(),
+                standby_limit: warren_dns_data::cache::predict::RateLimit::new(1),
                 sandbox: false,
                 hot: Default::default(),
                 ratelimit: Default::default(),
@@ -1253,6 +1306,7 @@ impl Resolver {
                 rewrites,
                 top: Default::default(),
                 predictor_started: Default::default(),
+                standby_limit: warren_dns_data::cache::predict::RateLimit::new(1),
                 sandbox: true,
                 hot: Default::default(),
                 ratelimit: Default::default(),
@@ -1672,10 +1726,6 @@ impl Resolver {
                 SyncInternal::PreHit { cache_ptr, hit }
             };
         }
-        if hit.predicted {
-            warren_dns_data::cache::predict::HITS
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         if filter
             && let Some((gi, _)) = group
             && let Some(b) = blocker.check_answer_idx(gi, &hit.info, hit.verdict)
@@ -1695,6 +1745,9 @@ impl Resolver {
         }
 
         // Fresh cache hit! Record TopNames, metrics, optional log, and emit patched wire bytes.
+        if hit.predicted && !self.inner.sandbox {
+            key_parts.with_str(|k| rt.cache.predictions.served(k, &hit));
+        }
         if !self.inner.sandbox {
             self.inner.top.record_code(name, qtype_code, norm_client);
         }
@@ -2364,7 +2417,7 @@ impl Resolver {
                     let rc = <ResponseCode as From<u16>>::from(c);
                     meta.decide_if::<TRACE>(
                         Stage::Plugin,
-                        &rc.to_string().to_lowercase(),
+                        rcode_action(rc),
                         || Some(plugin_rule(p.name(), FILTER)),
                         || None,
                     );
@@ -2509,7 +2562,10 @@ impl Resolver {
                         Ok(m) => {
                             meta.decide_if::<TRACE>(
                                 Stage::Plugin,
-                                "answer",
+                                match m.metadata.response_code {
+                                    ResponseCode::NoError => "answer",
+                                    rc => rcode_action(rc),
+                                },
                                 || Some(plugin_rule(p.name(), RESOLVE)),
                                 || {
                                     Some(
@@ -2852,7 +2908,7 @@ impl Resolver {
                 }
                 meta.decide_if::<TRACE>(
                     Stage::Authoritative,
-                    &outcome.rcode.to_string().to_lowercase(),
+                    rcode_action(outcome.rcode),
                     || outcome.zone.as_deref().map(|z| format!("update:{z}")),
                     || outcome.new_serial.map(|s| format!("serial {s}")),
                 );
@@ -2874,7 +2930,7 @@ impl Resolver {
                 }
                 meta.decide_if::<TRACE>(
                     Stage::Authoritative,
-                    &outcome.rcode.to_string().to_lowercase(),
+                    rcode_action(outcome.rcode),
                     || outcome.wake_zone.as_deref().map(|z| format!("notify:{z}")),
                     || None,
                 );
@@ -2966,16 +3022,11 @@ impl Resolver {
                     e.set_dnssec_ok(dnssec_ok(req));
                     message.set_edns(e);
                 }
-                let decision_owned;
                 let decision = match message.metadata.response_code {
                     ResponseCode::NoError if !message.answers.is_empty() => "answer",
                     ResponseCode::NoError if !message.metadata.authoritative => "referral",
                     ResponseCode::NoError => "nodata",
-                    ResponseCode::NXDomain => "nxdomain",
-                    rc => {
-                        decision_owned = rc.to_string().to_lowercase();
-                        &decision_owned
-                    }
+                    rc => rcode_action(rc),
                 };
                 meta.decide_if::<TRACE>(
                     Stage::Authoritative,
@@ -3416,10 +3467,12 @@ impl Resolver {
             ecs: ecs.and_then(|(net, derived)| derived.then_some(net)),
         };
         if rt.cfg.cache.predictive.enabled
+            && rt.cfg.cache.enabled
             && !self.inner.sandbox
             && !cd
             && pool_name.is_none()
             && ecs.is_none()
+            && rt.may_learn(norm_client, name)
         {
             key_parts.with_str(|key| {
                 rt.predictor.record(
@@ -3448,10 +3501,6 @@ impl Resolver {
         };
 
         if let Some(hit) = hit {
-            if hit.predicted {
-                warren_dns_data::cache::predict::HITS
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             let label = match hit.freshness {
                 Freshness::Fresh => "hit",
                 Freshness::Prefetch => "hit_prefetch",
@@ -3494,6 +3543,14 @@ impl Resolver {
                 ))));
             }
             meta.decide_if::<TRACE>(Stage::Cache, label, || None, || None);
+            if !self.inner.sandbox {
+                if hit.predicted {
+                    key_parts.with_str(|k| rt.cache.predictions.served(k, &hit));
+                }
+                if hit.freshness == Freshness::Stale {
+                    rt.served_stale(hit.stale_age_secs, norm_client, name);
+                }
+            }
             let ans = CachedAnswer {
                 hit,
                 id: req.metadata.id,
@@ -3569,9 +3626,16 @@ impl Resolver {
                     FetchedBody::Cached(h) => h.stored().metadata.response_code,
                     FetchedBody::Message(m) => m.metadata.response_code,
                 };
+                if rcode == ResponseCode::ServFail && !self.inner.sandbox {
+                    if f.label == "recursive" {
+                        FailureReason::Recursive.record();
+                    } else {
+                        FailureReason::Returned.record();
+                    }
+                }
                 meta.decide_if::<TRACE>(
                     Stage::Upstream,
-                    &rcode.to_string().to_lowercase(),
+                    rcode_action(rcode),
                     || Some(f.label.clone()),
                     || joined.then(|| "coalesced".into()),
                 );
@@ -3629,7 +3693,10 @@ impl Resolver {
                     }
                 }
             }
-            Err(e) => {
+            Err((reason, e)) => {
+                if !self.inner.sandbox {
+                    reason.record();
+                }
                 meta.decide_if::<TRACE>(
                     Stage::Upstream,
                     "servfail",
@@ -3651,7 +3718,13 @@ impl Resolver {
         servers: &[Upstream],
         default_route: bool,
         opts: &FetchOpts,
-    ) -> Result<(Message, String)> {
+    ) -> Result<(Message, String), FetchError> {
+        let race_error = |e: anyhow::Error| {
+            (
+                FailureReason::from_race_error(&e),
+                Arc::<str>::from(format!("{e:#}")),
+            )
+        };
         if default_route && let Some(rec) = rt.recursor.as_ref() {
             return match rec.query(q, dnssec, cd, opts.timeout).await {
                 Ok(msg) => Ok((msg, "recursive".into())),
@@ -3664,8 +3737,9 @@ impl Resolver {
                         opts.strategy,
                     )
                     .await
+                    .map_err(race_error)
                 }
-                Err(e) => Err(e),
+                Err(e) => Err((FailureReason::Recursive, Arc::from(format!("{e:#}")))),
             };
         }
         let up_req = build_upstream_query(q, dnssec, cd, opts.ecs);
@@ -3676,6 +3750,7 @@ impl Resolver {
             }
             result => result,
         }
+        .map_err(race_error)
     }
 
     /// Fetch + rebinding + cache insert, coalesced per (cache key, route). Returns
@@ -3720,8 +3795,7 @@ impl Resolver {
             .run(fkey, move || async move {
                 let (mut up, label) = me
                     .fetch(&rt, &q, dnssec, cd, &servers, default_route, &opts)
-                    .await
-                    .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
+                    .await?;
                 let mut name_buf = [0u8; 255];
                 let mut name_fallback: Option<String> = None;
                 let name: &str = match name_to_norm_stack(&q.name, &mut name_buf) {
@@ -3791,9 +3865,11 @@ impl Resolver {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let _ = me
+            let counters = rt.counters.clone();
+            let (result, joined) = me
                 .fetch_coalesced(key, &route, q, dnssec, cd, servers, local, opts, rt)
                 .await;
+            counters.refresh(&result, joined);
         });
     }
 
@@ -3825,7 +3901,7 @@ impl Resolver {
                 rt.predictor.drain();
                 if now >= next_pass {
                     let pc = rt.cfg.cache.predictive.clone();
-                    if pc.enabled {
+                    if pc.enabled && rt.cfg.cache.enabled {
                         me.predict_pass(&rt, &pc).await;
                     }
                     next_pass =
@@ -3839,40 +3915,72 @@ impl Resolver {
     /// One prediction pass. Returns the number of refreshes issued.
     async fn predict_pass(&self, rt: &Arc<Runtime>, pc: &warren_config::PredictiveConfig) -> usize {
         let t = warren_dns_data::cache::predict::now();
-        let limit = warren_dns_data::cache::predict::RateLimit::new(pc.max_qps);
-        let budget = (pc.max_qps as u64 * pc.interval_secs.max(1)) as usize;
+        let role = vrrp();
+        if matches!(role.as_deref(), Some("FAULT" | "STOP")) || pc.max_qps == 0 {
+            return 0;
+        }
+        let backup = role.as_deref() == Some("BACKUP");
+        let qps = if backup { 1 } else { pc.max_qps };
+        let limit = warren_dns_data::cache::predict::RateLimit::new(qps);
+        let budget = u64::from(qps).saturating_mul(pc.interval_secs.max(1)) as usize;
+        let candidates = rt.predictor.ranked(t, pc.min_count, budget, |key, demand| {
+            rt.cache.predictions.score(key, demand)
+        });
         let mut n = 0;
-        for (key, ctx, _) in rt.predictor.candidates(t, pc.min_count, budget) {
+        for (key, ctx, _) in candidates {
             if rt.cache.ttl_left(&key).is_some_and(|l| l > pc.lead_secs) {
                 continue;
             }
-            while !limit.try_take() {
-                tokio::time::sleep(Duration::from_millis(1000 / pc.max_qps.max(1) as u64)).await;
+            if backup {
+                // Don't queue behind a peer hint or delay promotion for a long pass.
+                if !self.inner.standby_limit.try_take() {
+                    break;
+                }
+            } else {
+                while !limit.try_take() {
+                    tokio::time::sleep(Duration::from_millis((1000 / u64::from(qps)).max(1))).await;
+                }
             }
-            warren_dns_data::cache::predict::PREFETCHED
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if vrrp() != role || self.rt().generation != rt.generation {
+                break;
+            }
+            self.spawn_prediction(rt, key, ctx, backup);
             n += 1;
-            let opts = build_fetch_opts(rt, ctx.local, &ctx.route, None, None);
-            let me = self.clone();
-            let rt = rt.clone();
-            tokio::spawn(async move {
-                let _ = me
-                    .fetch_coalesced_origin(
-                        key,
-                        &ctx.route,
-                        ctx.q,
-                        ctx.dnssec,
-                        false,
-                        ctx.servers,
-                        ctx.local,
-                        opts,
-                        rt,
-                        true,
-                    )
-                    .await;
-            });
         }
         n
+    }
+
+    fn spawn_prediction(&self, rt: &Arc<Runtime>, key: String, ctx: PredictCtx, backup: bool) {
+        rt.counters.issued.fetch_add(1, Ordering::Relaxed);
+        warren_dns_data::cache::predict::PREFETCHED.fetch_add(1, Ordering::Relaxed);
+        let me = self.clone();
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let role = vrrp();
+            if matches!(role.as_deref(), Some("FAULT" | "STOP"))
+                || backup != (role.as_deref() == Some("BACKUP"))
+                || me.rt().generation != rt.generation
+            {
+                return;
+            }
+            let opts = build_fetch_opts(&rt, ctx.local, &ctx.route, None, None);
+            let counters = rt.counters.clone();
+            let (result, joined) = me
+                .fetch_coalesced_origin(
+                    key,
+                    &ctx.route,
+                    ctx.q,
+                    ctx.dnssec,
+                    false,
+                    ctx.servers,
+                    ctx.local,
+                    opts,
+                    rt,
+                    true,
+                )
+                .await;
+            counters.refresh(&result, joined);
+        });
     }
 
     /// Stage 7: strip private addresses (A/AAAA and SVCB/HTTPS hints) from public answers and
@@ -4443,6 +4551,10 @@ fn answer_blocked<const TRACE: bool>(meta: &mut CoreMeta, b: warren_blocking::An
             );
         }
     }
+}
+
+fn vrrp() -> Option<String> {
+    warren_observability::metrics::global().current_vrrp_state()
 }
 
 /// What predictive prefetch needs to re-issue a query.
@@ -5398,6 +5510,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_actions_follow_wire_rcodes_including_returned_servfail() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![format!("udp://{}", sock.local_addr().unwrap())];
+        cfg.upstream.timeout_ms = 250;
+        cfg.blocking.enabled = false;
+        let r = Resolver::new(&cfg).unwrap();
+        let client = "127.0.0.1".parse().unwrap();
+        let before = upstream::diagnostics();
+        for (name, code, action) in [
+            ("broken.test.", ResponseCode::ServFail, "servfail"),
+            ("missing.test.", ResponseCode::NXDomain, "nxdomain"),
+            ("empty.test.", ResponseCode::NoError, "noerror"),
+            ("refused.test.", ResponseCode::Refused, "servfail"),
+        ] {
+            let req = a_query(name, 42);
+            let reply = async {
+                let mut buf = [0; 4096];
+                let (n, peer) =
+                    tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let query = Message::from_vec(&buf[..n]).unwrap();
+                let msg = response_for(&query, code);
+                sock.send_to(&msg.to_vec().unwrap(), peer).await.unwrap();
+            };
+            let ((out, trace), ()) = tokio::join!(r.handle(client, &req), reply);
+            let expected = if code == ResponseCode::Refused {
+                ResponseCode::ServFail
+            } else {
+                code
+            };
+            assert_eq!(out.into_message().unwrap().metadata.response_code, expected);
+            assert_eq!(trace.decided_by, Some(Stage::Upstream));
+            assert_eq!(trace.steps.last().unwrap().decision, action);
+        }
+
+        // Keep the socket open but do not reply. Exercise the non-tracing path too.
+        let bytes = a_query("silent.test.", 43).to_vec().unwrap();
+        let wire = r.handle_bytes(client, &bytes).await.unwrap();
+        assert_eq!(
+            Message::from_vec(&wire).unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+
+        // A peer that closes its TCP connection is not a timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.upstream.servers = vec![format!("tcp://{}", listener.local_addr().unwrap())];
+        let tcp = Resolver::new(&cfg).unwrap();
+        let close = async {
+            let (conn, _) = listener.accept().await.unwrap();
+            drop(conn);
+        };
+        let (_, (out, trace)) = tokio::time::timeout(Duration::from_secs(2), async {
+            let req = a_query("closed.test.", 44);
+            tokio::join!(close, tcp.handle(client, &req))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            out.into_message().unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+        assert_eq!(trace.steps.last().unwrap().decision, "servfail");
+        let after = upstream::diagnostics();
+        for reason in ["returned", "refused", "timeout", "transport"] {
+            assert!(
+                after["failures"][reason].as_u64().unwrap()
+                    > before["failures"][reason].as_u64().unwrap(),
+                "{reason}: {after}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn predictive_prefetch_refreshes_expected_names() {
         let (up, count) = counting_upstream().await;
         let mut cfg = Config::default();
@@ -5410,6 +5598,7 @@ mod tests {
             min_count: 3,
             max_qps: 100,
             max_names: 100,
+            share_popularity: false,
         };
         let r = Resolver::new(&cfg).unwrap();
         let client: IpAddr = "127.0.0.1".parse().unwrap();
@@ -5425,10 +5614,17 @@ mod tests {
         );
         let rt = Arc::clone(&r.rt());
         let pc = rt.cfg.cache.predictive.clone();
+        let metrics = warren_observability::metrics::global();
+        for role in ["FAULT", "STOP"] {
+            metrics.vrrp_state(role);
+            assert_eq!(r.predict_pass(&rt, &pc).await, 0);
+        }
+        metrics.vrrp_state("BACKUP");
         // Cached entry has 60s left (< lead_secs): popular is refreshed, rare is below min_count.
         let before = warren_dns_data::cache::predict::prefetched_total();
         assert_eq!(r.predict_pass(&rt, &pc).await, 1);
         assert!(warren_dns_data::cache::predict::prefetched_total() > before);
+        assert_eq!(r.predict_pass(&rt, &pc).await, 0, "no second standby token");
         for _ in 0..100 {
             if count.load(std::sync::atomic::Ordering::SeqCst) == 3 {
                 break;
@@ -5447,6 +5643,13 @@ mod tests {
         let (_, trace) = r.handle(client, &a_query("popular.test.", 10)).await;
         assert_eq!(trace.decided_by, Some(Stage::Cache));
         assert!(warren_dns_data::cache::predict::hits_total() > hits);
+        assert_eq!(r.cache_diagnostics()["predictive_hits"], 1);
+        metrics.vrrp_state("MASTER");
+        assert_eq!(
+            r.predict_pass(&rt, &pc).await,
+            1,
+            "promotion restores the normal budget"
+        );
         // With a long lead time not needed (entry fresh beyond lead), nothing is refreshed.
         let pc2 = warren_config::PredictiveConfig {
             lead_secs: 10,
@@ -5470,6 +5673,126 @@ mod tests {
             out.into_message().unwrap().answers[0].data,
             RData::A(A("203.0.113.42".parse().unwrap()))
         );
+    }
+
+    #[tokio::test]
+    async fn predictive_exclusions_and_reload_do_not_retain_private_observations() {
+        let (up, _) = counting_upstream().await;
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![up];
+        cfg.cache.predictive.enabled = true;
+        cfg.acl.allow = vec!["127.0.0.0/8".parse().unwrap()];
+        cfg.stats.system.clients = vec!["127.0.0.2/32".parse().unwrap()];
+        cfg.querylog.exclude_clients = vec!["127.0.0.3/32".parse().unwrap()];
+        cfg.stats.system.domains = vec!["Health.Example.com.".into()];
+        cfg.querylog.exclude_domains = vec!["secret.example.com".into()];
+        let r = Resolver::new(&cfg).unwrap();
+        for (ip, name) in [
+            (1, "a.health.example.com"),
+            (1, "a.secret.example.com"),
+            (2, "b.example.com"),
+            (3, "c.example.com"),
+            (1, "ok.example.com"),
+        ] {
+            let (_, trace) = r
+                .handle(
+                    [127, 0, 0, ip].into(),
+                    &a_query(&format!("{name}."), ip.into()),
+                )
+                .await;
+            assert_eq!(trace.decided_by, Some(Stage::Upstream));
+        }
+        assert_eq!(r.rt().predictor.len(), 1);
+        cfg.querylog
+            .exclude_clients
+            .push("127.0.0.1/32".parse().unwrap());
+        r.reload(&cfg).unwrap();
+        assert!(r.rt().predictor.is_empty());
+        assert!(r.cache().ttl_left("ok.example.com|A").is_some());
+    }
+
+    #[tokio::test]
+    async fn served_stale_diagnostics_filter_names_and_count_failed_refreshes() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.upstream.servers = vec![format!("udp://{}", sock.local_addr().unwrap())];
+        cfg.upstream.timeout_ms = 100;
+        cfg.querylog.enabled = true;
+        cfg.acl.allow = vec!["127.0.0.0/8".parse().unwrap()];
+        cfg.querylog.exclude_domains = vec!["secret.test".into()];
+        cfg.querylog.exclude_clients = vec!["127.0.0.2/32".parse().unwrap()];
+        cfg.cache.min_ttl = 0;
+        let r = Resolver::new(&cfg).unwrap();
+        let samples = [
+            (1, "public.test"),
+            (2, "private.test"),
+            (1, "a.secret.test"),
+        ];
+        // Advance the same cache probe forwarded by the wire fast path, without sleeping for TTL expiry.
+        for (ip, name) in samples {
+            let req = a_query(name, 42);
+            let mut reply = response_for(&req, ResponseCode::NoError);
+            reply.add_answer(Record::from_rdata(
+                req.queries[0].name.clone(),
+                60,
+                RData::A(A([203, 0, 113, 7].into())),
+            ));
+            let key = format!("{name}|A");
+            let cache = r.cache();
+            cache.insert(key.clone(), &reply);
+            let hit = cache
+                .get_at(&key, warren_dns_data::cache::predict::now() + 100)
+                .unwrap();
+            assert_eq!(hit.freshness, Freshness::Stale);
+            let probe = PreCacheState::Hit {
+                cache_ptr: Arc::as_ptr(&cache) as usize,
+                hit,
+            };
+            assert!(matches!(
+                r.handle_no_plugins_sync::<false>(
+                    [127, 0, 0, ip].into(),
+                    &req,
+                    None,
+                    None,
+                    probe,
+                    false
+                ),
+                SyncPipelineResult::Done(Outcome::Cached(_), _)
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while r.cache_diagnostics()["refresh_failed"] != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let d = r.cache_diagnostics();
+        assert_eq!(d["stale"], 3);
+        assert_eq!(d["refresh_ok"], 0);
+        assert!((120..=123).contains(&d["stale_age_sum_secs"].as_u64().unwrap()));
+        let ages = d["stale_age"].as_array().unwrap();
+        assert_eq!(
+            ages.last().unwrap(),
+            &serde_json::json!({"le_secs":null,"count":3})
+        );
+        for bucket in ages {
+            assert_eq!(
+                bucket["count"],
+                if bucket["le_secs"].as_u64().is_some_and(|le| le < 40) {
+                    0
+                } else {
+                    3
+                }
+            );
+        }
+        assert_eq!(
+            d["top_stale"],
+            serde_json::json!([{"name":"public.test","count":1}])
+        );
+        cfg.querylog.anonymize_client_ip = true;
+        r.reload(&cfg).unwrap();
+        assert_eq!(r.cache_diagnostics()["top_stale"], serde_json::json!([]));
     }
 
     #[tokio::test]

@@ -1109,9 +1109,15 @@ pub struct CacheConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct PredictiveConfig {
     pub enabled: bool,
+    /// Opt in on both peers to share up to 10 popular default-route A/AAAA names
+    /// from MASTER to BACKUP over authenticated parity checks. Use trusted, encrypted links.
+    /// Excludes stats.system and querylog exclusions. No clients, answers or routes are sent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share_popularity: bool,
     /// Names tracked (top by query count; memory ~400 B per name, up to 2x while pruning).
     pub max_names: usize,
-    /// Maximum predictive upstream refreshes per second.
+    /// Maximum predictive upstream refreshes per second. BACKUP is capped at one per
+    /// second, including peer hints. FAULT and STOP suspend prediction.
     pub max_qps: u32,
     /// Seconds between prediction passes.
     pub interval_secs: u64,
@@ -1122,10 +1128,33 @@ pub struct PredictiveConfig {
     pub min_count: u16,
 }
 
+impl PredictiveConfig {
+    /// Only canonical ASCII hosts below a known public suffix. No DNS escapes,
+    /// raw addresses, local suffixes, or cache-key/route syntax on the wire.
+    pub fn valid_hint_name(name: &str) -> bool {
+        name.len() <= 253
+            && !in_zone(name, "arpa")
+            && name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            && psl::suffix(name.as_bytes()).is_some_and(|s| {
+                s.typ() == Some(psl::Type::Icann)
+                    && s.is_known()
+                    && name.len() > s.as_bytes().len() + 1
+            })
+    }
+}
+
 impl Default for PredictiveConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            share_popularity: false,
             max_names: 5000,
             max_qps: 20,
             interval_secs: 60,

@@ -571,6 +571,39 @@ tables keep working and old rows are searchable. Indexes: `ts`, `(qname, ts)`, `
 Writes and the read API use bind parameters (extended protocol); user input is never spliced into SQL.
 Plain TCP only (no TLS): keep Postgres on a trusted network.
 
+#### System query logging
+
+Omitting `config.system_logging` or setting `mode: "all"` keeps **every** raw write and creates no extra table.
+Only queries tagged by the host's `stats.system` are eligible for filtering. Untagged traffic (including older hosts)
+and queries with just the search-leak tag always keep their raw rows. This policy does not change host logging or other plugins.
+
+For example, add `"system_logging": {"mode": "aggregate", "slow_ms": 250}` to this plugin's `config`.
+
+| `mode` | What happens to system queries |
+|---|---|
+| `all` (default) | Write every raw row. |
+| `sample` | Write errors and slow queries in full. Keep an approximate `sample_percent` of other successes (integer 0–100, default 10). The event hash gives repeatable choices on replay with the same build. |
+| `errors` | Write only errors, not slow successes. |
+| `aggregate` | Write errors and slow queries in full. Count other successes by UTC minute of the event, without client, name or answer. |
+| `off` | Skip all system queries, including errors. |
+
+Here an error means a missing or nonzero DNS RCODE (including NXDOMAIN) or a `:servfail` decision, independent of the
+UI `result` classification. Slow means latency at least `slow_ms` milliseconds (integer, default 1000; 0 disables).
+
+Only `aggregate` uses `<table>_system_minutes` in the configured schema. With `create_table: false`, provision it with
+`ts timestamptz PRIMARY KEY, total bigint NOT NULL CHECK (total > 0), latency_sum_us bigint NOT NULL, latency_max_us bigint NOT NULL`.
+Keep the base table name to 48 ASCII characters or fewer to fit the suffix. Each batch adds to existing minute rows;
+mixed raw and summary writes commit together. As with raw inserts, replay after a lost commit acknowledgement can count twice.
+While aggregation is enabled, the rules tick and `prune` apply `retention_days` to minute starts as well as raw rows
+(0 keeps both indefinitely). `deleted` and `pruned` count rows from both. Switching away leaves the minute table untouched.
+
+`search`, `stats` history (including `system_hidden`), `count` and v3 analytics still reflect **raw rows only**.
+Use `warren plugin call querylog system_minutes '{"limit":60}'` in aggregate mode for the separate summaries.
+For read tokens or HTTP plugin access on hosts without a built-in allowance, add `"querylog:system_minutes"` to
+`api.read_methods` (substitute the configured plugin name). `stats` and `status` include per-instance event counters:
+`system_raw` (part of `inserted`), `system_skipped` and `system_aggregated` (events, not minutes). These advance only
+on successful batches; `failed` counts events whose storage failed, not policy skips.
+
 #### Query-history API (stable contract)
 
 `warren plugin call <name> <method> '<json>'` (control `plugins.call`). Params are JSON objects (unknown keys are
@@ -584,12 +617,13 @@ results are RFC 3339 UTC strings (`ts`, `first_seen`, `last_seen`) or epoch ms (
 | method | params | result |
 |---|---|---|
 | `search` | `since`, `until` (half-open `[since, until)`), `client` (IP), `domain`, `domain_match` (`substring` default, or `suffix`; a `*.`/`.` prefix on `domain` also means suffix = that domain and its subdomains), `qtype` (number), `result`, `group`, `system` (`include` default, `exclude`, `only`), `limit` (default 100, clamped to 1..1000), `cursor` | `{rows: [{ts, client, name, qtype, rcode, stage, action, group, upstream, duration_us, answer: [string], result, rule, system}], next_cursor: string\|null}` newest first |
-| `stats` | `since` (default now-24h), `until`, `bucket` (`1m`, `5m` default, `1h`), `top` (default 10, max 100), `client`, `group`, `include_system` (default false) | `{bucket, bucket_secs, include_system, totals: {total, blocked, cached, error, rewrite, system_hidden}, series: [{t, total, blocked, cached, error, rewrite}], top_domains, top_clients, top_blocked: [{key, count}], inserted, failed, pruned, connected, last_error}` (empty buckets are omitted) |
+| `stats` | `since` (default now-24h), `until`, `bucket` (`1m`, `5m` default, `1h`), `top` (default 10, max 100), `client`, `group`, `include_system` (default false) | `{bucket, bucket_secs, include_system, totals: {total, blocked, cached, error, rewrite, system_hidden}, series: [{t, total, blocked, cached, error, rewrite}], top_domains, top_clients, top_blocked: [{key, count}], inserted, system_raw, system_skipped, system_aggregated, failed, pruned, connected, last_error}` (empty buckets are omitted) |
+| `system_minutes` | `since` (default now-24h), `until` (default now), `limit` (default 1440, clamped to 1..10080) | `{rows: [{t, total, latency_sum_us, latency_max_us, latency_avg_us}]}` nonempty minutes newest first, `t` = minute start in epoch ms in `[since, until)`, average rounded to nearest microsecond |
 | `client_summary` | `client` (required IP), `since` (default now-24h), `top` | `{client, total, blocked, cached, error, rewrite, distinct_domains, first_seen, last_seen, avg_duration_us, groups, qtypes, top_domains, top_blocked: [{key, count}]}` |
 | `pairs` | `since` (default now-7d), `until`, `limit` (5000, clamped 1..20000), `cursor` | `{rows: [[client, qname, total, blocked, rewrite]], next_cursor, total}` distinct client/name pairs in the window, keyset paged by `(client, qname)`; `total` (distinct pairs) only on the first page. Feeds `/blocklists/impact` |
 | `answer_ips` | `since` (default now-24h), `clients` (IP list, empty = all), `limit` (50000, clamped 1..200000) | `{rows: [[client, ip]], truncated}` distinct A/AAAA answer addresses per client. Feeds the `/bypass` traffic cross-check |
 | `search_leaks` | `since` (default now-24h), `until`, `client`, `limit` (50, max 500) | `{total, names: [{name, count, clients, client_ips, rcode}], clients: [{client, count, names, example}]}` rows with `tags & 2` (search-domain leaks) |
-| `status` | none | `{inserted, failed, pruned, connected, last_error}` (no database access) |
+| `status` | none | `{inserted, system_raw, system_skipped, system_aggregated, failed, pruned, connected, last_error}` (no database access) |
 | `count` / `prune` | none | `{rows}` / `{deleted}` |
 
 #### Analytics (schema v3 rollups)

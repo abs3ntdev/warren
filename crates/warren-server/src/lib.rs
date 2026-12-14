@@ -4,6 +4,7 @@
 pub mod cluster;
 pub mod config_sync;
 pub mod providers;
+pub mod readiness;
 pub mod server;
 pub mod snapshot;
 
