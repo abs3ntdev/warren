@@ -10,6 +10,7 @@
 //! `plan_groups` maps clients to groups by SSID / network name / VLAN.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,12 @@ pub struct NameCfg {
     /// Exclusive owners, normalized to lowercase FQDN -> MAC at config load.
     #[serde(default)]
     pub preferred_owners: BTreeMap<String, String>,
+    /// Pinned FQDN -> preferred IPv4 followed by known alternates.
+    #[serde(default)]
+    pub preferred_ipv4: BTreeMap<String, Vec<String>>,
+    /// Preferred IPv4 name -> second interface MAC allowed to hold the preferred lease.
+    #[serde(default)]
+    pub preferred_ipv4_peers: BTreeMap<String, String>,
     /// Labels or full names never generated (free them for config rewrites or other uses).
     #[serde(default)]
     pub reserved: Vec<String>,
@@ -55,17 +62,57 @@ impl<'de> Deserialize<'de> for NameCfg {
 
         let mut cfg = Self::deserialize(deserializer)?;
         let zone = format!(".{}", cfg.suffix.trim_matches('.').to_ascii_lowercase());
-        for (key, mac) in std::mem::take(&mut cfg.preferred_owners) {
-            let name = key.strip_suffix('.').unwrap_or(&key).to_ascii_lowercase();
+        let fqdn = |field: &str, key: &str| {
+            let name = key.strip_suffix('.').unwrap_or(key).to_ascii_lowercase();
             let base = name.strip_suffix(&zone).unwrap_or(&name);
             if label(base).as_deref() != Some(base) {
-                return Err(D::Error::custom(format!("unifi.records.preferred_owners: expected a sanitized label or name in {zone}, got {key:?}")));
+                return Err(D::Error::custom(format!("unifi.records.{field}: expected a sanitized label or name in {zone}, got {key:?}")));
             }
-            if mac.len() != 17 || !mac.split(':').all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())) {
-                return Err(D::Error::custom(format!("unifi.records.preferred_owners[{key:?}]: expected MAC like aa:bb:cc:dd:ee:ff")));
+            Ok(format!("{base}{zone}"))
+        };
+        let normalize_macs = |field: &str, entries: &mut BTreeMap<String, String>| {
+            for (key, mac) in std::mem::take(entries) {
+                let name = fqdn(field, &key)?;
+                if mac.len() != 17 || !mac.split(':').all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    return Err(D::Error::custom(format!("unifi.records.{field}[{key:?}]: expected MAC like aa:bb:cc:dd:ee:ff")));
+                }
+                if entries.insert(name.clone(), mac.to_ascii_lowercase()).is_some() {
+                    return Err(D::Error::custom(format!("unifi.records.{field}: duplicate name {name}")));
+                }
             }
-            if cfg.preferred_owners.insert(format!("{base}{zone}"), mac.to_ascii_lowercase()).is_some() {
-                return Err(D::Error::custom(format!("unifi.records.preferred_owners: duplicate name {base}{zone}")));
+            Ok(())
+        };
+        normalize_macs("preferred_owners", &mut cfg.preferred_owners)?;
+        for (key, ips) in std::mem::take(&mut cfg.preferred_ipv4) {
+            let name = fqdn("preferred_ipv4", &key)?;
+            let field = format!("unifi.records.preferred_ipv4[{key:?}]");
+            if !cfg.preferred_owners.contains_key(&name) {
+                return Err(D::Error::custom(format!("{field}: {name} needs a preferred_owners pin")));
+            }
+            if ips.is_empty() {
+                return Err(D::Error::custom(format!("{field}: expected at least one IPv4 address")));
+            }
+            let mut seen = BTreeSet::new();
+            for ip in &ips {
+                let addr = ip.parse::<Ipv4Addr>().map_err(|_| D::Error::custom(format!("{field}: invalid IPv4 address {ip:?}")))?;
+                if matches!(addr.octets()[0], 0 | 224..=255) || addr.is_loopback() || addr.is_link_local() {
+                    return Err(D::Error::custom(format!("{field}: unsafe IPv4 address {addr}")));
+                }
+                if !seen.insert(addr) {
+                    return Err(D::Error::custom(format!("{field}: duplicate IPv4 address {addr}")));
+                }
+            }
+            if cfg.preferred_ipv4.insert(name.clone(), ips).is_some() {
+                return Err(D::Error::custom(format!("{field}: duplicate name {name}")));
+            }
+        }
+        normalize_macs("preferred_ipv4_peers", &mut cfg.preferred_ipv4_peers)?;
+        for (name, peer) in &cfg.preferred_ipv4_peers {
+            if !cfg.preferred_ipv4.contains_key(name) {
+                return Err(D::Error::custom(format!("unifi.records.preferred_ipv4_peers: {name} needs a preferred_ipv4 entry")));
+            }
+            if cfg.preferred_owners.get(name) == Some(peer) {
+                return Err(D::Error::custom(format!("unifi.records.preferred_ipv4_peers: {name} needs a different MAC from its preferred owner")));
             }
         }
         Ok(cfg)
@@ -154,10 +201,19 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
     let reserved: BTreeSet<String> = cfg.reserved.iter().map(|r| r.trim_end_matches('.').to_ascii_lowercase()).collect();
     let is_reserved = |l: &str, full: &str| reserved.contains(l) || reserved.contains(full);
     let current = |c: &Client| c.online || c.fixed_ip.is_some() || !cfg.online_only && c.last_seen.is_some_and(|t| polled_at.saturating_sub(t) <= cfg.grace_secs);
-    // Even an unnamed or losing client can have taken over a previous lease.
-    let mut live_ips: BTreeSet<&str> = clients.iter().flat_map(|c| {
-        c.ips.iter().filter(|_| c.online).chain(&c.fixed_ip).map(String::as_str)
-    }).collect();
+    // Include unnamed clients and losing claimants. Keep the sole online holder for the
+    // peer exception; reservations and multiple claims block substitution in either order.
+    let mut live_ips: BTreeMap<&str, Option<&Client>> = BTreeMap::new();
+    for c in clients {
+        if c.online {
+            for ip in &c.ips {
+                live_ips.entry(ip).and_modify(|holder| *holder = None).or_insert(Some(c));
+            }
+        }
+        if let Some(ip) = &c.fixed_ip {
+            live_ips.insert(ip, None);
+        }
+    }
 
     // Wanted names per label.
     let mut want: BTreeMap<String, Vec<Want>> = BTreeMap::new();
@@ -171,7 +227,7 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
                 ips.insert(0, f.clone());
             }
         } else if !c.online {
-            ips.retain(|ip| !live_ips.contains(ip.as_str()));
+            ips.retain(|ip| !live_ips.contains_key(ip.as_str()));
         }
         if ips.is_empty() {
             continue;
@@ -200,6 +256,30 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
         }
     }
 
+    let can_use_preferred = |name: &str, owner: &Client, ip: &str| match live_ips.get(ip) {
+        None => true,
+        Some(None) => false,
+        Some(Some(peer)) => {
+            // A matching alias alone cannot establish that these are two interfaces of one device.
+            let label = name.split('.').next();
+            let matches = |c: &Client| c.hostname.as_deref().and_then(|h| sanitize(h, cfg)).as_deref() == label;
+            cfg.preferred_ipv4_peers.get(name) == Some(&peer.mac) && peer.fixed_ip.is_none() && matches(owner) && matches(peer)
+        }
+    };
+    // Apply preferences to the final name only, never to the client's other names or inventory.
+    let record = |name: String, mut w: Want| {
+        if w.c.online && w.c.fixed_ip.is_none()
+            && let Some((preferred, alternates)) = cfg.preferred_ipv4.get(&name).and_then(|ips| ips.split_first())
+        {
+            let mut v4 = w.ips.iter_mut().filter(|ip| ip.parse::<Ipv4Addr>().is_ok());
+            if let (Some(ip), None) = (v4.next(), v4.next())
+                && alternates.contains(ip) && can_use_preferred(&name, w.c, preferred)
+            {
+                ip.clone_from(preferred);
+            }
+        }
+        NameRec { name, mac: w.c.mac.clone(), ips: w.ips, kind: w.kind.into(), present: now, stale: false }
+    };
     let mut plan = NamePlan::default();
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut mac_has: BTreeSet<(String, u8)> = BTreeSet::new();
@@ -223,7 +303,7 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
             let w = ws.remove(index);
             taken.insert(name.clone());
             mac_has.insert((w.c.mac.clone(), w.rank));
-            plan.records.push(NameRec { name: name.clone(), mac: w.c.mac.clone(), ips: w.ips, kind: w.kind.into(), present: now, stale: false });
+            plan.records.push(record(name.clone(), w));
         }
         if !ws.is_empty() {
             plan.conflicts.push(NameConflict { name: name.clone(), owner: owner.clone(), losers: ws.iter().map(|w| (w.c.mac.clone(), None)).collect() });
@@ -251,13 +331,13 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
             }
             taken.insert(alt.clone());
             mac_has.insert((w.c.mac.clone(), w.rank));
-            plan.records.push(NameRec { name: alt, mac: w.c.mac.clone(), ips: w.ips.clone(), kind: "mac_suffix".into(), present: now, stale: false });
+            plan.records.push(record(alt, Want { kind: "mac_suffix", ..w }));
         }
     }
 
     // Grace: names from the previous plan whose client is no longer current stay until
     // `present + grace_secs`, unless someone else now owns the name or the IP.
-    live_ips.extend(plan.records.iter().flat_map(|r| r.ips.iter().map(String::as_str)));
+    live_ips.extend(plan.records.iter().flat_map(|r| r.ips.iter().map(|ip| (ip.as_str(), None))));
     let mut kept = vec![];
     for r in prev {
         if taken.contains(&r.name) || cfg.grace_secs == 0 || now.saturating_sub(r.present) > cfg.grace_secs
@@ -265,7 +345,7 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
         {
             continue;
         }
-        let ips: Vec<String> = r.ips.iter().filter(|ip| !live_ips.contains(ip.as_str())).cloned().collect();
+        let ips: Vec<String> = r.ips.iter().filter(|ip| !live_ips.contains_key(ip.as_str())).cloned().collect();
         if ips.is_empty() || is_reserved(r.name.strip_suffix(&format!(".{suffix}")).unwrap_or(&r.name), &r.name) || !r.name.ends_with(&format!(".{suffix}")) {
             continue;
         }
@@ -467,6 +547,158 @@ mod tests {
         ] {
             let err = serde_json::from_value::<NameCfg>(serde_json::json!({"suffix": "lan", "preferred_owners": owners})).unwrap_err();
             assert!(err.to_string().contains("preferred_owners"), "{owners}: {err}");
+        }
+    }
+
+    fn tv_prefs() -> NameCfg {
+        serde_json::from_value(serde_json::json!({
+            "suffix": "lan", "preferred_owners": {"tv": "AA:00:00:00:00:02"},
+            "preferred_ipv4": {"TV.Lan.": ["192.168.0.9", "192.168.0.2"]}
+        })).unwrap()
+    }
+
+    #[test]
+    fn preferred_ipv4_stabilizes_only_the_pinned_name_and_follows_new_leases() {
+        let cfg = tv_prefs();
+        let mut tv = client("aa:00:00:00:00:02", Some("TV"), Some("display"), &[]);
+        let mut plan = NamePlan::default();
+        for (observed, v6, expected) in [
+            ("192.168.0.9", "fd00::1", "192.168.0.9"),
+            ("192.168.0.2", "fd00::2", "192.168.0.9"),
+            ("192.168.0.9", "fd00::2", "192.168.0.9"),
+            ("192.168.0.7", "fd00::3", "192.168.0.7"),
+        ] {
+            tv.ips = vec![observed.into(), v6.into()];
+            plan = plan_names(&cfg, std::slice::from_ref(&tv), &plan.records, 1000, 1000);
+            assert_eq!(names(&plan), vec![
+                ("tv.lan".into(), vec![expected.into(), v6.into()]),
+                ("display.lan".into(), vec![observed.into(), v6.into()]),
+            ]);
+        }
+    }
+
+    fn hub_config(peers: serde_json::Value) -> Result<NameCfg, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "suffix": "lan", "preferred_owners": {"hub": "aa:00:00:00:00:01", "nas": "aa:00:00:00:00:03"},
+            "preferred_ipv4": {"hub.lan": ["192.168.0.163", "192.168.0.164"]},
+            "preferred_ipv4_peers": peers
+        }))
+    }
+
+    #[test]
+    fn rejects_invalid_preferred_ipv4_peers() {
+        use serde_json::json;
+        let peer = "aa:00:00:00:00:02";
+        for peers in [
+            json!({"hub": "AA:00:00:00:00:01"}), json!({"nas": peer}), json!({"unknown": peer}),
+            json!({"hub": "aa:00:00:00:00:gg"}), json!({"hub": [peer]}),
+            json!({"hub.other": peer}), json!({"Hub Room": peer}), json!({"hub": peer, "HUB.LAN.": peer}),
+        ] {
+            assert!(hub_config(peers.clone()).is_err(), "accepted {peers}");
+        }
+    }
+
+    #[test]
+    fn preferred_ipv4_peer_stabilizes_swaps_but_ipv6_follows_the_pin() {
+        let cfg = hub_config(serde_json::json!({"HUB.Lan.": "AA:00:00:00:00:02"})).unwrap();
+        let mut wired = client("aa:00:00:00:00:01", None, Some("Hub.local"), &[]);
+        let mut wifi = client("aa:00:00:00:00:02", None, Some("hub"), &[]);
+        let mut plan = NamePlan::default();
+        for (a, b, v6) in [
+            ("192.168.0.163", "192.168.0.164", "fd00::1"),
+            ("192.168.0.164", "192.168.0.163", "fd00::2"),
+            ("192.168.0.163", "192.168.0.164", "fd00::3"),
+        ] {
+            wired.ips = vec![a.into(), v6.into()];
+            wifi.ips = vec![b.into(), "fd00::f".into()];
+            plan = plan_names(&cfg, &[wifi.clone(), wired.clone()], &plan.records, 1000, 1000);
+            assert_eq!(names(&plan), vec![("hub.lan".into(), vec!["192.168.0.163".into(), v6.into()])]);
+            assert_eq!(plan.records[0].mac, wired.mac);
+            assert_eq!(plan.conflicts[0].losers, [(wifi.mac.clone(), None)]);
+        }
+    }
+
+    #[test]
+    fn preferred_ipv4_peer_requires_the_configured_mac_and_both_hostnames() {
+        let wired = client("aa:00:00:00:00:01", Some("Hub"), Some("hub"), &["192.168.0.164"]);
+        let wifi = client("aa:00:00:00:00:02", Some("Hub"), Some("hub"), &["192.168.0.163"]);
+        let cfg = hub_config(serde_json::json!({"hub": wifi.mac})).unwrap();
+        let answer = |cfg: &NameCfg, a, b| plan_names(cfg, &[a, b], &[], 1000, 1000).records.remove(0).ips;
+        let observed = ["192.168.0.164"];
+        assert_eq!(answer(&cfg, wired.clone(), wifi.clone()), ["192.168.0.163"]);
+        assert_eq!(answer(&hub_config(serde_json::json!({})).unwrap(), wired.clone(), wifi.clone()), observed);
+        let other = Client { mac: "aa:00:00:00:00:04".into(), ..wifi.clone() };
+        assert_eq!(answer(&cfg, wired.clone(), other), observed);
+        for (a, b) in [(Some("hub"), None), (None, Some("hub")), (Some("hub"), Some("other")), (Some("other"), Some("other"))] {
+            let a = Client { hostname: a.map(String::from), ..wired.clone() };
+            let b = Client { hostname: b.map(String::from), ..wifi.clone() };
+            assert_eq!(answer(&cfg, a, b), observed);
+        }
+        let fixed = Client { fixed_ip: Some("192.168.0.165".into()), ..wifi };
+        assert_eq!(answer(&cfg, wired, fixed), observed);
+    }
+
+    #[test]
+    fn preferred_ipv4_peer_never_overrides_another_claim_or_reservation() {
+        let wired = client("aa:00:00:00:00:01", None, Some("hub"), &["192.168.0.164"]);
+        let wifi = client("aa:00:00:00:00:02", None, Some("hub"), &["192.168.0.163"]);
+        let cfg = hub_config(serde_json::json!({"hub": wifi.mac})).unwrap();
+        let other = client("aa:00:00:00:00:04", None, None, &["192.168.0.163"]);
+        let reserved = Client { online: false, fixed_ip: Some("192.168.0.163".into()), ips: vec![], ..other.clone() };
+        for blocker in [other, reserved] {
+            for clients in [[wired.clone(), wifi.clone(), blocker.clone()], [blocker, wifi.clone(), wired.clone()]] {
+                assert_eq!(plan_names(&cfg, &clients, &[], 1000, 1000).records[0].ips, ["192.168.0.164"]);
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_ipv4_respects_other_macs_even_without_names() {
+        let cfg = tv_prefs();
+        let tv = client("aa:00:00:00:00:02", None, Some("tv"), &["192.168.0.2"]);
+        let mut other = client("aa:00:00:00:00:01", None, None, &["192.168.0.9"]);
+        let answer = |other| plan_names(&cfg, &[tv.clone(), other], &[], 1000, 1000).records.remove(0).ips;
+        assert_eq!(answer(other.clone()), ["192.168.0.2"]);
+        other.online = false;
+        assert_eq!(answer(other.clone()), ["192.168.0.9"]);
+        other.fixed_ip = Some("192.168.0.9".into());
+        assert_eq!(answer(other), ["192.168.0.2"]);
+    }
+
+    #[test]
+    fn preferred_ipv4_requires_one_online_dynamic_ipv4() {
+        let cfg = tv_prefs();
+        let mut tv = client("aa:00:00:00:00:02", None, Some("tv"), &["192.168.0.2"]);
+        let answer = |tv| plan_names(&cfg, &[tv], &[], 1000, 1000).records.remove(0).ips;
+        tv.online = false;
+        assert_eq!(answer(tv.clone()), ["192.168.0.2"]);
+        tv.online = true;
+        tv.fixed_ip = Some("192.168.0.2".into());
+        assert_eq!(answer(tv.clone()), ["192.168.0.2"]);
+        tv.fixed_ip = None;
+        tv.ips.push("192.168.0.8".into());
+        assert_eq!(answer(tv.clone()), ["192.168.0.2", "192.168.0.8"]);
+        tv.ips = vec!["fd00::2".into()];
+        assert_eq!(answer(tv), ["fd00::2"]);
+    }
+
+    #[test]
+    fn rejects_invalid_preferred_ipv4() {
+        use serde_json::json;
+        let valid = ["192.168.0.2", "192.168.0.9"];
+        for prefs in [
+            json!({"other": valid}), json!({"tv.other": valid}), json!({"TV Room": valid}),
+            json!({"tv": valid, "TV.LAN.": valid}), json!({"tv": []}),
+            json!({"tv": ["192.168.0.2", "192.168.0.2"]}),
+            json!({"tv": ["192.168.0.2/24"]}), json!({"tv": ["fd00::2"]}),
+            json!({"tv": ["0.0.0.0"]}), json!({"tv": ["127.0.0.1"]}),
+            json!({"tv": ["169.254.1.1"]}), json!({"tv": ["224.0.0.1"]}),
+            json!({"tv": ["192.168.0.2", "255.255.255.255"]}),
+        ] {
+            let err = serde_json::from_value::<NameCfg>(json!({
+                "suffix": "lan", "preferred_owners": {"tv": "aa:00:00:00:00:02"}, "preferred_ipv4": prefs
+            })).unwrap_err();
+            assert!(err.to_string().contains("preferred_ipv4"), "{prefs}: {err}");
         }
     }
 
