@@ -172,9 +172,10 @@ async fn upstream_error_fans_out_to_all_waiters() {
             .iter()
             .all(|a| a.metadata.response_code == ResponseCode::ServFail)
     );
-    // Flight removed after the error: a retry goes upstream again.
-    ask(&r, &req("fail.example.", false)).await;
-    assert_eq!(up.hits.load(Ordering::SeqCst), 2);
+    // Once the flight ends, immediate retries use the failure cooldown.
+    let retry = ask(&r, &req("fail.example.", false)).await;
+    assert_eq!(retry.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

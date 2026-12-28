@@ -212,6 +212,66 @@ async fn pangolin_plugin_end_to_end_and_cache_survives_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repeated_refresh_failures_back_off_and_recovery_resets_both_providers() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::{Instant, timeout};
+
+    async fn exercise(api: TcpListener) {
+        // Measure response-to-request gaps, not startup or component compilation.
+        let mut sent = None;
+        for (ok, gap) in [(false, 0), (false, 1), (true, 2), (false, 1), (true, 1)] {
+            let (mut socket, _) = timeout(Duration::from_secs(30), api.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(t) = sent {
+                let elapsed = Instant::now() - t;
+                assert!(
+                    elapsed >= Duration::from_secs(gap) && elapsed < Duration::from_secs(gap + 1),
+                    "expected {gap}s refresh delay, got {elapsed:?}"
+                );
+            }
+            read_request(&mut socket).await;
+            let response = if ok {
+                http_resp("200 OK", r#"{"data":{"resources":[]}}"#)
+            } else {
+                http_resp("503 Unavailable", "{}")
+            };
+            sent = Some(Instant::now());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    let wasm = build_plugin("pangolin");
+    let d = tmpdir("refresh-delay");
+    std::fs::write(d.join("pangolin.key"), "test-key").unwrap();
+    let builtin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = write_cfg(
+        &d,
+        &format!(
+            r#"{{ {base}
+        "providers": {{"pangolin": {{"endpoint": "http://{addr}", "api_key_file": "pangolin.key", "refresh_secs": 1}}}},
+        "plugins": [{p}]
+    }}"#,
+            base = base(&d, None),
+            addr = builtin.local_addr().unwrap(),
+            p = pangolin_plugin(&wasm, plugin.local_addr().unwrap(), "127.0.0.1", "")
+                .replace(r#""name": "pangolin""#, r#""name": "timing""#)
+        ),
+    );
+    let a = tokio::spawn(exercise(builtin));
+    let b = tokio::spawn(exercise(plugin));
+    let server = start(&path).await;
+    let (a, b) = tokio::join!(a, b);
+    server.shutdown().await;
+    std::fs::remove_dir_all(&d).ok();
+    a.unwrap();
+    b.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_outside_allowlist_is_denied() {
     let wasm = build_plugin("pangolin");
     let d = tmpdir("plugin-deny");

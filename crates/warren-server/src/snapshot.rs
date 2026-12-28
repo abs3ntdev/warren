@@ -193,6 +193,16 @@ impl SnapshotStore {
     }
 }
 
+/// Directory applies replace shared fragments. Only an explicit local.jsonc edit
+/// (or a real snapshot rollback) may change the node's overlay.
+pub fn preserve_local(files: &mut BTreeMap<String, String>, old: &BTreeMap<String, String>) {
+    if let Some(local) = old.get(LOCAL_FILE) {
+        files
+            .entry(LOCAL_FILE.into())
+            .or_insert_with(|| local.clone());
+    }
+}
+
 impl Snapshot {
     /// Parse the snapshot's config without touching disk.
     pub fn config(&self) -> Result<Config> {
@@ -209,6 +219,15 @@ impl Snapshot {
 
     /// Keep the prior files available until the caller completes runtime reload.
     pub fn restore(&self, path: &Path) -> Result<DiskBackup> {
+        // Server::apply_config uses a synthetic snapshot, not a recorded rollback.
+        if self.dir && self.meta.id == "apply" {
+            let writer = WriteLock::acquire(path)?;
+            let (_, old) = read_sources(path)?;
+            let mut files = self.files.clone();
+            preserve_local(&mut files, &old);
+            warren_config::edit::validate(&files)?;
+            return writer.replace(true, &files, &Sibling::Untracked, Some(&old));
+        }
         self.config()
             .context("snapshot does not validate, refusing to restore")?;
         let writer = WriteLock::acquire(path)?;

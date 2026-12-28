@@ -49,10 +49,10 @@ reference plugin `plugins/pangolin`.
   (`warren_plugin_log_dropped_total{reason="queue_full"}`). A task per plugin sends batches of up to
   `hooks.log.batch_size` (500) at least every `hooks.log.flush_ms` (1000). Failed batches are dropped and counted
   (`reason="batch_failed"`), unless `hooks.log.spool_max_mb` > 0: then they are appended to
-  `state_dir/plugins/<name>/log-spool.jsonl` and replayed oldest first (before any new batch, and every
-  `hooks.log.spool_retry_secs`, default 30, while idle) once the plugin accepts batches again. Over the cap the
+  `state_dir/plugins/<name>/log-spool.jsonl` and replayed oldest first. After a replay failure, new batches
+  queue on disk until retry (`hooks.log.spool_retry_secs`, default 30, even while idle). Over the cap the
   oldest spooled events are dropped (`reason="spool_full"`). Spool depth is in `/status` `log_spool.<plugin>`
-  (`events`, `bytes`, `spooled`, `replayed`, `dropped`, `oldest_ms`, `last_error`) and metrics
+  (see [delivery and replay](#delivery-and-replay)) and metrics
   `warren_plugin_log_spool_events` / `_bytes`, `warren_plugin_log_spooled_total`, `warren_plugin_log_replayed_total`.
   Recommended for pg-querylog (`"spool_max_mb": 64`). Events carry timestamp, client, name, qtype, rcode, answers, `decision`
   (`<stage>:<verdict>`, e.g. `upstream:noerror`, `blocking:nxdomain`, `plugin:answer`), rule, group and latency.
@@ -171,7 +171,10 @@ No filesystem, no env, no process spawning.
 - `warren plugin list|info <name>|pull <oci>|verify|call <name> <method> [json]`; web UI: [Managing plugins from the web UI](#managing-plugins-from-the-web-ui)
 - Hot reload of a plugin on config reload (file-change watching is not yet implemented); failed init keeps the previous instance.
 - Health in `/health` per plugin + per hook; metrics for calls, latency, errors and timeouts (per-plugin fuel accounting metrics not yet implemented).
-- Rule outputs from `rules.refresh` use the existing provider disk cache.
+- `rules.refresh` and `view-rules.refresh` use the provider disk cache and retain the last good rules on error.
+  After consecutive failures the host waits 1×, 2×, 4× then at most 8× `hooks.rules.interval_secs`
+  from completion (minimum base 1 s).
+  Success restores the normal interval. Built-in Pangolin uses the same backoff with `refresh_secs`.
 - SDK: `sdk/rust` crate (macros + types) and `sdk/go` (TinyGo/componentize) with examples.
 - Reference plugins in-repo (10): `pangolin` (rules), `tailscale` (rules), `devices` (log + rules + control: device inventory), `rebinding` (post), `pg-querylog` (log), `failover-a` (resolve with health checks), `blocklist-http` (blocklist-source), `config-history` (events + control: config versions, diff, rollback, GitHub backup), `insights` (log + rules + control: query analytics, uses `devices` names via call-plugin), `example-leases` (rules + control: minimal router leases/flows template).
 
@@ -571,6 +574,26 @@ tables keep working and old rows are searchable. Indexes: `ts`, `(qname, ts)`, `
 Writes and the read API use bind parameters (extended protocol); user input is never spliced into SQL.
 Plain TCP only (no TLS): keep Postgres on a trusted network.
 
+#### Delivery and replay
+
+**Full raw logging remains the default.** Delivery is best effort, not exactly once. A retryable write error
+allows one reconnect and retry of the batch. Host spool replay is a new batch, not a reconnect. Lost replies
+or a partially committed raw batch can lead to duplicate rows or double-counted minutes.
+
+`warren plugin call querylog status` (also included in `stats`) reports per-instance delivery counters:
+
+- `write_attempts` includes `retry_attempts`. `failed_attempts` includes recovered errors; `failed_batches`
+  and `failed` count final failures by batch and event. Policy skips aren't writes or failures.
+- `committed_batches` and `inserted` count acknowledged batches and raw rows, not unique writes.
+  `retry_committed_batches` and `retry_committed_rows` are the subsets recovered on reconnect.
+  `last_success_ms` is the last successful write time (Unix ms, initially `null`).
+- `replay_risk_batches` and `replay_risk_events` count exposure to duplicate delivery, not proven duplicates.
+
+Separately, `GET /api/v1/status` → `log_spool.<plugin>` tracks host `replay_attempts`, `replay_failed_batches`
+and `replay_failed_events`. `last_replay_success_ms` records plugin acknowledgement; `replayed` counts events
+only after removal from disk. Cancellation or checkpoint failure can leave acknowledged events on disk
+(`replay_risk_events`). `invalid_dropped` counts unreadable lines, distinct from capacity drops (`dropped`).
+
 #### System query logging
 
 Omitting `config.system_logging` or setting `mode: "all"` keeps **every** raw write and creates no extra table.
@@ -623,7 +646,7 @@ results are RFC 3339 UTC strings (`ts`, `first_seen`, `last_seen`) or epoch ms (
 | `pairs` | `since` (default now-7d), `until`, `limit` (5000, clamped 1..20000), `cursor` | `{rows: [[client, qname, total, blocked, rewrite]], next_cursor, total}` distinct client/name pairs in the window, keyset paged by `(client, qname)`; `total` (distinct pairs) only on the first page. Feeds `/blocklists/impact` |
 | `answer_ips` | `since` (default now-24h), `clients` (IP list, empty = all), `limit` (50000, clamped 1..200000) | `{rows: [[client, ip]], truncated}` distinct A/AAAA answer addresses per client. Feeds the `/bypass` traffic cross-check |
 | `search_leaks` | `since` (default now-24h), `until`, `client`, `limit` (50, max 500) | `{total, names: [{name, count, clients, client_ips, rcode}], clients: [{client, count, names, example}]}` rows with `tags & 2` (search-domain leaks) |
-| `status` | none | `{inserted, system_raw, system_skipped, system_aggregated, failed, pruned, connected, last_error}` (no database access) |
+| `status` | none | `{inserted, system_raw, system_skipped, system_aggregated, failed, pruned, connected, last_error}` plus [delivery fields](#delivery-and-replay) (no database access) |
 | `count` / `prune` | none | `{rows}` / `{deleted}` |
 
 #### Analytics (schema v3 rollups)
@@ -712,12 +735,29 @@ the last good snapshot stays (kv `unifi:clients`), the error is in `unifi:error`
 `<label>.<suffix>` A/AAAA rules. Inputs: UniFi alias (primary name) and hostname (extra name, `aliases:
 false` turns it off), fixed IPs (`use_fixedip` + `fixed_ip`, kept even when offline or old) and current
 addresses (DHCP leases, IPv4 + non-link-local IPv6). Names are sanitized (`strip` domains such as `.local`
-and the zone suffix removed, lowercase, `[a-z0-9-]`, max 63). A name has one stable owner: the previous
-owner, else alias over hostname, fixed IP, online, oldest `first_seen`, MAC. Losers are reported (`names`
-method, gauge `warren_plugin_unifi_name_conflicts`) and get nothing (`conflict: "skip"`) or
-`<label>-<last 4 MAC hex>` (`"mac_suffix"`). Clients that go offline (UniFi `last_seen`) or vanish keep
-their names for `grace_secs` (default 1 day, marked `stale`), unless their IP now belongs to another
-client; `reserved` labels are never generated. Host options on the plugin entry:
+and the zone suffix removed, lowercase, `[a-z0-9-]`, max 63). When clients claim the same name, an
+alias beats a primary hostname, which beats an extra hostname. Ties favor a fixed IP, then online,
+then oldest `first_seen` (unknown last), then lowest MAC. Previous winners no longer break ties:
+nodes with the same candidates pick the same owner on the next refresh.
+
+**Pin a name** with `unifi.records.preferred_owners` (default `{}`). Use the sanitized label or its
+FQDN in `suffix`, not the raw UniFi display name. Names and MACs are case-insensitive; a final DNS
+dot is optional. Use six colon-separated hex pairs. Malformed entries, out-of-zone names and duplicate
+normalized keys fail plugin load. Each pin remains until removed and applies only if that MAC would
+normally claim the name; it doesn't create an alias, change PTR priority or override `reserved`.
+A/AAAA follow the owner's current addresses, including an enabled reservation; offline clients with
+a reservation publish only that address, not the old lease.
+
+Without `online_only`, recently seen offline clients also qualify while their UniFi `last_seen` is
+within `grace_secs` of the poll. Once the preferred claimant is missing or ineligible, **no other MAC
+gets the name**. Only its own previous record can remain `stale` for `grace_secs` (default one day,
+0 disables retention) since it was last current. Reassigned IPs are dropped. After grace the plugin
+publishes no rule for that name until the owner returns. A failed poll still uses the last good snapshot.
+The `names` method reports competing MACs as losers even if the configured owner is absent (gauge
+`warren_plugin_unifi_name_conflicts`). They get nothing for that claim (`conflict: "skip"`) or an
+available `<label>-<last 4 MAC hex>` (`"mac_suffix"`).
+
+Host options on the plugin entry:
 `hooks.rules.provider: "unifi"` (Rewrites `source`, views' `providers`, `/health`), `hooks.rules.ptr:
 true` (PTR rules in `in-addr.arpa` / `ip6.arpa` for each address, owned by the primary name; addresses
 or names claimed by config `rewrites` get none). Explicit config always wins: a config rewrite for the
@@ -741,7 +781,8 @@ on `GET /clients/{ip}` and as `dynamic_clients` on `GET /groups` (client page an
   "secrets": { "unifi_key": { "file": "secrets/unifi-api-key" } },
   "config": { "unifi": {
     "url": "https://192.168.0.1", "api_key_secret": "unifi_key",
-    "records": { "suffix": "lan", "ttl": 300, "grace_secs": 86400, "conflict": "skip", "reserved": ["gateway"] },
+    "records": { "suffix": "lan", "ttl": 300, "grace_secs": 86400, "conflict": "skip", "reserved": ["gateway"],
+                 "preferred_owners": { "hall-tv": "02:00:00:00:00:01", "nas.lan": "02:00:00:00:00:02" } },
     "groups": { "IoT": "iot", "Guests": "guest" }
   } }
 }

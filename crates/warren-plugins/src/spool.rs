@@ -80,7 +80,17 @@ pub struct SpoolStatus {
     pub max_bytes: u64,
     /// Totals since start.
     pub spooled: u64,
+    /// Events acknowledged by the guest and removed from disk.
     pub replayed: u64,
+    pub replay_attempts: u64,
+    pub replay_failed_batches: u64,
+    pub replay_failed_events: u64,
+    /// Unix ms of the last successful replay delivery, not the event time.
+    pub last_replay_success_ms: Option<u64>,
+    /// Acknowledged events left on disk after checkpoint failure or cancellation.
+    pub replay_risk_events: u64,
+    /// Unreadable JSON lines discarded, never submitted to the guest.
+    pub invalid_dropped: u64,
     /// Oldest events dropped because the spool was full.
     pub dropped: u64,
     /// Unix ms of the oldest pending event.
@@ -109,6 +119,29 @@ pub struct Spool {
     events: u64,
     bytes: u64,
     oldest_ms: Option<u64>,
+}
+
+// One checkpoint per replay pass. A cancelled pass can leave acknowledged chunks
+// on disk, just like a failed rename. These are at risk, not known duplicates.
+struct Checkpoint<'a> {
+    plugin: &'a str,
+    acknowledged: u64,
+}
+
+impl Drop for Checkpoint<'_> {
+    fn drop(&mut self) {
+        if self.acknowledged > 0 {
+            if let Some(st) = STATUS.lock().unwrap().get_mut(self.plugin) {
+                st.replay_risk_events += self.acknowledged;
+            }
+            super::runtime::record_counter(
+                self.plugin,
+                "log_spool_replay_risk_events",
+                &[],
+                self.acknowledged,
+            );
+        }
+    }
 }
 
 impl Spool {
@@ -242,7 +275,11 @@ impl Spool {
 
     fn rewrite(&mut self, lines: &[String]) -> std::io::Result<()> {
         if lines.is_empty() {
-            let _ = std::fs::remove_file(&self.path);
+            if let Err(e) = std::fs::remove_file(&self.path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
         } else {
             let tmp = self.path.with_extension("jsonl.tmp");
             let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -272,7 +309,15 @@ impl Spool {
         if self.is_empty() {
             return Ok(());
         }
-        let lines = self.read_lines().map_err(|e| e.to_string())?;
+        let lines = self.read_lines().map_err(|e| {
+            self.publish(|s| s.last_error = Some(e.to_string()));
+            e.to_string()
+        })?;
+        let plugin = self.plugin.clone();
+        let mut checkpoint = Checkpoint {
+            plugin: &plugin,
+            acknowledged: 0,
+        };
         let mut done = 0usize;
         let mut res = Ok(());
         for c in lines.chunks(chunk.max(1)) {
@@ -281,23 +326,51 @@ impl Spool {
                 .filter_map(|l| serde_json::from_str::<Line>(l).ok())
                 .map(Line::into_event)
                 .collect();
-            let n = c.len();
-            if let Err(e) = send(batch).await {
-                res = Err(format!("{e:#}"));
-                break;
+            let n = batch.len() as u64;
+            if n != 0 {
+                super::runtime::record_counter(&plugin, "log_replay_attempts", &[], 1);
+                self.publish(|s| s.replay_attempts += 1);
+                if let Err(e) = send(batch).await {
+                    self.publish(|s| {
+                        s.replay_failed_batches += 1;
+                        s.replay_failed_events += n;
+                    });
+                    super::runtime::record_counter(&plugin, "log_replay_failed_batches", &[], 1);
+                    super::runtime::record_counter(&plugin, "log_replay_failed_events", &[], n);
+                    res = Err(format!("{e:#}"));
+                    break;
+                }
+                checkpoint.acknowledged += n;
+                let now = super::bg::now_ms();
+                self.publish(|s| s.last_replay_success_ms = Some(now));
+                super::runtime::record_gauge(
+                    &plugin,
+                    "log_last_replay_success_ms",
+                    &[],
+                    now as f64,
+                );
             }
-            done += n;
+            done += c.len();
         }
-        if done > 0 {
-            tracing::info!(target: "warren::plugin", plugin = %self.plugin, "query-log spool: replayed {done} events");
-            warren_observability::metrics::global().plugin_log_replayed(&self.plugin, done as u64);
-            self.rewrite(&lines[done..]).map_err(|e| e.to_string())?;
-        } else if lines.is_empty() {
-            self.rewrite(&[]).map_err(|e| e.to_string())?;
+        if done > 0 || lines.is_empty() {
+            self.rewrite(&lines[done..]).map_err(|e| {
+                self.publish(|s| s.last_error = Some(e.to_string()));
+                e.to_string()
+            })?;
+        }
+        let replayed = std::mem::take(&mut checkpoint.acknowledged);
+        let invalid = done as u64 - replayed;
+        if invalid > 0 {
+            super::runtime::record_counter(&plugin, "log_spool_invalid_dropped", &[], invalid);
+        }
+        if replayed > 0 {
+            tracing::info!(target: "warren::plugin", plugin = %plugin, "query-log spool: replayed {replayed} events");
+            warren_observability::metrics::global().plugin_log_replayed(&plugin, replayed);
         }
         let err = res.as_ref().err().cloned();
         self.publish(|s| {
-            s.replayed += done as u64;
+            s.replayed += replayed;
+            s.invalid_dropped += invalid;
             if err.is_some() {
                 s.last_error = err;
             } else if self.events == 0 {
@@ -396,10 +469,56 @@ mod tests {
         .unwrap();
         assert!(s.is_empty() && !path.exists());
         assert_eq!(*got.lock().unwrap(), (oldest..12).collect::<Vec<_>>());
-        assert_eq!(statuses()["t"].last_error, None);
+        let st = serde_json::to_value(&statuses()["t"]).unwrap();
+        assert_eq!(st["last_error"], serde_json::Value::Null);
+        assert_eq!(st["replayed"], pending);
+        assert_eq!(st["replay_attempts"], 3);
+        assert_eq!(st["replay_failed_batches"], 1);
+        assert_eq!(st["replay_failed_events"], 2);
+        assert!(st["last_replay_success_ms"].is_u64());
         remove("t");
         assert!(!statuses().contains_key("t"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_replay_keeps_uncheckpointed_acknowledgements_at_risk() {
+        let path = std::env::temp_dir().join(format!("warren-cancel-{}", std::process::id()));
+        let mut spool = Spool::open("cancel", path.clone(), 4096);
+        spool.append(&[ev(1), ev(2)], "down").unwrap();
+        // Cancel while waiting on the second chunk, before the first is removed.
+        let replay = spool.replay(1, |chunk| async move {
+            if chunk[0].0.timestamp_ms == 2 {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        });
+        assert!(futures::FutureExt::now_or_never(replay).is_none());
+        let st = statuses()["cancel"].clone();
+        assert_eq!((st.replayed, st.replay_risk_events), (0, 1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        std::fs::remove_file(path).unwrap();
+        remove("cancel");
+    }
+
+    #[tokio::test]
+    async fn corrupt_line_is_not_a_successful_replay() {
+        let path = std::env::temp_dir().join(format!("warren-corrupt-{}", std::process::id()));
+        std::fs::write(&path, "bad json\n").unwrap();
+        let mut spool = Spool::open("corrupt", path.clone(), 4096);
+        spool.append(&[ev(1)], "down").unwrap();
+        spool
+            .replay(1, |events| async move {
+                assert_eq!(events.len(), 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let st = serde_json::to_value(&statuses()["corrupt"]).unwrap();
+        assert_eq!(st["replayed"], 1);
+        assert_eq!(st["invalid_dropped"], 1);
+        assert!(!path.exists());
+        remove("corrupt");
     }
 
     #[tokio::test]

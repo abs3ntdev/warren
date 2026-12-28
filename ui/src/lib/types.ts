@@ -184,6 +184,12 @@ export interface LogSpool {
 	max_bytes: number;
 	spooled: number;
 	replayed: number;
+	replay_attempts?: number;
+	replay_failed_batches?: number;
+	replay_failed_events?: number;
+	last_replay_success_ms?: number | null;
+	replay_risk_events?: number;
+	invalid_dropped?: number;
 	dropped: number;
 	oldest_ms: number | null;
 	last_error: string | null;
@@ -649,8 +655,9 @@ export interface SyncPeer {
 	url: string;
 	node: string | null;
 	hash: string | null;
-	status: 'unknown' | 'in_sync' | 'conflict' | 'error';
+	status: 'unknown' | 'in_sync' | 'drift' | 'stale' | 'conflict' | 'error';
 	error: string | null;
+	observed_at?: number | null;
 	last_ok: number | null;
 }
 export interface SyncConflict {
@@ -668,6 +675,7 @@ export interface SyncStatus {
 	hash: string;
 	pending: boolean;
 	token_configured: boolean;
+	missing_peers?: boolean;
 	last_push: number | null;
 	last_receive: number | null;
 	peers: SyncPeer[];
@@ -675,7 +683,7 @@ export interface SyncStatus {
 }
 export interface SyncPushResult {
 	peer: string;
-	result: 'applied' | 'in_sync' | 'conflict' | 'error' | 'skipped';
+	result: 'applied' | 'in_sync' | 'drift' | 'conflict' | 'error' | 'skipped';
 	hash: string | null;
 	error: string | null;
 }

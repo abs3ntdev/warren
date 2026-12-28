@@ -7,6 +7,7 @@ export interface Health {
 	upstreams: number;
 	upstreams_failing: number;
 	all_down: boolean;
+	outage?: boolean;
 	max_latency_ms: number | null;
 	max_error_rate: number | null;
 }
@@ -17,6 +18,16 @@ interface Context {
 	vrrp: Role | null;
 	health: Health;
 	traffic: { servfail: number; local_success: number; external_success: number };
+	retry?: {
+		qps: number;
+		repeated_pairs: number | null;
+		clients: number | null;
+		timeout_pct: number | null;
+		suppressed: number;
+		coalesced: number;
+		outage: boolean;
+	};
+	missing_peers?: boolean;
 	affected: { domains: number; clients: number; truncated: boolean } | null;
 	peers_checked: number;
 	peers_down: number;
@@ -26,7 +37,7 @@ interface Context {
 }
 
 export interface Incident {
-	kind: 'vrrp_transition' | 'servfail_burst' | 'upstream_error' | 'upstream_latency' | 'provider' | 'peer' | 'drift' | 'rewrite_mismatch';
+	kind: 'vrrp_transition' | 'servfail_burst' | 'retry_storm' | 'missing_peers' | 'upstream_error' | 'upstream_latency' | 'provider' | 'peer' | 'drift' | 'rewrite_mismatch';
 	started_at_ms: number;
 	recovered_at_ms: number | null;
 	previous_vrrp: Role | null;

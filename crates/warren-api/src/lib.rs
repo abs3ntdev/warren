@@ -804,6 +804,7 @@ async fn route(state: &AppState, req: &ApiRequest) -> ApiResult<ApiResponse> {
         ("GET", ["resolution-diagnostics"]) => ok(json!({
             "upstream": warren_upstream::diagnostics(),
             "cache": state.server.resolver.cache_diagnostics(),
+            "retry": state.server.resolver.retry_diagnostics(),
         })),
         ("GET", ["cluster", "parity"]) => readiness::peer_snapshot(state, req).await,
         ("GET", ["stats"]) => ok(stats(state, from_query(q)?)),
@@ -1673,7 +1674,7 @@ pub fn recursor_status(state: &AppState) -> RecursorApiResp {
     let cache = state.server.resolver.cache().stats();
     let hits = cache.hits.saturating_add(cache.stale_hits);
     let total = hits.saturating_add(cache.misses);
-    let cache_hit_ratio = (total > 0).then(|| hits as f64 / total as f64);
+    let cache_hit_ratio = (total > 0).then_some(hits as f64 / total as f64);
     RecursorApiResp {
         enabled: snapshot.is_some(),
         mode: cfg.upstream.mode,
@@ -1761,7 +1762,10 @@ async fn modify(
             format!("config on disk is invalid, fix it first: {e:#}"),
         )
     })?;
-    let new = f(&cur, &old, dir)?;
+    let mut new = f(&cur, &old, dir)?;
+    if dir {
+        warren_server::snapshot::preserve_local(&mut new, &old);
+    }
     {
         let validated =
             edit::validate(&new).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;

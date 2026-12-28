@@ -312,7 +312,6 @@ impl Server {
         }
         tasks.spawn(list_refresher(server.clone(), rx.clone()));
         tasks.spawn(zone_daemon(server.clone(), zone_rx, rx.clone()));
-        tasks.spawn(crate::readiness::run(server.clone(), rx.clone()));
         tasks.spawn(crate::cluster::run(server.clone(), rx.clone()));
         tasks.spawn(crate::config_sync::run(server.clone(), rx.clone()));
         tasks.spawn(provider_watcher(server.clone(), rx.clone()));
@@ -364,7 +363,6 @@ impl Server {
         // Plugins register after the built-in providers: static > pangolin > docker > plugins.
         // Cached plugin rules are published before the first (slower) WASM load.
         server.plugins.apply(&cfg.plugins).await;
-        *server.tasks.lock().await = tasks;
         if cfg.upstream.mode == warren_config::UpstreamMode::Recursive
             && cfg.upstream.recursor.prime
             && let Some(rec) = server.resolver.recursor()
@@ -374,6 +372,9 @@ impl Server {
         server.config_changed(&cfg, "start");
         server.snapshot(&cfg, "start");
         server.sync.note_reload(&cfg, "start");
+        // Restore missing-peer state before readiness reconciles open incidents.
+        tasks.spawn(crate::readiness::run(server.clone(), rx));
+        *server.tasks.lock().await = tasks;
         Ok(server)
     }
 
@@ -1790,6 +1791,7 @@ pub fn render_metrics_with(
             resolution_metrics::upstream(o, &warren_upstream::diagnostics());
             if let Some(r) = resolver {
                 resolution_metrics::cache(o, &r.cache_diagnostics());
+                resolution_metrics::retry(o, &r.retry_diagnostics());
                 if let Some(rec) = r.recursor() {
                     warren_upstream::recursor::render(o, &rec.snapshot());
                 }

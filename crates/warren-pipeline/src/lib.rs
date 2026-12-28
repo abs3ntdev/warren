@@ -40,6 +40,7 @@ pub use warren_zones::{ZoneEvent, ZoneSyncStatus};
 
 mod cache_diagnostics;
 mod popularity;
+mod retry;
 pub use popularity::WarmHint;
 pub mod contract_test;
 
@@ -106,6 +107,7 @@ pub(crate) struct Fetched {
     verdict: Option<(u64, u64)>,
 }
 type FetchError = (FailureReason, Arc<str>);
+type FetchResult = Result<(Message, String), FetchError>;
 type Flight = std::result::Result<Arc<Fetched>, FetchError>;
 
 /// Whether the client set the EDNS DNSSEC OK bit.
@@ -395,6 +397,7 @@ impl Forwarder {
 }
 
 struct UpstreamPool {
+    tier: Arc<retry::Tier>,
     servers: Arc<[Upstream]>,
     fallback_servers: Arc<[Upstream]>,
     strategy: Option<UpstreamStrategy>,
@@ -403,6 +406,8 @@ struct UpstreamPool {
 
 #[derive(Clone)]
 struct FetchOpts {
+    flight: Arc<str>,
+    tier: Option<Arc<retry::Tier>>,
     strategy: Option<UpstreamStrategy>,
     timeout: Duration,
     fallbacks: Arc<[Upstream]>,
@@ -538,6 +543,8 @@ pub fn cache_policy_hash(cfg: &Config) -> u64 {
 type GroupResponseOverride = (String, Option<BlockResponseMode>, Vec<IpAddr>);
 
 struct Runtime {
+    failures: retry::Failures,
+    tier: Arc<retry::Tier>,
     cfg: Config,
     /// The cache generation travels with this runtime snapshot, so lookups need no
     /// extra lock or atomic load. Reload changes policy by replacing this Arc.
@@ -651,6 +658,7 @@ impl Runtime {
             pools.insert(
                 name.clone(),
                 UpstreamPool {
+                    tier: Default::default(),
                     servers: parse(&p.servers)?,
                     fallback_servers: parse(&p.fallback_servers)?,
                     strategy: p.strategy,
@@ -660,6 +668,8 @@ impl Runtime {
         }
         Ok(Self {
             cfg: cfg.clone(),
+            failures: Default::default(),
+            tier: Default::default(),
             cache: reuse_cache
                 .map_or_else(|| Arc::new(Cache::new(&cfg.cache)), |rt| rt.cache.clone()),
             counters: reuse_cache
@@ -747,7 +757,8 @@ struct Inner {
     blocker: Blocker,
     temp: TempRules,
     /// In-flight upstream fetches keyed by cache key + forwarder zone. Only touched on cache miss / refresh.
-    flights: warren_dns_data::singleflight::Group<String, Flight>,
+    flights: warren_dns_data::singleflight::Group<Arc<str>, Flight>,
+    retry_counts: retry::Counters,
     /// Recently queried `name|qtype` counts (feeds `diff` and cache warming).
     top: TopNames,
     /// Predictive prefetch loop started (lazily, on the first recorded query).
@@ -953,6 +964,7 @@ impl Resolver {
                 },
                 temp: TempRules::default(),
                 flights: Default::default(),
+                retry_counts: Default::default(),
                 rewrites,
                 top: Default::default(),
                 predictor_started: Default::default(),
@@ -1303,6 +1315,7 @@ impl Resolver {
                 blocker,
                 temp: self.inner.temp.detached_copy(),
                 flights: Default::default(),
+                retry_counts: Default::default(),
                 rewrites,
                 top: Default::default(),
                 predictor_started: Default::default(),
@@ -3500,6 +3513,14 @@ impl Resolver {
             _ => rt.cache.get_parts(&key_parts),
         };
 
+        // Both cold fetches and refreshes must use exactly the same retry identity.
+        let prepare = || {
+            let key = key_parts.to_key_string();
+            let flight = retry::identity(rt, &key, route, q, Some(req));
+            let opts =
+                build_fetch_opts(rt, local, route, pool_ref, ecs.map(|(net, _)| net), flight);
+            (key, opts)
+        };
         if let Some(hit) = hit {
             let label = match hit.freshness {
                 Freshness::Fresh => "hit",
@@ -3508,10 +3529,9 @@ impl Resolver {
             };
             if hit.freshness != Freshness::Fresh && !self.inner.sandbox {
                 // H6: FetchOpts built lazily only when refresh is actually needed.
-                let fetch_opts =
-                    build_fetch_opts(rt, local, route, pool_ref, ecs.map(|(net, _)| net));
+                let (key, fetch_opts) = prepare();
                 self.spawn_refresh(
-                    key_parts.to_key_string(),
+                    key,
                     route,
                     q.clone(),
                     dnssec,
@@ -3567,10 +3587,10 @@ impl Resolver {
         meta.step_if::<TRACE>(Stage::Cache, "miss", || None, || None);
 
         // H6: Build FetchOpts and materialize key String ONLY on cache miss.
-        let fetch_opts = build_fetch_opts(rt, local, route, pool_ref, ecs.map(|(net, _)| net));
+        let (key, fetch_opts) = prepare();
         CacheSyncOutcome::Miss(CacheMissPlan {
             rt: Arc::clone(rt),
-            key: key_parts.to_key_string(),
+            key,
             route: route.to_string(),
             q: q.clone(),
             name: name.to_string(),
@@ -3718,39 +3738,53 @@ impl Resolver {
         servers: &[Upstream],
         default_route: bool,
         opts: &FetchOpts,
-    ) -> Result<(Message, String), FetchError> {
+    ) -> FetchResult {
         let race_error = |e: anyhow::Error| {
             (
                 FailureReason::from_race_error(&e),
                 Arc::<str>::from(format!("{e:#}")),
             )
         };
-        if default_route && let Some(rec) = rt.recursor.as_ref() {
-            return match rec.query(q, dnssec, cd, opts.timeout).await {
-                Ok(msg) => Ok((msg, "recursive".into())),
-                Err(_) if !opts.fallbacks.is_empty() => {
-                    let up_req = build_upstream_query(q, dnssec, cd, opts.ecs);
-                    upstream::race_with_strategy(
-                        &opts.fallbacks,
-                        &up_req,
-                        opts.timeout,
-                        opts.strategy,
-                    )
-                    .await
-                    .map_err(race_error)
-                }
-                Err(e) => Err((FailureReason::Recursive, Arc::from(format!("{e:#}")))),
+        let mut request = None;
+        let primary = if default_route && let Some(rec) = rt.recursor.as_ref() {
+            rec.query(q, dnssec, cd, opts.timeout)
+                .await
+                .map(|msg| (msg, "recursive".into()))
+                .map_err(|e| (FailureReason::Recursive, Arc::from(format!("{e:#}"))))
+        } else {
+            let req = request.insert(build_upstream_query(q, dnssec, cd, opts.ecs));
+            upstream::race_with_strategy(servers, req, opts.timeout, opts.strategy)
+                .await
+                .map_err(race_error)
+        };
+        // Only missing responses permit fallback. In particular a recursive
+        // DNSSEC SERVFAIL is terminal, never retried through a forwarder.
+        if primary.is_ok() || opts.fallbacks.is_empty() {
+            return primary;
+        }
+        let attempt = if !self.inner.sandbox
+            && let Some(tier) = &opts.tier
+        {
+            let Some(permit) = tier.admit() else {
+                self.inner
+                    .retry_counts
+                    .fallback_deferred
+                    .fetch_add(1, Ordering::Relaxed);
+                return primary;
             };
+            Some(permit)
+        } else {
+            None
+        };
+        let req = request.get_or_insert_with(|| build_upstream_query(q, dnssec, cd, opts.ecs));
+        let result =
+            upstream::race_with_strategy(&opts.fallbacks, req, opts.timeout, opts.strategy)
+                .await
+                .map_err(race_error);
+        if let Some(attempt) = attempt {
+            attempt.finish(&result);
         }
-        let up_req = build_upstream_query(q, dnssec, cd, opts.ecs);
-        match upstream::race_with_strategy(servers, &up_req, opts.timeout, opts.strategy).await {
-            Err(_) if !opts.fallbacks.is_empty() => {
-                upstream::race_with_strategy(&opts.fallbacks, &up_req, opts.timeout, opts.strategy)
-                    .await
-            }
-            result => result,
-        }
-        .map_err(race_error)
+        result
     }
 
     /// Fetch + rebinding + cache insert, coalesced per (cache key, route). Returns
@@ -3786,16 +3820,28 @@ impl Resolver {
         rt: Arc<Runtime>,
         predicted: bool,
     ) -> (Flight, bool) {
+        // Answer retries without creating a singleflight task on every packet.
+        if let Some(error) = self.retry_error(&rt, &opts) {
+            return (Err(error), false);
+        }
         let me = self.clone();
         let default_route = !local && route.is_empty();
-        let fkey = format!("g{}:{key}@{route}", rt.generation);
         let (res, joined) = self
             .inner
             .flights
-            .run(fkey, move || async move {
-                let (mut up, label) = me
+            .run(opts.flight.clone(), move || async move {
+                // Recheck inside the flight: another leader may have finished
+                // between the cache probe and a scheduled refresh starting.
+                if let Some(error) = me.retry_error(&rt, &opts) {
+                    return Err(error);
+                }
+                let result = me
                     .fetch(&rt, &q, dnssec, cd, &servers, default_route, &opts)
-                    .await?;
+                    .await;
+                if !me.inner.sandbox {
+                    opts.record(&rt, &q, &result);
+                }
+                let (mut up, label) = result?;
                 let mut name_buf = [0u8; 255];
                 let mut name_fallback: Option<String> = None;
                 let name: &str = match name_to_norm_stack(&q.name, &mut name_buf) {
@@ -3855,14 +3901,10 @@ impl Resolver {
         rt: Arc<Runtime>,
     ) {
         // Cheap pre-check; `run` dedups anyway if two refreshes race here.
-        let route = route.to_string();
-        if self
-            .inner
-            .flights
-            .in_flight(&format!("g{}:{key}@{route}", rt.generation))
-        {
+        if self.defer_refresh(&rt, &opts) || self.inner.flights.in_flight(&opts.flight) {
             return;
         }
+        let route = route.to_string();
         let me = self.clone();
         tokio::spawn(async move {
             let counters = rt.counters.clone();
@@ -3871,6 +3913,19 @@ impl Resolver {
                 .await;
             counters.refresh(&result, joined);
         });
+    }
+
+    fn defer_refresh(&self, rt: &Runtime, opts: &FetchOpts) -> bool {
+        if opts.tier.as_ref().is_some_and(|t| t.outage())
+            || rt.failures.active(&opts.flight).is_some()
+        {
+            self.inner
+                .retry_counts
+                .refresh_deferred
+                .fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     fn start_predict_loop(&self) {
@@ -3916,7 +3971,8 @@ impl Resolver {
     async fn predict_pass(&self, rt: &Arc<Runtime>, pc: &warren_config::PredictiveConfig) -> usize {
         let t = warren_dns_data::cache::predict::now();
         let role = vrrp();
-        if matches!(role.as_deref(), Some("FAULT" | "STOP")) || pc.max_qps == 0 {
+        if matches!(role.as_deref(), Some("FAULT" | "STOP")) || pc.max_qps == 0 || rt.tier.outage()
+        {
             return 0;
         }
         let backup = role.as_deref() == Some("BACKUP");
@@ -3941,16 +3997,26 @@ impl Resolver {
                     tokio::time::sleep(Duration::from_millis((1000 / u64::from(qps)).max(1))).await;
                 }
             }
-            if vrrp() != role || self.rt().generation != rt.generation {
+            if vrrp() != role || self.rt().generation != rt.generation || rt.tier.outage() {
                 break;
             }
-            self.spawn_prediction(rt, key, ctx, backup);
-            n += 1;
+            n += usize::from(self.spawn_prediction(rt, key, ctx, backup));
         }
         n
     }
 
-    fn spawn_prediction(&self, rt: &Arc<Runtime>, key: String, ctx: PredictCtx, backup: bool) {
+    fn spawn_prediction(
+        &self,
+        rt: &Arc<Runtime>,
+        key: String,
+        ctx: PredictCtx,
+        backup: bool,
+    ) -> bool {
+        let flight = retry::identity(rt, &key, &ctx.route, &ctx.q, None);
+        let opts = build_fetch_opts(rt, ctx.local, &ctx.route, None, None, flight);
+        if self.defer_refresh(rt, &opts) {
+            return false;
+        }
         rt.counters.issued.fetch_add(1, Ordering::Relaxed);
         warren_dns_data::cache::predict::PREFETCHED.fetch_add(1, Ordering::Relaxed);
         let me = self.clone();
@@ -3963,7 +4029,6 @@ impl Resolver {
             {
                 return;
             }
-            let opts = build_fetch_opts(&rt, ctx.local, &ctx.route, None, None);
             let counters = rt.counters.clone();
             let (result, joined) = me
                 .fetch_coalesced_origin(
@@ -3981,6 +4046,7 @@ impl Resolver {
                 .await;
             counters.refresh(&result, joined);
         });
+        true
     }
 
     /// Stage 7: strip private addresses (A/AAAA and SVCB/HTTPS hints) from public answers and
@@ -4465,9 +4531,12 @@ fn build_fetch_opts(
     route: &str,
     pool: Option<&UpstreamPool>,
     ecs: Option<IpNet>,
+    flight: Arc<str>,
 ) -> FetchOpts {
     if let Some(p) = pool {
         FetchOpts {
+            flight,
+            tier: Some(p.tier.clone()),
             strategy: p.strategy,
             timeout: p.timeout,
             fallbacks: Arc::clone(&p.fallback_servers),
@@ -4475,6 +4544,8 @@ fn build_fetch_opts(
         }
     } else {
         FetchOpts {
+            flight,
+            tier: (!local && route.is_empty()).then(|| rt.tier.clone()),
             strategy: None,
             timeout: Duration::from_millis(rt.cfg.upstream.timeout_ms),
             fallbacks: if !local && route.is_empty() {

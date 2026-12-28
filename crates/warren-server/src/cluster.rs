@@ -182,8 +182,9 @@ pub async fn check_once_with(
     sync: Option<&crate::config_sync::ConfigSync>,
 ) -> Vec<(String, PeerState)> {
     use warren_observability::alerts::{Priority, fire, resolved};
+    let started = Instant::now();
     let full = config_hash(cfg);
-    let shared = sync.map(|s| s.hash()).filter(|h| !h.is_empty());
+    let shared = sync.map(|s| s.hash_for(cfg)).filter(|h| !h.is_empty());
     let mut out = vec![];
     for peer in &cfg.cluster.peers {
         let r = fetch_peer_hashes(client, peer)
@@ -192,13 +193,18 @@ pub async fn check_once_with(
         if r.is_err() {
             warren_observability::build::set_peer(peer, None);
         }
+        if let Some(sync) = sync {
+            sync.observe_check(
+                started,
+                peer,
+                shared.as_deref().unwrap_or_default(),
+                r.as_ref()
+                    .map(|(_, hash)| hash.as_deref())
+                    .map_err(String::as_str),
+            );
+        }
         let (ours, r) = match (&shared, r) {
-            (Some(s), Ok((_, Some(theirs)))) => {
-                if let Some(sy) = sync {
-                    sy.observe_peer(peer, &theirs);
-                }
-                (s.clone(), Ok(theirs))
-            }
+            (Some(s), Ok((_, Some(theirs)))) => (s.clone(), Ok(theirs)),
             (_, r) => (full.clone(), r.map(|x| x.0)),
         };
         let theirs = r.as_deref().map_err(|e| e.as_str());

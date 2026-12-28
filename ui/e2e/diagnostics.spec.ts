@@ -50,6 +50,36 @@ test('disabled parity and unavailable log counts do not imply a match or zero af
 	await expect(page.getByRole('region', { name: 'Incident timeline' })).toContainText('Affected counts unavailable');
 });
 
+test('readiness separates current retry counts and missing peers from a recovered retry storm', async ({ page, apiCalls: _ }) => {
+	await page.goto('/readiness');
+	await expect(page.getByText('Degraded', { exact: true })).toBeVisible();
+	const report = readiness();
+	const burst = report.incidents.find((i) => i.kind === 'servfail_burst')!;
+	report.parity = { status: 'disabled', peers: [], checked_at_ms: null, patterns: null, wildcards: null };
+	report.current = { ...report.current, missing_peers: true, peers_checked: 0, peers_drifted: 0, parity: 'disabled',
+		retry: { qps: 18.8, repeated_pairs: null, clients: null, timeout_pct: null, suppressed: 0, coalesced: 3, outage: false } };
+	report.incidents = [
+		{ kind: 'missing_peers', context: report.current, started_at_ms: report.current.sampled_at_ms, recovered_at_ms: null, previous_vrrp: null },
+		{ ...burst, kind: 'retry_storm', context: { ...burst.context,
+			retry: { qps: 121.4, repeated_pairs: 6, clients: 4, timeout_pct: 62.5, suppressed: 21, coalesced: 9, outage: true } } }
+	];
+	await page.route('**/api/v1/readiness', (r) => r.fulfill({ json: report }));
+	await page.evaluate(() => localStorage.setItem('warren.mock', '0'));
+	await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+	const current = page.getByRole('region', { name: 'Current health' });
+	await expect(current).toContainText(/18\.8 QPS.*0 suppressed.*3 coalesced/);
+	await expect(current).not.toContainText(/0 clients|0 repeated|timeouts|outage/i);
+	await expect(page.getByRole('region', { name: 'Peer parity' })).toContainText('local.jsonc');
+	const timeline = page.getByRole('region', { name: 'Incident timeline' }).getByRole('listitem');
+	await expect(timeline.filter({ hasText: 'Missing peers' })).toContainText('Open');
+	const storm = timeline.filter({ hasText: 'Retry storm' });
+	await expect(storm).toContainText(/121\.4 QPS.*21 suppressed.*9 coalesced/);
+	await expect(storm).toContainText(/6 repeated.*4 clients.*partial log sample/);
+	await expect(storm).toContainText('62.5%');
+	await expect(storm).toContainText(/outage/i);
+	await expect(storm).toContainText('Recovered');
+});
+
 test('race cost counts dispatches, not failures; winning times are already averages', async ({ page, apiCalls }) => {
 	await page.goto('/upstreams');
 	const panel = page.getByRole('region', { name: 'Upstream efficiency' });

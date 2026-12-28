@@ -32,8 +32,7 @@
 	import { beforeNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { app } from '#lib/stores.svelte.ts';
-	import { api, mockEnabled } from '#lib/api.ts';
-	import type { SyncStatus } from '#lib/types.ts';
+	import { mockEnabled } from '#lib/api.ts';
 	import Login from '#lib/components/Login.svelte';
 	import CommandPalette from '#lib/palette/CommandPalette.svelte';
 	import SearchButton from '#lib/palette/SearchButton.svelte';
@@ -125,23 +124,24 @@
 			app.loadAttribution();
 		}
 	});
-	// Small cluster-sync indicator (hidden when no peers or the API lacks the route).
-	let sync = $state<SyncStatus | null>(null);
 	$effect(() => {
 		void page.url.pathname;
-		if (app.authed) api.syncStatus().then((s) => (sync = s), () => (sync = null));
+		void app.loadSync();
 	});
-	const syncLabel = $derived(
-		!sync || !sync.peers.length
-			? null
-			: sync.conflicts.length
-				? { t: 'sync conflict', c: 'bg-block' }
-				: sync.mode === 'off'
-					? { t: 'sync off', c: 'bg-muted' }
-					: sync.peers.every((p) => p.status === 'in_sync')
-						? { t: `in sync (${sync.mode})`, c: 'bg-ok' }
-						: { t: `sync ${sync.pending ? 'pending' : 'unknown'}`, c: 'bg-warn' }
-	);
+	const syncLabel = $derived.by(() => {
+		const sync = app.sync;
+		if (sync?.missing_peers) return { t: 'missing peers', c: 'bg-block' };
+		if (!sync?.peers.length) return null;
+		const states = new Set(sync.peers.map((p) => p.status));
+		if (sync.conflicts.length || states.has('conflict')) return { t: 'sync conflict', c: 'bg-block' };
+		if (sync.mode === 'off') return { t: 'sync off', c: 'bg-muted' };
+		for (const state of ['drift', 'error', 'stale'] as const) {
+			if (states.has(state)) return { t: `sync ${state}`, c: 'bg-warn' };
+		}
+		if (sync.pending) return { t: 'sync pending', c: 'bg-warn' };
+		if (states.size === 1 && states.has('in_sync')) return { t: `in sync (${sync.mode})`, c: 'bg-ok' };
+		return { t: 'sync unknown', c: 'bg-warn' };
+	});
 	// Close when navigation starts, not in a deferred pathname effect that can
 	// overwrite a menu opened immediately after a route finishes rendering.
 	beforeNavigate(() => (menu = false));

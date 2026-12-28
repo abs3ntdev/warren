@@ -121,11 +121,25 @@
 </PageHeader>
 
 {#if error}<div class="card mb-4 border-block/40 border-l-2 border-l-block text-sm text-block">{error}</div>{/if}
-{#each Object.entries(overview?.log_spool ?? {}).filter(([, s]) => s.events > 0) as [plugin, s] (plugin)}
+{#each Object.entries(overview?.log_spool ?? {}).filter(([, s]) => s.events || s.replay_failed_batches || s.replay_risk_events || s.invalid_dropped || s.dropped) as [plugin, s] (plugin)}
 	<div class="card mb-4 flex items-start gap-2.5 border-warn/40 border-l-2 border-l-warn text-sm" data-testid="log-spool">
 		<TriangleExclamationPoint size={15} strokeWidth={1.75} class="mt-0.5 shrink-0 text-warn" aria-hidden="true" />
-		<div class="min-w-0">
-			Query log <span class="font-mono text-xs">{plugin}</span> is buffering on disk: <span class="font-mono tabular-nums">{fmtInt(s.events)}</span> events (<span class="font-mono tabular-nums">{fmtCompact(s.bytes)}B</span> of <span class="font-mono tabular-nums">{fmtCompact(s.max_bytes)}B</span>){#if s.oldest_ms}, oldest {fmtAgo(Math.floor(s.oldest_ms / 1000))}{/if}. They are replayed when it recovers.{#if s.dropped}<span class="text-block"> {fmtInt(s.dropped)} oldest events dropped (spool full).</span>{/if}
+		<div class="min-w-0 tabular-nums">
+			Query log <span class="font-mono text-xs">{plugin}</span>
+			{#if s.events}
+				is buffering on disk: {fmtInt(s.events)} events ({fmtCompact(s.bytes)}B of {fmtCompact(s.max_bytes)}B){#if s.oldest_ms}, oldest {fmtAgo(s.oldest_ms)}{/if}.
+			{:else}
+				has no events pending replay.
+			{/if}
+			<p class="mt-1 text-xs text-muted">
+				Since start: {fmtInt(s.spooled)} spooled · {fmtInt(s.replayed)} replayed
+				{#if s.replay_attempts != null} · {fmtInt(s.replay_attempts)} batch attempts{/if}
+				{#if s.replay_failed_batches} · {fmtInt(s.replay_failed_batches)} failed batches ({fmtInt(s.replay_failed_events)} events){/if}
+				{#if s.last_replay_success_ms != null} · last success {fmtAgo(s.last_replay_success_ms)}{/if}
+				{#if s.replay_risk_events} · <span class="text-warn">{fmtInt(s.replay_risk_events)} acknowledged events at duplicate risk</span>{/if}
+				{#if s.invalid_dropped} · <span class="text-block">{fmtInt(s.invalid_dropped)} invalid entries dropped</span>{/if}
+				{#if s.dropped} · <span class="text-block">{fmtInt(s.dropped)} oldest events dropped (spool full)</span>{/if}
+			</p>
 			{#if s.last_error}<div class="mt-1 truncate font-mono text-xs text-muted" title={s.last_error}>{s.last_error}</div>{/if}
 		</div>
 	</div>

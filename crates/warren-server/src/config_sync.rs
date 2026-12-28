@@ -10,7 +10,7 @@
 //! SIGHUP reload). A change that arrived from a peer is never pushed again (no ping-pong).
 //!
 //! **Conflicts** (fast-forward only): every node keeps the list of shared-config hashes it
-//! has had ([`SyncState::history`], persisted in `state_dir/config-sync.json`). A push carries
+//! has had ([`Persisted::history`], persisted in `state_dir/config-sync.json`). A push carries
 //! the sender's history. The receiver applies it only if its own current hash is in that
 //! history, i.e. the sender has already seen everything the receiver has. Otherwise both
 //! sides changed since their last common version and the receiver answers `409
@@ -575,10 +575,27 @@ pub struct PeerSync {
     pub node: Option<String>,
     /// Peer's shared-config hash at the last contact.
     pub hash: Option<String>,
-    /// `unknown`, `in_sync`, `conflict`, `error`.
+    /// `unknown`, `in_sync`, `drift`, `stale`, `conflict`, `error`.
     pub status: String,
     pub error: Option<String>,
+    /// Unix seconds of the most recent comparable peer hash, including mismatches.
+    pub observed_at: Option<u64>,
+    /// Last agreement, not evidence of current agreement.
     pub last_ok: Option<u64>,
+}
+
+impl PeerSync {
+    fn observe(&mut self, ours: &str, theirs: &str) {
+        self.observed_at = Some(now());
+        self.hash = Some(theirs.into());
+        self.error = None;
+        if ours == theirs {
+            self.status = "in_sync".into();
+            self.last_ok = self.observed_at;
+        } else {
+            self.status = "drift".into();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -590,6 +607,8 @@ pub struct SyncStatus {
     /// A local change is waiting for the debounce to push.
     pub pending: bool,
     pub token_configured: bool,
+    /// Previously peered, but now no peers with a peer token file still configured.
+    pub missing_peers: bool,
     /// Whether `state_dir/dnssec/` key files are included in authenticated peer sync.
     pub sync_dnssec_keys: bool,
     pub last_push: Option<u64>,
@@ -601,6 +620,8 @@ pub struct SyncStatus {
 #[derive(Default, Serialize, Deserialize)]
 struct Persisted {
     history: VecDeque<String>,
+    /// Absent in legacy history files.
+    had_peers: Option<bool>,
 }
 
 #[derive(Default, Clone)]
@@ -613,7 +634,10 @@ struct TempSyncTarget {
 
 #[derive(Default)]
 struct SyncState {
-    history: VecDeque<String>,
+    persisted: Persisted,
+    missing_peers: bool,
+    /// Ignore checks started before a change of shared hash or peer configuration.
+    reset_at: Option<Instant>,
     loaded_from: Option<PathBuf>,
     dirty_since: Option<Instant>,
     retry_at: Option<Instant>,
@@ -635,6 +659,14 @@ struct SyncState {
 }
 
 impl SyncState {
+    fn peer(&mut self, url: &str) -> &mut PeerSync {
+        self.peers.entry(url.into()).or_insert_with(|| PeerSync {
+            url: url.into(),
+            status: "unknown".into(),
+            ..Default::default()
+        })
+    }
+
     /// Remove every conflict associated with `url` or `node` (matching across both peer URLs and
     /// learned peer node hostnames so outgoing and incoming conflict keys stay consistent).
     fn clear_conflicts_for(&mut self, url: Option<&str>, node: Option<&str>) {
@@ -748,7 +780,7 @@ impl From<anyhow::Error> for SyncError {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PushResult {
     pub peer: String,
-    /// `in_sync`, `applied`, `conflict`, `error`, `skipped`.
+    /// `in_sync`, `applied`, `drift`, `conflict`, `error`, `skipped`.
     pub result: String,
     pub hash: Option<String>,
     pub error: Option<String>,
@@ -774,37 +806,41 @@ impl ConfigSync {
         cfg.server.state_dir.join("config-sync.json")
     }
 
-    fn load_history(&self, st: &mut SyncState, cfg: &Config) {
-        let f = Self::state_file(cfg);
-        if st.loaded_from.as_ref() == Some(&f) {
-            return;
-        }
-        st.loaded_from = Some(f.clone());
-        if let Ok(p) = std::fs::read_to_string(&f)
-            .and_then(|s| serde_json::from_str::<Persisted>(&s).map_err(std::io::Error::other))
-        {
-            st.history = p.history;
-        }
-    }
-
     fn remember(&self, st: &mut SyncState, cfg: &Config, hashes: &[String]) {
-        self.load_history(st, cfg);
-        let mut changed = false;
+        let f = Self::state_file(cfg);
+        let mut peered = !cfg.cluster.peers.is_empty() || st.persisted.had_peers == Some(true);
+        if st.loaded_from.as_ref() != Some(&f) {
+            st.loaded_from = Some(f.clone());
+            st.persisted = std::fs::read_to_string(&f)
+                .and_then(|s| serde_json::from_str::<Persisted>(&s).map_err(std::io::Error::other))
+                .unwrap_or_default();
+            // Upgrade: hash history alone proves nothing about peering. Consult
+            // retained local snapshots once, never restore files or peer URLs.
+            if !peered && st.persisted.had_peers.is_none() && cfg.cluster.peer_token_file.is_some()
+            {
+                let store = crate::snapshot::SnapshotStore::new(&cfg.server.state_dir);
+                peered = store.list().unwrap_or_default().iter().any(|m| {
+                    store
+                        .get(&m.id)
+                        .and_then(|s| s.config())
+                        .is_ok_and(|c| !c.cluster.peers.is_empty())
+                });
+            }
+        }
+        peered |= st.persisted.had_peers == Some(true);
+        let mut changed = st.persisted.had_peers.replace(peered) != Some(peered);
+        let history = &mut st.persisted.history;
         for h in hashes {
-            if !st.history.contains(h) {
-                st.history.push_back(h.clone());
+            if !history.contains(h) {
+                history.push_back(h.clone());
                 changed = true;
             }
         }
-        while st.history.len() > HISTORY_MAX {
-            st.history.pop_front();
+        while history.len() > HISTORY_MAX {
+            history.pop_front();
         }
         if changed {
-            let body = serde_json::to_string(&Persisted {
-                history: st.history.clone(),
-            })
-            .unwrap_or_default();
-            let f = Self::state_file(cfg);
+            let body = serde_json::to_string(&st.persisted).unwrap_or_default();
             let tmp = f.with_extension("json.tmp");
             if let Err(e) = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &f)) {
                 tracing::warn!("config sync: saving {}: {e}", f.display());
@@ -865,32 +901,80 @@ impl ConfigSync {
         self.current_for(cfg).map(|c| c.hash).unwrap_or_default()
     }
 
+    /// Readiness signal from the last successful reload, without polling peers or disk.
+    pub fn missing_peers(&self) -> bool {
+        self.state.lock().unwrap().missing_peers
+    }
+
     /// Called after every successful (re)load. Records the hash and, in auto mode, schedules a
     /// push unless the change came from a peer.
     pub fn note_reload(&self, cfg: &Config, source: &str) {
         if cfg.cluster.sync.mode != SyncMode::Off {
             warn_plain_http_peers(&cfg.cluster.peers);
         }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.temp_target = TempSyncTarget {
-                enabled: cfg.cluster.sync.mode != SyncMode::Off && cfg.cluster.sync.sync_temp_rules,
-                node: node_name(cfg),
-                peers: cfg.cluster.peers.clone(),
-                peer_token_file: cfg.cluster.peer_token_file.clone(),
-            };
-            st.sync_dnssec_keys = cfg.cluster.sync.sync_dnssec_keys;
-            st.state_dir = Some(cfg.server.state_dir.clone());
-        }
-        let Ok(CurrentSync { hash: h, .. }) = self.current_for(cfg) else {
-            return;
-        };
+        let hash = self.current_for(cfg).ok().map(|c| c.hash);
         let meta = self.path.as_deref().and_then(|p| read_disk_meta(p).ok());
         let mut st = self.state.lock().unwrap();
+        let target = TempSyncTarget {
+            enabled: cfg.cluster.sync.mode != SyncMode::Off && cfg.cluster.sync.sync_temp_rules,
+            node: node_name(cfg),
+            peers: cfg.cluster.peers.clone(),
+            peer_token_file: cfg.cluster.peer_token_file.clone(),
+        };
+        let peers_changed = st.temp_target.peers != target.peers;
+        let known = hash.is_some() && st.disk_hash == hash;
+        if st.state_dir.is_some()
+            && (!known
+                || peers_changed
+                || st.temp_target.node != target.node
+                || st.temp_target.peer_token_file != target.peer_token_file
+                || st.sync_dnssec_keys != cfg.cluster.sync.sync_dnssec_keys
+                || st.state_dir.as_ref() != Some(&cfg.server.state_dir))
+        {
+            st.reset_at = Some(Instant::now());
+            if peers_changed {
+                st.peers.clear();
+                st.conflicts.clear();
+            } else {
+                // Retain the node-to-URL mapping for incoming conflict resolution.
+                for p in st.peers.values_mut() {
+                    p.status = "unknown".into();
+                    p.error = None;
+                    p.hash = None;
+                    p.observed_at = None;
+                }
+            }
+        }
+        if cfg.cluster.sync.mode != SyncMode::Auto || peers_changed {
+            st.dirty_since = None;
+            st.clear_retry();
+        }
+        st.temp_target = target;
+        st.sync_dnssec_keys = cfg.cluster.sync.sync_dnssec_keys;
+        st.state_dir = Some(cfg.server.state_dir.clone());
+        self.remember(&mut st, cfg, hash.as_slice());
+        let missing = st.persisted.had_peers == Some(true)
+            && cfg.cluster.peers.is_empty()
+            && cfg.cluster.peer_token_file.is_some();
+        if missing != st.missing_peers {
+            use warren_observability::alerts::{self, Priority};
+            st.missing_peers = missing;
+            if missing {
+                let warning = "Previously configured cluster.peers is empty; check local.jsonc";
+                tracing::warn!("{warning}");
+                alerts::fire(
+                    "cluster:missing_peers",
+                    "Cluster peers missing",
+                    warning,
+                    Priority::High,
+                );
+            } else {
+                alerts::resolved("cluster:missing_peers");
+            }
+        }
         // Only a change of the shared files triggers a push (a local.jsonc edit or a plain
         // reload does not).
-        let known = st.disk_hash.as_deref() == Some(h.as_str());
-        self.remember(&mut st, cfg, std::slice::from_ref(&h));
+        let Some(h) = hash else { return };
         st.disk_hash = Some(h);
         st.disk_meta = meta;
         let from_peer = source.starts_with("peer");
@@ -919,7 +1003,7 @@ impl ConfigSync {
             dir,
             files,
             hash,
-            history: st.history.iter().cloned().collect(),
+            history: st.persisted.history.iter().cloned().collect(),
             force,
             dnssec_keys,
         })
@@ -927,18 +1011,28 @@ impl ConfigSync {
 
     pub fn status(&self, cfg: &Config) -> SyncStatus {
         let hash = self.hash_for(cfg);
-        let mut st = self.state.lock().unwrap();
-        self.load_history(&mut st, cfg);
+        let st = self.state.lock().unwrap();
+        // Match readiness's three missed rounds, including the floor for short intervals.
+        let ttl = cfg.cluster.interval_secs.max(10).saturating_mul(3);
+        let at = now();
         let peers = cfg
             .cluster
             .peers
             .iter()
             .map(|u| {
-                st.peers.get(u).cloned().unwrap_or_else(|| PeerSync {
+                let mut p = st.peers.get(u).cloned().unwrap_or_else(|| PeerSync {
                     url: u.clone(),
                     status: "unknown".into(),
                     ..Default::default()
-                })
+                });
+                if matches!(p.status.as_str(), "in_sync" | "drift")
+                    && (p.observed_at.is_none_or(|t| t > at || at - t > ttl)
+                        || hash.is_empty()
+                        || (p.hash.as_ref() == Some(&hash)) != (p.status == "in_sync"))
+                {
+                    p.status = "stale".into();
+                }
+                p
             })
             .collect();
         SyncStatus {
@@ -947,6 +1041,7 @@ impl ConfigSync {
             hash,
             pending: st.dirty_since.is_some() || st.retry_at.is_some(),
             token_configured: peer_token(cfg, self.path.as_deref()).is_some(),
+            missing_peers: st.missing_peers,
             sync_dnssec_keys: cfg.cluster.sync.sync_dnssec_keys,
             last_push: st.last_push,
             last_receive: st.last_receive,
@@ -957,19 +1052,36 @@ impl ConfigSync {
 
     /// Record a peer's hash seen by drift detection.
     pub fn observe_peer(&self, url: &str, hash: &str) {
-        let ours = self.hash();
+        self.observe_check(Instant::now(), url, &self.hash(), Ok(Some(hash)));
+    }
+
+    pub(crate) fn observe_check(
+        &self,
+        started: Instant,
+        url: &str,
+        ours: &str,
+        result: Result<Option<&str>, &str>,
+    ) {
         let mut st = self.state.lock().unwrap();
-        let p = st.peers.entry(url.to_string()).or_insert_with(|| PeerSync {
-            url: url.into(),
-            status: "unknown".into(),
-            ..Default::default()
-        });
-        p.hash = Some(hash.to_string());
-        if hash == ours {
-            p.status = "in_sync".into();
-            p.error = None;
-            p.last_ok = Some(now());
-            st.clear_conflicts_for(Some(url), None);
+        if st.reset_at.is_some_and(|t| started < t) {
+            return;
+        }
+        let p = st.peer(url);
+        match result {
+            Ok(Some(hash)) if !ours.is_empty() && !hash.is_empty() => {
+                p.observe(ours, hash);
+                if ours == hash {
+                    st.clear_conflicts_for(Some(url), None);
+                }
+            }
+            Ok(_) => {
+                p.status = "unknown".into();
+                p.error = None;
+            }
+            Err(error) => {
+                p.status = "error".into();
+                p.error = Some(error.into());
+            }
         }
     }
 
@@ -1090,20 +1202,15 @@ impl ConfigSync {
             let mut st = self.state.lock().unwrap();
             st.last_push = Some(now());
             let old_node = st.peers.get(peer).and_then(|p| p.node.clone());
-            let p = st.peers.entry(peer.clone()).or_insert_with(|| PeerSync {
-                url: peer.clone(),
-                status: "unknown".into(),
-                ..Default::default()
-            });
+            let p = st.peer(peer);
             let res = match r {
                 Ok((node, hash, applied)) => {
-                    *p = PeerSync {
-                        url: peer.clone(),
-                        node: Some(node.clone()),
-                        hash: Some(hash.clone()),
-                        status: "in_sync".into(),
-                        error: None,
-                        last_ok: Some(now()),
+                    p.node = Some(node.clone());
+                    p.observe(&payload.hash, &hash);
+                    let result = if applied {
+                        "applied".into()
+                    } else {
+                        p.status.clone()
                     };
                     st.clear_conflicts_for(Some(peer), Some(&node));
                     if let Some(old) = old_node.as_deref() {
@@ -1111,13 +1218,14 @@ impl ConfigSync {
                     }
                     PushResult {
                         peer: peer.clone(),
-                        result: if applied { "applied" } else { "in_sync" }.into(),
+                        result,
                         hash: Some(hash),
                         error: None,
                     }
                 }
                 Err(SyncError::Conflict { theirs, .. }) => {
                     p.status = "conflict".into();
+                    p.observed_at = Some(now());
                     p.hash = Some(theirs.clone());
                     p.error = None;
                     tracing::warn!(
@@ -1206,7 +1314,7 @@ impl ConfigSync {
         let v: serde_json::Value =
             serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or_default();
         match status {
-            200 => Ok((
+            200 if v["hash"].as_str().is_some_and(|h| !h.is_empty()) => Ok((
                 v["node"].as_str().unwrap_or_default().to_string(),
                 v["hash"].as_str().unwrap_or_default().to_string(),
                 v["applied"].as_bool().unwrap_or(false),
@@ -1322,9 +1430,7 @@ impl ConfigSync {
             BTreeMap::from([(name, p.files.into_values().next().unwrap())])
         };
         if dir {
-            if let Some(text) = old.get(LOCAL_FILE) {
-                write_set.insert(LOCAL_FILE.into(), text.clone());
-            }
+            crate::snapshot::preserve_local(&mut write_set, &old);
         } else {
             // A single-file sibling participates in validation only.
             let sibling = local_path(path);
@@ -1431,40 +1537,33 @@ impl ConfigSync {
             SyncError::Disabled("cluster.peer_token_file is not set or empty".into())
         })?;
         let url = format!("{}/api/v1/cluster/sync/export", peer.trim_end_matches('/'));
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| SyncError::Other(e.into()))?;
-        if !resp.status().is_success() {
-            return Err(SyncError::Other(anyhow::anyhow!(
-                "{url}: HTTP {}",
-                resp.status()
-            )));
+        let started = Instant::now();
+        let fetched: Result<Payload> = async {
+            let resp = self
+                .client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(serde_json::from_slice(&resp.bytes().await?)?)
         }
-        let body = resp.bytes().await.map_err(|e| SyncError::Other(e.into()))?;
-        let mut p: Payload =
-            serde_json::from_slice(&body).map_err(|e| SyncError::Other(e.into()))?;
+        .await;
+        let mut p = fetched.map_err(|e| {
+            self.observe_check(started, &peer, "", Err(&format!("{e:#}")));
+            SyncError::Other(e)
+        })?;
         p.force = true;
         let node = p.node.clone();
+        let theirs = p.hash.clone();
         let (applied, hash) = self
             .receive(server, p, &format!("peer-pull:{node}"))
             .await?;
         {
             let mut st = self.state.lock().unwrap();
-            st.peers.insert(
-                peer.clone(),
-                PeerSync {
-                    url: peer.clone(),
-                    node: Some(node.clone()),
-                    hash: Some(hash.clone()),
-                    status: "in_sync".into(),
-                    error: None,
-                    last_ok: Some(now()),
-                },
-            );
+            let p = st.peer(&peer);
+            p.node = Some(node.clone());
+            p.observe(&hash, &theirs);
             st.clear_conflicts_for(Some(&peer), Some(&node));
         }
         Ok((applied, hash, peer))
@@ -1508,12 +1607,21 @@ impl ConfigSync {
             .context("server started without a config path")?;
         let _g = self.write_lock.lock().await;
         let lp = local_path(&path);
-        let old = std::fs::read_to_string(&lp).ok();
-        let mut files = BTreeMap::from([(
-            LOCAL_FILE.to_string(),
-            old.clone()
-                .unwrap_or_else(|| "// Node-local settings (never synced to peers).\n{}\n".into()),
-        )]);
+        let writer = WriteLock::acquire(&path)?;
+        let (dir, old) = crate::snapshot::read_sources(&path)?;
+        let local = match std::fs::read_to_string(&lp) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                "// Node-local settings (never synced to peers).\n{}\n".into()
+            }
+            Err(e) => {
+                return Err(SyncError::Other(anyhow::anyhow!(
+                    "reading {}: {e}",
+                    lp.display()
+                )));
+            }
+        };
+        let mut files = BTreeMap::from([(LOCAL_FILE.to_string(), local)]);
         if let Some(mode) = mode {
             let v = serde_json::to_value(mode).unwrap_or_default();
             files = warren_config::edit::set_section(&files, &["cluster", "sync"], "mode", &v)?;
@@ -1526,24 +1634,17 @@ impl ConfigSync {
                 &serde_json::Value::Bool(sdk),
             )?;
         }
-        let text = files[LOCAL_FILE].clone();
-        let (_, mut all) = crate::snapshot::read_sources(&path)?;
-        all.remove(LOCAL_FILE);
-        all.insert(LOCAL_FILE.into(), text.clone());
+        let mut all = old.clone();
+        all.extend(files);
         warren_config::edit::validate(&all).map_err(|e| SyncError::Invalid(format!("{e:#}")))?;
-        let tmp = lp.with_extension("jsonc.warren-tmp");
-        std::fs::write(&tmp, &text)
-            .and_then(|_| std::fs::rename(&tmp, &lp))
-            .with_context(|| format!("writing {}", lp.display()))?;
+        let sibling = if dir || lp == path {
+            Sibling::Untracked
+        } else {
+            Sibling::Present(all.remove(LOCAL_FILE).unwrap())
+        };
+        let backup = writer.replace(dir, &all, &sibling, Some(&old))?;
         if let Err(e) = server.reload_with_reason("api: sync mode").await {
-            match old {
-                Some(o) => {
-                    let _ = std::fs::write(&lp, o);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&lp);
-                }
-            }
+            let e = backup.revert(e);
             let _ = server.reload_with_reason("api: revert sync mode").await;
             return Err(SyncError::Invalid(format!("{e:#}")));
         }
@@ -1914,6 +2015,29 @@ mod tests {
             shared_hash(&shared_files(&d.join("dietpi.jsonc")).unwrap().1)
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn expired_peer_hashes_are_neither_agreement_nor_drift() {
+        let d = std::env::temp_dir().join(format!("warren-sync-age-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.jsonc");
+        std::fs::write(&path, "{}").unwrap();
+        let sync = ConfigSync::new(Some(path));
+        let mut cfg = Config::default();
+        let url = "http://127.0.0.1:9000";
+        cfg.cluster.peers.push(url.into());
+        for hash in [sync.hash(), "different".into()] {
+            sync.observe_peer(url, &hash);
+            sync.state.lock().unwrap().peer(url).observed_at = Some(1);
+            let peer = &sync.status(&cfg).peers[0];
+            assert_eq!(peer.status, "stale");
+            assert_eq!(peer.hash.as_ref(), Some(&hash));
+        }
+        sync.observe_peer(url, &sync.hash());
+        sync.observe_check(Instant::now(), url, &sync.hash(), Ok(None));
+        assert_eq!(sync.status(&cfg).peers[0].status, "unknown");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

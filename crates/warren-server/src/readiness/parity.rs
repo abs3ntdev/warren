@@ -167,7 +167,12 @@ async fn fetch(
 impl Server {
     pub fn parity_snapshot(&self, cfg: &Config, warm: bool) -> PeerSnapshot {
         PeerSnapshot {
-            health: Health::collect(self, cfg),
+            health: Health::collect(
+                self,
+                cfg,
+                false,
+                self.resolver.retry_diagnostics()["outage"] == true,
+            ),
             rewrites: fingerprint(self.resolver.rewrites(), &cfg.views),
             warm: if warm && cfg.cache.predictive.share_popularity {
                 self.resolver.popularity_hints()

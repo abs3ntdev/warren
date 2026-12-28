@@ -179,8 +179,8 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 
 | method | path | response |
 |---|---|---|
-| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, pause: Pause \| null, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}, log_spool: {plugin: {events, bytes, max_bytes, spooled, replayed, dropped, oldest_ms, last_error}}, commit, plugin_hashes: {plugin: sha256}, build_drift: [{peer, kind: version\|commit\|plugin, plugin?, ours, theirs}]}` (`commit` is the git sha baked in at build time, `unknown` without git; `build_drift` compares this node with each peer's `/health` `build` from the last drift check, and the UI shows it as a banner together with UI-bundle vs server mismatches; `reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
-| GET | `/resolution-diagnostics` | [Resolution diagnostics](#resolution-diagnostics): `{upstream, cache}` (read). |
+| GET | `/status` (alias `/overview`) | `{version, node, uptime_secs, vrrp_state, dns_listen, http_listen, config_hash, cache: {entries, hits, stale_hits, misses}, rewrites, lists: [{name, entries}], temp_rules, providers: {name: ProviderStatus}, plugins, querylog: bool, devices: bool, history: bool, pause: Pause \| null, cluster: {interval_secs, peers: [{url, reachable, in_sync}]}, log_spool: {plugin: {events, bytes, max_bytes, spooled, replayed, replay_attempts, replay_failed_batches, replay_failed_events, last_replay_success_ms, replay_risk_events, invalid_dropped, dropped, oldest_ms, last_error}}, commit, plugin_hashes: {plugin: sha256}, build_drift: [{peer, kind: version\|commit\|plugin, plugin?, ours, theirs}]}` (`commit` is the git sha baked in at build time, `unknown` without git; `build_drift` compares this node with each peer's `/health` `build` from the last drift check, and the UI shows it as a banner together with UI-bundle vs server mismatches; `reachable`/`in_sync` are the last drift check, `null` before the first; `vrrp_state` is the last `notify-state`, persisted in `state_dir/vrrp_state.json` across restarts) |
+| GET | `/resolution-diagnostics` | [Resolution diagnostics](#resolution-diagnostics): `{upstream, cache, retry}` (read). |
 | GET | `/readiness` | [Failover readiness](#failover-readiness-and-parity): `{status, ready, current, parity, incidents}` (read). |
 | GET | `/cluster/parity` | [Peer snapshot](#failover-readiness-and-parity): `{health, rewrites, warm?}` (peer admin token only). |
 | GET | `/stats?top=20&include_system=false` | `{cache, blocklist: {raw_total, unique, pruned, stored, ...}, upstream_coalesced, query_latency, top_names: [{name, qtype, count, client}]}`. `top_names` hides `stats.system` names / clients unless `include_system=true` (read-time filter; the counter also feeds `diff`). |
@@ -199,10 +199,15 @@ Troubleshooting: the browser lands on `/?oidc_error=<code>`, the server log has 
 
 `GET /resolution-diagnostics` returns a node-local snapshot without issuing DNS queries.
 
+- `retry` is the output of `Resolver::retry_diagnostics()`: cumulative `suppressed` (repeat fetches avoided), `refresh_deferred` (background work skipped) and `fallback_deferred` (fallback attempts withheld), plus `outage` (boolean, any public tier in the current generation). Metrics: `warren_retry_suppressed_total`, `warren_retry_refresh_deferred_total`, `warren_retry_fallback_deferred_total` and gauge `warren_retry_outage`.
 - `upstream.failures` counts final upstream-stage SERVFAIL decisions by reason (`returned`, `recursive`, `timeout`, `transport`, `refused`, `protocol`, `unavailable`). `upstream.recursive` counts native failures **before** forwarding fallback (`timeout`, `rate_limited`, `validation`, `limit`, `transport`, `rcode`, `other`). A recovered failure need not cause SERVFAIL.
 - `upstream.efficiency` contains `{upstream, attempts, wins, win_ms}` rows. Attempts count dispatches, including cancelled racers. Only the selected clean answer wins. `win_ms` is mean winning exchange time in milliseconds, zero without wins. These process counters use redacted endpoint labels (up to 256 plus `other`).
 - `cache` reports `fresh`, `stale`, `misses`, `refresh_ok`, `refresh_failed`, `predictive_prefetch`, `predictive_hits` and `predictive_unused` for the current cache generation. `stale_age` is an array of cumulative `{le_secs, count}` buckets measuring seconds past expiry on served stale answers. `le_secs: null` means +Inf; its count equals `stale`. `stale_age_sum_secs` is the sum of observed ages.
 - `cache.top_stale` contains up to ten approximate `{name, count}` rows, reset on reload. Names require local query logging without client anonymization. System traffic and query-log exclusions are omitted.
+
+[Retry policy](../crates/warren-pipeline/src/retry.rs) is bounded and in memory. Concurrent equivalent misses share one fetch. After a final transient failure or SERVFAIL, matching misses fail fast for 1, 2, 4, 8 then 10 seconds. Suppressed retries don't extend the wait. Success (including NXDOMAIN) clears it. Refusals and protocol errors defer refresh only. Routes, pools, query flags, ECS and reload generations are isolated.
+
+Each public tier (default or named pool) signals an outage after final failures for three distinct domains in 30 seconds without an intervening success. This pauses background refresh, not eligible stale answers or new client misses. A native recursive SERVFAIL (including DNSSEC rejection) neither signals connectivity loss nor triggers fallback. Only a missing primary response permits fallback. Three consecutive fallback failures less than 30 seconds apart start a separate 1–10 second backoff. One probe is allowed after each delay; success resets it.
 
 `/metrics` exports aggregates only, never `top_stale`. The histogram is `warren_cache_stale_age_seconds`.
 Counters are `warren_cache_refresh_total{result="ok|failed"}`, `warren_cache_predictive_unused_total`,
@@ -215,7 +220,12 @@ The gauge `warren_upstream_win_latency_seconds{upstream}` converts `win_ms` to s
 `GET /readiness` reads the latest passive sample (every five seconds), not a live probe.
 `status` is `unknown`, `disabled`, `ready` or `degraded`; `ready` is true only for `ready`.
 `current` includes the sample window, VRRP role, provider/upstream health, traffic, affected domain/client counts when available, peer counts and parity status.
-`incidents` holds up to 64 `{kind, started_at_ms, recovered_at_ms, previous_vrrp, context}` records; an open incident has `recovered_at_ms: null`.
+`current.retry` reports average `qps`, window counts of `suppressed` retries and `coalesced` queries, `timeout_pct` (share of upstream SERVFAILs due to timeout, `null` without failures), and current `outage`. `repeated_pairs` counts distinct client/name pairs with multiple SERVFAILs; `clients` counts affected clients. Both use up to 512 local error rows and are `null` when not sampled. No names or addresses are returned.
+
+`incidents` holds up to 64 `{kind, started_at_ms, recovered_at_ms, previous_vrrp, context}` records; an open incident has `recovered_at_ms: null`. Both of these conditions degrade readiness:
+
+- `retry_storm`: at least five suppressions, or at least five SERVFAILs with a suppression or repeated pair in the same window. High QPS or coalescing alone doesn't qualify.
+- `missing_peers`: `current.missing_peers` is true (see [config sync](#cluster-config-sync)), even if parity is disabled. An unreachable configured peer is a `peer` incident instead.
 
 `parity` is `{checked_at_ms, status, patterns, wildcards, peers: [{index, reachable, drift, status, health}]}`.
 It compares effective rewrite answers across views separately from configuration drift. Status is `match`, `ttl_only`, `mismatch`, `unknown` (no usable comparison) or `disabled` (no peers or peer credential). Only `mismatch` degrades readiness on its own. The reader report omits rewrite names and peer hints.
@@ -607,21 +617,25 @@ are explicitly disabled and cannot fall through to the real backend.
 
 ## Cluster config sync
 
-Peer-to-peer config sync (`cluster.sync`, see `src/config_sync.rs` and AGENTS.md). Every config file except
+Peer-to-peer config sync (`cluster.sync`, see [config_sync.rs](../crates/warren-server/src/config_sync.rs)). Every config file except
 `local.jsonc` is synced; `hash` values below are the *shared hash* (files without `local.jsonc`, a single-file
 config keyed as `config.jsonc`), also exposed as `sync_hash` on `GET /health`.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/cluster/sync` (alias `/sync/status`) | none | `SyncStatus`: `{mode, node, hash, pending, token_configured, sync_dnssec_keys, last_push, last_receive, peers: [{url, node, hash, status: unknown\|in_sync\|conflict\|error, error, last_ok}], conflicts: [{peer, ours, theirs, direction: push\|receive, at}]}` |
-| POST | `/cluster/sync` | `{force?}` (body optional) | push now: `{results: [{peer, result: applied\|in_sync\|conflict\|error, hash, error}], status}`. `force` overwrites peers that diverged. `409` if mode is `off` or no `cluster.peer_token_file` |
+| GET | `/cluster/sync` (alias `/sync/status`) | none | `SyncStatus`: `{mode, node, hash, pending, token_configured, missing_peers, sync_dnssec_keys, last_push, last_receive, peers: [{url, node, hash, status: unknown\|in_sync\|drift\|stale\|conflict\|error, error, observed_at, last_ok}], conflicts: [{peer, ours, theirs, direction: push\|receive, at}]}` |
+| POST | `/cluster/sync` | `{force?}` (body optional) | push now: `{results: [{peer, result: applied\|in_sync\|drift\|conflict\|error, hash, error}], status}`. `force` overwrites peers that diverged. `409` if mode is `off` or no `cluster.peer_token_file` |
 | POST | `/cluster/sync/pull` | `{peer?}` (default first peer) | fetch the peer's shared files and apply them here (overwrites local divergence): `{applied, hash, peer, status}` |
 | PUT | `/cluster/sync/mode` (alias `/sync/mode`) | `{mode?: auto\|manual\|off, sync_dnssec_keys?: bool}` (at least one required) | updates `cluster.sync.mode` and/or `cluster.sync.sync_dnssec_keys` in this node's `local.jsonc` (comments kept), reloads, returns `SyncStatus` |
 | POST | `/cluster/sync/receive` | `SyncPayload` `{node, dir, files, hash, history, force, dnssec_keys?}` | peer endpoint (admin = the peer token). `{applied, hash, node}`; `409 sync_conflict` with `error.theirs` (receiver hash) when the receiver's hash is not in `history`; `400` if the files do not validate with the receiver's `local.jsonc`. When `cluster.sync.sync_dnssec_keys` is `true`, `dnssec_keys` (`{ "<zone>/<file>": "<base64>" }`) is included in the payload and shared hash and written atomically (`0700`/`0600`) to `state_dir/dnssec/` so HA primary nodes sign with identical KSK/ZSK keys |
 | POST | `/cluster/sync/temp-rules` | `TempRulesPayload` `{node, rules: [TempRule], generation?, context?}` | peer endpoint (admin = the peer token). Merges active rules: `{applied, stale, added, removed, count}`; `409` if `cluster.sync.mode == off` or `cluster.sync.sync_temp_rules` is `false` |
 | GET | `/cluster/sync/export` | none (admin) | `SyncPayload` of this node (used by `pull`; includes `dnssec_keys` when `sync_dnssec_keys` is `true`) |
 
-Times are unix seconds. A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
+`observed_at` is the last comparable shared hash observation; `last_ok` is the last match (Unix seconds, nullable). `in_sync` and `drift` mean a fresh match or mismatch. A comparison becomes `stale` after `3 × max(cluster.interval_secs, 10)` seconds or if it no longer applies. `unknown` means no current comparison, `error` a failed check or operation, and `conflict` a refused divergent write. Check `conflicts` separately; drift alone isn't a conflict.
+
+`missing_peers` means a previously peered node now has an empty `cluster.peers` with `cluster.peer_token_file` still configured. Warren remembers prior peering across restarts and can infer it from retained snapshots on upgrade. It never restores peer URLs automatically. Directory config applies preserve an omitted `local.jsonc`; explicit edits and snapshot rollback can change it.
+
+A received change reloads with source `peer:<node>` (`peer-pull:<node>` for pulls), so
 snapshots and the config-history plugin record it, and the `config-reloaded` event carries `origin: "peer"`.
 
 Key sync manages `keys.json` and Warren-generated KSK/ZSK `.pkcs8` files only. A complete zone manifest
