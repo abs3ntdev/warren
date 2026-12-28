@@ -374,6 +374,138 @@ async fn readiness_checks_live_rewrites_without_disclosing_names() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sync_tracks_peer_health_after_agreement() {
+    let p = pair("health", "manual", "manual").await;
+    let client = reqwest::Client::new();
+    let check = async |tracker: &mut warren::cluster::DriftTracker| {
+        warren::cluster::check_once_with(&client, tracker, &p.b.resolver.config(), Some(&p.b.sync))
+            .await;
+        let (code, body) = api(&p.b, "GET", "/cluster/sync", None).await;
+        assert_eq!(code, 200, "{body}");
+        body["peers"][0].clone()
+    };
+    let mut tracker = Default::default();
+    let agreed = check(&mut tracker).await;
+    assert_eq!(agreed["status"], "in_sync");
+    assert!(agreed["last_ok"].is_number());
+    assert_eq!(add_rewrite(&p.a, "changed.lan", "10.0.0.8").await, 200);
+    let drift = check(&mut tracker).await;
+    assert_eq!(drift["status"], "drift", "{drift}");
+    assert_eq!(drift["hash"], p.a.sync.hash());
+    assert_eq!(drift["last_ok"], agreed["last_ok"]);
+    assert!(drift["observed_at"].is_number());
+    assert!(!has(&p.b, "changed.lan"));
+
+    assert_eq!(add_rewrite(&p.b, "changed.lan", "10.0.0.8").await, 200);
+    let (_, status) = api(&p.b, "GET", "/sync/status", None).await;
+    assert_eq!(status["peers"][0]["status"], "unknown", "{status}");
+    assert_eq!(check(&mut tracker).await["status"], "in_sync");
+    p.a.shutdown().await;
+    let failed = check(&mut tracker).await;
+    assert_eq!(failed["status"], "error", "{failed}");
+    assert!(failed["error"].is_string());
+    assert!(failed["last_ok"].is_number());
+    p.b.shutdown().await;
+}
+
+#[test]
+fn lost_peers_survive_restart_but_standalone_is_quiet() {
+    use warren::config_sync::ConfigSync;
+    let d = tmpdir("lost");
+    let path = d.join("cfg");
+    std::fs::write(path.join("shared.jsonc"), SHARED).unwrap();
+    std::fs::write(
+        path.join("state.jsonc"),
+        json!({"server":{"state_dir":d}}).to_string(),
+    )
+    .unwrap();
+    let reload = |sync: &ConfigSync, reason| {
+        let cfg = Config::load(&path).unwrap();
+        sync.note_reload(&cfg, reason);
+        serde_json::to_value(sync.status(&cfg)).unwrap()
+    };
+    let sync = ConfigSync::new(Some(path.clone()));
+    let standalone = reload(&sync, "start");
+    assert!(!sync.missing_peers());
+    let overlay = path.join("local.jsonc");
+    let peers = r#"{"cluster":{"peers":["http://127.0.0.1:9000"]}}"#;
+    std::fs::write(&overlay, peers).unwrap();
+    reload(&sync, "reload");
+    sync.observe_peer("http://127.0.0.1:9000", &sync.hash());
+    std::fs::remove_file(&overlay).unwrap();
+    let lost = reload(&sync, "reload");
+    assert_eq!(lost["missing_peers"], true, "{lost}");
+    assert_eq!(standalone["missing_peers"], false);
+    drop(sync);
+    let restarted = ConfigSync::new(Some(path.clone()));
+    assert_eq!(reload(&restarted, "start")["missing_peers"], true);
+    assert!(restarted.missing_peers());
+    std::fs::write(&overlay, peers).unwrap();
+    let restored = reload(&restarted, "reload");
+    assert_eq!(restored["missing_peers"], false);
+    assert_eq!(restored["peers"][0]["status"], "unknown");
+    assert!(!restarted.missing_peers());
+
+    // Existing deployments have hash history but no peer marker. A prior local
+    // snapshot is evidence of peering; hash history alone is not.
+    let store = warren::snapshot::SnapshotStore::new(&d);
+    store
+        .record(&path, &Config::load(&path).unwrap(), "start")
+        .unwrap();
+    std::fs::write(d.join("config-sync.json"), r#"{"history":["old"]}"#).unwrap();
+    std::fs::remove_file(&overlay).unwrap();
+    let upgraded = ConfigSync::new(Some(path.clone()));
+    reload(&upgraded, "start");
+    assert!(upgraded.missing_peers());
+    assert!(
+        upgraded
+            .export(&Config::load(&path).unwrap())
+            .unwrap()
+            .history
+            .contains(&"old".to_owned())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_apply_preserves_omitted_overlay() {
+    let d = tmpdir("apply");
+    write_node(&d, "alpha", free_port(), free_port(), "manual");
+    let original = local(&d);
+    let server = start(&d).await;
+    let replacement = SHARED.replace("nas.lan", "changed.lan");
+    let files = std::collections::BTreeMap::from([
+        ("replacement.jsonc".to_owned(), replacement),
+        (
+            "state.jsonc".to_owned(),
+            json!({"server":{"state_dir": d}}).to_string(),
+        ),
+    ]);
+    let (code, body) = api(
+        &server,
+        "POST",
+        "/config/apply",
+        Some(json!({"files":files})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(has(&server, "changed.lan"));
+    assert_eq!(local(&d), original);
+    assert!(!d.join("cfg/10-shared.jsonc").exists());
+
+    // The control socket uses Server::apply_config, not the HTTP editor.
+    let mut files = files;
+    files.insert("replacement.jsonc".into(), SHARED.into());
+    server.apply_config(true, files, "test").await.unwrap();
+    assert!(has(&server, "nas.lan"));
+    assert_eq!(local(&d), original);
+    assert_eq!(
+        server.resolver.config().cluster.node_name.as_deref(),
+        Some("alpha")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn auto_push_converges_and_keeps_local_files() {
     let p = pair("auto", "auto", "auto").await;
     let (la, lb) = (local(&p.da), local(&p.db));

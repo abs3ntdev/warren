@@ -29,6 +29,7 @@
 		match: 'Match', ttl_only: 'TTL only', mismatch: 'Answer mismatch', unknown: 'Unknown', disabled: 'Disabled'
 	};
 	const titles: Record<Incident['kind'], string> = {
+		retry_storm: 'Retry storm', missing_peers: 'Missing peers',
 		vrrp_transition: 'VRRP transition', servfail_burst: 'SERVFAIL burst', upstream_error: 'Upstream errors',
 		upstream_latency: 'High upstream latency', provider: 'Provider unhealthy', peer: 'Peer health',
 		drift: 'Configuration drift', rewrite_mismatch: 'Rewrite mismatch'
@@ -41,8 +42,10 @@
 		const h = c.health;
 		switch (kind) {
 			case 'vrrp_transition': return `${previous_vrrp ?? 'Unknown'} → ${c.vrrp ?? 'Unknown'}`;
+			case 'retry_storm':
 			case 'servfail_burst': return `${fmtInt(c.traffic.servfail)} SERVFAIL at onset`;
-			case 'upstream_error': return `${h.all_down ? 'All down' : `${h.upstreams_failing} of ${h.upstreams} failing`} · peak error rate ${errors(h)}`;
+			case 'missing_peers': return 'Previously configured peer list was empty';
+			case 'upstream_error': return `${h.all_down ? 'All down' : h.outage ? 'Upstream outage' : `${h.upstreams_failing} of ${h.upstreams} failing`} · peak error rate ${errors(h)}`;
 			case 'upstream_latency': return `Peak latency ${latency(h)}`;
 			case 'provider': return `${h.providers_unhealthy} of ${h.providers} unhealthy`;
 			case 'peer': return `${c.peers_down} down · ${c.peers_unhealthy} unhealthy`;
@@ -72,6 +75,20 @@
 	<span>Peak latency {latency(h)}</span><span>Peak error rate {errors(h)}</span>
 {/snippet}
 
+{#snippet retryEvidence(c: Readiness['current'])}
+	{@const r = c.retry}
+	{#if r}
+		<p class="mt-1 text-xs text-muted">
+			{r.qps.toFixed(1)} QPS · {fmtInt(r.suppressed)} suppressed retries · {fmtInt(r.coalesced)} coalesced queries
+			{#if r.timeout_pct != null} · {r.timeout_pct.toFixed(1)}% of upstream failures were timeouts{/if}
+			{#if r.repeated_pairs != null} · {fmtInt(r.repeated_pairs)} repeated client/domain pairs{/if}
+			{#if r.clients != null} · {fmtInt(r.clients)} clients{/if}
+			{#if c.affected?.truncated} (partial log sample){/if}
+			{#if r.outage} · <span class="text-block">Upstream outage</span>{/if}
+		</p>
+	{/if}
+{/snippet}
+
 {#if !report?.current}
 	<p class="card text-sm text-muted" role="status">{loading ? 'Loading readiness…' : 'Readiness unavailable on this node. Check the server version or retry.'}</p>
 {:else}
@@ -88,6 +105,7 @@
 				<div class="my-3 grid gap-2 sm:grid-cols-2">{@render health(current.health)}</div>
 				<p class="border-t border-line pt-3 text-xs text-muted">Traffic since {fmtTime(current.since_ms)}</p>
 				<p class="mt-1">{fmtInt(current.traffic.servfail)} SERVFAIL · {fmtInt(current.traffic.local_success)} local successes · {fmtInt(current.traffic.external_success)} external successes</p>
+				{@render retryEvidence(current)}
 			{:else}<p class="mt-3 text-muted">Waiting for the first sample.</p>{/if}
 		</section>
 		<section class="card" aria-label="Peer parity">
@@ -95,7 +113,9 @@
 			{#if parity?.checked_at_ms}
 				<p class="mt-1 text-xs text-muted">Checked {timestamp(parity.checked_at_ms)} · {fmtInt(parity.patterns)} rewrite patterns · {fmtInt(parity.wildcards)} wildcards</p>
 			{/if}
-			{#if current.peers_checked > 0}
+			{#if current.missing_peers}
+				<p class="mt-2 text-warn">Missing peers. Check <code>cluster.peers</code> in <code>local.jsonc</code>.</p>
+			{:else if current.peers_checked > 0}
 				<p class="mt-2 text-xs">{current.peers_checked} checked · {current.peers_down} down · {current.peers_drifted} drifted · {current.peers_unhealthy} reported unhealthy</p>
 			{/if}
 			<ul class="mt-2 divide-y divide-line">
@@ -105,7 +125,10 @@
 							<strong>Peer {peer.index + 1}</strong> {@render parityBadge(peer.status)}
 							<span class:text-warn={peer.drift || !peer.reachable}>{peer.reachable ? 'Reachable' : 'Unreachable'} · {peer.drift == null ? 'Drift unknown' : peer.drift ? 'Config drift' : 'Config in sync'}</span>
 						</div>
-						<div class="mt-1 flex flex-wrap gap-x-3 text-xs text-muted">{#if peer.health}{@render health(peer.health)}{:else}Health unknown{/if}</div>
+						<div class="mt-1 flex flex-wrap gap-x-3 text-xs text-muted">
+							{#if peer.health?.outage}<span class="text-block">Upstream outage</span>{/if}
+							{#if peer.health}{@render health(peer.health)}{:else}Health unknown{/if}
+						</div>
 					</li>
 				{:else}<li class="text-muted">{parity?.status === 'disabled' ? 'Peer comparison is disabled.' : 'No peer checks reported.'}</li>{/each}
 			</ul>
@@ -121,7 +144,9 @@
 					<span class="text-xs text-muted">{timestamp(incident.started_at_ms)}</span>
 					<div>
 						<strong>{titles[incident.kind] ?? incident.kind}</strong> · {detail(incident)}
-						{#if incident.kind === 'servfail_burst'}
+						{#if incident.kind === 'retry_storm'}
+							{@render retryEvidence(incident.context)}
+						{:else if incident.kind === 'servfail_burst'}
 							<p class="mt-1 text-xs text-muted">
 								{#if affected}Affected: {fmtInt(affected.domains)} domains · {fmtInt(affected.clients)} clients{affected.truncated ? ' (partial log sample)' : ''}
 								{:else}Affected counts unavailable{/if}

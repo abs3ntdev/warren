@@ -157,6 +157,8 @@ pub struct Conn {
     rbuf: BytesMut,
     broken: bool,
     retryable: bool,
+    reply_uncertain: bool,
+    idle_completions: u64,
 }
 
 /// Rows affected per statement (from CommandComplete tags) and the first column of any rows.
@@ -199,6 +201,14 @@ impl Conn {
         self.retryable
     }
 
+    pub fn reply_uncertain(&self) -> bool {
+        self.reply_uncertain
+    }
+
+    pub fn idle_completions(&self) -> u64 {
+        self.idle_completions
+    }
+
     fn fail<T>(&mut self, retryable: bool, err: String) -> Result<T, String> {
         self.broken = true;
         self.retryable |= retryable;
@@ -233,7 +243,10 @@ impl Conn {
                 Transport::Tls(h)
             }
         };
-        let mut c = Conn { s, rbuf: BytesMut::new(), broken: false, retryable: false };
+        let mut c = Conn {
+            s, rbuf: BytesMut::new(), broken: false, retryable: false,
+            reply_uncertain: false, idle_completions: 0,
+        };
         let mut buf = BytesMut::new();
         frontend::startup_message(
             [("user", user), ("database", db), ("application_name", "warren-pg-querylog"), ("client_encoding", "UTF8")],
@@ -245,7 +258,10 @@ impl Conn {
         // Wait for ReadyForQuery.
         loop {
             match c.read()? {
-                Message::ReadyForQuery(_) => return Ok(c),
+                Message::ReadyForQuery(_) => {
+                    c.reply_uncertain = false;
+                    return Ok(c);
+                }
                 Message::ErrorResponse(e) => return Err(error_text(&e).0),
                 _ => {}
             }
@@ -253,6 +269,9 @@ impl Conn {
     }
 
     fn send(&mut self, b: &[u8]) -> Result<(), String> {
+        // A disconnect before a definitive response can leave the outcome
+        // unknown even when the client sees a write error.
+        self.reply_uncertain = true;
         if let Err(e) = self.s.write_all(b) {
             return self.fail(true, e);
         }
@@ -423,8 +442,17 @@ impl Conn {
                     };
                     out.rows.push(row);
                 }
-                Message::ErrorResponse(e) => err = Some(error_text(&e)),
-                Message::ReadyForQuery(_) => {
+                Message::ErrorResponse(e) => {
+                    self.reply_uncertain = false;
+                    err = Some(error_text(&e));
+                }
+                Message::ReadyForQuery(ready) => {
+                    self.reply_uncertain = false;
+                    // I = idle outside a transaction. Statements inside a mixed
+                    // batch are not commits until COMMIT returns to idle.
+                    if err.is_none() && ready.status() == b'I' {
+                        self.idle_completions += 1;
+                    }
                     return match err {
                         None => Ok(out),
                         Some((msg, fatal)) => self.fail(fatal, msg),

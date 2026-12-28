@@ -114,3 +114,40 @@ test('settings: cluster sync panel: push, mode toggle, pull', async ({ page, api
 	await card.getByRole('button', { name: 'Pull' }).click();
 	await expect.poll(() => apiCalls.find((c) => c.path === '/cluster/sync/pull')?.body).toEqual({ peer: 'http://dietpi:8053' });
 });
+
+test('cluster sync distinguishes drift, stale agreement and missing peers from standalone', async ({ page }) => {
+	await page.addInitScript(() => {
+		localStorage.setItem('warren.token', 'mock.e2e');
+		localStorage.setItem('warren.mock', '0');
+	});
+	const now = Math.floor(Date.now() / 1000);
+	const peer = { url: 'https://backup', node: 'backup', status: 'stale', hash: 'aaaaaaaa', error: null, observed_at: now - 3600, last_ok: now - 3600 };
+	const sync = { mode: 'auto', node: 'primary', hash: 'aaaaaaaa', token_configured: true, sync_dnssec_keys: false,
+		last_push: null, last_receive: null, pending: false, conflicts: [], peers: [peer], missing_peers: false };
+	await page.route('**/api/v1/**', (r) => r.fulfill({ status: 404, json: {} }));
+	await page.route('**/api/v1/cluster/sync', (r) => {
+		if (r.request().method() === 'GET') return r.fulfill({ json: sync });
+		Object.assign(peer, { status: 'drift', hash: 'bbbbbbbb', observed_at: now - 60 });
+		return r.fulfill({ json: { results: [{ peer: peer.url, result: 'drift', hash: peer.hash, error: null }], status: sync } });
+	});
+	await page.goto('/settings');
+	const label = page.getByTestId('sync-indicator');
+	const card = page.getByTestId('cluster-sync');
+	await expect(label).toContainText('stale');
+	await expect(card).toContainText(/stale.*observed 1h ago/i);
+	await card.getByRole('button', { name: 'Push to peers' }).click();
+	await expect(page.getByText('https://backup: drift')).toBeVisible();
+	await expect(label).toContainText('drift');
+	await expect(card).toContainText(/drift.*observed 1m ago.*last agreed 1h ago/i);
+
+	sync.peers = [];
+	sync.missing_peers = true;
+	await page.reload();
+	await expect(label).toContainText('missing peers');
+	await expect(card.getByRole('alert')).toContainText('local.jsonc');
+	await expect(card.getByRole('button', { name: 'Push to peers' })).toBeDisabled();
+	sync.missing_peers = false;
+	await page.reload();
+	await expect(card).toContainText('No cluster.peers configured');
+	await expect(label).toHaveCount(0);
+});

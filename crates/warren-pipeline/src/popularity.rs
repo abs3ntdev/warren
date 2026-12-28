@@ -126,6 +126,7 @@ impl Resolver {
     pub fn wants_popularity(&self) -> bool {
         let rt = self.rt();
         self.sharing(&rt)
+            && !rt.tier.outage()
             && rt.cfg.cache.predictive.max_qps > 0
             && vrrp().as_deref() == Some("BACKUP")
     }

@@ -2,7 +2,7 @@
 //!
 //! `plan_names` turns the merged UniFi snapshot into `<label>.<suffix>` A/AAAA records:
 //! UniFi alias (primary) and hostname (extra name), fixed IPs and current addresses, a stable
-//! owner per name (previous owner > alias over hostname > fixed IP > online > oldest
+//! owner per name (configured MAC, otherwise alias over hostname > fixed IP > online > oldest
 //! `first_seen` > MAC), conflicts reported, and records of clients that vanished from UniFi or
 //! went stale kept for `grace_secs` before removal. The host derives PTR records
 //! (`hooks.rules.ptr`) and lets explicit config rewrites win.
@@ -17,7 +17,7 @@ use crate::unifi::{Client, label};
 
 /// Name sync settings (`unifi.records`).
 #[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct NameCfg {
     pub suffix: String,
     #[serde(default = "d_ttl")]
@@ -36,6 +36,9 @@ pub struct NameCfg {
     /// MAC hex digits>`.
     #[serde(default)]
     pub conflict: Conflict,
+    /// Exclusive owners, normalized to lowercase FQDN -> MAC at config load.
+    #[serde(default)]
+    pub preferred_owners: BTreeMap<String, String>,
     /// Labels or full names never generated (free them for config rewrites or other uses).
     #[serde(default)]
     pub reserved: Vec<String>,
@@ -43,6 +46,30 @@ pub struct NameCfg {
     /// zone `suffix` is always stripped.
     #[serde(default = "d_strip")]
     pub strip: Vec<String>,
+}
+
+// Use the derived parser above, then validate keys against this records zone.
+impl<'de> Deserialize<'de> for NameCfg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let mut cfg = Self::deserialize(deserializer)?;
+        let zone = format!(".{}", cfg.suffix.trim_matches('.').to_ascii_lowercase());
+        for (key, mac) in std::mem::take(&mut cfg.preferred_owners) {
+            let name = key.strip_suffix('.').unwrap_or(&key).to_ascii_lowercase();
+            let base = name.strip_suffix(&zone).unwrap_or(&name);
+            if label(base).as_deref() != Some(base) {
+                return Err(D::Error::custom(format!("unifi.records.preferred_owners: expected a sanitized label or name in {zone}, got {key:?}")));
+            }
+            if mac.len() != 17 || !mac.split(':').all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return Err(D::Error::custom(format!("unifi.records.preferred_owners[{key:?}]: expected MAC like aa:bb:cc:dd:ee:ff")));
+            }
+            if cfg.preferred_owners.insert(format!("{base}{zone}"), mac.to_ascii_lowercase()).is_some() {
+                return Err(D::Error::custom(format!("unifi.records.preferred_owners: duplicate name {base}{zone}")));
+            }
+        }
+        Ok(cfg)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -81,7 +108,7 @@ pub struct NameRec {
     pub stale: bool,
 }
 
-/// A name more than one client wanted.
+/// A contested name. The configured owner may be absent.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NameConflict {
     pub name: String,
@@ -127,7 +154,10 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
     let reserved: BTreeSet<String> = cfg.reserved.iter().map(|r| r.trim_end_matches('.').to_ascii_lowercase()).collect();
     let is_reserved = |l: &str, full: &str| reserved.contains(l) || reserved.contains(full);
     let current = |c: &Client| c.online || c.fixed_ip.is_some() || !cfg.online_only && c.last_seen.is_some_and(|t| polled_at.saturating_sub(t) <= cfg.grace_secs);
-    let prev_owner: BTreeMap<&str, &str> = prev.iter().map(|r| (r.name.as_str(), r.mac.as_str())).collect();
+    // Even an unnamed or losing client can have taken over a previous lease.
+    let mut live_ips: BTreeSet<&str> = clients.iter().flat_map(|c| {
+        c.ips.iter().filter(|_| c.online).chain(&c.fixed_ip).map(String::as_str)
+    }).collect();
 
     // Wanted names per label.
     let mut want: BTreeMap<String, Vec<Want>> = BTreeMap::new();
@@ -140,6 +170,8 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
             } else if !ips.contains(f) {
                 ips.insert(0, f.clone());
             }
+        } else if !c.online {
+            ips.retain(|ip| !live_ips.contains(ip.as_str()));
         }
         if ips.is_empty() {
             continue;
@@ -176,27 +208,27 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
         // A client asking for the same name twice (alias == hostname label) counts once.
         ws.sort_by(|a, b| a.c.mac.cmp(&b.c.mac).then(a.rank.cmp(&b.rank)));
         ws.dedup_by(|a, b| a.c.mac == b.c.mac);
-        let prev = prev_owner.get(name.as_str()).copied();
         ws.sort_by(|a, b| {
-            (prev != Some(a.c.mac.as_str()))
-                .cmp(&(prev != Some(b.c.mac.as_str())))
-                .then((a.kind != "alias").cmp(&(b.kind != "alias")))
+            (a.kind != "alias").cmp(&(b.kind != "alias"))
                 .then(a.rank.cmp(&b.rank))
                 .then(a.c.fixed_ip.is_none().cmp(&b.c.fixed_ip.is_none()))
                 .then(b.c.online.cmp(&a.c.online))
                 .then(a.c.first_seen.unwrap_or(u64::MAX).cmp(&b.c.first_seen.unwrap_or(u64::MAX)))
                 .then(a.c.mac.cmp(&b.c.mac))
         });
-        let mut it = ws.into_iter();
-        let owner = it.next().expect("non-empty");
-        let rest: Vec<Want> = it.collect();
-        if !rest.is_empty() {
-            plan.conflicts.push(NameConflict { name: name.clone(), owner: owner.c.mac.clone(), losers: rest.iter().map(|w| (w.c.mac.clone(), None)).collect() });
+        let owner = cfg.preferred_owners.get(&name).unwrap_or(&ws[0].c.mac);
+        // An absent preferred owner still holds the name. All claimants are losers;
+        // only the grace pass below can supply a record in that case.
+        if let Some(index) = ws.iter().position(|w| w.c.mac == *owner) {
+            let w = ws.remove(index);
+            taken.insert(name.clone());
+            mac_has.insert((w.c.mac.clone(), w.rank));
+            plan.records.push(NameRec { name: name.clone(), mac: w.c.mac.clone(), ips: w.ips, kind: w.kind.into(), present: now, stale: false });
         }
-        taken.insert(name.clone());
-        mac_has.insert((owner.c.mac.clone(), owner.rank));
-        plan.records.push(NameRec { name, mac: owner.c.mac.clone(), ips: owner.ips.clone(), kind: owner.kind.into(), present: now, stale: false });
-        losers_out.extend(rest.into_iter().map(|w| (plan.records.last().expect("pushed").name.clone(), w)));
+        if !ws.is_empty() {
+            plan.conflicts.push(NameConflict { name: name.clone(), owner: owner.clone(), losers: ws.iter().map(|w| (w.c.mac.clone(), None)).collect() });
+            losers_out.extend(ws.into_iter().map(|w| (name.clone(), w)));
+        }
     }
     if cfg.conflict == Conflict::MacSuffix {
         for (name, w) in losers_out {
@@ -209,7 +241,7 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
             let base = name.strip_suffix(&format!(".{suffix}")).unwrap_or(&name);
             let l = format!("{}-{tail}", &base[..base.len().min(63 - 5)]).trim_start_matches('-').to_string();
             let alt = format!("{l}.{suffix}");
-            if taken.contains(&alt) || is_reserved(&l, &alt) {
+            if taken.contains(&alt) || is_reserved(&l, &alt) || cfg.preferred_owners.get(&alt).is_some_and(|mac| *mac != w.c.mac) {
                 continue;
             }
             if let Some(cf) = plan.conflicts.iter_mut().find(|c| c.name == name)
@@ -225,10 +257,12 @@ pub fn plan_names(cfg: &NameCfg, clients: &[Client], prev: &[NameRec], polled_at
 
     // Grace: names from the previous plan whose client is no longer current stay until
     // `present + grace_secs`, unless someone else now owns the name or the IP.
-    let live_ips: BTreeSet<&str> = plan.records.iter().flat_map(|r| r.ips.iter().map(String::as_str)).collect();
+    live_ips.extend(plan.records.iter().flat_map(|r| r.ips.iter().map(String::as_str)));
     let mut kept = vec![];
     for r in prev {
-        if taken.contains(&r.name) || now.saturating_sub(r.present) > cfg.grace_secs {
+        if taken.contains(&r.name) || cfg.grace_secs == 0 || now.saturating_sub(r.present) > cfg.grace_secs
+            || cfg.preferred_owners.get(&r.name).is_some_and(|mac| *mac != r.mac)
+        {
             continue;
         }
         let ips: Vec<String> = r.ips.iter().filter(|ip| !live_ips.contains(ip.as_str())).cloned().collect();
@@ -405,9 +439,11 @@ mod tests {
         let p = plan_names(&cfg(), &[new.clone(), old.clone()], &[], 1000, 1000);
         assert_eq!(names(&p), vec![("iphone.lan".into(), vec!["192.168.0.9".into()])], "oldest first_seen wins");
         assert_eq!(p.conflicts, vec![NameConflict { name: "iphone.lan".into(), owner: old.mac.clone(), losers: vec![(new.mac.clone(), None)] }]);
-        // The previous owner keeps it even if a better candidate shows up.
-        let prev = vec![NameRec { name: "iphone.lan".into(), mac: new.mac.clone(), ips: vec!["192.168.0.8".into()], kind: "hostname".into(), present: 900, stale: false }];
-        assert_eq!(plan_names(&cfg(), &[new.clone(), old.clone()], &prev, 1000, 1000).records[0].mac, new.mac);
+        // Two nodes saw different clients first. Neither history nor poll order breaks convergence.
+        for first in [&new, &old] {
+            let prev = plan_names(&cfg(), std::slice::from_ref(first), &[], 900, 900);
+            assert_eq!(plan_names(&cfg(), &[old.clone(), new.clone()], &prev.records, 1000, 1000), p);
+        }
         // An alias beats a hostname for the same label.
         let aliased = client("aa:00:00:00:00:05", Some("iphone"), None, &["192.168.0.5"]);
         assert_eq!(plan_names(&cfg(), &[old.clone(), aliased.clone()], &[], 1000, 1000).records[0].mac, aliased.mac);
@@ -416,6 +452,75 @@ mod tests {
         let p = plan_names(&ms, &[new.clone(), old], &[], 1000, 1000);
         assert_eq!(names(&p), vec![("iphone.lan".into(), vec!["192.168.0.9".into()]), ("iphone-0001.lan".into(), vec!["192.168.0.8".into()])]);
         assert_eq!(p.conflicts[0].losers, vec![(new.mac, Some("iphone-0001.lan".into()))]);
+    }
+
+    #[test]
+    fn rejects_invalid_preferred_owners() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        for owners in [
+            serde_json::json!({"tv": "aa-bb-cc-dd-ee-ff"}),
+            serde_json::json!({"tv": "aa:bb:cc:dd:ee:f"}),
+            serde_json::json!({"tv": "aa:bb:cc:dd:ee:gg"}),
+            serde_json::json!({"Living Room": mac}),
+            serde_json::json!({"tv.other": mac}),
+            serde_json::json!({"tv": mac, "TV.LAN.": "aa:bb:cc:dd:ee:00"}),
+        ] {
+            let err = serde_json::from_value::<NameCfg>(serde_json::json!({"suffix": "lan", "preferred_owners": owners})).unwrap_err();
+            assert!(err.to_string().contains("preferred_owners"), "{owners}: {err}");
+        }
+    }
+
+    #[test]
+    fn preferred_owner_follows_leases_and_reservations() {
+        let cfg: NameCfg = serde_json::from_value(serde_json::json!({
+            "suffix": "lan", "preferred_owners": {"hall-tv": "AA:00:00:00:00:02"}
+        })).unwrap();
+        let other = client("aa:00:00:00:00:01", Some("Hall TV"), None, &["192.168.0.1"]);
+        let mut tv = client("aa:00:00:00:00:02", None, Some("hall-tv.local"), &["192.168.0.2"]);
+        let first = plan_names(&cfg, &[other.clone(), tv.clone()], &[], 1000, 1000);
+        assert_eq!(names(&first), vec![("hall-tv.lan".into(), vec!["192.168.0.2".into()])]);
+        tv.ips = vec!["192.168.0.3".into(), "fd00::3".into()];
+        tv.fixed_ip = Some("192.168.0.4".into());
+        let moved = plan_names(&cfg, &[other.clone(), tv.clone()], &first.records, 1010, 1010);
+        assert_eq!(moved.records[0].ips, ["192.168.0.4", "192.168.0.3", "fd00::3"]);
+        tv.online = false;
+        let offline = plan_names(&cfg, &[other, tv], &moved.records, 1020, 1020);
+        assert_eq!(offline.records[0].ips, ["192.168.0.4"]);
+        assert!(!offline.records[0].stale);
+    }
+
+    #[test]
+    fn missing_preferred_mac_never_hands_off_or_revives_a_different_owner() {
+        let pinned: NameCfg = serde_json::from_value(serde_json::json!({
+            "suffix": "lan", "grace_secs": 60, "preferred_owners": {"TV.Lan.": "aa:00:00:00:00:02"}
+        })).unwrap();
+        let mut other = client("aa:00:00:00:00:01", None, Some("tv"), &["192.168.0.1"]);
+        let old = plan_names(&cfg(), std::slice::from_ref(&other), &[], 990, 990);
+        assert!(plan_names(&pinned, &[], &old.records, 1000, 1000).records.is_empty());
+        let tv = client("aa:00:00:00:00:02", None, Some("tv"), &["192.168.0.2", "fd00::2"]);
+        let live = plan_names(&pinned, &[tv], &old.records, 1000, 1000);
+        // A losing claimant still occupies its new IP, even with no published name or PTR.
+        other.ips = vec!["192.168.0.2".into()];
+        let stale = plan_names(&pinned, std::slice::from_ref(&other), &live.records, 1030, 1030);
+        assert_eq!(names(&stale), vec![("tv.lan".into(), vec!["fd00::2".into()])]);
+        assert!(stale.records[0].stale && stale.records[0].present == 1000);
+        let gone = plan_names(&pinned, std::slice::from_ref(&other), &stale.records, 1061, 1061);
+        assert!(gone.records.is_empty());
+        assert_eq!(gone.conflicts, vec![NameConflict {
+            name: "tv.lan".into(), owner: "aa:00:00:00:00:02".into(), losers: vec![(other.mac, None)]
+        }]);
+    }
+
+    #[test]
+    fn suffix_alternatives_cannot_take_another_pinned_name() {
+        let cfg: NameCfg = serde_json::from_value(serde_json::json!({
+            "suffix": "lan", "conflict": "mac_suffix",
+            "preferred_owners": {"tv": "aa:00:00:00:00:03", "tv-0001": "aa:00:00:00:00:04"}
+        })).unwrap();
+        let a = client("aa:00:00:00:00:01", None, Some("tv"), &["192.168.0.1"]);
+        let b = client("aa:00:00:00:00:02", None, Some("tv"), &["192.168.0.2"]);
+        let plan = plan_names(&cfg, &[a, b], &[], 1000, 1000);
+        assert_eq!(names(&plan), vec![("tv-0002.lan".into(), vec!["192.168.0.2".into()])]);
     }
 
     #[test]

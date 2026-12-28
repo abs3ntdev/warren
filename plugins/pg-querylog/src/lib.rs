@@ -12,7 +12,10 @@
 //! - `search_leaks`: leaked `<fqdn>.<search suffix>` names and the clients sending them (tag bit 2).
 //! - `system_minutes`: per-minute counts and latency for aggregated system traffic.
 //! - `pairs`: distinct (client, qname) with counts over a window, for the impact simulator.
-//! - `status`: inserted / failed / pruned counters and the last error (no database access).
+//! - `status`: delivery counters and the last error (no database access). `write_attempts`
+//!   includes reconnects; `failed_batches` counts only final failures. `inserted` and
+//!   `retry_committed_rows` count acknowledged raw rows, not unique rows. Host replay
+//!   is a new batch, not a reconnect. `replay_risk_events` is exposure, not duplicates.
 //! - `prune`: run retention now.
 //! - `count`: rows in the table.
 //! - `rule_hits`: hit count + last hit per rule spec since a time (stale-rule cleanup;
@@ -126,6 +129,7 @@ struct St {
     cfg: Option<Cfg>,
     conn: Option<pg::Conn>,
     table_ready: bool,
+    delivery: Delivery,
     inserted: u64,
     system_raw: u64,
     system_skipped: u64,
@@ -134,6 +138,69 @@ struct St {
     pruned: u64,
     rollup_at_ms: i64,
     last_error: Option<String>,
+}
+
+#[derive(Default)]
+struct Delivery {
+    write_attempts: u64,
+    failed_attempts: u64,
+    failed_batches: u64,
+    committed_batches: u64,
+    retry_attempts: u64,
+    retry_committed_batches: u64,
+    retry_committed_rows: u64,
+    replay_risk_batches: u64,
+    replay_risk_events: u64,
+    last_success_ms: Option<i64>,
+}
+
+fn count(total: &mut u64, name: &str, n: u64) {
+    *total += n;
+    host::counter(name, &[], n);
+}
+
+impl St {
+    fn write_batch(&mut self, batch: &system::Batch) -> Result<(), String> {
+        let raw = batch.raw_count();
+        let events = raw + batch.aggregated;
+        if events == 0 {
+            return Ok(());
+        }
+        let mut attempts = Attempts::default();
+        let result = run_with_conn(self, &mut attempts, |c, cfg| batch.write(c, &cfg.table));
+        let d = &mut self.delivery;
+        count(&mut d.write_attempts, "write_attempts", attempts.total);
+        if attempts.total > 1 {
+            count(&mut d.retry_attempts, "retry_attempts", 1);
+        }
+        if attempts.replay_risk {
+            count(&mut d.replay_risk_batches, "replay_risk_batches", 1);
+            count(&mut d.replay_risk_events, "replay_risk_events", events);
+        }
+        let failures = attempts.total - u64::from(result.is_ok());
+        if failures > 0 {
+            count(&mut d.failed_attempts, "failed_attempts", failures);
+        }
+        if let Err(e) = result {
+            count(&mut d.failed_batches, "failed_batches", 1);
+            count(&mut self.failed, "rows_failed", events);
+            self.last_error = Some(e.clone());
+            self.conn = None;
+            return Err(e);
+        }
+        count(&mut d.committed_batches, "committed_batches", 1);
+        if attempts.total > 1 {
+            count(&mut d.retry_committed_batches, "retry_committed_batches", 1);
+            count(&mut d.retry_committed_rows, "retry_committed_rows", raw);
+        }
+        let now = host_now_ms();
+        d.last_success_ms = Some(now);
+        host::gauge("last_success_ms", &[], now as f64);
+        if raw > 0 {
+            count(&mut self.inserted, "rows_inserted", raw);
+        }
+        Ok(())
+    }
 }
 
 thread_local! {
@@ -200,8 +267,19 @@ fn ensure_table(c: &mut pg::Conn, cfg: &Cfg) -> Result<(), String> {
 
 /// Run `f` with a live connection (connect lazily, reconnect once on failure).
 fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String>) -> Result<T, String> {
+    run_with_conn(st, &mut Attempts::default(), f)
+}
+
+#[derive(Default)]
+struct Attempts {
+    total: u64,
+    replay_risk: bool,
+}
+
+fn run_with_conn<T>(st: &mut St, attempts: &mut Attempts, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String>) -> Result<T, String> {
     let cfg = st.cfg.clone().ok_or("not initialized")?;
     for attempt in 0..2 {
+        attempts.total += 1;
         if st.conn.is_none() {
             let pw = host::secret("password").unwrap_or_default();
             let pw = pw.trim_end_matches(['\n', '\r']);
@@ -222,14 +300,20 @@ fn with_conn<T>(st: &mut St, f: impl Fn(&mut pg::Conn, &Cfg) -> Result<T, String
             st.table_ready = true;
             st.conn = Some(c);
         }
-        match f(st.conn.as_mut().expect("connected"), &cfg) {
+        let c = st.conn.as_mut().expect("connected");
+        let before = c.idle_completions();
+        match f(c, &cfg) {
             Ok(v) => return Ok(v),
             Err(e) => {
                 // Drop `st.conn` on ANY Postgres protocol/connection error so framing or
                 // stream desyncs never poison subsequent calls; keep it on pure input
                 // validation errors where `Conn` was never broken.
-                let (broken, retryable) = st.conn.as_ref().map_or((false, false), |c| (c.is_broken(), c.is_retryable()));
-                if broken {
+                let retryable = c.is_retryable();
+                // Lost replies are uncertain. A multi-chunk raw batch can also
+                // have an acknowledged autocommit prefix before a SQL rejection.
+                // Neither connect failures nor rolled-back statements count.
+                attempts.replay_risk |= c.reply_uncertain() || c.idle_completions() != before;
+                if c.is_broken() {
                     st.conn = None;
                 }
                 if attempt == 0 && retryable {
@@ -338,23 +422,10 @@ impl Plugin for P {
             let mut s = s.borrow_mut();
             let policy = s.cfg.as_ref().ok_or("not initialized")?.system_logging;
             let batch = system::Batch::new(events, policy);
-            let n = batch.raw_count() + batch.aggregated;
-            if n > 0
-                && let Err(e) = with_conn(&mut s, |c, cfg| batch.write(c, &cfg.table))
-            {
-                s.failed += n;
-                s.last_error = Some(e.clone());
-                s.conn = None;
-                host::counter("rows_failed", &[], n);
-                return Err(e);
-            }
-            s.inserted += batch.raw_count();
+            s.write_batch(&batch)?;
             s.system_raw += batch.system_raw;
             s.system_skipped += batch.skipped;
             s.system_aggregated += batch.aggregated;
-            if batch.raw_count() > 0 {
-                host::counter("rows_inserted", &[], batch.raw_count());
-            }
             Ok(())
         })
     }
@@ -396,7 +467,13 @@ impl Plugin for P {
         ST.with(|s| {
             let mut s = s.borrow_mut();
             let status = |s: &St| {
+                let d = &s.delivery;
                 serde_json::json!({
+                    "write_attempts": d.write_attempts, "failed_attempts": d.failed_attempts,
+                    "failed_batches": d.failed_batches, "committed_batches": d.committed_batches,
+                    "retry_attempts": d.retry_attempts, "retry_committed_batches": d.retry_committed_batches,
+                    "retry_committed_rows": d.retry_committed_rows, "last_success_ms": d.last_success_ms,
+                    "replay_risk_batches": d.replay_risk_batches, "replay_risk_events": d.replay_risk_events,
                     "inserted": s.inserted, "failed": s.failed, "pruned": s.pruned,
                     "system_raw": s.system_raw, "system_skipped": s.system_skipped, "system_aggregated": s.system_aggregated,
                     "connected": s.conn.is_some(), "last_error": s.last_error,

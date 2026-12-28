@@ -2,22 +2,10 @@
 	import { api } from '#lib/api.ts';
 	import { app, errText } from '#lib/stores.svelte.ts';
 	import { fmtAgo } from '#lib/format.ts';
-	import type { SyncMode, SyncStatus } from '#lib/types.ts';
+	import type { SyncMode, SyncPeer } from '#lib/types.ts';
 
-	let s = $state<SyncStatus | null>(null);
+	const s = $derived(app.sync);
 	let busy = $state(false);
-	let missing = $state(false);
-
-	async function load() {
-		try {
-			s = await api.syncStatus();
-		} catch {
-			missing = true;
-		}
-	}
-	$effect(() => {
-		load();
-	});
 
 	async function run(f: () => Promise<unknown>, okMsg: string) {
 		busy = true;
@@ -27,14 +15,14 @@
 		} catch (e) {
 			app.notify(errText(e), 'err');
 		} finally {
+			await app.loadSync();
 			busy = false;
-			await load();
 		}
 	}
 	const push = (force = false) =>
 		run(async () => {
 			const r = await api.syncPush(force);
-			const bad = r.results.filter((x) => x.result === 'conflict' || x.result === 'error');
+			const bad = r.results.filter((x) => x.result === 'conflict' || x.result === 'error' || x.result === 'drift');
 			if (bad.length) throw new Error(bad.map((b) => `${b.peer}: ${b.error ?? b.result}`).join(', '));
 		}, force ? 'Pushed (forced) to peers' : 'Pushed to peers');
 	const pull = (peer?: string) => run(() => api.syncPull(peer), 'Pulled config from peer');
@@ -44,10 +32,12 @@
 			() => api.setSyncMode(s!.mode, checked),
 			checked ? 'DNSSEC signing key sync enabled' : 'DNSSEC signing key sync disabled'
 		);
-	const dot: Record<string, string> = { in_sync: 'bg-ok', conflict: 'bg-block', error: 'bg-warn', unknown: 'bg-muted' };
+	const dot: Record<SyncPeer['status'], string> = {
+		in_sync: 'bg-ok', drift: 'bg-warn', stale: 'bg-warn', conflict: 'bg-block', error: 'bg-warn', unknown: 'bg-muted'
+	};
 </script>
 
-{#if s && !missing}
+{#if s}
 	<div class="card space-y-2 text-sm" data-testid="cluster-sync">
 		<div class="flex items-center justify-between">
 			<h3 class="label">Cluster sync</h3>
@@ -88,14 +78,29 @@
 				Syncs <code class="font-mono">state_dir/dnssec/</code> KSK/ZSK keys to peers over authenticated cluster sync.
 			</p>
 		</div>
-		{#if !s.token_configured}<p class="text-xs text-warn">cluster.peer_token_file is not set: sync is inactive.</p>{/if}
+		{#if !s.token_configured}<p class="text-xs text-warn">Peer token unavailable: sync is inactive.</p>{/if}
 		{#each s.peers as p (p.url)}
 			<div class="flex items-center justify-between gap-2 text-xs">
-				<span class="flex min-w-0 items-center gap-2" title={p.error ?? ''}><span class="led {dot[p.status]}"></span><span class="truncate">{p.node ?? p.url}</span><span class="text-muted">{p.status.replace('_', ' ')}</span></span>
+				<div class="min-w-0">
+					<div class="flex items-center gap-2" title={p.error ?? ''}>
+						<span class="led {dot[p.status]}"></span><span class="truncate">{p.node ?? p.url}</span>
+						<span class="shrink-0 text-muted">{p.status.replace('_', ' ')}</span>
+					</div>
+					{#if p.observed_at != null || p.last_ok != null}
+						<p class="mt-1 text-muted">
+							{#if p.observed_at != null}Observed {fmtAgo(p.observed_at)}{/if}
+							{#if p.last_ok != null && (p.status !== 'in_sync' || p.observed_at == null)}{p.observed_at != null ? ' · ' : ''}Last agreed {fmtAgo(p.last_ok)}{/if}
+						</p>
+					{/if}
+				</div>
 				<button class="btn py-0.5 text-xs" disabled={busy || app.readOnly || s.mode === 'off'} onclick={() => pull(p.url)}>Pull</button>
 			</div>
 		{:else}
-			<p class="text-xs text-muted">No cluster.peers configured.</p>
+			{#if s.missing_peers}
+				<p class="text-xs text-block" role="alert"><b>Missing peers.</b> This node previously had peers. Check <code>cluster.peers</code> in <code>local.jsonc</code>.</p>
+			{:else}
+				<p class="text-xs text-muted">No cluster.peers configured.</p>
+			{/if}
 		{/each}
 		<button class="btn w-full justify-center" disabled={busy || app.readOnly || s.mode === 'off' || !s.peers.length} onclick={() => push()}>Push to peers</button>
 	</div>

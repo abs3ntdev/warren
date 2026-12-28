@@ -52,6 +52,35 @@ pub(super) fn cache(out: &mut String, snapshot: &Value) {
     let _ = writeln!(out, "{unused} {}", snapshot["predictive_unused"]);
 }
 
+pub(super) fn retry(out: &mut String, snapshot: &Value) {
+    for (key, help) in [
+        (
+            "suppressed",
+            "Retries suppressed during transient failure backoff.",
+        ),
+        (
+            "refresh_deferred",
+            "Background refreshes deferred by retry policy.",
+        ),
+        (
+            "fallback_deferred",
+            "Fallback attempts deferred by retry policy.",
+        ),
+    ] {
+        let name = format!("warren_retry_{key}_total");
+        head(out, &name, "counter", help);
+        let _ = writeln!(out, "{name} {}", snapshot[key]);
+    }
+    let name = "warren_retry_outage";
+    head(
+        out,
+        name,
+        "gauge",
+        "Whether any public resolver tier reports an outage.",
+    );
+    let _ = writeln!(out, "{name} {}", u8::from(snapshot["outage"] == true));
+}
+
 pub(super) fn upstream(out: &mut String, snapshot: &Value) {
     // Reasons are fixed counter fields, never error messages. These survive mode changes.
     for (name, key, help) in [

@@ -1,5 +1,5 @@
 import { api, getToken, setToken, onAuthLost } from './api';
-import type { AuthMethod, ClientAttribution, Device, Role } from './types';
+import type { AuthMethod, ClientAttribution, Device, Role, SyncStatus } from './types';
 
 /** Session + small shared caches (device names for IP labels). */
 class AppState {
@@ -8,6 +8,8 @@ class AppState {
 	role = $state<Role | null>(null);
 	method = $state<AuthMethod | null>(null);
 	devices = $state<Device[]>([]);
+	sync = $state.raw<SyncStatus | null>(null);
+	#syncRequest = 0;
 	/** Docker client attribution (container / bridge gateway names by IP). */
 	attribution = $state<Record<string, ClientAttribution>>({});
 	toast = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
@@ -66,6 +68,12 @@ class AppState {
 		setToken(null);
 		this.authed = false;
 		this.user = this.role = this.method = null;
+	}
+	// The sidebar and settings must show the same snapshot, including after a push or pull.
+	async loadSync() {
+		const request = ++this.#syncRequest;
+		const status = this.authed ? await api.syncStatus().catch(() => null) : null;
+		if (request === this.#syncRequest) this.sync = status;
 	}
 	async loadDevices() {
 		this.devices = await api.devices().catch(() => this.devices);

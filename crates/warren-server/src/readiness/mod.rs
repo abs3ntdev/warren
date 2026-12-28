@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use warren_config::Config;
+use warren_config::{Config, UpstreamMode};
 use warren_observability::{events, metrics};
 use warren_upstream::{Upstream, score};
 
 use crate::Server;
-use incidents::{Context, Incident, Recorder};
+use incidents::{Context, Incident, Recorder, Totals};
 use parity::{Parity, Status};
 
 #[derive(Default)]
@@ -57,25 +57,42 @@ struct Health {
     all_down: bool,
     max_latency_ms: Option<f64>,
     max_error_rate: Option<f64>,
+    #[serde(default)]
+    outage: bool,
+    #[serde(skip)]
+    fallback_queries: u64,
+    #[serde(skip)]
+    fallback_idle: bool,
 }
 
 impl Health {
-    fn collect(server: &Server, cfg: &Config) -> Self {
+    fn collect(server: &Server, cfg: &Config, recovered: bool, outage: bool) -> Self {
         let providers = server.providers.snapshot();
-        let labels: Vec<_> = cfg
-            .upstream
-            .servers
-            .iter()
-            .chain(&cfg.upstream.fallback_servers)
-            .filter_map(|s| Upstream::parse(s).ok())
-            .map(|u| u.label())
-            .collect();
+        let label = |s: &String| Upstream::parse(s).ok().map(|u| u.label());
+        let mut labels = Vec::new();
+        if cfg.upstream.mode == UpstreamMode::Forward {
+            labels.extend(cfg.upstream.servers.iter().filter_map(label));
+        }
+        let primary = labels.len();
+        labels.extend(cfg.upstream.fallback_servers.iter().filter_map(label));
         let board = score::board();
         let rows = board.rows(&labels);
+        // The scoreboard's EWMAs and breaker state do not age without queries.
+        // A clean external window retires idle fallback scores until the tier
+        // is tried again. Local/cache hits alone cannot establish recovery.
+        let last = server.readiness.report.load().current.health;
+        let fallback_queries = rows[primary..].iter().map(|r| r.queries).sum();
+        let fallback_idle = fallback_queries == last.fallback_queries
+            && (last.fallback_idle || (recovered && !outage));
+        let active = if fallback_idle { primary } else { rows.len() };
+        let rows = &rows[..active];
         Self {
+            outage,
+            fallback_queries,
+            fallback_idle,
             providers: providers.len(),
             providers_unhealthy: providers.values().filter(|p| p.state != "ok").count(),
-            upstreams: rows.len(),
+            upstreams: labels.len(),
             upstreams_failing: rows
                 .iter()
                 .filter(|r| {
@@ -85,7 +102,7 @@ impl Health {
                 .count(),
             all_down: board
                 .all_down(
-                    &labels,
+                    &labels[..active],
                     cfg.health.upstream_failures,
                     cfg.health.upstream_down_secs,
                     Instant::now(),
@@ -105,7 +122,8 @@ impl Health {
     }
 
     fn failing(self) -> bool {
-        self.all_down
+        self.outage
+            || self.all_down
             || self.upstreams_failing != 0
             || self.max_error_rate.is_some_and(|r| r >= 0.5)
     }
@@ -129,8 +147,22 @@ impl Server {
         {
             parity = Arc::default();
         }
-        let health = Health::collect(self, &cfg);
-        let current = recorder.observe(now, health, &parity, metrics::global(), &self.querylog);
+        let retry = self.resolver.retry_diagnostics();
+        let totals = Totals::read(metrics::global(), &retry);
+        let health = Health::collect(
+            self,
+            &cfg,
+            recorder.external_recovered(totals),
+            retry["outage"] == true,
+        );
+        let current = recorder.observe(
+            now,
+            health,
+            &parity,
+            totals,
+            self.sync.missing_peers(),
+            &self.querylog,
+        );
         let status = if current.degraded() {
             Verdict::Degraded
         } else if parity.status == Status::Disabled {
@@ -154,9 +186,11 @@ impl Server {
 pub(crate) async fn run(server: Arc<Server>, mut stop: watch::Receiver<bool>) {
     let mut rx = events::bus().subscribe();
     let dir = server.resolver.config().server.state_dir;
-    let mut recorder = tokio::task::spawn_blocking(move || Recorder::new(dir, metrics::global()))
-        .await
-        .expect("load readiness history");
+    let retry = server.resolver.retry_diagnostics();
+    let mut recorder =
+        tokio::task::spawn_blocking(move || Recorder::new(dir, metrics::global(), &retry))
+            .await
+            .expect("load readiness history");
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {

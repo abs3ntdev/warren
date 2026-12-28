@@ -56,13 +56,13 @@ fn sta(now: u64) -> Value {
          "last_ipv6": ["fe80::6a5e:1cff:fe00:2"], "network": "IoT", "network_id": "8f4f", "vlan": 40, "last_seen": now,
          "uptime": 176799, "is_wired": true, "wired-tx_bytes": 988318092u64, "wired-rx_bytes": 30772234u64, "use_fixedip": false},
         // Busy, never queries warren -> no_queries.
-        {"_id": "2", "mac": "b4:23:a2:00:00:07", "name": "pioneer ecoasis", "oui": "", "ip": "127.0.0.7", "network": "IoT", "vlan": 40,
+        {"_id": "2", "mac": "b4:23:a2:00:00:07", "name": "pioneer ecoasis", "hostname": "cam.local", "oui": "", "ip": "127.0.0.7", "network": "IoT", "vlan": 40,
          "_ipv6_addresses_by_uap": ["fe80::b623:a2ff:fe00:7", "fd44:1169:b238:eaca::7"], "last_seen": now, "is_wired": false,
          "tx_bytes": 2866837u64, "rx_bytes": 13471311u64},
         // Quiet device below min_bytes: not flagged.
         {"_id": "3", "mac": "aa:aa:aa:00:00:08", "hostname": "sensor", "ip": "127.0.0.8", "last_seen": now, "is_wired": false, "tx_bytes": 10, "rx_bytes": 10},
         // Busy but on an ignored network.
-        {"_id": "4", "mac": "aa:aa:aa:00:00:09", "hostname": "cam", "ip": "127.0.0.9", "network": "Cameras", "vlan": 30, "last_seen": now,
+        {"_id": "4", "mac": "aa:aa:aa:00:00:09", "name": "cam", "hostname": "camera-9", "ip": "127.0.0.9", "network": "Cameras", "vlan": 30, "last_seen": now,
          "is_wired": true, "wired-tx_bytes": 99999999u64, "wired-rx_bytes": 1}
     ]})
 }
@@ -420,7 +420,8 @@ fn write_ng_cfg(
     "config": {{
       "ptr": false, "alert": false,
       "unifi": {{ "url": "https://127.0.0.1:{port}", "api_key_secret": "unifi_key",
-                 "records": {{ "suffix": "lan", "ttl": 60, "grace_secs": 7200 }},
+                 "records": {{ "suffix": "lan", "ttl": 60, "grace_secs": 7200,
+                              "preferred_owners": {{ "Cam.LAN.": "B4:23:A2:00:00:07" }} }},
                  "groups": {{ "IoT": "iot", "Default": "iot", "Cameras": "nosuchgroup" }} }}
     }}
   }}]
@@ -485,6 +486,22 @@ async fn devices_unifi_names_ptr_and_network_groups() {
             .any(|r| r.data.to_string() == "pioneer-ecoasis.lan."),
         "{p6:?}"
     );
+    // The preferred extra hostname beats .9's alias without replacing either device's PTR.
+    for (name, ty, answer) in [
+        ("cam.lan", RecordType::A, "127.0.0.7"),
+        ("cam.lan", RecordType::AAAA, "fd44:1169:b238:eaca::7"),
+        ("9.0.0.127.in-addr.arpa", RecordType::PTR, "camera-9.lan."),
+    ] {
+        let m = query_from("127.0.0.2", dns, name, ty).await;
+        assert_eq!(
+            m.answers
+                .iter()
+                .map(|r| r.data.to_string())
+                .collect::<Vec<_>>(),
+            [answer],
+            "{name} {ty}"
+        );
+    }
     let host = query_from("127.0.0.2", dns, "lutron-04d04574.lan", RecordType::A).await;
     assert!(
         host.answers
@@ -608,6 +625,11 @@ async fn devices_unifi_names_ptr_and_network_groups() {
     );
     let names = call(&d, "names", Value::Null).await;
     assert_eq!(names["suffix"], "lan");
+    assert_eq!(
+        names["conflicts"],
+        json!([{"name":"cam.lan", "owner":"b4:23:a2:00:00:07",
+                "losers":[{"mac":"aa:aa:aa:00:00:09", "alternative":null}]}])
+    );
     assert!(
         names["records"]
             .as_array()

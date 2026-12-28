@@ -75,7 +75,13 @@ const SCHEMA: &str = r#"{
             "online_only": { "type": "boolean", "default": false, "description": "Only clients online at the last poll (and fixed IPs) get names." },
             "aliases": { "type": "boolean", "default": true, "description": "Also publish the hostname when a UniFi alias is set and differs." },
             "grace_secs": { "type": "integer", "minimum": 0, "default": 86400, "description": "Keep names of clients that went offline or vanished from UniFi this long, then remove them." },
-            "conflict": { "enum": ["skip", "mac_suffix"], "default": "skip", "description": "Two clients want one name: the owner is the previous owner, else alias over hostname, fixed IP, online, oldest first_seen. skip = others get nothing, mac_suffix = others get <label>-<last 4 MAC hex>. Always reported (`names` method, metric unifi_name_conflicts)." },
+            "preferred_owners": {
+              "type": "object", "default": {},
+              "propertyNames": { "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?([.][a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*[.]?$" },
+              "additionalProperties": { "type": "string", "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$" },
+              "description": "Sanitized label or FQDN in this zone -> exclusive claimant MAC. Uses its current addresses, not a static IP. If absent, only its own stale record may survive grace; no fallback to another MAC."
+            },
+            "conflict": { "enum": ["skip", "mac_suffix"], "default": "skip", "description": "Unless pinned, prefer alias, primary hostname, extra hostname, then fixed IP, online, oldest first_seen, lowest MAC. skip = others get nothing, mac_suffix = others get <label>-<last 4 MAC hex>. Always reported (`names` method, metric unifi_name_conflicts)." },
             "reserved": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Labels or full names never generated." },
             "strip": { "type": "array", "items": { "type": "string" }, "default": ["local", "lan", "localdomain", "home.arpa"], "description": "Domain suffixes removed from hostnames before sanitizing (the zone suffix always is)." }
           }

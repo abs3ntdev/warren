@@ -51,7 +51,7 @@ test('docker bridge gateway client is attributed', async ({ page, apiCalls }) =>
 	expect(apiCalls.some((c) => c.path === '/clients/attribution')).toBe(true);
 });
 
-test('dashboard shows the query-log spool while the database is down', async ({ page, apiCalls: _ }) => {
+test('dashboard shows the query-log spool during buffering and replay risk after draining', async ({ page, apiCalls: _ }) => {
 	await page.goto('/');
 	await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
 	await expect(page.getByTestId('log-spool')).toHaveCount(0);
@@ -60,6 +60,19 @@ test('dashboard shows the query-log spool while the database is down', async ({ 
 	await expect(page.getByTestId('log-spool')).toContainText('pg-querylog');
 	await expect(page.getByTestId('log-spool')).toContainText('18,240 events');
 	await expect(page.getByTestId('log-spool')).toContainText('connection refused');
+
+	const drained = { events: 0, bytes: 0, max_bytes: 67_108_864, oldest_ms: null, last_error: null, dropped: 0,
+		spooled: 18_240, replayed: 18_238, replay_attempts: 40, replay_failed_batches: 2, replay_failed_events: 700,
+		last_replay_success_ms: Date.now() - 120_000, replay_risk_events: 45, invalid_dropped: 2 };
+	await page.route('**/api/v1/status', (r) => r.fulfill({ json: { node: 'tower', uptime_secs: 900, lists: [], log_spool: { 'pg-querylog': drained } } }));
+	await page.evaluate(() => localStorage.setItem('warren.mock', '0'));
+	await page.getByRole('group', { name: 'time range' }).getByRole('button', { name: '6h' }).click();
+	const spool = page.getByTestId('log-spool');
+	await expect(spool).toContainText(/45 .*duplicate risk/i);
+	await expect(spool).toContainText(/2 failed batches.*700 events/);
+	await expect(spool).toContainText('2 invalid');
+	await expect(spool).toContainText(/last success 2m ago/i);
+	await expect(spool).not.toContainText('buffering');
 });
 
 test('drift banner: peer commit / plugin drift, dismissible; UI build shown', async ({ page, apiCalls: _ }) => {

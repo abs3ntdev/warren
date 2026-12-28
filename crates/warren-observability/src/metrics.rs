@@ -214,7 +214,7 @@ impl RawHist {
         let count = self.count();
         LatencySummary {
             count,
-            mean_ms: (count > 0).then(|| self.sum * 1000.0 / count as f64),
+            mean_ms: (count > 0).then_some(self.sum * 1000.0 / count as f64),
             p50_ms: self.quantile_ms(0.50),
             p95_ms: self.quantile_ms(0.95),
             p99_ms: self.quantile_ms(0.99),

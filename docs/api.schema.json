@@ -3586,6 +3586,7 @@
           ]
         },
         "last_ok": {
+          "description": "Last agreement, not evidence of current agreement.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -3600,8 +3601,17 @@
             "null"
           ]
         },
+        "observed_at": {
+          "description": "Unix seconds of the most recent comparable peer hash, including mismatches.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "status": {
-          "description": "`unknown`, `in_sync`, `conflict`, `error`.",
+          "description": "`unknown`, `in_sync`, `drift`, `stale`, `conflict`, `error`.",
           "type": "string"
         },
         "url": {
@@ -4216,7 +4226,7 @@
           "type": "string"
         },
         "result": {
-          "description": "`in_sync`, `applied`, `conflict`, `error`, `skipped`.",
+          "description": "`in_sync`, `applied`, `drift`, `conflict`, `error`, `skipped`.",
           "type": "string"
         }
       },
@@ -5482,9 +5492,24 @@
           "minimum": 0,
           "type": "integer"
         },
+        "invalid_dropped": {
+          "description": "Unreadable JSON lines discarded, never submitted to the guest.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "last_error": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "last_replay_success_ms": {
+          "description": "Unix ms of the last successful replay delivery, not the event time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -5502,7 +5527,29 @@
             "null"
           ]
         },
+        "replay_attempts": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replay_failed_batches": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replay_failed_events": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replay_risk_events": {
+          "description": "Acknowledged events left on disk after checkpoint failure or cancellation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "replayed": {
+          "description": "Events acknowledged by the guest and removed from disk.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -5520,6 +5567,11 @@
         "max_bytes",
         "spooled",
         "replayed",
+        "replay_attempts",
+        "replay_failed_batches",
+        "replay_failed_events",
+        "replay_risk_events",
+        "invalid_dropped",
         "dropped"
       ],
       "type": "object"
@@ -6179,6 +6231,10 @@
             "null"
           ]
         },
+        "missing_peers": {
+          "description": "Previously peered, but now no peers with a peer token file still configured.",
+          "type": "boolean"
+        },
         "mode": {
           "$ref": "#/$defs/SyncMode"
         },
@@ -6209,6 +6265,7 @@
         "hash",
         "pending",
         "token_configured",
+        "missing_peers",
         "sync_dnssec_keys",
         "peers",
         "conflicts"

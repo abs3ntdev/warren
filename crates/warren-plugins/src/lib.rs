@@ -662,6 +662,40 @@ fn ptr_rules(
     warren_dns_data::rewrite::reverse_rules(&owners, &skip)
 }
 
+/// Completion-relative timer for periodic rule providers, local to one running task.
+/// A transient failure gets the usual interval; sustained failures wait 2x, 4x,
+/// then 8x. A successful refresh immediately restores the configured cadence.
+pub struct RefreshTimer {
+    interval: Duration,
+    multiplier: u32,
+}
+
+impl RefreshTimer {
+    pub fn new(interval_secs: u64) -> Self {
+        Self {
+            interval: Duration::from_secs(interval_secs.max(1)),
+            multiplier: 1,
+        }
+    }
+
+    pub async fn wait(&mut self, success: bool) {
+        let delay = if success { 1 } else { self.multiplier };
+        self.multiplier = if success { 1 } else { (delay * 2).min(8) };
+        tokio::time::sleep(self.interval.saturating_mul(delay)).await;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn sustained_outage_caps_the_actual_wait_at_eight_intervals() {
+    let mut timer = RefreshTimer::new(60);
+    for expected in [60, 120, 240, 480, 480, 480] {
+        let start = tokio::time::Instant::now();
+        timer.wait(false).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(expected));
+    }
+}
+
 async fn run_rules(
     inst: Arc<runtime::Loaded>,
     sink: RewriteSink,
@@ -673,18 +707,19 @@ async fn run_rules(
     let name = inst.cfg().name.clone();
     let pname = inst.cfg().provider();
     let ptr = inst.cfg().hooks.rules.as_ref().is_some_and(|r| r.ptr);
-    let interval = Duration::from_secs(
+    let mut timer = RefreshTimer::new(
         inst.cfg()
             .hooks
             .rules
             .as_ref()
             .map(|r| r.interval_secs)
-            .unwrap_or(60)
-            .max(1),
+            .unwrap_or(60),
     );
     loop {
         let started = std::time::Instant::now();
-        match inst.refresh().await {
+        let result = inst.refresh().await;
+        let success = result.is_ok();
+        match result {
             Ok(rules) => {
                 let ptrs = if ptr {
                     ptr_rules(&rules, &store)
@@ -734,7 +769,7 @@ async fn run_rules(
                 statuses.failed(&pname, &e);
             }
         }
-        tokio::time::sleep(interval).await;
+        timer.wait(success).await;
     }
 }
 

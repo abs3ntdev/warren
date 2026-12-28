@@ -49,6 +49,14 @@ CI (`.github/workflows/ci.yml`) runs clippy/tests/shellcheck, builds both musl t
 
 ## DietPi (aarch64)
 
+**Bootstrap the clock before relying on DNS.** Without a battery-backed RTC, a cold boot can leave the
+clock too far off for DNSSEC or TLS. If NTP needs Warren to resolve a hostname, neither may recover.
+Configure the active time service with a trusted numeric NTP address reachable without DNS (prefer a LAN
+source; allow UDP/123). For `systemd-timesyncd`, for example, use a drop-in under
+`/etc/systemd/timesyncd.conf.d/` with `[Time]` and `NTP=192.168.0.1` on separate lines, substituting an
+actual NTP server. Don't run a second time client. After a cold boot check `date -u`, `timedatectl status`
+and, for timesyncd, `timedatectl timesync-status` for the selected IP and successful sync.
+
 ```sh
 apt install keepalived dnsutils git
 just install aarch64-unknown-linux-musl          # or copy dist/ binary + deploy files by hand
@@ -123,7 +131,21 @@ Prometheus scrape config:
 Peer drift checks compare `/health` shared-file `sync_hash` when available, otherwise `config_hash`.
 
 Alerts (`alerts.ntfy`): blocklist download failure, all upstreams failing, provider (Pangolin/Docker) failing,
-config drift, peer unreachable, VRRP state change. Each alert key is deduped for `dedupe_secs` and reset on recovery.
+config drift, peer unreachable, missing peers, VRRP state change. Each alert key is deduped for `dedupe_secs` and reset on recovery.
+
+### Verify WAN and fallback recovery
+
+1. Check the clock and route on each node. Query a known local rewrite, then a **different uncached public
+   name** with a known positive answer through each node and the VIP (`dig @<address> <name> A`). Local,
+   cached and stale answers alone don't prove WAN recovery. Confirm an upstream answer in the query log.
+2. Compare `GET /api/v1/resolution-diagnostics` before and after. `retry.outage` should clear; cumulative
+   `suppressed`, `refresh_deferred` and `fallback_deferred` should stop rising. In `/api/v1/readiness`, look
+   for a five-second window with `current.traffic.external_success > 0`, zero `servfail` and no outage.
+   This retires old scores for idle fallbacks until used again. Check that `retry_storm` has a recovery time.
+3. Verify fallback separately. A direct probe of the configured fallback in `/tools/dns` tests reachability,
+   not automatic failover. With a primary timeout in a test environment, allow up to 10 s for backoff, then
+   query a fresh public name through Warren. Confirm the fallback wins in `upstream.efficiency` and that
+   fresh misses use the primary again after recovery. A returned DNSSEC SERVFAIL must not trigger fallback.
 
 ## Tailscale (tailnet DNS)
 
@@ -148,7 +170,12 @@ overwritten: they show in the UI until you push with force or pull. The config p
 git as the single source and set `cluster.sync.mode` to `off`: two sync mechanisms will fight.
 
 Both nodes should use the same layout: one shared `config.jsonc` (or the same set of `*.jsonc` fragments) plus a
-per-node `local.jsonc`.
+per-node `local.jsonc`. If `GET /api/v1/cluster/sync` reports `missing_peers`, a previously peered node
+still has a token file configured but no peers. Check that node's `local.jsonc`, restore `cluster.peers`
+from a known-good copy, validate and reload. For an intentional standalone node remove the unused peer
+token setting. Verify a fresh `in_sync` observation on both peers; `last_ok` alone can be historical.
+`drift` means different shared hashes, not necessarily a write conflict. Don't force a push to fix a
+missing local overlay.
 
 On systemd with `DynamicUser=yes`, pass the peer token via `LoadCredential=peer.token:/etc/warren/peer.token`
 (e.g. in a `systemctl edit warren` drop-in) and set `peer_token_file: "/run/credentials/warren.service/peer.token"`

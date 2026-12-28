@@ -17,6 +17,15 @@ const READER: &str = "observe-reader-token";
 struct Diagnostics {
     upstream: Upstream,
     cache: Cache,
+    retry: Retry,
+}
+
+#[derive(Deserialize)]
+struct Retry {
+    suppressed: u64,
+    refresh_deferred: u64,
+    fallback_deferred: u64,
+    outage: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,9 +128,37 @@ async fn query(dns: std::net::SocketAddr, name: &str) -> ResponseCode {
     Message::from_vec(&buf[..n]).unwrap().metadata.response_code
 }
 
+async fn next_report(
+    client: &reqwest::Client,
+    http: std::net::SocketAddr,
+    after: u64,
+) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let resp = client
+                .get(format!("http://{http}/api/v1/readiness"))
+                .bearer_auth(READER)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let report: serde_json::Value =
+                serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+            if report["current"]["sampled_at_ms"].as_u64().unwrap() > after {
+                return report;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_endpoint_scrape() {
     let up = fake_upstream().await;
+    let standby = fake_upstream().await;
     let dir = std::env::temp_dir().join(format!("warren-obs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("bl.txt"), "ads.example\n").unwrap();
@@ -129,7 +166,7 @@ async fn metrics_endpoint_scrape() {
     let text = format!(
         r#"{{
   "server": {{ "listen": ["127.0.0.1:0"], "http_listen": "127.0.0.1:0", "control_socket": "{d}/c.sock", "state_dir": "{d}" }},
-  "upstream": {{ "servers": ["udp://{up}"], "dnssec_check": {{ "enabled": false }} }},
+  "upstream": {{ "servers": ["udp://{up}"], "fallback_servers": ["udp://{standby}"], "dnssec_check": {{ "enabled": false }} }},
   "api": {{ "tokens": [{{ "name": "viewer", "role": "read", "secret": {{ "file": "reader.token" }} }}] }},
   "querylog": {{ "enabled": true }},
   "cache": {{ "min_ttl": 0, "prefetch_secs": 0 }},
@@ -144,16 +181,30 @@ async fn metrics_endpoint_scrape() {
     );
     std::fs::write(dir.join("config.jsonc"), text).unwrap();
     let cfg = Config::load(&dir.join("config.jsonc")).unwrap();
+    // A slow, repeatedly failing fallback stops getting samples when the primary recovers.
+    let fallback = &cfg.upstream.fallback_servers[0];
+    let board = warren::upstream::score::board();
+    board.record_ok(fallback, Duration::from_secs(1));
+    for _ in 0..10 {
+        board.record_err(fallback, true, &cfg.upstream);
+    }
     let server = warren::server::start(cfg, Some(dir.join("config.jsonc")))
         .await
         .unwrap();
     let dns = server.dns_addrs[0];
+    let http = server.http_addr.unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let initial = next_report(&client, http, 0).await;
+    assert_eq!(initial["status"], "degraded");
     query(dns, "app.asdf.cafe.").await;
     query(dns, "x.ads.example.").await;
     query(dns, "example.com.").await;
     query(dns, "example.com.").await;
 
-    let http = server.http_addr.unwrap();
     let m = http_get(http, "/metrics").await;
     assert!(m.starts_with("HTTP/1.1 200"), "{m}");
     assert!(m.contains("Content-Type: text/plain; version=0.0.4"));
@@ -190,11 +241,14 @@ async fn metrics_endpoint_scrape() {
         warren::cluster::config_hash(&server.resolver.config())
     );
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
+    let recovered = next_report(
+        &client,
+        http,
+        initial["current"]["sampled_at_ms"].as_u64().unwrap(),
+    )
+    .await;
+    assert_eq!(recovered["current"]["traffic"]["external_success"], 1);
+    assert_eq!(recovered["status"], "disabled", "{recovered}");
     let url = format!("http://{http}/api/v1/resolution-diagnostics");
     assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
 
@@ -203,8 +257,14 @@ async fn metrics_endpoint_scrape() {
     assert_eq!(query(dns, stale).await, ResponseCode::NoError);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(query(dns, stale).await, ResponseCode::NoError);
-    assert_eq!(query(dns, "fail.example.").await, ResponseCode::ServFail);
-    let Diagnostics { upstream, cache } = tokio::time::timeout(Duration::from_secs(3), async {
+    for _ in 0..6 {
+        assert_eq!(query(dns, "fail.example.").await, ResponseCode::ServFail);
+    }
+    let Diagnostics {
+        upstream,
+        cache,
+        retry,
+    } = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let resp = client.get(&url).bearer_auth(READER).send().await.unwrap();
             assert_eq!(resp.status(), 200);
@@ -217,7 +277,7 @@ async fn metrics_endpoint_scrape() {
     })
     .await
     .unwrap();
-    assert_eq!((cache.fresh, cache.stale, cache.misses), (1, 1, 3));
+    assert_eq!((cache.fresh, cache.stale, cache.misses), (1, 1, 8));
     assert_eq!((cache.refresh_ok, cache.refresh_failed), (1, 0));
     assert_eq!(
         (
@@ -229,7 +289,10 @@ async fn metrics_endpoint_scrape() {
     );
     assert_eq!(cache.top_stale[0].name, "private-stale.example");
     assert_eq!(cache.top_stale[0].count, 1);
-    assert_eq!(upstream.failures["returned"], 1);
+    assert_eq!(upstream.failures["returned"], 6);
+    assert_eq!(retry.suppressed, 5);
+    assert_eq!((retry.refresh_deferred, retry.fallback_deferred), (0, 0));
+    assert!(!retry.outage);
     assert_eq!(upstream.recursive["timeout"], 0);
     let row = &upstream.efficiency[0];
     assert_eq!(row.upstream, format!("udp://{up}"));
@@ -278,7 +341,11 @@ async fn metrics_endpoint_scrape() {
         sample(r#"warren_recursive_failures_total{reason="timeout"}"#),
         0.0
     );
-    assert_eq!(sample(r#"warren_servfail_total{reason="returned"}"#), 1.0);
+    assert_eq!(sample(r#"warren_servfail_total{reason="returned"}"#), 6.0);
+    assert_eq!(sample("warren_retry_suppressed_total"), 5.0);
+    assert_eq!(sample("warren_retry_refresh_deferred_total"), 0.0);
+    assert_eq!(sample("warren_retry_fallback_deferred_total"), 0.0);
+    assert_eq!(sample("warren_retry_outage"), 0.0);
     let endpoint = |metric: &str| {
         sample(&format!(
             r#"warren_upstream_{metric}{{upstream="udp://{up}"}}"#
@@ -288,6 +355,42 @@ async fn metrics_endpoint_scrape() {
     assert_eq!(endpoint("wins_total"), 3.0);
     assert!((endpoint("win_latency_seconds") * 1000.0 - row.win_ms).abs() < 1e-9);
 
+    let report = next_report(
+        &client,
+        http,
+        recovered["current"]["sampled_at_ms"].as_u64().unwrap(),
+    )
+    .await;
+    assert_eq!(report["status"], "degraded");
+    let storm = report["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "retry_storm")
+        .expect("retry storm");
+    assert_eq!(storm["context"]["retry"]["suppressed"], 5);
+    assert_eq!(report["current"]["retry"]["timeout_pct"], 0.0);
+    assert!(!report.to_string().contains("fail.example"));
     server.shutdown().await;
+
+    // Restart with the peer overlay missing. The first report must not mark
+    // this standalone while sync is still restoring its peer history.
+    let path = dir.join("config.jsonc");
+    let mut cfg = Config::load(&path).unwrap();
+    cfg.cluster.peer_token_file = Some(dir.join("peer.token"));
+    cfg.cluster.peers.push("http://127.0.0.1:9000".into());
+    warren::config_sync::ConfigSync::new(Some(path.clone())).note_reload(&cfg, "reload");
+    cfg.cluster.peers.clear();
+    let restarted = warren::server::start(cfg, Some(path)).await.unwrap();
+    let first = next_report(&client, restarted.http_addr.unwrap(), 0).await;
+    assert_eq!(first["current"]["missing_peers"], true);
+    assert!(
+        first["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| { i["kind"] == "missing_peers" && i["recovered_at_ms"].is_null() })
+    );
+    restarted.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }

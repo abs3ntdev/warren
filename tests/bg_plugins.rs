@@ -1201,6 +1201,18 @@ async fn system_logging(pg: &Pg, d: &Path) {
         assert_eq!(v["system_raw"], raw);
         assert_eq!(v["system_skipped"], skipped);
         assert_eq!(v["system_aggregated"], aggregated);
+        // All-skipped batches neither contact PG nor advance write counters.
+        assert_eq!(
+            v["committed_batches"],
+            if name == "off" {
+                1
+            } else if name == "aggregate" || name == "baseline" {
+                3
+            } else {
+                2
+            },
+            "{name}: {v}"
+        );
         assert_eq!(v["totals"]["total"], 1);
         assert_eq!(v["totals"]["system_hidden"], raw);
         assert_eq!(
@@ -1250,6 +1262,7 @@ async fn system_logging(pg: &Pg, d: &Path) {
     assert!(minutes(json!({"bogus":true})).await.is_err());
 
     // Reject the summary half of a mixed batch after the raw insert. Neither may commit.
+    let before = call(d, "aggregate", "status", Value::Null).await.unwrap();
     psql(
         pg,
         "ALTER TABLE audit.qlog_system_minutes ADD CONSTRAINT reject_summary CHECK (total < 0) NOT VALID",
@@ -1270,6 +1283,10 @@ async fn system_logging(pg: &Pg, d: &Path) {
         "{failed}"
     );
     assert_eq!(failed["inserted"], 3);
+    assert_eq!(failed["failed_batches"], 1);
+    assert_eq!(failed["write_attempts"], 4);
+    assert_eq!(failed["replay_risk_batches"], 0, "known SQL rejection");
+    assert_eq!(failed["last_success_ms"], before["last_success_ms"]);
     assert_eq!(failed["system_aggregated"], 3);
     assert_eq!(psql(pg, "SELECT count(*) FROM audit.qlog"), "3");
     psql(
@@ -1603,7 +1620,7 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
             "path": build_plugin("pg-querylog"),
             "capabilities": { "allow_net": [allow] },
             "secrets": { "password": { "file": d.join("pgpass") } },
-            "hooks": { "log": { "batch_size": 50, "flush_ms": 200, "queue": 1000 } },
+            "hooks": { "log": { "batch_size": 5, "flush_ms": 5000, "queue": 1000 } },
             "limits": { "bg_timeout_ms": 10000 },
             "config": { "host": host, "port": pg.port, "db": "dns", "user": "warren", "table": name },
         })
@@ -1644,15 +1661,45 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
     for i in 5..10 {
         query_rcode(dns, &format!("h{i}.test")).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_rows(10).await;
     for i in 10..15 {
         query_rcode(dns, &format!("h{i}.test")).await.unwrap();
     }
-    wait_rows(10).await;
+    wait_rows(15).await;
     let v = call(&d, "pghost", "status", Value::Null).await.unwrap();
-    assert!(v["inserted"].as_u64().unwrap() >= 10, "{v}");
-    let v = call(&d, "pgdenied", "status", Value::Null).await.unwrap();
+    assert_eq!(v["inserted"], 15, "{v}");
+    assert_eq!(v["write_attempts"], 4, "{v}");
+    assert_eq!(v["failed_attempts"], 1);
+    assert_eq!(v["failed_batches"], 0);
+    assert_eq!(v["failed"], 0);
+    assert_eq!(v["retry_committed_batches"], 1);
+    assert_eq!(v["retry_committed_rows"], 5);
+    assert!(v["last_success_ms"].as_u64().unwrap() > 0);
+    let v = eventually(|| async {
+        let v = call(&d, "pgdenied", "status", Value::Null).await.unwrap();
+        (v["failed"] == 15).then_some(v)
+    })
+    .await;
     assert_eq!(v["inserted"], 0, "{v}");
+    assert_eq!(v["failed_batches"], 3);
+    assert_eq!(v["retry_attempts"], 0);
+    assert_eq!(v["replay_risk_batches"], 0);
+    assert_eq!(v["last_success_ms"], Value::Null);
+    let m = server.render_metrics();
+    assert_eq!(
+        metric(
+            &m,
+            r#"warren_plugin_retry_committed_rows_total{plugin="pghost"}"#
+        ),
+        5.0
+    );
+    assert_eq!(
+        metric(
+            &m,
+            r#"warren_plugin_log_dropped_total{plugin="pgdenied",reason="batch_failed"}"#
+        ),
+        15.0
+    );
     assert!(
         v["last_error"]
             .as_str()
@@ -1662,6 +1709,105 @@ async fn pg_querylog_connects_by_hostname_and_reconnects() {
     );
     assert_eq!(psql(&pg, "SELECT to_regclass('pgdenied') IS NULL"), "t");
     server.shutdown().await;
+
+    // Reuse the existing table without DDL. Lose the reply on both the original
+    // write and its reconnect, then allow the host's idle replay through.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let mut lost = plugin("ackloss", "127.0.0.1", &addr.to_string());
+    lost["config"]["port"] = json!(addr.port());
+    lost["config"]["table"] = json!("pghost");
+    lost["config"]["create_table"] = json!(false);
+    lost["hooks"]["allow"] = json!(["log.batch", "control.call"]);
+    lost["hooks"]["log"]["spool_max_mb"] = json!(1);
+    lost["hooks"]["log"]["spool_retry_secs"] = json!(1);
+    let port = pg.port;
+    let relay = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for attempt in 0..3 {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let mut db = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            if attempt == 2 {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut db).await;
+                return;
+            }
+            let (mut rx, mut tx) = client.split();
+            let (mut replies, mut requests) = db.split();
+            let forward = tokio::io::copy(&mut rx, &mut requests);
+            let lose_reply = async {
+                // Pass through authentication up to ReadyForQuery. Wait for
+                // the next ReadyForQuery but withhold the entire INSERT reply.
+                let mut ready = false;
+                loop {
+                    let tag = replies.read_u8().await.unwrap();
+                    let len = replies.read_u32().await.unwrap();
+                    let mut body = vec![0; len as usize - 4];
+                    replies.read_exact(&mut body).await.unwrap();
+                    if !ready {
+                        tx.write_u8(tag).await.unwrap();
+                        tx.write_u32(len).await.unwrap();
+                        tx.write_all(&body).await.unwrap();
+                    }
+                    if tag == b'Z' {
+                        if ready {
+                            return;
+                        }
+                        ready = true;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = lose_reply => (),
+                r = forward => panic!("client closed before INSERT: {r:?}"),
+            }
+        }
+    });
+    let server = start(&d, &base(&d, up, json!([lost]))).await;
+    for _ in 0..5 {
+        query_rcode(server.dns_addrs[0], "ack.test").await.unwrap();
+    }
+    let spool = eventually(|| async {
+        let st = warren::plugins::spool::statuses().remove("ackloss")?;
+        (st.replayed == 5).then_some(st)
+    })
+    .await;
+    assert_eq!(
+        (spool.spooled, spool.replay_attempts, spool.dropped),
+        (5, 1, 0)
+    );
+    let v = call(&d, "ackloss", "status", Value::Null).await.unwrap();
+    assert_eq!(v["write_attempts"], 3, "{v}");
+    assert_eq!(v["failed_attempts"], 2);
+    assert_eq!(v["failed_batches"], 1);
+    assert_eq!(v["failed"], 5);
+    assert_eq!(v["replay_risk_batches"], 1);
+    assert_eq!(v["replay_risk_events"], 5);
+    assert_eq!(v["retry_committed_rows"], 0);
+    assert_eq!(v["inserted"], 5, "only acknowledged rows");
+    let m = server.render_metrics();
+    for (counter, expected) in [
+        ("log_spooled", 5.0),
+        ("log_replayed", 5.0),
+        ("log_replay_attempts", 1.0),
+        ("replay_risk_events", 5.0),
+        ("failed_batches", 1.0),
+        ("rows_failed", 5.0),
+    ] {
+        let key = format!(r#"warren_plugin_{counter}_total{{plugin="ackloss"}}"#);
+        assert_eq!(metric(&m, &key), expected, "{key}");
+    }
+    assert_eq!(
+        metric(&m, r#"warren_plugin_last_success_ms{plugin="ackloss"}"#),
+        v["last_success_ms"].as_f64().unwrap()
+    );
+    assert_eq!(
+        psql(&pg, "SELECT count(*) FROM pghost WHERE qname='ack.test'"),
+        "15"
+    );
+    server.shutdown().await;
+    relay.abort();
     std::fs::remove_dir_all(&d).ok();
 }
 

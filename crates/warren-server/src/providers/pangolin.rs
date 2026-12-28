@@ -263,9 +263,9 @@ impl RewriteProvider for PangolinProvider {
     }
     fn run(self: Arc<Self>, sink: RewriteSink) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move {
+            let mut timer = warren_plugins::RefreshTimer::new(self.cfg.refresh_secs);
             loop {
-                let _ = self.refresh(&sink).await;
-                tokio::time::sleep(Duration::from_secs(self.cfg.refresh_secs.max(1))).await;
+                timer.wait(self.refresh(&sink).await.is_ok()).await;
             }
         })
     }
