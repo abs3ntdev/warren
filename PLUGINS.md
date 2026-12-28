@@ -748,6 +748,29 @@ normally claim the name; it doesn't create an alias, change PTR priority or over
 A/AAAA follow the owner's current addresses, including an enabled reservation; offline clients with
 a reservation publish only that address, not the old lease.
 
+**Stabilize a pinned A record** with `unifi.records.preferred_ipv4` (default `{}`) when UniFi
+alternates between known IPv4 addresses for one MAC. Keys follow the same rules as `preferred_owners`
+and require a pin for that name. List the preferred address first, then known alternates. Empty lists,
+duplicate addresses within a list, duplicate normalized names, malformed IPv4 strings, `0.0.0.0/8`,
+loopback, link-local, multicast and reserved addresses (`240.0.0.0/4`, including broadcast) fail plugin load.
+
+Only an online owner with no fixed IP and exactly one IPv4 in total qualifies. If that IPv4 is a listed
+alternate, the name publishes the first address unless another MAC uses or reserves it. Otherwise the
+normal addresses apply, including any new lease outside the list.
+
+**Pair two interfaces** with `unifi.records.preferred_ipv4_peers` (default `{}`) if UniFi swaps leases
+between Ethernet and Wi-Fi on the same device. Map a label or FQDN in `preferred_ipv4` to the second
+interface's MAC. The same name and MAC rules as `preferred_owners` apply. A missing `preferred_ipv4`
+entry, the owner's own MAC or a list instead of a single MAC fails plugin load.
+
+The peer may hold the preferred address only if it is the sole online client using it, has no fixed IP,
+and both interfaces' hostnames sanitize to the requested label. Matching aliases alone don't count.
+Any other live claim or any reservation for that address, even on an offline client, blocks substitution.
+In the example below, `hub.lan` keeps `.163` when the pinned interface moves to `.164` and the peer
+takes `.163`. Only that name's A answer changes. The pin retains ownership and supplies the current
+AAAA addresses. PTRs follow the published addresses with the usual priority, and inventory, groups and
+alerts still use the observed addresses.
+
 Without `online_only`, recently seen offline clients also qualify while their UniFi `last_seen` is
 within `grace_secs` of the poll. Once the preferred claimant is missing or ineligible, **no other MAC
 gets the name**. Only its own previous record can remain `stale` for `grace_secs` (default one day,
@@ -782,7 +805,9 @@ on `GET /clients/{ip}` and as `dynamic_clients` on `GET /groups` (client page an
   "config": { "unifi": {
     "url": "https://192.168.0.1", "api_key_secret": "unifi_key",
     "records": { "suffix": "lan", "ttl": 300, "grace_secs": 86400, "conflict": "skip", "reserved": ["gateway"],
-                 "preferred_owners": { "hall-tv": "02:00:00:00:00:01", "nas.lan": "02:00:00:00:00:02" } },
+                 "preferred_owners": { "hub": "02:00:00:00:00:01", "nas.lan": "02:00:00:00:00:02" },
+                 "preferred_ipv4": { "hub.lan": ["192.168.0.163", "192.168.0.164"] },
+                 "preferred_ipv4_peers": { "hub": "02:00:00:00:00:03" } },
     "groups": { "IoT": "iot", "Guests": "guest" }
   } }
 }

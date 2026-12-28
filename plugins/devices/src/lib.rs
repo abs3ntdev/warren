@@ -81,6 +81,18 @@ const SCHEMA: &str = r#"{
               "additionalProperties": { "type": "string", "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$" },
               "description": "Sanitized label or FQDN in this zone -> exclusive claimant MAC. Uses its current addresses, not a static IP. If absent, only its own stale record may survive grace; no fallback to another MAC."
             },
+            "preferred_ipv4": {
+              "type": "object", "default": {},
+              "propertyNames": { "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?([.][a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*[.]?$" },
+              "additionalProperties": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "format": "ipv4" } },
+              "description": "Name pinned in preferred_owners -> preferred IPv4 followed by known alternates. Publish the first address for a single online dynamic lease in the list unless reserved or used by another MAC (see preferred_ipv4_peers)."
+            },
+            "preferred_ipv4_peers": {
+              "type": "object", "default": {},
+              "propertyNames": { "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?([.][a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*[.]?$" },
+              "additionalProperties": { "type": "string", "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$" },
+              "description": "Label or FQDN in preferred_ipv4 -> one different interface MAC. Allow that MAC as the sole online holder of the preferred address only if both hostnames sanitize to the label, neither interface has a fixed IP and nobody reserves the address. AAAA follows the pinned MAC."
+            },
             "conflict": { "enum": ["skip", "mac_suffix"], "default": "skip", "description": "Unless pinned, prefer alias, primary hostname, extra hostname, then fixed IP, online, oldest first_seen, lowest MAC. skip = others get nothing, mac_suffix = others get <label>-<last 4 MAC hex>. Always reported (`names` method, metric unifi_name_conflicts)." },
             "reserved": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Labels or full names never generated." },
             "strip": { "type": "array", "items": { "type": "string" }, "default": ["local", "lan", "localdomain", "home.arpa"], "description": "Domain suffixes removed from hostnames before sanitizing (the zone suffix always is)." }
